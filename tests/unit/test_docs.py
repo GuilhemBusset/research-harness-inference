@@ -124,8 +124,12 @@ def provider_entries(text: str) -> dict[str, tuple[str, str]]:
     return entries
 
 
-# Where each harness reads the base URL in a provider, by its exact field names.
-BASE_URL = {"OpenCode": ("settings", "baseURL"), "Pi": ("baseUrl",)}
+# The field each harness reads its providers from, and where it reads the base URL in a provider,
+# by their exact names: OpenCode 1.19.5 ignores an entry under `providers`.
+PROVIDERS = {"OpenCode": "provider", "Pi": "providers"}
+BASE_URL = {"OpenCode": ("options", "baseURL"), "Pi": ("baseUrl",)}
+# How OpenCode names an environment variable in a value of its configuration.
+ENV_REFERENCE = re.compile(r"\{env:([A-Z_][A-Z0-9_]*)\}")
 # A credential may only be named by where it comes from, in the harness's own syntax: Pi's command
 # `rhi token` or an environment variable `$NAME`, OpenCode's `{env:NAME}`. Either harness sends
 # anything else, including the other's syntax, as the key itself.
@@ -169,7 +173,7 @@ def check_provider_entries(text: str) -> None:
     of the entry, names rhi token."""
     for harness, (section, block) in provider_entries(text).items():
         entry = json.loads(block)
-        providers = entry["providers"]
+        providers = entry[PROVIDERS[harness]]
         assert providers, harness
         *path, field = BASE_URL[harness]
         for provider in providers.values():
@@ -191,17 +195,21 @@ def check_provider_entries(text: str) -> None:
 
 def check_opencode_launch(text: str) -> None:
     """The OpenCode section's shell block sets each variable its entry names from rhi token, then
-    starts OpenCode standalone: the shared background server did not start from that shell, and
-    does not see its variables."""
+    starts OpenCode in that shell, whose process reads them; it passes no option OpenCode lacks."""
     section, block = provider_entries(text)["OpenCode"]
-    names = {name for provider in json.loads(block)["providers"].values() for name in provider.get("env", [])}
+    names = {
+        found
+        for string in _strings(json.loads(block)[PROVIDERS["OpenCode"]])
+        for found in ENV_REFERENCE.findall(string)
+    }
     assert names
     lines = [shlex.split(line) for line in section.split("```sh\n", 1)[1].split("```", 1)[0].splitlines()]
     starts = [i for i, argv in enumerate(lines) if "opencode" in argv]
     assert starts
     for i in starts:
         argv = lines[i]
-        assert "--standalone" in argv, argv
+        # OpenCode 1.19.5 has no --standalone: given one, it prints its help and starts nothing.
+        assert "--standalone" not in argv, argv
         assigned = {
             word.split("=", 1)[0] for line in lines[:i] + [argv] for word in line if word.endswith("=$(rhi token)")
         }
@@ -216,7 +224,9 @@ def test_guide_starts_opencode_where_the_key_is_set() -> None:
     text = GUIDE.read_text(encoding="utf-8")
     check_opencode_launch(text)
     with pytest.raises(AssertionError):
-        check_opencode_launch(text.replace("opencode --standalone", "opencode"))
+        check_opencode_launch(text.replace('export RHI_API_KEY="$(rhi token)"\n', "", 1))
+    with pytest.raises(AssertionError):
+        check_opencode_launch(text.replace("\nopencode\n", "\nopencode --standalone\n", 1))
 
 
 def _literal_key(provider: dict) -> None:
@@ -272,6 +282,20 @@ def test_a_broken_pi_entry_is_refused(breaks: Callable[[dict], None]) -> None:
         breaks(provider)
     with pytest.raises(AssertionError):
         check_provider_entries(text.replace(pi, json.dumps(entry, indent=2) + "\n"))
+
+
+@pytest.mark.parametrize("field", ["providers", "provider.rhi.settings"])
+def test_an_opencode_entry_in_a_shape_it_ignores_is_refused(field: str) -> None:
+    text = GUIDE.read_text(encoding="utf-8")
+    block = provider_entries(text)["OpenCode"][1]
+    entry = json.loads(block)
+    if field == "providers":
+        entry["providers"] = entry.pop("provider")
+    else:
+        provider = entry["provider"]["rhi"]
+        provider["settings"] = provider.pop("options")
+    with pytest.raises((AssertionError, KeyError)):
+        check_provider_entries(text.replace(block, json.dumps(entry, indent=2) + "\n"))
 
 
 def test_a_pi_section_whose_text_omits_rhi_token_is_refused() -> None:
