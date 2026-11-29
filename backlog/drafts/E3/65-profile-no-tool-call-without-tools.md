@@ -90,9 +90,9 @@ calls with it: the coursework pool, and the upgrade pool, which shares its templ
   there. On Responses, vLLM defaults `tool_choice` to `"auto"`, another branch. Whether a request
   with no tools loses its text on either route has not been measured.
 
-The deployed configuration names a pool's profile entries, and the owner writes it to SSM. So the
-coursework pool takes the entry in `config.example.toml` here, and in the deployed configuration as
-an obligation of the owner.
+The deployed configuration names a pool's profile entries, and it is in SSM, outside the
+repository. So the coursework pool takes the entry in `config.example.toml` here, and in the
+deployed configuration as an obligation of the owner.
 
 Suggested branch: `fix/profile-no-tool-call-without-tools`
 
@@ -113,7 +113,7 @@ Suggested branch: `fix/profile-no-tool-call-without-tools`
 - [ ] `uv run --locked pytest tests/unit/gateway/test_profile_no_tool_call.py` passes: a Chat Completions request with no tools field, and one whose tools is null, reach the engine with bad_words equal to the two strings in order, a request with one function tool reaches it with no bad_words field, and a bad_words field the client sent never reaches the engine.
 - [ ] `uv run --locked pytest tests/replay/test_replay.py tests/unit/gateway/test_coursework_profile.py tests/unit/gateway/test_profile.py tests/unit/test_config.py` passes with the capture of `tests/captures/profile-no-tool-call-without-tools/`.
 - [ ] `scripts/check.sh fast` exits 0.
-- [ ] The deployed configuration of the coursework pool names no_tool_call_without_tools in its request_profile, after tool_reference_as_text, written to SSM with the owner's configuration tool (needs aws:account).
+- [ ] The deployed configuration of the coursework pool names no_tool_call_without_tools in its request_profile, after tool_reference_as_text (needs aws:account).
 - [ ] The request of the Context, sent ten times through the gateway to the coursework pool, gets ten streams that each carry content text, none of them ending with only empty deltas after the reasoning (needs gpu:capacity).
 
 ## References
