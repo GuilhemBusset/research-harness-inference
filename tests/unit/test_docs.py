@@ -28,6 +28,8 @@ if TYPE_CHECKING:
 ROOT = Path(__file__).resolve().parents[2]
 NOTICE = ROOT / "docs" / "privacy-notice.md"
 GUIDE = ROOT / "docs" / "student-guide.md"
+# The repository students install the client from, as GitHub names it.
+REPOSITORY = "GuilhemBusset/research-harness-inference"
 DESIGN = ROOT / "docs" / "design" / "system-design.md"
 
 HEADINGS = {
@@ -96,8 +98,10 @@ def test_guide_addresses_are_on_example_com_but_the_install_command() -> None:
     assert len(installs) == 1, installs
     line, url = installs[0]
     assert line.startswith("uv tool install ")
-    assert urlsplit(url).path.split("/") == ["", "OWNER", "REPOSITORY"], url
-    assert any("instructor" in line and "OWNER" in line and "REPOSITORY" in line for line in lines)
+    # Students read the guide in this public repository and install the client from it: the
+    # command names this repository. If the repository moves, the guide and this name move with it.
+    assert urlsplit(url).path.split("/") == ["", *REPOSITORY.split("/")], url
+    assert urlsplit(url).fragment == "subdirectory=client", url
 
 
 def design_causes() -> set[str]:
