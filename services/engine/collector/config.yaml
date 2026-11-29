@@ -8,7 +8,9 @@
 # carries the labels pool, instance (the instance's ID, in place of the scrape address),
 # instance_type and zone (the instance's availability zone), because the engine labels its series
 # with the model's name only, and the dashboards take rates per instance. A zone's name is a
-# region and a letter: it identifies no account.
+# region and a letter: it identifies no account. Metrics also carry machine, the SHA-256 digest of
+# the instance's ID in lower-case hexadecimal: the label a dashboard shown to students names a
+# machine by, since the ID itself is text AWS produced.
 #
 # The file is the same on every pool. Only a GPU instance runs the DCGM exporter (rhi-dcgm): on
 # the others nothing listens at its port, and all its scrape gives is that the target is down.
@@ -124,6 +126,14 @@ processors:
       - key: pool
         value: ${env:RHI_POOL}
         action: upsert
+  resource/machine:
+    attributes:
+      # An opaque label of one machine: the digest of its ID, never the ID.
+      - key: machine
+        from_attribute: host.id
+        action: upsert
+      - key: machine
+        action: hash
 
 exporters:
   prometheus_remote_write:
@@ -134,7 +144,7 @@ exporters:
     # A series is named by its metric and its labels, not by the collector's version.
     disable_scope_info: true
     resource_constant_labels:
-      included: [pool, instance_type, zone]
+      included: [pool, instance_type, zone, machine]
   awscloudwatchlogs:
     region: ${env:RHI_REGION}
     log_group_name: ${env:RHI_LOG_GROUP}
@@ -145,7 +155,7 @@ service:
   pipelines:
     metrics:
       receivers: [prometheus, host_metrics]
-      processors: [resource_detection, resource/origin]
+      processors: [resource_detection, resource/origin, resource/machine]
       exporters: [prometheus_remote_write]
     logs:
       receivers: [journald]
