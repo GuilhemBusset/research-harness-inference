@@ -771,13 +771,13 @@ The inference performance dashboard has one row per pool, and each row answers R
 
 The Class live dashboard is for the class to watch during a session: the instructor projects it, so it holds only what every student may see (section 6.6).
 
-- **It reads only the Prometheus data source**, so no log line, and nothing AWS wrote, can reach the screen.
+- **It reads only the Prometheus data source**, so no log line from CloudWatch can reach the screen. The node series in Prometheus still carry the `instance` label, the instance's ID, so its panels select and show a machine by the `machine` label of section 7.2, never by `instance`.
 - **It names a student by alias only**, and leaves out the aliases of automation (`canary`, `spike-<n>`), which are not students.
 - **It shows each student seen in the range** as idle, active (a request or a generation in the last five minutes) or generating now (a generation in flight, from the per-student in-flight gauge of section 7.2), so a long generation shows while it runs.
 - **It counts tokens as the gateway settles them, while a session is active**, the window in which the endpoint serves (section 5.6).
 - **It orders students by alias, never by use.** A ranking would invite a race to consume tokens, and on a shared fleet every extra stream slows every other stream (section 4.7).
-- **Its Student variable narrows the student panels and never the machine panels**, and **it attributes no student to a machine**: the gateway cannot know which instance serves a student (section 5.5), and a panel that paired them would claim what nobody measured. Machines are named by the `machine` label, never by the instance's ID.
-- **The instructor projects it signed in.** It is not a shared dashboard: Grafana has one admin user behind the ALB's sign-in (section 7.4), and a shared or public link would show the dashboard to anyone holding it, without that sign-in.
+- **Its Student variable narrows the student panels and never the machine panels**, and **it attributes no student to a machine**: the gateway cannot know which instance serves a student (section 5.5), and a panel that paired them would claim what nobody measured.
+- **The instructor projects it signed in**, and the class sees it on that screen only. It is not a shared dashboard: the ALB's sign-in comes before every Grafana path, a shared or public link included, and only the one admin user can pass it (section 7.4), so a link handed to students would open nothing for them.
 
 Alerts that must work when Grafana is down are CloudWatch alarms to SNS: the scaler not running; a session short of the instances it asks for 30 minutes (section 5.4); a pool's launches suspended; instances running with nothing in service; a pool in service outside a session; the gateway's error rate; pipeline failure. AWS Budgets e-mails the admin at each cost threshold through the same topic (section 11.3).
 
