@@ -55,7 +55,9 @@ the engine does, sends no keep-alive of its own and asks the scaler for nothing.
 **In flight** (section 7.2): in the task's count (`rhi_gateway.experience`), which the gateway
 keeps with its metrics, a request counts as in flight from its forwarding, once its reservation is
 made, to its end, which the settlement marks. Token counting is never counted, and neither is
-anything the local routes answer. `build_app` given the readiness reader runs its cycle for as long
+anything the local routes answer. The student's own count of the gateway's metrics
+(`rhi_gateway.metrics.Metrics.forwarded`) starts and ends at the same two moments, by the alias
+and the key of the record confirmed once the reservation is made. `build_app` given the readiness reader runs its cycle for as long
 as the application does.
 
 The models, status and hello routes are answered by `rhi_gateway.local`: `build_app` fills
@@ -128,7 +130,7 @@ if TYPE_CHECKING:
     from rhi_gateway.experience import InFlight
     from rhi_gateway.keystore import KeyRecord
     from rhi_gateway.local import LocalRoutes
-    from rhi_gateway.metrics import Metrics
+    from rhi_gateway.metrics import Metrics, StudentInFlight
 
 # What fills a slot: it gets the request and the table entry it was registered for.
 Handler = Callable[[Request, Route], Awaitable[Response]]
@@ -232,6 +234,8 @@ def build_app(
         if metrics is None
         else Experience(metrics.registry, pools, wait_buckets=wait_buckets, speed_buckets=speed_buckets)
     )
+    # And the metrics, which count each student's generations in flight (`_metrics`).
+    app.state.metrics = metrics
     router = app.router
     router.redirect_slashes = False
     close_websocket = router.default
@@ -375,6 +379,12 @@ def _experience(request: Request) -> Experience | None:
     return None if app is None else getattr(app.state, "experience", None)
 
 
+def _metrics(request: Request) -> Metrics | None:
+    """The metrics of the application that serves the request; none when it was built without them."""
+    app = request.scope.get("app")
+    return None if app is None else getattr(app.state, "metrics", None)
+
+
 def _refusal(error: GatewayError, entry: Route, retry_after: Mapping[Cause, int]) -> Response:
     telemetry.note_cause(error.cause)
     answer = render_json(error, entry.wire_format or WireFormat.MESSAGES, retry_after)
@@ -471,11 +481,16 @@ def _forward(forwarding: Forwarding, body_filter: Filter) -> Callable[[Request, 
 
         # From here the request is accepted, and settles exactly once: what students experience counts
         # its waits from this moment, and is told its tokens at its settlement.
-        experience = _experience(request)
+        experience, counted = _experience(request), _metrics(request)
         in_flight: InFlight | None = None
-        if experience is not None and entry != routes.COUNT_TOKENS:
-            # A token count is a cheap call: it is never counted as a request in flight (section 7.2).
-            in_flight = experience.forwarded(forwarded.pool.name)
+        student_in_flight: StudentInFlight | None = None
+        if entry != routes.COUNT_TOKENS:
+            # A token count is a cheap call: it is never counted as a request in flight (section 7.2),
+            # for the pool or for the student.
+            if experience is not None:
+                in_flight = experience.forwarded(forwarded.pool.name)
+            if counted is not None:
+                student_in_flight = counted.forwarded(student.alias, forwarded.pool.name, student.key_hash)
         wire_format = entry.wire_format or WireFormat.MESSAGES
         # The turn is classified before the acceptance is read: the log and the histogram read it at the same moment.
         first = experience is not None and first_turn(wire_format, forwarded)
@@ -494,6 +509,8 @@ def _forward(forwarding: Forwarding, body_filter: Filter) -> Callable[[Request, 
             telemetry.note_tokens(observed.input_tokens, observed.output_tokens, observed.cached_input_tokens)
             if in_flight is not None:
                 in_flight.end()
+            if student_in_flight is not None:
+                student_in_flight.end()
             if turn is not None:
                 turn.settled(observed.input_tokens, observed.output_tokens)
             await run_in_threadpool(

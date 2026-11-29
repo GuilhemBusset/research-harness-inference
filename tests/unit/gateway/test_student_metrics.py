@@ -1,8 +1,9 @@
 """The gateway's metrics per student, and the endpoint the collector scrapes (`rhi_gateway.metrics`).
 
 The gateway runs whole over the in-memory key store and ledger; the engine is an
-`httpx.MockTransport` that reports the usage the test sets. The counters are read from the
-gateway's registry, as a scrape reads them. Every key is generated when the tests run.
+`httpx.MockTransport` that reports the usage the test sets, and can keep a request or fail it. The
+counters are read from the gateway's registry, as a scrape reads them, and the generations in
+flight from the metrics endpoint's answer. Every key is generated when the tests run.
 """
 
 from __future__ import annotations
@@ -99,6 +100,12 @@ class Gateway:
     # The part of that input the engine reports read from the cache, in the formats of OpenAI.
     cached: int = 0
     store: InMemoryKeyStore = field(default_factory=InMemoryKeyStore)
+    # When a test gives one, the engine keeps each request until it is set; `held` counts those it was given.
+    hold: asyncio.Event | None = None
+    held: int = 0
+    broken: bool = False  # Whether the engine fails.
+    # When a test gives one, the time limit of every request is reached once it is set.
+    limit: asyncio.Event | None = None
 
 
 def gateway(*students: tuple[str, int, int]) -> Gateway:
@@ -120,7 +127,12 @@ def gateway(*students: tuple[str, int, int]) -> Gateway:
     store = InMemoryKeyStore(*items)
     made = Gateway(Starlette(), metrics.Metrics(store), keys, store=store)
 
-    def engine(request: httpx.Request) -> httpx.Response:
+    async def engine(request: httpx.Request) -> httpx.Response:
+        if made.hold is not None:
+            made.held += 1
+            await made.hold.wait()
+        if made.broken:
+            return httpx.Response(500)
         # One answer every forwarded route reads as whole, with the usage under each format's names.
         used_in, used_out = made.usage
         usage = {
@@ -132,6 +144,13 @@ def gateway(*students: tuple[str, int, int]) -> Gateway:
             "input_tokens_details": {"cached_tokens": made.cached},
         }
         return httpx.Response(200, json={"type": "message", "input_tokens": used_in, "usage": usage})
+
+    async def sleep(seconds: float) -> None:
+        # The proxy's clock of the time limit: the real one, unless a test gives the moment it is reached.
+        if made.limit is None:
+            await asyncio.sleep(seconds)
+        else:
+            await made.limit.wait()
 
     authenticator = Authenticator(store, wall_clock=lambda: float(NOW))
     ready = lambda: {pool.name: PoolView(ready=True, session=booked(pool.name)) for pool in POOLS}
@@ -148,6 +167,7 @@ def gateway(*students: tuple[str, int, int]) -> Gateway:
             proxy.upstream_client(httpx.MockTransport(engine)),
             "http://pools.example.com:8080",
             {pool.name: "secret" for pool in POOLS},
+            sleep=sleep,
         ),
         pools=Pools(views=ready, clock=lambda: float(NOW)),
     )
@@ -163,23 +183,30 @@ def gateway(*students: tuple[str, int, int]) -> Gateway:
 
 
 def call(app: Starlette, method: str, path: str, *, key: str | None = None, body: Any = None) -> int:
-    """One request over ASGI: the status answered."""
+    """One request over ASGI, of a client that never leaves: the status answered."""
+    return asyncio.run(sent(app, method, path, key=key, body=body))
+
+
+async def sent(
+    app: Starlette, method: str, path: str, *, key: str | None, body: Any, left: asyncio.Event | None = None
+) -> int:
+    """One request over ASGI: the status answered. The client leaves once `left` is set, and never without one."""
     headers = [(b"content-type", b"application/json")]
     if key is not None:
         headers.append((b"x-api-key", key.encode()))
     request: list[Message] = [
         {"type": "http.request", "body": b"" if body is None else json.dumps(body).encode(), "more_body": False}
     ]
-    sent: list[Message] = []
+    answered: list[Message] = []
 
     async def receive() -> Message:
         if request:
             return request.pop()
-        await asyncio.get_running_loop().create_future()  # The client never leaves.
+        await (asyncio.get_running_loop().create_future() if left is None else left.wait())
         return {"type": "http.disconnect"}
 
     async def send(message: Message) -> None:
-        sent.append(message)
+        answered.append(message)
 
     scope = {
         "type": "http",
@@ -195,8 +222,8 @@ def call(app: Starlette, method: str, path: str, *, key: str | None = None, body
         "client": ("192.0.2.1", 50000),
         "server": ("gateway.example.com", 443),
     }
-    asyncio.run(app(scope, receive, send))
-    return next(message for message in sent if message["type"] == "http.response.start")["status"]
+    await app(scope, receive, send)
+    return next(message for message in answered if message["type"] == "http.response.start")["status"]
 
 
 def samples(counted: metrics.Metrics, name: str | None = None) -> list[Sample]:
@@ -297,6 +324,135 @@ def test_a_student_given_a_new_key_is_counted_on() -> None:
     samples(made.metrics)
     assert call(made.app, "POST", "/v1/messages", key=new, body=body(routes.MESSAGES)) == 200
     assert value(made.metrics, REQUESTS, alias=alias, pool="coursework") == 2
+
+
+def in_flight(counted: metrics.Metrics) -> dict[tuple[str, str], float]:
+    """The generations in flight the metrics endpoint serves (`rhi_gateway.metrics.application`), by alias and pool."""
+    environ = {"REQUEST_METHOD": "GET", "PATH_INFO": metrics.ROUTE}
+    answer = b"".join(metrics.application(counted.registry)(environ, lambda status, headers: None)).decode()
+    return {
+        (sample.labels["alias"], sample.labels["pool"]): sample.value
+        for family in text_string_to_metric_families(answer)
+        for sample in family.samples
+        if sample.name == metrics.IN_FLIGHT
+    }
+
+
+async def generating(made: Gateway, alias: str, *, left: asyncio.Event | None = None) -> asyncio.Future[int]:
+    """A generation of the student for the coursework pool, once the engine keeps it: its status to come."""
+    assert made.hold is not None
+    reached = made.held + 1
+    answer = asyncio.ensure_future(
+        sent(made.app, "POST", routes.MESSAGES.path, key=made.keys[alias], body=body(routes.MESSAGES), left=left)
+    )
+    async with asyncio.timeout(10):  # A guard, not the clock under test.
+        while made.held < reached:
+            await asyncio.sleep(0.001)
+    return answer
+
+
+def test_a_generation_is_in_flight_from_the_first_until_it_ends() -> None:
+    made = gateway(OTTER)
+    otter = ("otter", "coursework")
+
+    async def scenario() -> None:
+        made.hold = asyncio.Event()
+        first = await generating(made, "otter")
+        # The student's first generation: no counter has a series of theirs yet, and the gauge shows it.
+        assert value(made.metrics, REQUESTS, alias="otter", pool="coursework") is None
+        assert in_flight(made.metrics) == {otter: 1}
+        second = await generating(made, "otter")
+        assert in_flight(made.metrics) == {otter: 2}
+        made.hold.set()
+        assert await asyncio.gather(first, second) == [200, 200]
+
+    asyncio.run(scenario())
+    assert in_flight(made.metrics) == {otter: 0}
+
+
+def test_a_token_count_a_local_route_and_a_refusal_are_never_in_flight() -> None:
+    made = gateway(OTTER, ("heron", HERON[1], 0))
+    key = made.keys["otter"]
+    assert call(made.app, "POST", routes.COUNT_TOKENS.path, key=key, body=body(routes.COUNT_TOKENS)) == 200
+    for entry in (routes.MODELS, routes.STATUS, routes.HELLO):
+        assert call(made.app, entry.method, entry.path, key=key) == 200
+    # Refused before forwarding: once the body named the pool (no concurrency slot), and before any key is accepted.
+    assert call(made.app, "POST", routes.MESSAGES.path, key=made.keys["heron"], body=body(routes.MESSAGES)) == 429
+    assert call(made.app, "POST", routes.MESSAGES.path, key=generate_key(), body=body(routes.MESSAGES)) == 401
+    assert value(made.metrics, REQUESTS, alias="otter", pool="coursework") == 1
+    assert in_flight(made.metrics) == {}
+
+
+@pytest.mark.parametrize(
+    ("end", "status"), [("the client leaves", 499), ("the time limit", 504), ("the engine fails", 502)]
+)
+def test_every_end_of_a_generation_takes_it_out_of_flight(end: str, status: int) -> None:
+    made = gateway(OTTER)
+
+    async def scenario() -> int:
+        made.hold, made.limit, left = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        made.broken = end == "the engine fails"
+        answer = await generating(made, "otter", left=left)
+        assert in_flight(made.metrics) == {("otter", "coursework"): 1}
+        {"the client leaves": left, "the time limit": made.limit, "the engine fails": made.hold}[end].set()
+        return await answer
+
+    assert asyncio.run(scenario()) == status
+    assert in_flight(made.metrics) == {("otter", "coursework"): 0}
+
+
+def test_a_generation_ended_twice_is_taken_out_once() -> None:
+    counted = metrics.Metrics()
+    first, second = (counted.forwarded("otter", "coursework", key_hash(generate_key())) for _ in range(2))
+    first.end()
+    first.end()
+    assert in_flight(counted) == {("otter", "coursework"): 1}
+    second.end()
+    assert in_flight(counted) == {("otter", "coursework"): 0}
+
+
+def test_an_erase_drops_a_generation_still_in_flight(monkeypatch: pytest.MonkeyPatch) -> None:
+    made = gateway(OTTER, HERON)
+    otter, heron = ("otter", "coursework"), ("heron", "coursework")
+
+    async def scenario() -> None:
+        made.hold = asyncio.Event()
+        open_ = [await generating(made, alias) for alias in ("otter", "heron")]
+        assert in_flight(made.metrics) == {otter: 1, heron: 1}
+        # The admin erases otter while the generation streams: the next scrape serves it no more.
+        erased, lookup = key_hash(made.keys["otter"]), made.store.lookup
+        monkeypatch.setattr(made.store, "lookup", lambda digest: None if digest == erased else lookup(digest))
+        assert in_flight(made.metrics) == {heron: 1}
+        # Its end decrements the child it took, which no scrape serves again.
+        made.hold.set()
+        await asyncio.gather(*open_)
+
+    asyncio.run(scenario())
+    assert in_flight(made.metrics) == {heron: 0}
+
+
+@pytest.mark.parametrize("change", ["revoked", "the lookup fails"])
+def test_a_revoked_key_or_a_failed_lookup_keeps_a_generation_in_flight(
+    change: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made = gateway(OTTER)
+
+    def failing(digest: str) -> None:
+        raise RuntimeError("the keys table did not answer")
+
+    async def scenario() -> None:
+        made.hold = asyncio.Event()
+        answer = await generating(made, "otter")
+        if change == "revoked":
+            made.store.revoke(key_hash(made.keys["otter"]), at=NOW)
+        else:
+            monkeypatch.setattr(made.store, "lookup", failing)
+        assert in_flight(made.metrics) == {("otter", "coursework"): 1}
+        made.hold.set()
+        await answer
+
+    asyncio.run(scenario())
+    assert in_flight(made.metrics) == {("otter", "coursework"): 0}
 
 
 def test_students_are_aliases() -> None:
