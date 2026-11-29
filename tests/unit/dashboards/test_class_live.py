@@ -52,7 +52,12 @@ CHOSEN = ("alias", "=~", "$student")
 NAMES = frozenset({"alias", "machine4"})
 RAW = frozenset({"instance", "gpu", "machine"})
 LEGEND_LABEL = re.compile(r"\{\{\s*([^}\s]*)\s*\}\}")
-FIELD_LABEL = re.compile(r"__field\.labels(?:\.([A-Za-z_][A-Za-z0-9_]*))?")
+# A field's template reference (`${__field.…}`, `${__series.…}`, `${__data.…}`) and the only ones a
+# shown text may use: the field's name, which the transformations below make from a name only, and a name's label.
+FIELD_REFERENCE = re.compile(r"__(?:field|series|data)\b[^}:\s]*")
+NAMING_REFERENCES = frozenset(
+    {"__field.name"} | {f"__field.{labels}.{name}" for labels in ("labels", "formattedLabels") for name in NAMES}
+)
 # The one way a machine's name is made: the first four characters of its label, and the roster's aliases.
 MACHINE4 = ("$1", "machine", "^([0-9a-f]{4}).*$")
 ROSTER_ALIAS = re.compile(r"[a-z][a-z0-9_-]{0,31}")
@@ -61,6 +66,8 @@ PICKED = '/alias="([^"]+)"/'
 # The transformations a classroom panel may use; those that name fields name them by a name only.
 TRANSFORMATIONS = frozenset({"sortBy", "rowsToFields", "labelsToFields"})
 GROUPING = frozenset({"by", "without", "on", "ignoring", "group_left", "group_right"})
+# The functions that write a label.
+WRITERS = frozenset({"label_replace", "label_join", "count_values"})
 
 FIRST_LINE = (
     "Students active, last 5 minutes",
@@ -128,9 +135,19 @@ def laid_out(panels: list[dict[str, Any]], layout: tuple[tuple[str, int, int], .
 
 
 def every_panel(document: dict[str, Any]) -> Iterator[dict[str, Any]]:
-    for panel in document.get("panels") or ():
+    for _, panel in placed(document):
         yield panel
-        yield from panel.get("panels") or ()
+
+
+def placed(document: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Each panel, collapsed rows' included, with the title of the row it is in ("" above the first row)."""
+    row = ""
+    for panel in document.get("panels") or ():
+        if panel.get("type") == "row":
+            row = panel.get("title") or ""
+        yield row, panel
+        for inner in panel.get("panels") or ():
+            yield row, inner
 
 
 def student_variable(document: dict[str, Any]) -> dict[str, Any]:
@@ -163,7 +180,7 @@ def renamings(expression: str) -> Iterator[str]:
     for call in read.calls:
         if call.function == "label_join":
             yield "joins labels into one"
-        if call.function == "count_values" and check._unquoted(read.tokens[call.start]) not in NAMES:
+        if call.function == "count_values":
             yield "writes a label from sample values"
         if call.function != "label_replace":
             continue
@@ -189,10 +206,9 @@ def query_of(holder: dict[str, Any]) -> str:
 def unseen(document: dict[str, Any], pools: tuple[Pool, ...]) -> list[str]:
     """Everything of the dashboard the class must never see; none when it holds only what it may."""
     found: list[str] = []
-    by_name = {pool.name: pool for pool in pools}
     if document.get("links"):
         found.append("a dashboard link")
-    expressions: list[tuple[str, str]] = []
+    expressions: list[tuple[str, str, Pool | None]] = []
 
     for variable in document.get("templating", {}).get("list") or ():
         where = f"the variable {variable.get('name')!r}"
@@ -202,14 +218,18 @@ def unseen(document: dict[str, Any], pools: tuple[Pool, ...]) -> list[str]:
             continue
         if variable.get("datasource") != PROMETHEUS:
             found.append(f"{where} names another data source")
-        expressions.append((where, query_of(variable)))
+        expressions.append((where, query_of(variable), None))
         if variable.get("regex") != PICKED:
             found.append(f"{where} names its options by another label than alias")
         try:
             read = selectors(query_of(variable))
             grouped = list(groupings(query_of(variable)))
+            writers = {call.function for call in check._read(query_of(variable)).calls} & WRITERS
         except ValueError:
             continue  # Reported with the other expressions.
+        # An option is the alias of a student's series, never a label a function wrote.
+        if writers:
+            found.append(f"{where} offers options a function wrote, by {sorted(writers)}")
         if any(selector.name not in STUDENT_SERIES for selector in read):
             found.append(f"{where} offers options from other series than the students'")
         if any(labels and labels != {"alias"} or kind in {"without", "ignoring"} for kind, labels in grouped):
@@ -219,32 +239,32 @@ def unseen(document: dict[str, Any], pools: tuple[Pool, ...]) -> list[str]:
         where = f"the annotation {annotation.get('name')!r}"
         if annotation.get("datasource") != PROMETHEUS:
             found.append(f"{where} names another data source")
-        expressions.append((where, query_of(annotation.get("target") or annotation)))
+        expressions.append((where, query_of(annotation.get("target") or annotation), None))
         shown = [annotation.get("titleFormat"), annotation.get("textFormat")]
         if any(label not in NAMES for text in shown for label in LEGEND_LABEL.findall(text or "")):
             found.append(f"{where} is titled by another label than a name")
         if set(annotation.get("tagKeys", "").replace(",", " ").split()) - NAMES:
             found.append(f"{where} is tagged by another label than a name")
 
-    for panel in every_panel(document):
+    rows = {f"Machines · {pool.name}": pool for pool in pools}
+    for row, panel in placed(document):
         where = f"panel {panel.get('title')!r}"
         if panel.get("type") != "row" and panel.get("datasource") != PROMETHEUS:
             found.append(f"{where} names another data source")
         if panel.get("links"):
             found.append(f"{where} has a panel link")
         field = panel.get("fieldConfig") or {}
-        shown = [(field.get("defaults") or {}).get("displayName")]
         if (field.get("defaults") or {}).get("links"):
             found.append(f"{where} has a data link")
         for override in field.get("overrides") or ():
             for value in override.get("properties") or ():
                 if value.get("id") == "links" and value.get("value"):
                     found.append(f"{where} has a data link")
-                if value.get("id") == "displayName":
-                    shown.append(value.get("value"))
-        for name in shown:
-            if any(label not in NAMES for label in FIELD_LABEL.findall(name or "")):
-                found.append(f"{where} names a field by {name!r}")
+        # Every text a panel shows of its fields, display names and overrides included.
+        for text in strings({"fieldConfig": field, "options": panel.get("options")}):
+            references = set(FIELD_REFERENCE.findall(text)) - NAMING_REFERENCES
+            if references:
+                found.append(f"{where} names a field by {sorted(references)}")
         for transformation in panel.get("transformations") or ():
             raw = RAW & set(strings(transformation.get("options")))
             if raw:
@@ -264,9 +284,9 @@ def unseen(document: dict[str, Any], pools: tuple[Pool, ...]) -> list[str]:
                 found.append(f"{where} names its series by all their labels")
             if any(label not in NAMES for label in LEGEND_LABEL.findall(legend)):
                 found.append(f"{where} has the legend {legend!r}")
-            expressions.append((where, target.get("expr") or ""))
+            expressions.append((where, target.get("expr") or "", rows.get(row)))
 
-    for where, expression in expressions:
+    for where, expression, pool in expressions:
         try:
             read = selectors(expression)
             found.extend(f"{where} {problem}" for problem in renamings(expression))
@@ -274,8 +294,10 @@ def unseen(document: dict[str, Any], pools: tuple[Pool, ...]) -> list[str]:
             found.append(f"{where} has a query that cannot be read")
             continue
         for selector in read:
-            pool_named = {value for label, op, value in selector.matchers if (label, op) == ("pool", "=")}
-            on_its_row = any(selector.name in engine_names(by_name[name]) for name in pool_named & by_name.keys())
+            # An engine's series only in the row of its pool, and of that pool: what a matcher names never moves it.
+            on_its_row = pool is not None and selector.name in engine_names(pool)
+            if on_its_row and ("pool", "=", pool.name) not in selector.matchers:
+                found.append(f"{where} reads {selector.name} of another pool than its row's")
             if selector.name not in STUDENT_SERIES | SCALER_GAUGES | DCGM_FIELDS and not on_its_row:
                 found.append(f"{where} queries {selector.name}")
             if selector.name in STUDENT_SERIES and not EXCLUSIONS <= selector.matchers:
@@ -417,6 +439,22 @@ def display_name_of_the_gpu(document: dict[str, Any]) -> None:
     in_a_collapsed_row(document)["fieldConfig"]["defaults"]["displayName"] = "GPU ${__field.labels.gpu}"
 
 
+def display_name_of_the_full_machine(document: dict[str, Any]) -> None:
+    panel = in_a_collapsed_row(document, "Output tokens a second")
+    panel["fieldConfig"]["defaults"]["displayName"] = "${__field.formattedLabels.machine}"
+
+
+def picker_offering_sample_values(document: dict[str, Any]) -> None:
+    variable = student_variable(document)
+    offered = 'count_values("alias", vector(5))'
+    variable["query"] = variable["definition"] = f"{variable['query'][:-1]} or on (alias) {offered})"
+
+
+def another_pool_s_engine_in_a_row(document: dict[str, Any]) -> None:
+    coursework = next(panel for panel in document["panels"] if panel["title"] == "Streams running and waiting")
+    in_a_collapsed_row(document, "Streams")["targets"] = coursework["targets"]
+
+
 def field_named_by_the_machine(document: dict[str, Any]) -> None:
     rename = {"id": "organize", "options": {"renameByName": {"machine": "Machine"}}}
     in_a_collapsed_row(document).setdefault("transformations", []).append(rename)
@@ -462,6 +500,9 @@ def data_link(document: dict[str, Any]) -> None:
         machine4_of_the_full_machine,
         legend_of_the_instance,
         display_name_of_the_gpu,
+        display_name_of_the_full_machine,
+        picker_offering_sample_values,
+        another_pool_s_engine_in_a_row,
         field_named_by_the_machine,
         field_named_by_a_copy_of_the_machine,
         picker_offering_instances,
