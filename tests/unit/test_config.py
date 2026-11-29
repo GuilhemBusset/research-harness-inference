@@ -211,6 +211,7 @@ def test_a_missing_key_raises(tmp_path: Path, key: str) -> None:
         ("https_listener", '"true"'),
         ("https_listener", "1"),
         *(("cost_anomaly_detection", value) for value in (f'"{MARK}"', '"true"', "1")),
+        *(("cost_anomaly_threshold_usd", value) for value in (f'"{MARK}"', "-1", "1.5", "true")),
         *(("parked", value) for value in (f'"{MARK}"', '"true"', "1")),
         *(("outside_sessions_alarm_hours", value) for value in (f'"{MARK}"', "0", "1.5", f"-{MARK}", "true")),
         # More than a day of minutes is a window CloudWatch refuses when the alarm deploys.
@@ -389,6 +390,11 @@ def test_cost_anomaly_detection_reads_false_when_left_out(tmp_path: Path) -> Non
     assert load_text(tmp_path, example_with(cost_anomaly_detection=None)).cost_anomaly_detection is False
     assert tomllib.loads(EXAMPLE.read_text(encoding="utf-8"))["cost_anomaly_detection"] is False
     assert load_text(tmp_path, example_with(cost_anomaly_detection="true")).cost_anomaly_detection is True
+
+
+def test_cost_anomaly_threshold_reads_0_when_left_out(tmp_path: Path) -> None:
+    assert load_text(tmp_path, example_with(cost_anomaly_threshold_usd=None)).cost_anomaly_threshold_usd == 0
+    assert load_text(tmp_path, example_with(cost_anomaly_threshold_usd="3000")).cost_anomaly_threshold_usd == 3000
 
 
 def test_outside_sessions_alarm_hours_reads_1_when_left_out(tmp_path: Path) -> None:

@@ -140,7 +140,7 @@ def test_the_stack_creates_no_resource_of_its_own_and_nothing_reads_it(app: cdk.
 
 def test_anomaly_detection_behind_its_flag(app_module: ModuleType, tmp_path_factory: pytest.TempPathFactory) -> None:
     # Through the app's own build, so cdk-nag runs on the monitor and its subscription too.
-    configuration = dataclasses.replace(EXAMPLE, cost_anomaly_detection=True)
+    configuration = dataclasses.replace(EXAMPLE, cost_anomaly_detection=True, cost_anomaly_threshold_usd=3000)
     template = guardrails(synthesized(app_module, tmp_path_factory.mktemp("anomaly"), configuration))
 
     ((monitor_id, monitor),) = of_type(template, "AWS::CE::AnomalyMonitor").items()
@@ -154,7 +154,7 @@ def test_anomaly_detection_behind_its_flag(app_module: ModuleType, tmp_path_fact
     assert (threshold["Key"], threshold["MatchOptions"], threshold["Values"]) == (
         "ANOMALY_TOTAL_IMPACT_ABSOLUTE",
         ["GREATER_THAN_OR_EQUAL"],
-        ["0"],
+        ["3000"],
     )
 
     # Cost Anomaly Detection may publish, from the stack's own account, before the subscription exists.
