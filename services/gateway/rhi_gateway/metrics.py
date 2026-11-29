@@ -15,6 +15,7 @@ configuration scrapes. Any other route answers 404.
 | `rhi_gateway_student_counted_tokens_total` | counter | `alias`, `pool` | The tokens the token counts answered |
 | `rhi_gateway_student_errors_total` | counter | `alias`, `pool`, `cause` | The requests the gateway gave a cause |
 | `rhi_gateway_own_faults_total` | counter | none | The answers of 500 or above that named no cause: the gateway's own faults |
+| `rhi_gateway_student_requests_in_flight` | gauge | `alias`, `pool` | The generations this task has forwarded for the student and not yet ended |
 
 **One request, one count.** `Metrics.count` is given the log record of each request when it ends
 (`rhi_gateway.telemetry`), so the counters and the log agree: every request the gateway answers
@@ -33,6 +34,15 @@ gateway's answers reads. A stream answered 200 that then fails is an error of ca
 5xx answer, and is not one of them. With no label the counter is served from the task's start, at
 zero, so that an increase counts the first fault too.
 
+**Generations in flight** (section 7.2). The counters move when a request ends, and a streamed
+generation can last up to the time limit: the gauge shows the student's generations that have not
+ended yet, a first one included. `Metrics.forwarded` is called where the per-pool count of
+`rhi_gateway.experience` starts, when a request is forwarded (`rhi_gateway.app`), and never for a
+token count; it takes the gauge's child once and returns a `StudentInFlight`, whose `end`, called
+where the per-pool count ends, decrements that same child once however often it is called. The end
+never looks the child up again by its labels, so a child dropped meanwhile is not created again.
+`Metrics.count` never touches the gauge.
+
 **The student is the alias** (section 6.6). `alias` is the roster alias of the accepted key, and
 no series carries another name of a student: no GitHub ID, no key, no hash of one. A request
 counted before its key is accepted (a refused key, the hello, a path outside the table) has an
@@ -44,7 +54,8 @@ becomes a label.
 **An erased student's series stop** (section 6.6). At every scrape, before anything is read, the
 key last accepted for each alias is read again from the keys table; when the table no longer holds
 it, as the admin's erase leaves it (`rhi_admin.privacy`), every series of that alias is dropped
-from the registry and served no more. The samples already written then expire with the
+from the registry and served no more, the in-flight one of a request still open included: its child
+is noted for the alias when the request starts. The samples already written then expire with the
 workspace's retention, and none is added under the alias after the erase. A key that is only
 revoked, as when a student is given a new one, drops nothing: the student's counts go on. A read
 that fails drops nothing at that scrape.
@@ -64,8 +75,9 @@ from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
-from prometheus_client import CollectorRegistry, Counter, make_wsgi_app
+from prometheus_client import CollectorRegistry, Counter, Gauge, make_wsgi_app
 from prometheus_client.exposition import ThreadingWSGIServer
+from prometheus_client.metrics import MetricWrapperBase
 from prometheus_client.registry import Collector
 
 from rhi_gateway.telemetry import NO_CAUSE
@@ -88,18 +100,22 @@ OUTPUT_TOKENS = "rhi_gateway_student_output_tokens"
 COUNTED_TOKENS = "rhi_gateway_student_counted_tokens"
 ERRORS = "rhi_gateway_student_errors"
 OWN_FAULTS = "rhi_gateway_own_faults"
+IN_FLIGHT = "rhi_gateway_student_requests_in_flight"
 # The first status of a server's error.
 SERVER_ERROR = 500
 
 _StartResponse = Callable[[str, list[tuple[str, str]]], object]
 _Application = Callable[[dict[str, Any], _StartResponse], Iterable[bytes]]
+# A labelled family (a counter or the gauge) and the labels of one of its children.
+_Child = tuple[MetricWrapperBase, tuple[str, ...]]
 
 
 class _Students(Collector):
     """The students whose key this task has accepted, by alias: pruned of the erased at every scrape.
 
-    It is registered before the counters, and a registry collects in the order of registration, so
-    an erased student's counters are dropped before the scrape reads them. It serves no series.
+    It is registered before the counters and the gauge, and a registry collects in the order of
+    registration, so an erased student's series are dropped before the scrape reads them. It serves
+    no series.
     """
 
     def __init__(self, keys: KeyStore | None) -> None:
@@ -107,9 +123,9 @@ class _Students(Collector):
         self._lock = threading.Lock()
         # By alias, the label: the hash of the key last accepted for it, and its labelled children.
         self._students: dict[str, str] = {}
-        self._children: dict[str, set[tuple[Counter, tuple[str, ...]]]] = {}
+        self._children: dict[str, set[_Child]] = {}
 
-    def seen(self, alias: str, key_hash: str, children: Iterable[tuple[Counter, tuple[str, ...]]]) -> None:
+    def seen(self, alias: str, key_hash: str, children: Iterable[_Child]) -> None:
         with self._lock:
             self._students[alias] = key_hash
             self._children.setdefault(alias, set()).update(children)
@@ -142,15 +158,36 @@ class _Students(Collector):
                 return
             del self._students[alias]
             children = self._children.pop(alias, set())
-        for counter, labels in children:
+        for family, labels in children:
             with contextlib.suppress(KeyError):
-                counter.remove(*labels)
+                family.remove(*labels)
+
+
+class StudentInFlight:
+    """One forwarded generation's part in its student's gauge: in flight, then nothing once it has ended.
+
+    It holds the child its start incremented, and its end decrements that child and no other: a
+    child dropped meanwhile by an erase stays out of the registry.
+    """
+
+    def __init__(self, child: Gauge) -> None:
+        self._child = child
+        self._open = True
+        child.inc()
+
+    def end(self) -> None:
+        """The generation has ended: it no longer counts. Once, however often called."""
+        if not self._open:
+            return
+        self._open = False
+        self._child.dec()
 
 
 class Metrics:
     """The gateway's registry and what it counts of each request.
 
     `keys` is the store the keys are looked up in: without it no student's series are dropped.
+    `count` counts each request once it has ended, and `forwarded` each generation while it runs.
     The registry is the gateway's own, not prometheus-client's default one, which also describes
     the process.
     """
@@ -179,6 +216,23 @@ class Metrics:
             registry=self.registry,
         )
         self._own_faults = Counter(OWN_FAULTS, "Answers of 500 or above that named no cause.", registry=self.registry)
+        self._in_flight = Gauge(
+            IN_FLIGHT,
+            "Generations forwarded for the student and not yet ended.",
+            ["alias", "pool"],
+            registry=self.registry,
+        )
+
+    def forwarded(self, alias: str, pool: str, key_hash: str) -> StudentInFlight:
+        """A generation of `alias` for `pool` is forwarded now, by the key of hash `key_hash`.
+
+        It counts in the gauge until its `StudentInFlight` ends, and its child is noted for the
+        alias, so that an erase drops it like the counters'. Reads nothing and never waits.
+        """
+        labels = (alias, pool)
+        started = StudentInFlight(self._in_flight.labels(*labels))
+        self._students.seen(alias, key_hash, [(self._in_flight, labels)])
+        return started
 
     def count(self, record: RequestRecord) -> None:
         """Count one request that has ended, from its log record. Reads nothing and never waits."""
