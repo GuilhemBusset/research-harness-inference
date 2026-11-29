@@ -5,16 +5,13 @@ from Claude Code, Codex, OpenCode, Pi or a script of your own, through one small
 covers installing `rhi`, logging in, pointing your tools at the endpoint, and what to do when a
 request fails.
 
-> **For the instructor:** before you hand this guide to students, replace OWNER and REPOSITORY in
-> the install command below with the GitHub owner and the name of this repository.
-
 ## 1. Install the CLI
 
 You need uv, the Python tool manager (install it as its own documentation says). Then run this
 one command:
 
 ```sh
-uv tool install "git+https://github.com/OWNER/REPOSITORY#subdirectory=client"
+uv tool install "git+https://github.com/GuilhemBusset/research-harness-inference#subdirectory=client"
 ```
 
 It installs the `rhi` command on your `PATH`. Do this on each machine you work on (at most two, see
