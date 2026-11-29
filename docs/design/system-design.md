@@ -677,8 +677,10 @@ Cognito was considered and rejected: it has no GitHub provider, because GitHub's
 
 - Prompts and responses are not stored. On a shared engine, the per-student cache salt keeps one student's cached prefixes from being probed by another `[E23]`.
 - What is kept: usage metadata per student, and source addresses in load balancer, WAF and gateway logs. All of it is personal data.
-- Retention is set on every store, not assumed: DynamoDB expiry, CloudWatch log retention, and the Prometheus workspace's retention, all at course end plus 90 days. Per-student series exist only in Prometheus, labelled with a roster alias, not the GitHub ID; CloudWatch metrics cannot be deleted for 15 months, so nothing per-student goes there `[E27]`.
-- The admin CLI can export and erase one student's data.
+- Retention is set on every store, not assumed: DynamoDB expiry, CloudWatch log retention, and the Prometheus workspace's retention, all at course end plus 90 days. Per-student series exist only in Prometheus, labelled with the student's roster alias; CloudWatch metrics cannot be deleted for 15 months, so nothing per-student goes there `[E27]`.
+- The roster alias is the student's GitHub handle in lower case, so that the instructor and the class recognise it. It is a close variant of the handle when the handle starts with a digit or is longer than 32 characters, which the alias's pattern does not admit; when it is reserved for automation (`canary`, `spike-<n>`); or when it is taken by another student or held back, after leaving the roster, while the records kept under it last, so that two students never share one alias's records.
+- During a session the instructor projects the Class live dashboard (section 7.3) to the class. Classmates see each student's alias, whether the student is idle, active or generating, and the tokens their requests used. Nothing else per student is shown, and no student has access to Grafana: the class sees only what is on the screen.
+- The admin CLI can export and erase one student's data. Deleting the roster entry does not make the records kept under an alias anonymous: an alias that is a handle may still identify the student until those records expire, at the course end plus 90 days at the latest.
 - A one-page notice for students names the controller, what is logged, where (AWS, GitHub), for how long, and whether usage counts toward grading. If students are in the EU, the owner picks an EU region before the first login (section 15).
 
 ## 7. Observability
@@ -711,7 +713,7 @@ flowchart LR
 | --- | --- | --- |
 | Engine: what each pool serves, by the quantities of section 4.7 (table below) | Engine `/metrics` | Node collector to Prometheus `[E3]` |
 | GPU: utilization of memory bandwidth and of compute, memory, temperature, power and energy, Xid errors | DCGM exporter, pinned at 4.9 or later: that release renamed the default metrics and changed their units `[E19]` | Node collector to Prometheus |
-| Per student: requests, tokens in (and their cached part) and out, token counts asked, errors | Gateway | Sidecar collector to Prometheus, labelled by alias; the request log in CloudWatch Logs |
+| Per student: requests, tokens in (and their cached part) and out, token counts asked, errors; and `rhi_gateway_student_requests_in_flight`, by alias and pool, the generations the gateway has forwarded and not yet ended, never a token count. The counters move only when a request ends, so without the gauge a student in the middle of a long generation would look idle | Gateway | Sidecar collector to Prometheus, labelled by alias; the request log in CloudWatch Logs |
 | What students experience: time to first token and output speed per request, per pool and wire format | Gateway | Sidecar collector to Prometheus; never labelled by student |
 | Fleet: for each pool, the instances requested, asked of AWS, waiting for capacity, starting and in service; the session's window; the scaler's decisions and their reasons (below) | Scaler | Prometheus; Auto Scaling's own metrics in CloudWatch |
 | Launches: seconds per stage, per launch | Lifecycle agent | Node collector to Prometheus |
@@ -730,7 +732,7 @@ flowchart LR
 | The cause of the last failed launch, while the pool waits | One of the four causes of section 5.4, as a label |
 | Decisions, counted by reason | What the scaler did: asked for more, released, raised the rebalance number, suspended launches |
 
-None of them names an instance or a student. Each machine's own telemetry comes from the machine: the node's collector labels every series with the pool, the instance and its type, so a dashboard puts one instance's GPU utilization, memory and power (DCGM), its engine's running and waiting requests, its output tokens per second and its time to first token on one line, beside the pool's numbers.
+None of them names an instance or a student. Each machine's own telemetry comes from the machine: the node's collector labels every series with the pool, the instance and its type, so a dashboard puts one instance's GPU utilization, memory and power (DCGM), its engine's running and waiting requests, its output tokens per second and its time to first token on one line, beside the pool's numbers. It also adds the label `machine`, the SHA-256 digest of the instance's ID: a dashboard shown to students names a machine by it instead of the ID, because an instance ID is an AWS identifier and what the system shows students comes from fixed vocabularies (sections 5.3 and 8.4). The admins' dashboards keep the `instance` label.
 
 **Performance: section 4.7's prediction, measured.** Each quantity has two sources where it can. The engine sees its own work. The gateway sees what the student got, which adds the wait in front of the engine and the network. The engine's names below are vLLM's at version 0.33 `[E3]`; the per-engine table of section 4.1 maps them for any other engine.
 
@@ -757,15 +759,25 @@ The dashboard code follows six rules, because each has a way of showing a wrong 
 - **A percentile is shown with the number of requests behind it.** Over a handful of long agent requests it is noise.
 - **The engine's histograms get finer buckets than vLLM's defaults**, set in the pool's engine flags `[E3]`. At 20 to 45 tokens per second a token takes 22 to 50 ms, which the defaults split into two buckets. The mean, a ratio of two sums, needs no buckets, which is why it is the headline.
 - **"Input tokens per second" is not work done**, because the engine's input counter includes cached tokens. The computed part is plotted beside it.
-- **The collector adds the labels** for pool, instance and instance type. vLLM emits only the model's name.
+- **The collector adds the labels** for pool, instance, instance type and machine. vLLM emits only the model's name.
 
 ### 7.3 Dashboards, alerts and objectives
 
-Six dashboards (fleet, GPU health, inference performance, students, cost, deployments), written in Python with the Grafana Foundation SDK and checked in CI. The SDK is a preview at version 0.0.x `[E19]`; plain JSON with a schema check is the fallback.
+Seven primary dashboards (fleet, GPU health, inference performance, students, cost, deployments, Class live), and beside them the cost dashboard's companion view of one session, written in Python with the Grafana Foundation SDK and checked in CI. The SDK is a preview at version 0.0.x `[E19]`; plain JSON with a schema check is the fallback.
 
 The fleet dashboard has one row per pool, and each row answers, for that pool, what was requested and what is available: the session's window; over time, the instances requested, asked of AWS, waiting for capacity, starting and in service; how long the pool has waited and the cause of the last failed launch; the scaler's decisions; and the seconds each stage of each launch took. Under these, one line per instance with that instance's telemetry: GPU utilization, memory and power, the engine's running and waiting requests, its output tokens per second and its time to first token. A pool that is short of what its session asks is visible at a glance, and so is an instance that lags the others.
 
 The inference performance dashboard has one row per pool, and each row answers R9 for that pool: output speed per stream, output throughput, time to first token, cached share, cache use against capacity, concurrent streams and waiting requests, students per instance, and cost per million tokens. The pool's expected values from configuration (section 4.7) are shown on the panels they belong to: reference lines for speed per stream and time to first token, and the expected capacity beside the reported one. A pool that serves less than predicted is visible at a glance. A session view gives the same numbers over one session window, for the record after each class.
+
+The Class live dashboard is for the class to watch during a session: the instructor projects it, so it holds only what every student may see (section 6.6).
+
+- **It reads only the Prometheus data source**, so no log line from CloudWatch can reach the screen. The node series in Prometheus still carry the `instance` label, the instance's ID, so its panels select and show a machine by the `machine` label of section 7.2, never by `instance`.
+- **It names a student by alias only**, and leaves out the aliases of automation (`canary`, `spike-<n>`), which are not students.
+- **It shows each student seen in the range** as idle, active (a request or a generation in the last five minutes) or generating now (a generation in flight, from the per-student in-flight gauge of section 7.2), so a long generation shows while it runs.
+- **It counts tokens as the gateway settles them, while a session is active**, the window in which the endpoint serves (section 5.6).
+- **It orders students by alias, never by use.** A ranking would invite a race to consume tokens, and on a shared fleet every extra stream slows every other stream (section 4.7).
+- **Its Student variable narrows the student panels and never the machine panels**, and **it attributes no student to a machine**: the gateway cannot know which instance serves a student (section 5.5), and a panel that paired them would claim what nobody measured.
+- **The instructor projects it signed in**, and the class sees it on that screen only. It is not a shared dashboard: the ALB's sign-in comes before every Grafana path, a shared or public link included, and only the one admin user can pass it (section 7.4), so a link handed to students would open nothing for them.
 
 Alerts that must work when Grafana is down are CloudWatch alarms to SNS: the scaler not running; a session short of the instances it asks for 30 minutes (section 5.4); a pool's launches suspended; instances running with nothing in service; a pool in service outside a session; the gateway's error rate; pipeline failure. AWS Budgets e-mails the admin at each cost threshold through the same topic (section 11.3).
 
