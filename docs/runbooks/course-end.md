@@ -157,8 +157,9 @@ that `rhi_admin roster list` prints.
    with status 0, prints `Erased 1234567:` and what it deleted, then what only retention removes:
    the workspace's series under the alias, the gateway's log records under it, and the load
    balancers' and web ACL's logs, which no student can be tied to; and the line ends with
-   `1234567: erased`. With the entry gone, the alias names nobody, and no new entry is given it
-   until that data has expired.
+   `1234567: erased`. Deleting the roster entry does not make that data anonymous: an alias that
+   is the student's GitHub handle, or close to it, may still identify the student until it
+   expires. No new entry is given the alias until then.
 
    **An erase that did not end with `erased` is not complete,** whatever else looks done. The
    erase removes the roster entry first and deletes the keys and the usage rows only after its
