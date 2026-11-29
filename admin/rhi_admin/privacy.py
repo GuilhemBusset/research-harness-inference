@@ -45,9 +45,11 @@ At its next scrape, the gateway stops serving the series of a student whose key 
 is gone (`rhi_gateway.metrics`), so no sample is written under the alias after the erase.
 
 Managed Prometheus has no call that deletes series, and CloudWatch Logs none that deletes one
-record. With the entry gone the alias names nobody, and those series and records expire with
-their retention, 90 days after they were written; so do the load balancers' and the WAF's logs,
-whose source addresses the system cannot tie to a student. `RETENTION_ONLY` says so, in fixed
+record. Those series and records keep the alias, and the alias is the student's GitHub handle or
+close to it (docs/runbooks/owner-setup.md, step 9): deleting the entry does not make them
+anonymous, and they may still identify the student until they expire with their retention, 90
+days after they were written; so do the load balancers' and the WAF's logs, whose source
+addresses the system cannot tie to a student. `RETENTION_ONLY` says so, in fixed
 text: nothing here repeats what AWS answered.
 """
 
@@ -395,8 +397,8 @@ def report(erased: Erased, github_id: int) -> list[str]:
         f"{erased.usage_rows} usage row(s) with their affinity cookies."
     )
     retention = (
-        f"Removed by retention only, {RETENTION_DAYS} days after each was written; with the entry gone, "
-        f"{alias} names nobody:"
+        f"Removed by retention only, {RETENTION_DAYS} days after each was written; until then, {alias}, "
+        "a GitHub handle or close to it, may still identify the student:"
     )
     held = (
         f"No new roster entry is given {alias} for {ALIAS_HELD_DAYS} days, or until the course end plus "

@@ -548,10 +548,31 @@ address.
 
 ## 9. Enter the roster
 
-**Needs.** The students' numeric GitHub IDs, an alias for each (their metrics carry the alias,
-never the ID), your AWS credentials and their region, and the access stack deployed by the
-pipeline: the admin CLI finds the tables in it by their logical IDs, and reads the course end from
-the configuration of step 4.
+**Needs.** The students' numeric GitHub IDs and GitHub handles, your AWS credentials and their
+region, and the access stack deployed by the pipeline: the admin CLI finds the tables in it by
+their logical IDs, and reads the course end from the configuration of step 4.
+
+**Alias.** Each entry has an alias: the student's metrics carry it, never the ID, and the class
+dashboard projected during sessions shows it. Derive it from the handle when adding the entry,
+with this rule and no judgement:
+
+1. Lower-case the handle, and prefix `gh-` when it starts with a digit. Call that the base.
+2. Try the suffixes in order: none, `-2`, `-3`, and so on. For each, take the first
+   `32 - len(suffix)` characters of the base and append the suffix.
+3. Use the first candidate that is neither `canary` nor a full match of `spike-[1-9][0-9]*` (the
+   aliases of automation, `admin/rhi_admin/canary.py` and `admin/rhi_admin/spikes.py`), and is
+   neither taken by another entry nor held back (`admin/rhi_admin/roster.py`, `hold_alias`).
+
+The result matches the roster's rule: a lower-case letter, then up to 31 lower-case letters,
+digits, `-` or `_`. For example, `Example-Student` gives `example-student`, or
+`example-student-2` when that one is taken, and `42example` gives `gh-42example`.
+
+An existing entry keeps its alias. It changes only if the entry is removed and added again, which
+revokes the student's keys and asks them for a new `rhi login`.
+
+**Notice first.** Give the students the revised privacy notice (`docs/privacy-notice.md`), filled
+in and signed, before the class dashboard is first projected: it says that the class sees usage
+by alias, and that the alias is the GitHub handle.
 
 **Command.** The admin CLI, `admin/rhi_admin/main.py`. `setup/owner-setup.sh --step roster` prints
 the commands and offers the last two. The roster is never written to the repository.
