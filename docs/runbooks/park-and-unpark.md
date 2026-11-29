@@ -297,4 +297,4 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
    "Release each instance serves: image digest and model revision", shows the release its
    instances serve.
 
-Walked through on the deployed system: not yet.
+Walked through on the deployed system: 2026-11-28, a park and an unpark at night with no session booked, for the cohort that was parked: the flag written to SSM by a script that validates the configuration as the configuration step does, each Release change started from the CLI, and each first execution cancelled at the pipeline's self-update, then completed by a second Release change; Verify 1 to 4 as written, step 4 with a key issued before parking answered on the models route in place of `rhi status`; Verify 5's fleet panel on 2026-11-29, at the first coursework session after the unpark. The new-cohort branches of Check 3 and Act 2, and the panel "Release each instance serves", were not walked.
