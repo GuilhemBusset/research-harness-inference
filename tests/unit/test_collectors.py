@@ -152,3 +152,27 @@ def test_every_series_says_where_it_comes_from() -> None:
         written = origin(gateway, pipeline, "ecs")
         assert written["service.instance.id"] == {"from_attribute": "aws.ecs.task.id", "action": "upsert"}
     remote_write(gateway)
+
+
+def test_every_node_series_names_its_machine_by_a_digest() -> None:
+    # What students see names a machine by the digest of its ID, never by the ID (section 7.2).
+    node = load(NODE)
+    metrics = pipelines(node, "metrics")
+    assert metrics
+    for pipeline in metrics:
+        names = pipeline["processors"]
+        writes_pool = next(
+            i
+            for i, name in enumerate(names)
+            if "pool" in {action["key"] for action in node["processors"][name].get("attributes", [])}
+        )
+        machine = names[writes_pool + 1]
+        assert machine.split("/")[0] == "resource"
+        assert node["processors"][machine]["attributes"] == [
+            {"key": "machine", "from_attribute": "host.id", "action": "upsert"},
+            {"key": "machine", "action": "hash"},
+        ]
+        for logs in pipelines(node, "logs"):
+            assert machine not in logs["processors"]
+    labels = remote_write(node)["resource_constant_labels"]["included"]
+    assert {"machine", "pool", "instance_type", "zone"} <= set(labels)
