@@ -56,6 +56,11 @@ FIELD_LABEL = re.compile(r"__field\.labels(?:\.([A-Za-z_][A-Za-z0-9_]*))?")
 # The one way a machine's name is made: the first four characters of its label, and the roster's aliases.
 MACHINE4 = ("$1", "machine", "^([0-9a-f]{4}).*$")
 ROSTER_ALIAS = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+# The Student picker's options are the alias of each result, and nothing else.
+PICKED = '/alias="([^"]+)"/'
+# The transformations a classroom panel may use; those that name fields name them by a name only.
+TRANSFORMATIONS = frozenset({"sortBy", "rowsToFields", "labelsToFields"})
+GROUPING = frozenset({"by", "without", "on", "ignoring", "group_left", "group_right"})
 
 FIRST_LINE = (
     "Students active, last 5 minutes",
@@ -143,12 +148,23 @@ def selectors(expression: str) -> list[Any]:
     return list(check._read(expression).selectors)  # The repository's reader of an expression, no rule of its.
 
 
+def groupings(expression: str) -> Iterator[tuple[str, frozenset[str]]]:
+    """Each grouping or matching clause of an expression, with the labels it names."""
+    tokens = check._read(expression).tokens
+    for at, token in enumerate(tokens[:-1]):
+        if token in GROUPING and tokens[at + 1] == "(":
+            end = tokens.index(")", at)
+            yield token, frozenset(tokens[at + 2 : end : 2])
+
+
 def renamings(expression: str) -> Iterator[str]:
-    """What is wrong with each label a query writes: a name only ever comes from its own label."""
+    """What is wrong with each label a query writes: only a name is ever written, from its own label."""
     read = check._read(expression)
     for call in read.calls:
         if call.function == "label_join":
             yield "joins labels into one"
+        if call.function == "count_values" and check._unquoted(read.tokens[call.start]) not in NAMES:
+            yield "writes a label from sample values"
         if call.function != "label_replace":
             continue
         tail = read.tokens[call.end - 7 : call.end]
@@ -156,6 +172,8 @@ def renamings(expression: str) -> Iterator[str]:
             yield "rewrites a label it does not spell out"
             continue
         written, replacement, source, pattern = (check._unquoted(text) for text in tail[::2])
+        if written not in NAMES:
+            yield f"writes the label {written!r}"
         if written == "machine4" and (replacement, source, pattern) != MACHINE4:
             yield f"writes machine4 from {source!r} by {pattern!r}"
         # A fixed text no student and no automation can hold: a tile's caption, never an alias.
@@ -185,8 +203,17 @@ def unseen(document: dict[str, Any], pools: tuple[Pool, ...]) -> list[str]:
         if variable.get("datasource") != PROMETHEUS:
             found.append(f"{where} names another data source")
         expressions.append((where, query_of(variable)))
-        if set(re.findall(r"(\w+)=", variable.get("regex") or "")) != {"alias"}:
+        if variable.get("regex") != PICKED:
             found.append(f"{where} names its options by another label than alias")
+        try:
+            read = selectors(query_of(variable))
+            grouped = list(groupings(query_of(variable)))
+        except ValueError:
+            continue  # Reported with the other expressions.
+        if any(selector.name not in STUDENT_SERIES for selector in read):
+            found.append(f"{where} offers options from other series than the students'")
+        if any(labels and labels != {"alias"} or kind in {"without", "ignoring"} for kind, labels in grouped):
+            found.append(f"{where} offers options grouped by another label than alias")
 
     for annotation in (document.get("annotations") or {}).get("list") or ():
         where = f"the annotation {annotation.get('name')!r}"
@@ -222,6 +249,11 @@ def unseen(document: dict[str, Any], pools: tuple[Pool, ...]) -> list[str]:
             raw = RAW & set(strings(transformation.get("options")))
             if raw:
                 found.append(f"{where} names a field by {sorted(raw)}")
+            if transformation.get("id") not in TRANSFORMATIONS:
+                found.append(f"{where} transforms its data by {transformation.get('id')!r}")
+            named = named_by(transformation.get("id"), transformation.get("options") or {})
+            if named is None or named - NAMES:
+                found.append(f"{where} names its fields by labels {sorted(named or ['every one'])}")
         for target in panel.get("targets") or ():
             if target.get("datasource") != PROMETHEUS:
                 found.append(f"{where} has a query of another data source")
@@ -249,6 +281,17 @@ def unseen(document: dict[str, Any], pools: tuple[Pool, ...]) -> list[str]:
             if selector.name in STUDENT_SERIES and not EXCLUSIONS <= selector.matchers:
                 found.append(f"{where} reads {selector.name} without the exclusions")
     return found
+
+
+def named_by(kind: object, options: dict[str, Any]) -> frozenset[str] | None:
+    """The labels a transformation names fields by; None when it makes a field of every label."""
+    if kind == "rowsToFields":
+        mappings = options.get("mappings") or ()
+        return frozenset(one.get("fieldName") for one in mappings if one.get("handlerKey") == "field.name")
+    if kind == "labelsToFields":
+        kept = frozenset(options.get("keepLabels") or ())
+        return (kept | {options["valueLabel"]} if options.get("valueLabel") else kept) or None
+    return frozenset()
 
 
 def strings(value: object) -> Iterator[str]:
@@ -379,6 +422,21 @@ def field_named_by_the_machine(document: dict[str, Any]) -> None:
     in_a_collapsed_row(document).setdefault("transformations", []).append(rename)
 
 
+def field_named_by_a_copy_of_the_machine(document: dict[str, Any]) -> None:
+    panel = in_a_collapsed_row(document, "Output tokens a second")
+    target = panel["targets"][0]
+    target["expr"] = f'label_replace(({target["expr"]}), "device", "$1", "machine", "(.*)")'
+    transformation = {"id": "labelsToFields", "options": {"valueLabel": "device", "keepLabels": ["device"]}}
+    panel.setdefault("transformations", []).append(transformation)
+
+
+def picker_offering_instances(document: dict[str, Any]) -> None:
+    variable = student_variable(document)
+    offered = "group by (instance) (DCGM_FI_DEV_GPU_UTIL_RATIO)"
+    variable["query"] = variable["definition"] = f"{variable['query'][:-1]} or on (alias) {offered})"
+    variable["regex"] = '/(?:alias=|instance[=])"([^"]+)"/'
+
+
 def dashboard_link(document: dict[str, Any]) -> None:
     document["links"] = [{"title": "Fleet", "type": "link", "url": "/grafana/d/fleet"}]
 
@@ -405,6 +463,8 @@ def data_link(document: dict[str, Any]) -> None:
         legend_of_the_instance,
         display_name_of_the_gpu,
         field_named_by_the_machine,
+        field_named_by_a_copy_of_the_machine,
+        picker_offering_instances,
         dashboard_link,
         panel_link,
         data_link,
