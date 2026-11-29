@@ -168,6 +168,20 @@ def test_every_machine_panel_reads_the_pools_state_and_one_value_panels_read_now
             assert all(bool(one.get("range")) is not instant for one in panel["targets"]), panel["title"]
 
 
+def test_a_dial_or_bar_names_its_machine_even_when_one_machine_serves(example: rhi_config.Config) -> None:
+    # Grafana drops a lone value's name unless the panel's defaults name the field (Grafana 13.0.2,
+    # RadialGauge's auto text mode and BarGaugePanel's clearNameForSingleSeries).
+    _, found = rows(example)
+    for pool in example.pools:
+        for panel in found[pool.name]:
+            if panel["type"] not in {"gauge", "bargauge"}:
+                continue
+            assert panel["fieldConfig"]["defaults"]["displayName"] == "Machine ${__field.labels.machine4}"
+            for state in rules.state_queries(pool.name):
+                (override,) = [one for one in panel["fieldConfig"]["overrides"] if one["matcher"]["options"] == state.ref]
+                assert {"id": "displayName", "value": state.text} in override["properties"]
+
+
 def test_streams_show_running_and_waiting_under_two_legends(example: rhi_config.Config) -> None:
     _, found = rows(example)
     for pool in example.pools:

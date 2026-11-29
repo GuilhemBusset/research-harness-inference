@@ -92,6 +92,9 @@ MACHINE_DIGEST = "[0-9a-f]{64}"
 MACHINE4 = "machine4"
 GPU = "gpu"
 MACHINE_LEGEND = f"Machine {{{{{MACHINE4}}}}}"
+# The same name as a field's display name. A gauge or a bar gauge drops the name of a lone value
+# unless the panel names its fields, so with one machine serving its dial would show no machine.
+MACHINE_NAME = f"Machine ${{__field.labels.{MACHINE4}}}"
 
 FLEET_TITLE = "Machines in service / booked"
 ALLOCATION_TITLE = "Allocation"
@@ -233,9 +236,12 @@ def streams(pool: Pool, quantity: Quantity) -> str:
 
 
 def _reads(state: rules.State) -> list[models.DynamicConfigValue]:
-    """The value zero displayed as the state's text."""
+    """The value zero displayed as the state's text, under the state's name."""
     mapping = models.ValueMap(options={"0": models.ValueMappingResult(text=state.text, index=0)})
-    return [models.DynamicConfigValue(id_val="mappings", value=[mapping])]
+    return [
+        models.DynamicConfigValue(id_val="mappings", value=[mapping]),
+        models.DynamicConfigValue(id_val="displayName", value=state.text),
+    ]
 
 
 def _machines[P: (
@@ -262,7 +268,7 @@ def _busy() -> dashboard_builders.ThresholdsConfig:
 
 
 def _busy_gauge(pool: Pool, title: str, expression: str) -> gauge_builders.Panel:
-    panel = gauge_builders.Panel().unit("percentunit").min(0).max(1).thresholds(_busy())
+    panel = gauge_builders.Panel().unit("percentunit").min(0).max(1).thresholds(_busy()).display_name(MACHINE_NAME)
     panel.reduce_options(common_builders.ReduceDataOptions().calcs(["lastNotNull"]))
     return _machines(panel, pool, title, {MACHINE_LEGEND: expression}, instant=True)
 
@@ -287,6 +293,7 @@ def cache_bars(pool: Pool) -> bargauge_builders.Panel:
         .unit("percentunit")
         .min(0)
         .max(1)
+        .display_name(MACHINE_NAME)
     )
     return _machines(panel, pool, CACHE_TITLE, {MACHINE_LEGEND: cache_in_use(pool)}, instant=True)
 
