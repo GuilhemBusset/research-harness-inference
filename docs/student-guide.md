@@ -112,17 +112,17 @@ Use the endpoint's address from the course's channel, followed by `/v1`.
 
 `rhi login` does not write OpenCode's settings: you add the endpoint as a provider yourself. Put
 this entry in OpenCode's configuration file, `~/.config/opencode/opencode.json` (if the file
-already exists, add the `rhi` provider to its `providers`):
+already exists, add the `rhi` provider to its `provider`):
 
 ```json
 {
-  "providers": {
+  "provider": {
     "rhi": {
       "name": "Course endpoint",
-      "env": ["RHI_API_KEY"],
-      "package": "@opencode/ai/providers/openai-compatible",
-      "settings": {
-        "baseURL": "https://inference.example.com/v1"
+      "npm": "@ai-sdk/openai-compatible",
+      "options": {
+        "baseURL": "https://inference.example.com/v1",
+        "apiKey": "{env:RHI_API_KEY}"
       },
       "models": {
         "coursework": {
@@ -136,23 +136,19 @@ already exists, add the `rhi` provider to its `providers`):
 
 Replace `https://inference.example.com` with the endpoint's address from the course's channel, and
 keep the `/v1`. The model's name, `coursework`, is the default pool's name, as `rhi status` lists it
-(section 4).
+(section 4); OpenCode shows it as "Coursework model".
 
-The entry holds no key: it names the environment variable OpenCode reads the key from,
-`RHI_API_KEY`. OpenCode reads that variable in the server process that sends the requests, and
-OpenCode's shared background server, if one is already running, did not start from your shell and
-does not see it. So set the variable from `rhi token` in the shell that starts OpenCode, then start
-OpenCode in that same shell in standalone mode, which runs a private server from this shell, and
-choose `rhi/coursework` with `/models`:
+The entry holds no key: `{env:RHI_API_KEY}` tells OpenCode to read the key from the environment
+variable `RHI_API_KEY` of the process it runs in. So set the variable from `rhi token` in the shell
+that starts OpenCode, start OpenCode in that same shell, and choose `rhi/coursework` with `/models`:
 
 ```sh
 export RHI_API_KEY="$(rhi token)"
-opencode --standalone
+opencode
 ```
 
 The key stays in that shell's memory and is never written into a file. Do not put the `export` line
-in a shell startup file, and do not give the key to the shared background server with
-`opencode service set env`: it would keep the key beyond your shell. After a new login, the old key
+in a shell startup file: it would keep the key beyond your shell. After a new login, the old key
 stops working: set the variable again from `rhi token` and restart OpenCode.
 
 The course tests OpenCode 1.19.5 (section 7). Check yours with `opencode --version`.
