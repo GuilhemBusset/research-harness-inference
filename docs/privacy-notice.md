@@ -15,15 +15,22 @@ the endpoint for the course. Contact: `[[contact address, to be filled in by the
 
 ## What is recorded
 
-- **Your login.** You sign in with your GitHub account. The course roster keeps only your
-  numeric GitHub user ID, not your handle, name or e-mail. The API key you receive is stored only
-  as a hash.
+- **Your login.** You sign in with your GitHub account. The course roster keeps your numeric
+  GitHub user ID and an alias, which is your GitHub handle in lower case (or a close variant when
+  it does not fit). It keeps no name and no e-mail. The API key you receive is stored only as a
+  hash.
 - **Usage metadata, per student.** For each request: your roster alias, when, which model pool
   and route, the token counts, timings, the status and the cause of a failure.
 - **Source addresses.** The network address your requests come from, in the load balancer, WAF
   (firewall) and gateway logs.
 - **Per-student series.** Usage counters for dashboards, labelled with your roster alias, not
   your GitHub ID.
+
+## What the class sees
+
+During class sessions the instructor projects a live dashboard to the class. It shows, by alias:
+whether you are active or generating now, and the tokens your requests used (read, of which
+served from the cache, and generated). It shows no prompt, response, address, error or key.
 
 ## What is not recorded
 
@@ -43,9 +50,10 @@ the roster and key records, the logs and the per-student series.
 
 ## Who can see it
 
-The course's administrators, through the course's AWS account and its monitoring dashboards,
-which sit behind a sign-in. Other students cannot see your data. AWS and GitHub process it as
-service providers.
+Your classmates see what is projected during a session: the live dashboard above, by alias.
+Everything else stays with the course's administrators, through the course's AWS account and its
+monitoring dashboards, which sit behind a sign-in. No student has access to the dashboards. AWS
+and GitHub process the data as service providers.
 
 ## Whether it counts toward grading
 
@@ -54,9 +62,11 @@ service providers.
 ## How to ask for a copy or for deletion
 
 Write to the contact above. The administrators can export the data held about you, and erase it.
-An erasure removes your rows (your roster entry and your keys) at once and cuts the link between
-your roster alias and you. Logs and per-student series that carry the alias are not edited: they
-expire with their retention, at the latest at the end of the course plus 90 days.
+An erasure removes your roster entry first and revokes your keys. It then waits for the logins in
+progress and for the gateway's cache; a successful erase then deletes your keys and your usage
+rows. The logs and per-student series already written, which carry your alias, are not edited:
+they expire with their retention, at the latest at the end of the course plus 90 days. Since your
+alias is your GitHub handle, or close to it, those records may still identify you until then.
 
 ---
 
