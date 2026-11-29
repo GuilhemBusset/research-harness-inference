@@ -1,0 +1,338 @@
+"""Class live, built from the example configuration as the build writes it (system design, sections 6.6 and 7.3).
+
+What the class must never see is held on the dashboard's JSON, collapsed rows, hidden queries and
+the Student variable included, against a classroom allow-list written here: it is never read from
+the module's declarations, so a family added to a query and to the declarations together still
+fails it.
+"""
+
+from __future__ import annotations
+
+import copy
+import re
+from collections.abc import Callable, Iterator
+from typing import Any
+
+import pytest
+
+from rhi import config as rhi_config
+from rhi_common.engine_metrics import Kind, Quantity, metric_names
+from rhi_common.pool_config import Pool
+from rhi_dashboards import build, check, rules
+
+EXAMPLE = rhi_config.load({"RHI_CONFIG": "example"})
+UID = "class-live"
+
+# The classroom allow-list: the series the class may see, by the names a query reads.
+STUDENT_SERIES = frozenset(
+    {
+        "rhi_gateway_student_requests_total",
+        "rhi_gateway_student_requests_in_flight",
+        "rhi_gateway_student_input_tokens_total",
+        "rhi_gateway_student_cached_input_tokens_total",
+        "rhi_gateway_student_output_tokens_total",
+    }
+)
+SCALER_GAUGES = frozenset(
+    {
+        "rhi_scaler_instances_requested",
+        "rhi_scaler_instances_waiting",
+        "rhi_scaler_instances_starting",
+        "rhi_scaler_instances_in_service",
+        "rhi_scaler_session_active",
+    }
+)
+DCGM_FIELDS = frozenset({"DCGM_FI_DEV_GPU_UTIL_RATIO", "DCGM_FI_DEV_MEMORY_UTIL_RATIO", "DCGM_FI_DEV_BOARD_POWER_WATTS"})
+ENGINE_QUANTITIES = (Quantity.CACHE_USAGE, Quantity.OUTPUT_TOKENS, Quantity.RUNNING_REQUESTS, Quantity.WAITING_REQUESTS)
+PROMETHEUS = {"type": "prometheus", "uid": "rhi-prometheus"}
+# Every student selector leaves out the empty alias and automation's.
+EXCLUSIONS = frozenset({("alias", "!=", ""), ("alias", "!~", "canary|spike-[1-9][0-9]*")})
+CHOSEN = ("alias", "=~", "$student")
+# The one label that names a student, and the one that names a machine; and the raw identities.
+NAMES = frozenset({"alias", "machine4"})
+RAW = frozenset({"instance", "gpu", "machine"})
+LEGEND_LABEL = re.compile(r"\{\{\s*([^}\s]*)\s*\}\}")
+FIELD_LABEL = re.compile(r"__field\.labels(?:\.([A-Za-z_][A-Za-z0-9_]*))?")
+
+FIRST_LINE = (
+    "Students active, last 5 minutes",
+    "Students generating now",
+    "Machines in service / booked",
+    "Output tokens, time range",
+)
+# The panels above the pools' rows: the start of each title, its width and its height.
+LAYOUT = (
+    *((title, 6, 4) for title in FIRST_LINE),
+    ("Who's here", 24, 7),
+    ("Activity through time", 24, 8),
+    ("Output tokens per minute, by student", 12, 8),
+    ("Input tokens per minute, by student", 12, 8),
+    ("Output per student", 9, 9),
+    ("Input per student", 9, 9),
+    ("Read from cache", 6, 9),
+)
+GPU_ROW = (
+    ("Allocation", 24, 6),
+    ("GPU compute busy", 6, 6),
+    ("Memory bandwidth busy", 6, 6),
+    ("KV cache in use", 12, 6),
+    ("GPU compute busy through time", 12, 7),
+    ("Output tokens a second, by machine", 12, 7),
+    ("Streams running and waiting", 12, 6),
+    ("Board power", 12, 6),
+)
+MOCK_ROW = (
+    ("Allocation", 24, 6),
+    ("KV cache in use", 8, 6),
+    ("Output tokens a second", 16, 6),
+    ("Streams", 24, 6),
+)
+
+
+def built() -> build.Built:
+    (one,) = [one for one in build.dashboards(EXAMPLE) if one.uid == UID]
+    return one
+
+
+def sections(document: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, tuple[dict[str, Any], list[dict[str, Any]]]]]:
+    """The panels above the first row, and each row by its title with its panels, open or collapsed."""
+    top: list[dict[str, Any]] = []
+    rows: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
+    for panel in document["panels"]:
+        if panel["type"] == "row":
+            rows[panel["title"]] = (panel, list(panel.get("panels") or ()))
+        elif rows:
+            rows[list(rows)[-1]][1].append(panel)
+        else:
+            top.append(panel)
+    return top, rows
+
+
+def sizes(panels: list[dict[str, Any]]) -> list[tuple[str, int, int]]:
+    return [(panel["title"], panel["gridPos"]["w"], panel["gridPos"]["h"]) for panel in panels]
+
+
+def laid_out(panels: list[dict[str, Any]], layout: tuple[tuple[str, int, int], ...]) -> bool:
+    return len(panels) == len(layout) and all(
+        title.startswith(start) and (w, h) == (width, height)
+        for (title, w, h), (start, width, height) in zip(sizes(panels), layout, strict=True)
+    )
+
+
+def every_panel(document: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    for panel in document.get("panels") or ():
+        yield panel
+        yield from panel.get("panels") or ()
+
+
+def student_variable(document: dict[str, Any]) -> dict[str, Any]:
+    (variable,) = [one for one in document["templating"]["list"] if one["name"] == "student"]
+    return variable
+
+
+def engine_names(pool: Pool) -> frozenset[str]:
+    """The four engine quantities' series, at the row of the pool's engine."""
+    names = metric_names(pool.engine)
+    return frozenset(names[q] + ("_total" if names[q].kind is Kind.COUNTER else "") for q in ENGINE_QUANTITIES)
+
+
+def selectors(expression: str) -> list[Any]:
+    return list(check._read(expression).selectors)  # The repository's reader of an expression, no rule of its.
+
+
+def unseen(document: dict[str, Any], pools: tuple[Pool, ...]) -> list[str]:
+    """Everything of the dashboard the class must never see; none when it holds only what it may."""
+    found: list[str] = []
+    by_name = {pool.name: pool for pool in pools}
+    if document.get("links"):
+        found.append("a dashboard link")
+    variable = student_variable(document)
+    expressions: list[tuple[str, str]] = []
+    if variable.get("datasource") != PROMETHEUS:
+        found.append("the Student variable names another data source")
+    query = variable.get("query")
+    expressions.append(("the Student variable", query if isinstance(query, str) else (query or {}).get("query", "")))
+    if set(re.findall(r"(\w+)=", variable.get("regex") or "")) != {"alias"}:
+        found.append("the Student variable names its options by another label than alias")
+
+    for panel in every_panel(document):
+        where = f"panel {panel.get('title')!r}"
+        if panel.get("type") != "row" and panel.get("datasource") != PROMETHEUS:
+            found.append(f"{where} names another data source")
+        if panel.get("links"):
+            found.append(f"{where} has a panel link")
+        field = panel.get("fieldConfig") or {}
+        shown = [(field.get("defaults") or {}).get("displayName")]
+        if (field.get("defaults") or {}).get("links"):
+            found.append(f"{where} has a data link")
+        for override in field.get("overrides") or ():
+            for value in override.get("properties") or ():
+                if value.get("id") == "links" and value.get("value"):
+                    found.append(f"{where} has a data link")
+                if value.get("id") == "displayName":
+                    shown.append(value.get("value"))
+        for name in shown:
+            if any(label not in NAMES for label in FIELD_LABEL.findall(name or "")):
+                found.append(f"{where} names a field by {name!r}")
+        for transformation in panel.get("transformations") or ():
+            raw = RAW & set(strings(transformation.get("options")))
+            if raw:
+                found.append(f"{where} names a field by {sorted(raw)}")
+        for target in panel.get("targets") or ():
+            if target.get("datasource") != PROMETHEUS:
+                found.append(f"{where} has a query of another data source")
+                continue
+            if any(label not in NAMES for label in LEGEND_LABEL.findall(target.get("legendFormat") or "")):
+                found.append(f"{where} has the legend {target.get('legendFormat')!r}")
+            expressions.append((where, target.get("expr") or ""))
+
+    for where, expression in expressions:
+        for selector in selectors(expression):
+            pool_named = {value for label, op, value in selector.matchers if (label, op) == ("pool", "=")}
+            on_its_row = any(selector.name in engine_names(by_name[name]) for name in pool_named & by_name.keys())
+            if selector.name not in STUDENT_SERIES | SCALER_GAUGES | DCGM_FIELDS and not on_its_row:
+                found.append(f"{where} queries {selector.name}")
+            if selector.name in STUDENT_SERIES and not EXCLUSIONS <= selector.matchers:
+                found.append(f"{where} reads {selector.name} without the exclusions")
+    return found
+
+
+def strings(value: object) -> Iterator[str]:
+    """Every string of a JSON value, its keys included."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield key
+            yield from strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from strings(item)
+
+
+def test_the_dashboard_reads_the_last_hour_every_30_seconds_with_the_student_variable() -> None:
+    document = built().document()
+    assert (document["uid"], document["title"]) == (UID, "Class live")
+    assert document["time"] == {"from": "now-1h", "to": "now"}
+    assert document["refresh"] == "30s"
+    variable = student_variable(document)
+    assert (variable["type"], variable["label"], variable["datasource"]) == ("query", "Student", PROMETHEUS)
+    assert variable["multi"] and variable["includeAll"]
+
+
+def test_the_first_line_is_the_four_stats_then_the_student_panels_as_laid_out() -> None:
+    top, _ = sections(built().document())
+    assert [(panel["type"], panel["title"], panel["gridPos"]["y"]) for panel in top[:4]] == [
+        ("stat", title, 0) for title in FIRST_LINE
+    ]
+    assert laid_out(top, LAYOUT), sizes(top)
+
+
+def test_each_pool_has_its_row_and_only_the_default_pool_s_is_open() -> None:
+    _, rows = sections(built().document())
+    assert list(rows) == [f"Machines · {pool.name}" for pool in EXAMPLE.pools] == [
+        "Machines · coursework",
+        "Machines · mock",
+    ]
+    assert EXAMPLE.default_pool == "coursework"
+    open_rows = [title for title, (row, _) in rows.items() if not row["collapsed"]]
+    assert open_rows == ["Machines · coursework"]
+    assert not rows["Machines · coursework"][0].get("panels")
+    assert laid_out(rows["Machines · coursework"][1], GPU_ROW), sizes(rows["Machines · coursework"][1])
+    assert laid_out(rows["Machines · mock"][1], MOCK_ROW), sizes(rows["Machines · mock"][1])
+
+
+def test_the_student_variable_narrows_the_student_panels_and_never_the_machine_panels() -> None:
+    top, rows = sections(built().document())
+    machines = [panel for _, (_, panels) in rows.items() for panel in panels]
+    machines += [panel for panel in top if panel["title"] == "Machines in service / booked"]
+    for panel in top:
+        for target in panel["targets"]:
+            students = [one for one in selectors(target["expr"]) if one.name in STUDENT_SERIES]
+            assert all(CHOSEN in one.matchers for one in students), panel["title"]
+            assert bool(students) is (panel not in machines), panel["title"]
+    assert "$student" not in str(machines)
+
+
+def test_the_dashboard_holds_only_what_the_class_may_see() -> None:
+    one = built()
+    document = one.document()
+    assert unseen(document, EXAMPLE.pools) == []
+    assert check.violations(document, one.metrics, EXAMPLE.pools) == []
+
+
+def in_a_collapsed_row(document: dict[str, Any]) -> dict[str, Any]:
+    """A panel of the mock pool's row, which is collapsed."""
+    row = next(panel for panel in document["panels"] if panel["title"] == "Machines · mock")
+    assert row["collapsed"]
+    return row["panels"][0]
+
+
+def hidden_cloudwatch_query(document: dict[str, Any]) -> None:
+    source = {"type": "cloudwatch", "uid": rules.CLOUDWATCH_UID}
+    in_a_collapsed_row(document)["targets"].append({"refId": "Z", "hide": True, "datasource": source})
+
+
+def family_outside_the_allow_list(document: dict[str, Any]) -> None:
+    expr = 'sum by (alias) (rhi_gateway_student_errors_total{alias!="", alias!~"canary|spike-[1-9][0-9]*"})'
+    in_a_collapsed_row(document)["targets"].append({"refId": "Z", "datasource": PROMETHEUS, "expr": expr})
+
+
+def unrestricted_picker(document: dict[str, Any]) -> None:
+    variable = student_variable(document)
+    variable["query"] = variable["query"].replace('alias!="", alias!~"canary|spike-[1-9][0-9]*"', 'alias=~".+"')
+
+
+def legend_of_the_instance(document: dict[str, Any]) -> None:
+    in_a_collapsed_row(document)["targets"][0]["legendFormat"] = "{{instance}}"
+
+
+def display_name_of_the_gpu(document: dict[str, Any]) -> None:
+    in_a_collapsed_row(document)["fieldConfig"]["defaults"]["displayName"] = "GPU ${__field.labels.gpu}"
+
+
+def field_named_by_the_machine(document: dict[str, Any]) -> None:
+    rename = {"id": "organize", "options": {"renameByName": {"machine": "Machine"}}}
+    in_a_collapsed_row(document).setdefault("transformations", []).append(rename)
+
+
+def dashboard_link(document: dict[str, Any]) -> None:
+    document["links"] = [{"title": "Fleet", "type": "link", "url": "/grafana/d/fleet"}]
+
+
+def panel_link(document: dict[str, Any]) -> None:
+    in_a_collapsed_row(document)["links"] = [{"title": "Fleet", "url": "/grafana/d/fleet"}]
+
+
+def data_link(document: dict[str, Any]) -> None:
+    in_a_collapsed_row(document)["fieldConfig"]["defaults"]["links"] = [{"title": "Fleet", "url": "/grafana/d/fleet"}]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        hidden_cloudwatch_query,
+        family_outside_the_allow_list,
+        unrestricted_picker,
+        legend_of_the_instance,
+        display_name_of_the_gpu,
+        field_named_by_the_machine,
+        dashboard_link,
+        panel_link,
+        data_link,
+    ],
+)
+def test_what_the_class_must_never_see_fails_the_dashboard(change: Callable[[dict[str, Any]], None]) -> None:
+    document = copy.deepcopy(built().document())
+    change(document)
+    assert unseen(document, EXAMPLE.pools) != []
+
+
+def test_a_family_outside_the_allow_list_fails_even_when_declared() -> None:
+    """The repository's own check passes it once declared; the classroom's allow-list does not."""
+    one = built()
+    document = copy.deepcopy(one.document())
+    family_outside_the_allow_list(document)
+    declared = (*one.metrics, rules.EmittedBy("rhi_gateway_student_errors", "services/gateway/rhi_gateway/metrics.py"))
+    assert check.violations(document, declared, EXAMPLE.pools) == []
+    assert unseen(document, EXAMPLE.pools) == ["panel 'Allocation' queries rhi_gateway_student_errors_total"]
