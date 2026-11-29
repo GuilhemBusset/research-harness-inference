@@ -117,6 +117,10 @@ pipeline_events_retention_days = 90
 # that one first, then turns this on. Left out, it is false.
 cost_anomaly_detection = false
 
+# The total impact, in whole US dollars, from which that monitor e-mails an anomaly. Left out, or 0,
+# every anomaly is sent.
+cost_anomaly_threshold_usd = 0
+
 # The whole hours a pool may be in service while no session is on before an alarm says so on the
 # alerts topic (system design, sections 11.3 and 17). Left out, it is 1.
 outside_sessions_alarm_hours = 1

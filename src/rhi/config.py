@@ -181,6 +181,9 @@ class Config:
     # that dimension that Cost Explorer may already have made: an account holds only one, and a
     # second fails the deployment. Only synthesis reads it.
     cost_anomaly_detection: bool
+    # The total impact, in whole US dollars, from which the monitor e-mails an anomaly; 0 sends
+    # every one. Only synthesis reads it.
+    cost_anomaly_threshold_usd: int
     # The whole hours a pool may be in service while no session is on before its alarm fires
     # (`rhi.guardrails.alarms_fleet`; sections 11.3 and 17). Only synthesis reads it.
     outside_sessions_alarm_hours: int
@@ -231,6 +234,12 @@ def _string(value: object) -> str:
 def _whole_dollars(value: object) -> int:
     # A TOML boolean is a Python int: it is not a number of dollars.
     if type(value) is not int or value <= 0:
+        raise ValueError
+    return value
+
+
+def _dollars_or_zero(value: object) -> int:
+    if type(value) is not int or value < 0:
         raise ValueError
     return value
 
@@ -501,6 +510,9 @@ KEYS: dict[str, Key] = {
         _number_from_text,
     ),
     "cost_anomaly_detection": Key("true or false, without quotes", _boolean, _boolean_from_text),
+    "cost_anomaly_threshold_usd": Key(
+        "a whole number of US dollars, 0 or more", _dollars_or_zero, _number_from_text
+    ),
     "outside_sessions_alarm_hours": _WHOLE_NUMBER,
     "capacity_alarm_minutes": Key(
         "a whole number of minutes from 1 to 1440, the day CloudWatch evaluates an alarm of one-minute periods over",
@@ -572,6 +584,8 @@ DEFAULTS: dict[str, object] = {
     # The design gives no such key (issue E4-36): off keeps a deployed stage deployable in an
     # account that already holds Cost Explorer's monitor of the services dimension.
     "cost_anomaly_detection": False,
+    # The design sets no threshold (issue E4-36): every anomaly is e-mailed until the owner sets one.
+    "cost_anomaly_threshold_usd": 0,
     # Section 17: a pool in service while no session is on raises its alarm after 1 hour.
     "outside_sessions_alarm_hours": 1,
     # Sections 5.4 and 17: a session short of the instances it asks raises its alarm after 30

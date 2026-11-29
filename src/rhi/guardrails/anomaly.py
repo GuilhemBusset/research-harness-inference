@@ -8,8 +8,8 @@ account's existing monitor is removed. When it is true:
 
 - a monitor of the services dimension (`DIMENSIONAL`, `SERVICE`);
 - a subscription to that monitor, by its ARN, that sends every anomaly to the alerts topic at once
-  (`IMMEDIATE`), whatever its size: the design sets no threshold, so the total impact is at least
-  0 dollars;
+  (`IMMEDIATE`), whose total impact is at least the configuration's cost_anomaly_threshold_usd (0, every
+  anomaly, when it is left out);
 - a statement of the topic's policy that lets `costalerts.amazonaws.com` call `sns:Publish` on
   the topic, when the request comes from the stack's own account (`aws:SourceAccount`). Cost
   Anomaly Detection checks that it may publish when the subscription is created, so the
@@ -34,14 +34,17 @@ if TYPE_CHECKING:
     from rhi.config import Config
 
 PRINCIPAL = "costalerts.amazonaws.com"
-# Every anomaly, whatever its total impact in dollars.
-THRESHOLD = {
-    "Dimensions": {
-        "Key": "ANOMALY_TOTAL_IMPACT_ABSOLUTE",
-        "MatchOptions": ["GREATER_THAN_OR_EQUAL"],
-        "Values": ["0"],
+
+
+def threshold(dollars: int) -> dict[str, object]:
+    """The anomalies to send: those whose total impact is at least `dollars` (0 sends every one)."""
+    return {
+        "Dimensions": {
+            "Key": "ANOMALY_TOTAL_IMPACT_ABSOLUTE",
+            "MatchOptions": ["GREATER_THAN_OR_EQUAL"],
+            "Values": [str(dollars)],
+        }
     }
-}
 
 
 class Anomaly(Construct):
@@ -78,7 +81,7 @@ class Anomaly(Construct):
             frequency="IMMEDIATE",
             monitor_arn_list=[self.monitor.attr_monitor_arn],
             subscribers=[ce.CfnAnomalySubscription.SubscriberProperty(address=topic.topic_arn, type="SNS")],
-            threshold_expression=json.dumps(THRESHOLD),
+            threshold_expression=json.dumps(threshold(config.cost_anomaly_threshold_usd)),
         )
         if grant.policy_dependable is not None:
             self.subscription.node.add_dependency(grant.policy_dependable)
