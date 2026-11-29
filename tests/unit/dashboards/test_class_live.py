@@ -53,6 +53,9 @@ NAMES = frozenset({"alias", "machine4"})
 RAW = frozenset({"instance", "gpu", "machine"})
 LEGEND_LABEL = re.compile(r"\{\{\s*([^}\s]*)\s*\}\}")
 FIELD_LABEL = re.compile(r"__field\.labels(?:\.([A-Za-z_][A-Za-z0-9_]*))?")
+# The one way a machine's name is made: the first four characters of its label, and the roster's aliases.
+MACHINE4 = ("$1", "machine", "^([0-9a-f]{4}).*$")
+ROSTER_ALIAS = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 
 FIRST_LINE = (
     "Students active, last 5 minutes",
@@ -140,20 +143,61 @@ def selectors(expression: str) -> list[Any]:
     return list(check._read(expression).selectors)  # The repository's reader of an expression, no rule of its.
 
 
+def renamings(expression: str) -> Iterator[str]:
+    """What is wrong with each label a query writes: a name only ever comes from its own label."""
+    read = check._read(expression)
+    for call in read.calls:
+        if call.function == "label_join":
+            yield "joins labels into one"
+        if call.function != "label_replace":
+            continue
+        tail = read.tokens[call.end - 7 : call.end]
+        if len(tail) != 7 or tail[1::2] != (",", ",", ",") or any(text[0] not in "\"'`" for text in tail[::2]):
+            yield "rewrites a label it does not spell out"
+            continue
+        written, replacement, source, pattern = (check._unquoted(text) for text in tail[::2])
+        if written == "machine4" and (replacement, source, pattern) != MACHINE4:
+            yield f"writes machine4 from {source!r} by {pattern!r}"
+        # A fixed text no student and no automation can hold: a tile's caption, never an alias.
+        if written == "alias" and ("$" in replacement or ROSTER_ALIAS.fullmatch(replacement)):
+            yield f"writes the alias {replacement!r}"
+
+
+def query_of(holder: dict[str, Any]) -> str:
+    query = holder.get("query", holder.get("expr", ""))
+    return query if isinstance(query, str) else (query or {}).get("query", (query or {}).get("expr", ""))
+
+
 def unseen(document: dict[str, Any], pools: tuple[Pool, ...]) -> list[str]:
     """Everything of the dashboard the class must never see; none when it holds only what it may."""
     found: list[str] = []
     by_name = {pool.name: pool for pool in pools}
     if document.get("links"):
         found.append("a dashboard link")
-    variable = student_variable(document)
     expressions: list[tuple[str, str]] = []
-    if variable.get("datasource") != PROMETHEUS:
-        found.append("the Student variable names another data source")
-    query = variable.get("query")
-    expressions.append(("the Student variable", query if isinstance(query, str) else (query or {}).get("query", "")))
-    if set(re.findall(r"(\w+)=", variable.get("regex") or "")) != {"alias"}:
-        found.append("the Student variable names its options by another label than alias")
+
+    for variable in document.get("templating", {}).get("list") or ():
+        where = f"the variable {variable.get('name')!r}"
+        if variable.get("type") in {"adhoc", "datasource"}:
+            found.append(f"{where} lets the viewer pick labels or a data source")
+        if variable.get("type") != "query":
+            continue
+        if variable.get("datasource") != PROMETHEUS:
+            found.append(f"{where} names another data source")
+        expressions.append((where, query_of(variable)))
+        if set(re.findall(r"(\w+)=", variable.get("regex") or "")) != {"alias"}:
+            found.append(f"{where} names its options by another label than alias")
+
+    for annotation in (document.get("annotations") or {}).get("list") or ():
+        where = f"the annotation {annotation.get('name')!r}"
+        if annotation.get("datasource") != PROMETHEUS:
+            found.append(f"{where} names another data source")
+        expressions.append((where, query_of(annotation.get("target") or annotation)))
+        shown = [annotation.get("titleFormat"), annotation.get("textFormat")]
+        if any(label not in NAMES for text in shown for label in LEGEND_LABEL.findall(text or "")):
+            found.append(f"{where} is titled by another label than a name")
+        if set(annotation.get("tagKeys", "").replace(",", " ").split()) - NAMES:
+            found.append(f"{where} is tagged by another label than a name")
 
     for panel in every_panel(document):
         where = f"panel {panel.get('title')!r}"
@@ -182,12 +226,22 @@ def unseen(document: dict[str, Any], pools: tuple[Pool, ...]) -> list[str]:
             if target.get("datasource") != PROMETHEUS:
                 found.append(f"{where} has a query of another data source")
                 continue
-            if any(label not in NAMES for label in LEGEND_LABEL.findall(target.get("legendFormat") or "")):
-                found.append(f"{where} has the legend {target.get('legendFormat')!r}")
+            legend = target.get("legendFormat") or ""
+            # Without a legend of its own, Grafana names a series by its labels, every one of them.
+            if legend.strip() in {"", "__auto"}:
+                found.append(f"{where} names its series by all their labels")
+            if any(label not in NAMES for label in LEGEND_LABEL.findall(legend)):
+                found.append(f"{where} has the legend {legend!r}")
             expressions.append((where, target.get("expr") or ""))
 
     for where, expression in expressions:
-        for selector in selectors(expression):
+        try:
+            read = selectors(expression)
+            found.extend(f"{where} {problem}" for problem in renamings(expression))
+        except ValueError:
+            found.append(f"{where} has a query that cannot be read")
+            continue
+        for selector in read:
             pool_named = {value for label, op, value in selector.matchers if (label, op) == ("pool", "=")}
             on_its_row = any(selector.name in engine_names(by_name[name]) for name in pool_named & by_name.keys())
             if selector.name not in STUDENT_SERIES | SCALER_GAUGES | DCGM_FIELDS and not on_its_row:
@@ -261,11 +315,11 @@ def test_the_dashboard_holds_only_what_the_class_may_see() -> None:
     assert check.violations(document, one.metrics, EXAMPLE.pools) == []
 
 
-def in_a_collapsed_row(document: dict[str, Any]) -> dict[str, Any]:
-    """A panel of the mock pool's row, which is collapsed."""
+def in_a_collapsed_row(document: dict[str, Any], title: str = "") -> dict[str, Any]:
+    """A panel of the mock pool's row, which is collapsed: the first, or the first whose title starts so."""
     row = next(panel for panel in document["panels"] if panel["title"] == "Machines · mock")
     assert row["collapsed"]
-    return row["panels"][0]
+    return next(panel for panel in row["panels"] if panel["title"].startswith(title))
 
 
 def hidden_cloudwatch_query(document: dict[str, Any]) -> None:
@@ -275,12 +329,41 @@ def hidden_cloudwatch_query(document: dict[str, Any]) -> None:
 
 def family_outside_the_allow_list(document: dict[str, Any]) -> None:
     expr = 'sum by (alias) (rhi_gateway_student_errors_total{alias!="", alias!~"canary|spike-[1-9][0-9]*"})'
-    in_a_collapsed_row(document)["targets"].append({"refId": "Z", "datasource": PROMETHEUS, "expr": expr})
+    target = {"refId": "Z", "datasource": PROMETHEUS, "expr": expr, "legendFormat": "{{alias}}"}
+    in_a_collapsed_row(document)["targets"].append(target)
 
 
 def unrestricted_picker(document: dict[str, Any]) -> None:
     variable = student_variable(document)
     variable["query"] = variable["query"].replace('alias!="", alias!~"canary|spike-[1-9][0-9]*"', 'alias=~".+"')
+
+
+def picker_offering_an_excluded_alias(document: dict[str, Any]) -> None:
+    variable = student_variable(document)
+    offered = 'label_replace(vector(1), "alias", "canary", "", ".*")'
+    variable["query"] = variable["definition"] = f"{variable['query'][:-1]} or on (alias) {offered})"
+
+
+def query_of_an_annotation(document: dict[str, Any]) -> None:
+    target = {"refId": "Z", "expr": "rhi_gateway_student_errors_total > 0"}
+    annotation = {"name": "Errors", "enable": True, "hide": True, "datasource": PROMETHEUS, "target": target}
+    document["annotations"] = {"list": [annotation]}
+
+
+def hidden_variable(document: dict[str, Any]) -> None:
+    query = "query_result(rhi_gateway_student_errors_total)"
+    document["templating"]["list"].append(
+        {"name": "errors", "type": "query", "hide": 2, "datasource": PROMETHEUS, "query": query, "regex": ""}
+    )
+
+
+def series_named_by_all_their_labels(document: dict[str, Any]) -> None:
+    in_a_collapsed_row(document)["targets"][0]["legendFormat"] = ""
+
+
+def machine4_of_the_full_machine(document: dict[str, Any]) -> None:
+    target = next(one for one in in_a_collapsed_row(document, "Output tokens a second")["targets"])
+    target["expr"] = f'label_replace(({target["expr"]}), "machine4", "$1", "machine", "(.*)")'
 
 
 def legend_of_the_instance(document: dict[str, Any]) -> None:
@@ -314,6 +397,11 @@ def data_link(document: dict[str, Any]) -> None:
         hidden_cloudwatch_query,
         family_outside_the_allow_list,
         unrestricted_picker,
+        picker_offering_an_excluded_alias,
+        query_of_an_annotation,
+        hidden_variable,
+        series_named_by_all_their_labels,
+        machine4_of_the_full_machine,
         legend_of_the_instance,
         display_name_of_the_gpu,
         field_named_by_the_machine,
