@@ -196,6 +196,10 @@ def _per_student(title: str, family: str, color: str) -> bargauge_builders.Panel
         .with_transformation(to_fields)
         .unit("short")
         .min(0)
+        # Grafana drops a bar's name when only one is left (one student chosen, or one in the
+        # range) unless the display name is set: every bar keeps its student's alias.
+        .display_name("${__field.name}")
+        .name_placement(common.BarGaugeNamePlacement.AUTO)
         .color_scheme(_fixed(color))
         .orientation(common.VizOrientation.HORIZONTAL)
         .display_mode(common.BarGaugeDisplayMode.BASIC)

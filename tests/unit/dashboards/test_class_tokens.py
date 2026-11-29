@@ -106,6 +106,9 @@ def test_one_value_panels_are_instant_and_bars_are_by_alias() -> None:
         (by,) = [step for step in panel["transformations"] if step["id"] == "sortBy"]
         assert [one["field"] for one in by["options"]["sort"]] == ["alias"]
         assert panel["options"]["orientation"] == "horizontal"
+        # A lone bar still names its student: Grafana hides it unless the display name is set.
+        assert panel["fieldConfig"]["defaults"]["displayName"] == "${__field.name}"
+        assert panel["options"].get("namePlacement") != "hidden"
     # Every bar says when a request's tokens are counted.
     assert all(class_students.WHEN_COUNTED in panel["title"] for panel in found[1:5])
     assert found[5]["fieldConfig"]["defaults"]["unit"] == "percentunit"
