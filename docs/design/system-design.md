@@ -1068,10 +1068,6 @@ S9, S10 and the first half of S11 need no GPU and come first. S1 and S3 to S5 ar
 | 3 | The deployment hold, usage records, all dashboards and alarms, AWS Budgets alerts, `parked`, the runbooks of section 9, privacy notice and data commands, student guide | A dry-run class on the coursework model: the expected number of concurrent harness sessions for an hour, in a session booked for it, within the objectives of 7.3 |
 | 4 | Only if phase 2 shows that coursework instances cannot carry a session: the upgrade pool, Qwen3.8-Flash-Next on four GPUs, under vLLM; S6. The xl pool only if the owner asks for it | A session served by the upgrade pool |
 
-The per-student token budget that phase 1's code holds (the reservation and settlement, the two causes answered 402, the mode `budget-latched` and the budget fields of the roster and the keys) is removed once phases 0 and 1 are deployed, by a change that keeps the concurrency lease and the affinity cookie that share its writes.
-
-The scaling by load that the code of phases 1 and 2 holds (the wake and the hold, the warm pool, the load and idle rules, the pool modes, the session switch, the nightly stop and the instance refresh) is replaced by sessions before the dry-run class of phase 3, by changes that each leave the endpoint deployable.
-
 Phase 0 costs almost nothing. Phase 1 turns on the idle floor of section 11.2. Phases 0 and 1 need no GPU quota, so they can start the day the owner approves; the quota request should go in the same day, because nobody documents how long it takes `[E6]`.
 
 No dates are given because the design does not know the first session's date. It is the first thing section 15 asks.
