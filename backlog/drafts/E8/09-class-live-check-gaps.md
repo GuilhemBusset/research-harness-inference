@@ -50,7 +50,7 @@ reads its allow-list from nothing the dashboard declares.
 
 ## Acceptance criteria
 
-- [ ] `tests/unit/dashboards/test_build.py::test_every_dashboard_follows_the_rules` finds the rule undeclared broken by a dashboard whose one query is `sum` and that declares no metric.
+- [ ] `tests/unit/dashboards/test_build.py` shows that `check.violations` reports the rule undeclared for a dashboard whose one query is `sum` and that declares no metric, and `test_every_dashboard_follows_the_rules` still passes.
 - [ ] `tests/unit/dashboards/test_class_live.py` fails the built dashboard once the first query of the panel "Output tokens a second" in the collapsed row "Machines · mock" has the expression `sum`.
 - [ ] `tests/unit/dashboards/test_class_live.py` fails the built dashboard once the Student variable's query and definition get the branch `or on (alias) count_values by (alias) ("alias", vector(5))` inside their last parenthesis.
 - [ ] `tests/unit/dashboards/test_class_live.py` fails the built dashboard once the Student variable's query and definition get the branch `or on (alias) absent(rhi_gateway_student_requests_total{alias!="",alias!~"canary|spike-[1-9][0-9]*",alias="canary"})` inside their last parenthesis.
