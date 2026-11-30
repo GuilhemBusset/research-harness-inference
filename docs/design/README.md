@@ -2,6 +2,9 @@
 
 The design of the inference endpoint for the coding-agent cursus.
 
+For the system as built and deployed, with a picture and one page per subsystem, start with
+[`../architecture/`](../architecture/README.md); it links back here for the reasons.
+
 | Document | What it is |
 | --- | --- |
 | [`system-design.md`](system-design.md) | The design: AWS services, how the system works, why it should work, what it should serve, cost, risks, rollout, and the decisions that need the owner. Start here. |

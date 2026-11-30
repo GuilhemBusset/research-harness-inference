@@ -1,74 +1,87 @@
 # research-harness-inference
 
-An inference endpoint on AWS for the students of the
-[coding-agent cursus](https://github.com/GuilhemBusset/coding-agent-cursus), which the instructor
-provisions by session. Students point their harnesses (Claude Code, Codex CLI, their own SDK
-scripts) at one HTTPS endpoint; behind it, GPU machines run only during a session. The instructor
-books each session ahead of its class, a number of instances with a start and an end, and stops
-it when the class is over: no request starts a machine, and outside a session none runs. The
-infrastructure is Python CDK, with uv and ty, deployed only by AWS CodePipeline, in a repository
-that is safe to make public.
+A private inference endpoint on AWS for the students of the
+[coding-agent cursus](https://github.com/GuilhemBusset/coding-agent-cursus). Students point their
+coding-agent harnesses (Claude Code, Codex CLI, their own SDK scripts) at one HTTPS address and
+get an open-weight model, served by vLLM on GPU machines that the course runs itself. The GPUs
+run only during class sessions the instructor books ahead: no request starts a machine, and
+outside a session none runs.
 
-The repository is built and maintained by a software factory: a backlog of issues goes in,
-verified and merged changes come out, and nobody is in the loop during a run.
+The repository holds all of it as code: the AWS infrastructure (Python CDK, with uv and ty), the
+services that run on it, the students' and the instructor's command-line tools, the dashboards,
+and the factory that builds and changes it. It is public, and it is deployed only by AWS
+CodePipeline, from `main`.
+
+![Architecture at a glance](docs/architecture/overview.png)
+
+## How it works
+
+1. **A student logs in once.** `rhi login` signs in with GitHub (device flow). If the student is
+   on the course roster, the endpoint's key issuer returns an API key, which `rhi` keeps in the
+   keychain and wires into the harness.
+2. **The instructor books a session.** `rhi_admin session start` asks for a number of GPU
+   instances until an end time. A scaler that runs every minute turns that booking into running
+   instances, and sets the pool back to zero when the session ends.
+3. **Requests flow through a gateway.** Each request (Anthropic Messages, OpenAI chat completions
+   or Responses) passes WAF and the public load balancer to a gateway, which checks the key and
+   the session, validates the request, routes it to an instance over a private load balancer, and
+   streams the tokens back while counting them.
+4. **Changes arrive through the pipeline.** A change is a pull request with a green `required`
+   check. Its merge to `main` starts CodePipeline, which builds, waits until no session is active,
+   deploys, verifies the live endpoint, and posts the result back as commit statuses.
+
+Metrics go to Managed Prometheus and Grafana; CloudWatch alarms, a budget and cost anomaly
+detection alert the instructor. The [architecture folder](docs/architecture/README.md) explains
+each flow, the stacks, the pools and where everything lives in the code.
+
+## How it is built
+
+The repository is built and maintained by a software factory: a backlog of GitHub issues goes in,
+verified and merged changes come out, and nobody is in the loop during a run. An implement loop
+plans and builds each issue in a sandbox that holds no AWS credentials, a second model examines
+and certifies the exact commit, and an issue closes only with evidence
+([ADR 0001](docs/adr/0001-software-factory.md), [operating the loop](docs/factory/operating.md)).
+
+Every change, from the factory or from a person, reaches `main` through a pull request whose
+`required` check is green, enforced by a GitHub ruleset. The rules every contributor and agent
+follows are in [`AGENTS.md`](AGENTS.md).
 
 ## Status
 
-**Live.** The endpoint is deployed only by AWS CodePipeline, from `main`, and the instructor books
-its sessions.
-
-- The system design is accepted ([ADR 0002](docs/adr/0002-accept-the-system-design.md)) and
-  amended by [ADR 0003](docs/adr/0003-sessions-only-and-usage-logged.md).
-- The repository is public. `main` takes changes only through pull requests whose `required`
-  check is green, and the backlog is published as GitHub issues: one epic per phase of the
-  design's rollout, each with its issues as sub-issues. The implement loop runs when the owner
-  launches it ([`docs/factory/operating.md`](docs/factory/operating.md)).
+**Live.** The endpoint is deployed by CodePipeline from `main`, and the instructor books its
+sessions. The system design is accepted
+([ADR 0002](docs/adr/0002-accept-the-system-design.md)) and amended by
+[ADR 0003](docs/adr/0003-sessions-only-and-usage-logged.md). The backlog is published as GitHub
+issues: one epic per phase, each with its issues as sub-issues.
 
 ## Where to read
 
 | Document | What it is |
 | --- | --- |
-| [`docs/design/`](docs/design/README.md) | The system design: AWS services, request flow, scaling, access, observability, delivery, cost, risks, and the evidence behind each claim |
-| [`docs/adr/0001-software-factory.md`](docs/adr/0001-software-factory.md) | The decision on how the factory works, and what it does not protect against |
-| [`docs/factory/`](docs/factory/) | Running the factory: the [green-light checklist](docs/factory/green-light.md) that turns it on, and how to [operate the implement loop](docs/factory/operating.md) |
+| [`docs/architecture/`](docs/architecture/README.md) | The architecture as built and deployed: the picture, the four flows, the stacks, and one page per subsystem |
+| [`docs/design/`](docs/design/README.md) | The system design: the reasons behind each choice, scaling, access, observability, delivery, cost, risks, and the evidence behind each claim |
+| [`docs/student-guide.md`](docs/student-guide.md) | For students: install `rhi`, log in, point a harness at the endpoint, read an error |
+| [`docs/runbooks/`](docs/runbooks/) | For the instructor and the owner: sessions, capacity failures, leaked keys, bad deployments, the course's end |
+| [`docs/adr/`](docs/adr/) | The decisions: the software factory, the accepted design, sessions only |
+| [`docs/factory/`](docs/factory/) | Running the factory: the [green-light checklist](docs/factory/green-light.md) and how to [operate the implement loop](docs/factory/operating.md) |
 | [`AGENTS.md`](AGENTS.md) | The working conventions, for people and for every coding agent |
 | [`setup/README.md`](setup/README.md) | What a machine needs, and the one-time setup scripts |
 | [`backlog/`](backlog/README.md) | How new work is drafted and published as GitHub issues, which are the backlog |
 
-## Layout
-
-```
-app.py                      the CDK app: environment-agnostic; loads configuration through one loader
-src/rhi/                    constructs: network, pools, gateway, access, observability, pipeline, guardrails
-services/                   the services and their images: common, gateway, issuer, scaler, reporter, engine, Grafana
-dashboards/                 dashboards as Python
-client/                     the rhi CLI: login, token, wait, revoke
-admin/                      the admin CLI: roster, keys, sessions, export and erase
-models/                     SHA-256 manifests of the model files
-spikes/                     spike jobs and their measurement records
-tests/                      unit, synth assertions, policy invariants, contract tests, replayed captures, container tests
-tools/                      the factory's own tools: implement loop, hygiene scanner, backlog
-docs/                       design, ADRs, runbooks, factory, measurements, student guide
-backlog/                    the issue format, and drafts waiting to be published as GitHub issues
-scripts/                    check.sh (the one gate script), implement.sh, ship.sh, backlog.sh; pipeline/, the scripts the pipeline's steps run
-setup/                      one-time setup: git hooks, the GitHub ruleset, the bootstrap
-.githooks/                  the local gates: no commit or push to main, a hygiene scan
-.github/                    the server-side gates: CI and its required check
-```
-
-The whole tree, down to each service and construct, is in the "Repository layout" section (8.1)
-of the [system design](docs/design/system-design.md).
-
 ## Checking a change
 
 ```sh
-scripts/check.sh fast   # hygiene scan, syntax, lockfile, ruff, ty
-scripts/check.sh all    # the above, every test, the backlog lint, and `cdk synth`
+scripts/check.sh fast              # hygiene scan, shell and JSON syntax, the lock, ruff, ty
+scripts/check.sh all               # fast, then every test, the engine tests, the skill pairs,
+                                   # the backlog lint, the ship test and `cdk synth`
+scripts/check.sh <step>            # one step: lint, types, tests, synth, ...
+scripts/check.sh container-tests   # the tests that start a container; CI runs them
 ```
 
-It needs `git`, `bash`, Python 3.12 or newer and [uv](https://docs.astral.sh/uv/); see
-[`setup/README.md`](setup/README.md). CI runs the same script and no deployment: pull requests
-never hold AWS credentials.
+`fast` needs `git`, `bash`, Python 3.12 or newer and [uv](https://docs.astral.sh/uv/). `all` also
+needs Node 22 or 24 with npm, for `cdk synth` and the synthesis tests; the first run installs the
+pinned CDK CLI into `node_modules/`. See [`setup/README.md`](setup/README.md). CI runs the same
+script and no deployment: pull requests never hold AWS credentials.
 
 ## Contributing and security
 
@@ -78,4 +91,6 @@ or a pull request: the rules are in [`AGENTS.md`](AGENTS.md#public-repository-hy
 
 ## License
 
-[MIT](LICENSE).
+[MIT](LICENSE). The AWS service icons in the architecture picture are
+[AWS Architecture Icons](https://aws.amazon.com/architecture/icons/), used as AWS permits for
+architecture diagrams, and are not covered by this licence.

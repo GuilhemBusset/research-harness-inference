@@ -835,7 +835,7 @@ tests/                       unit, synth assertions, contract tests, replayed ca
 tests/policy/                invariants over the synthesized templates; protected
 tests/container/             tests that start a container; run by CI only
 tools/                       the factory's own tools: implement loop, hygiene scanner, backlog
-docs/                        design, ADRs, runbooks, student guide, measurements
+docs/                        architecture, design, ADRs, runbooks, student guide, measurements
 ```
 
 Students install the CLI with one `uv tool install` command from this repository; the student guide gives it.
