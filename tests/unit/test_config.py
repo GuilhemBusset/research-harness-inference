@@ -661,6 +661,7 @@ def test_the_example_coursework_pool() -> None:
         "system_in_place",
         "document_as_text",
         "tool_reference_as_text",
+        "no_tool_call_without_tools",
     )
     assert coursework.reasoning_effort == {
         "low": "low",

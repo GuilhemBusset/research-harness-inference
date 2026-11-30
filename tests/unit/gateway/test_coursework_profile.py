@@ -123,6 +123,29 @@ SEARCH_REQUEST = {
     ],
     "messages": SEARCH_TURNS,
 }
+# Pi's streamed Chat Completions request, which declares no tools and asks for the usage chunk.
+PI_REQUEST = {
+    "model": "coursework",
+    "messages": [
+        {"role": "developer", "content": "You are a research assistant. Be concise.\n\n<cwd>\n/some/workspace\n</cwd>"},
+        {"role": "user", "content": [{"type": "text", "text": "What is in README.md?"}]},
+    ],
+    "stream": True,
+    "stream_options": {"include_usage": True},
+    "store": False,
+    "max_completion_tokens": 32000,
+    "reasoning_effort": "low",
+}
+CHUNK = '{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1800000000,"model":"coursework","choices":%s%s}'
+PI_ANSWER = "".join(
+    f"data: {chunk}\n\n"
+    for chunk in (
+        CHUNK % ('[{"index":0,"delta":{"content":"A README."},"finish_reason":null}]', ""),
+        CHUNK % ('[{"index":0,"delta":{},"finish_reason":"stop"}]', ""),
+        CHUNK % ("[]", ',"usage":{"prompt_tokens":40,"completion_tokens":4,"total_tokens":44}'),
+        "[DONE]",
+    )
+)
 ANSWER = {
     "type": "message",
     "role": "assistant",
@@ -239,26 +262,33 @@ def test_the_gateway_starts() -> None:
 
     started(gateway, scenario)
 
-    # The coursework pool's profile was built, its four entries in order, and the Messages filter runs it.
+    # The coursework pool's profile was built, its five entries in order, and the Messages filter runs it.
     built = profile.build(settings.pools)["coursework"]
     assert [item.name for item in built.entries] == [
         "reasoning_effort",
         "system_in_place",
         "document_as_text",
         "tool_reference_as_text",
+        "no_tool_call_without_tools",
     ]
     messages_filter = gateway.forwarding.filters[routes.MESSAGES]
     assert isinstance(messages_filter, BodyFilter)
     assert "coursework" in messages_filter.profiles
 
 
-def received(request: dict[str, Any]) -> dict[str, Any]:
-    """The body the coursework pool's engine receives for a request Claude Code sends, which it answers."""
+def received(request: dict[str, Any], path: str = "/v1/messages?beta=true") -> dict[str, Any]:
+    """The body the coursework pool's engine receives for a request a harness sends on `path`, which it answers.
+
+    A Messages request is answered with `ANSWER`, and a Chat Completions request with the stream `PI_ANSWER`.
+    """
     key = issue_key()
     sent: list[dict[str, Any]] = []
+    chat = path == "/v1/chat/completions"
 
     def engine(asked: httpx.Request) -> httpx.Response:
         sent.append(json.loads(asked.content))
+        if chat:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=PI_ANSWER.encode())
         return httpx.Response(200, json=ANSWER)
 
     clients = replace(aws_clients(), elbv2=Targets())
@@ -267,8 +297,8 @@ def received(request: dict[str, Any]) -> dict[str, Any]:
     async def scenario(client: httpx.AsyncClient) -> None:
         while not gateway.readiness.pool("coursework").ready:
             await asyncio.sleep(0.01)
-        answer = await client.post("/v1/messages?beta=true", headers={"Authorization": f"Bearer {key}"}, json=request)
-        assert (answer.status_code, answer.json()) == (200, ANSWER)
+        answer = await client.post(path, headers={"Authorization": f"Bearer {key}"}, json=request)
+        assert (answer.status_code, answer.text if chat else answer.json()) == (200, PI_ANSWER if chat else ANSWER)
 
     started(gateway, scenario)
 
@@ -311,3 +341,11 @@ def test_a_tool_reference_reaches_the_coursework_engine_as_a_line_of_text_in_its
         {"type": "text", "text": "One tool was found."},
         {"type": "text", "text": f"[tool reference: {FOUND_TOOL}]"},
     ]
+
+
+@pytest.mark.usefixtures("aws")
+def test_a_pi_request_with_no_tools_reaches_the_coursework_engine_with_the_two_openings_of_a_tool_call_banned() -> None:
+    body = received(PI_REQUEST, "/v1/chat/completions")
+    assert body["model"] == "coursework"
+    assert body["bad_words"] == ["<tool_call>", "<function="]
+    assert body["messages"] == PI_REQUEST["messages"]
