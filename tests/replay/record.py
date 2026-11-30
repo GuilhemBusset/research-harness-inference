@@ -791,7 +791,7 @@ class Neutral:
         return self._pattern.sub(self._replacement, text)
 
     def model(self, model: str) -> str:
-        """A request's model, scrubbed.
+        """A request's model.
 
         A pool's name is the format's; a `claude-` name keeps its prefix, which selects its pool.
         """

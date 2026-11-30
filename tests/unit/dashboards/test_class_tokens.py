@@ -1,6 +1,6 @@
-"""The token panels of Class live (system design, sections 4.7, 6.2 and 7.2).
+"""The token panels of Class live, and the selection of students they share.
 
-The tests read the panels and the selection of students they share.
+System design, sections 4.7, 6.2 and 7.2.
 """
 
 from __future__ import annotations

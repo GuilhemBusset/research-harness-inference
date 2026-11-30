@@ -319,9 +319,9 @@ def reported(answer: bytes) -> Usage:
 
 @dataclass(frozen=True)
 class Settled:
-    """One settlement: what the proxy observed, and whether the ledger removed the lease.
+    """One settlement.
 
-    `removed` is `False` when nothing was there.
+    What the proxy observed, and whether the ledger removed the lease (`False`: nothing was there).
     """
 
     input_tokens: int

@@ -225,7 +225,7 @@ def turn(
 ) -> None:
     """One request, accepted at 0 seconds, whose engine sends each named event at its second.
 
-    The engine sends the named events between an opening and a closing.
+    Between an opening and a closing.
     """
     events = EVENTS[wire_format]
     last = max((at for at, _ in sends), default=0.0)

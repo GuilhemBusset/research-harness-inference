@@ -1,6 +1,6 @@
 """Who is here on Class live (system design, sections 5.6, 6.4 and 7.2).
 
-The tests read the populations, the Student variable and the presence panels.
+The populations, the Student variable and the presence panels.
 """
 
 from __future__ import annotations

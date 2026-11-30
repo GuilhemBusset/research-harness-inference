@@ -115,9 +115,9 @@ def entries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
 
 
 def assert_whole(capture: Capture, replayed: Replayed) -> None:
-    """The client has the recorded bytes, and the one reservation is settled once.
+    """The client has the recorded bytes.
 
-    The settlement observed the usage expected.
+    And the one reservation is settled once, having observed the usage expected.
     """
     cut = replayed.cut if len(replayed.cut) <= 1 else f"{len(replayed.cut)} positions"
     where = f"{capture.name}, cut at {cut}"
