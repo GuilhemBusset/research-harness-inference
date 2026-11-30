@@ -5,7 +5,7 @@ section 8.2). The stage and its stacks are environment-agnostic: none is given a
 region, so both come from the credentials that deploy (section 10).
 
 **Parked** (the configuration's `parked`, sections 5.6 and 11.2), every stack is given the flag
-and builds no load balancer, NAT gateway, Fargate service, group, warm pool or scaler: the stage
+and builds no load balancer, NAT gateway, Fargate service, group or scaler: the stage
 keeps its data and the pipeline. CloudFormation refuses to delete an export that a deployed stack
 still imports, and the pipeline deploys a stack before the stacks that depend on it. So a stack
 that imports, unparked, an export that parking deletes deploys first when parked: the gateway
@@ -47,8 +47,8 @@ PARKED_ORDER = {
 
 
 class EndpointStage(cdk.Stage):
-    """The endpoint, as one stage of stacks. Each construct arrives with its own issue and reads
-    what it needs from `config`; a stack that needs the VPC takes it from `network.vpc`.
+    """The endpoint, as one stage of stacks. Each construct reads what it needs from `config`; a
+    stack that needs the VPC takes it from `network.vpc`.
 
     The pipeline's reporter may read the events of every stack of the stage (`rhi.pipeline.reporter`),
     each named with the identifier CloudFormation adds to a stack's ARN: a stack added here brings

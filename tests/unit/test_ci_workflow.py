@@ -7,7 +7,7 @@ the implement loop reads the result of the tests that start a container from the
 `container-tests` (ADR 0001, amendment 5), so the job that runs that step of the gate script
 carries that name.
 
-The rules are true of the workflow before and after the job `container-tests` is added to it.
+The rules hold whether or not the workflow has the job `container-tests`.
 The test of the local gate is about the other side of that job: the local gate starts no container.
 
 The other workflows: the advisory check (system design, section 9) is the only workflow whose token

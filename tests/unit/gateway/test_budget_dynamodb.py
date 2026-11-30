@@ -1,9 +1,10 @@
 """The DynamoDB ledger of `rhi_gateway.budget`, against moto (section 6.2, step 3).
 
-moto evaluates the condition of a write in process, so these tests show the expressions the
-ledger sends: the reservation's, the settlement's, and the one that removes expired leases. No
-budget takes part in a reservation: a key has none. The table is created with the key schema of `rhi_common.tables.USAGE`. Nothing here reaches AWS: the
-credentials and the region are placeholders that moto never checks.
+moto evaluates the condition of a write in process, so these tests show the expressions the ledger
+sends: the reservation's, the settlement's, and the one that removes expired leases. No budget takes
+part in a reservation: a key has none. The table is created with the key schema of
+`rhi_common.tables.USAGE`. Nothing here reaches AWS: the credentials and the region are placeholders
+that moto never checks.
 """
 
 from __future__ import annotations

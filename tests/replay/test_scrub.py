@@ -124,12 +124,14 @@ def test_a_host_header_outside_the_example_domain_is_refused(host: str) -> None:
         "https://example.com@attacker.test/",
         "wss://[2001:db8::1]:8443/stream",
         "http://192.0.2.7:8000/v1/models",
-        # The name goes on after `example.com`, with a character that is no ASCII letter: a client reads the whole of it.
+        # The name goes on after `example.com`, with a character that is no ASCII letter: a client
+        # reads the whole of it.
         "https://example.com\u00e9.test/path",
         "https://example.com\u00ad.attacker.test/",
         'https://example.com"attacker.test/',
         "https://example.com<attacker.test/",
-        # An accent that joins the last letter is of the name, before a path and at the very end; so is a dot of another alphabet.
+        # An accent that joins the last letter is of the name, before a path and at the very end; so
+        # is a dot of another alphabet.
         "https://example.com\u0300/path",
         "https://example.com\u0300",
         "https://example.com\u3002attacker.test/",

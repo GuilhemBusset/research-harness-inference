@@ -1,8 +1,8 @@
 """The dashboards in Grafana's image (system design, sections 4.7 and 7.4): the image's build
 context is assembled at synthesis, from the files of `services/grafana/` and the dashboards built
-from the configuration that is synthesized. So the fleet dashboard of the image has one row for
-each pool of that configuration, after the row of the objectives, and the image's asset hash, which decides whether Grafana is
-deployed again, follows the configuration's pools and nothing of the run.
+from the configuration that is synthesized. So the fleet dashboard of the image has one row for each
+pool of that configuration, after the row of the objectives, and the image's asset hash, which
+decides whether Grafana is deployed again, follows the configuration's pools and nothing of the run.
 
 Nothing here starts a container: the build context is read where synthesis stages it, in the cloud
 assembly.

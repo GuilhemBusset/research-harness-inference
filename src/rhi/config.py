@@ -545,14 +545,14 @@ RETIRED_KEYS: dict[str, Key] = {
 
 # The one table of defaults: the value a key takes when a source leaves it out. An entry is the
 # default the design states for that setting (most are in section 17) or, where the design gives
-# none, the one the issue that added the key chose and stated. It is checked like a value from a
+# none, the one chosen for the key and stated in its comment. It is checked like a value from a
 # source. The owner's keys have no entry.
 DEFAULTS: dict[str, object] = {
     # Section 17: the budget alerts at 50%, 80% and 100% of the monthly amount. A configuration
-    # written before the key (issue E4-44) loads unchanged, with these.
+    # written before the key loads unchanged, with these.
     "budget_alert_percentages": [50, 80, 100],
-    # The design gives no such key (issue E2-47): off keeps a deployed stage as it was, with no
-    # certificate waiting on a domain that does not resolve yet.
+    # The design gives no such key: off keeps a deployed stage as it was, with no certificate
+    # waiting on a domain that does not resolve yet.
     "https_listener": False,
     # Section 17: the issuer's reserved concurrency is 5, and so are a student's issuances a day.
     "issuer_reserved_concurrency": 5,
@@ -581,13 +581,13 @@ DEFAULTS: dict[str, object] = {
     # Sections 12 and 17: spike S5's failed requests stay at 0.5% or less, the share of failures
     # that section 7.3's objective for the gateway's answers allows (99.5% answered).
     "target_failed_requests_percent": 0.5,
-    # The design gives no period for the pipeline's events, which hold no personal data (issue
-    # E4-30): 90 days, the period of every log group of the stage (section 6.6).
+    # The design gives no period for the pipeline's events, which hold no personal data: 90 days,
+    # the period of every log group of the stage (section 6.6).
     "pipeline_events_retention_days": 90,
-    # The design gives no such key (issue E4-36): off keeps a deployed stage deployable in an
-    # account that already holds Cost Explorer's monitor of the services dimension.
+    # The design gives no such key: off keeps a deployed stage deployable in an account that
+    # already holds Cost Explorer's monitor of the services dimension.
     "cost_anomaly_detection": False,
-    # The design sets no threshold (issue E4-36): every anomaly is e-mailed until the owner sets one.
+    # The design sets no threshold: every anomaly is e-mailed until the owner sets one.
     "cost_anomaly_threshold_usd": 0,
     # Section 17: a pool in service while no session is on raises its alarm after 1 hour.
     "outside_sessions_alarm_hours": 1,
@@ -598,14 +598,14 @@ DEFAULTS: dict[str, object] = {
     # last command.
     "session_max_hours": 12,
     # Section 17: the verification and the canary wait 45 minutes for a GPU instance. The design
-    # gives no wait for the mock pool: it is the same (issue E6-07).
+    # gives no wait for the mock pool: it is the same.
     "check_wait_minutes": 45,
     # Section 17: the gateway's alarm fires when more than 5% of its requests fail for its own fault
     # over 5 minutes.
     "gateway_error_alarm_percent": 5,
     "gateway_error_alarm_minutes": 5,
-    # The design gives no default (issue E4-17): unparked, so that a configuration written before
-    # the key loads unchanged and builds the stage as it was.
+    # The design gives no default: unparked, so that a configuration written before the key loads
+    # unchanged and builds the stage as it was.
     "parked": False,
 }
 

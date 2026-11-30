@@ -3,8 +3,7 @@
 
 The function runs `services/scaler/` (`rhi_scaler.handler`) on arm64, packaged from `uv.lock` by
 `rhi.packaging`, with no container. Its reserved concurrency is 1, so two runs never overlap. An
-EventBridge rule invokes it every minute; the gateway and the admin may invoke it too, the gateway
-through the grant its own construct makes on `function`, the admin with the admin's credentials.
+EventBridge rule invokes it every minute; the admin may invoke it too, with the admin's credentials.
 An invocation that waited past a minute is dropped, and a failed one is not retried: the next
 minute's run reads everything again.
 

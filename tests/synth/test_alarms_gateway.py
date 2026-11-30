@@ -1,4 +1,7 @@
-"""The gateway's error-rate alarm in the guardrails stack, over the example configuration (`rhi.guardrails.alarms_gateway`)."""
+"""The gateway's error-rate alarm in the guardrails stack (`rhi.guardrails.alarms_gateway`).
+
+The stack is synthesized over the example configuration.
+"""
 
 from __future__ import annotations
 

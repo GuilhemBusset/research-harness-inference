@@ -105,7 +105,7 @@ def test_same_named_test_files_both_run(tmp_path: Path) -> None:
             encoding="utf-8",
         )
 
-    # A second pytest, under the repository's configuration, as later issues' test files will run.
+    # A second pytest, under the repository's configuration, as every test file runs.
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "-c", str(REPO / "pyproject.toml"), "-p", "no:cacheprovider", str(tmp_path)],
         cwd=REPO,

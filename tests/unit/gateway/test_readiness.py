@@ -196,7 +196,8 @@ def test_each_pool_keeps_its_own_session_and_a_failed_read_keeps_the_session_las
         "mock": None,
     }
 
-    # Stopped in the table, behind a read that fails, and then an item that is no session: the session last read is kept.
+    # Stopped in the table, behind a read that fails, and then an item that is no session: the
+    # session last read is kept.
     stopped = Session("coursework", instances=2, starts_at=now, ends_at=now + 60, set_by="owner", set_at=now + 60)
     table.put(stopped)
     table.failing = True

@@ -3,16 +3,16 @@ indexes and the expiry attribute of the shared schema `rhi_common.tables`, which
 too, billed on demand. Their protections are the stateful-resource invariant's
 (`tests/policy/test_stateful_resources.py`).
 
-No deployment writes an item of the pool-state table (section 11.3): a pool without a mode record
-is in its configured mode, and what the admin set there, a disabled pool or a cleared mark, only
-the admin changes. What a deployment runs is a custom resource, so `pool_state_writes` looks for
-one that writes an item of the table: by an SDK call that its properties name with the table, or
-through what serves it, a function or a state machine whose role may write an item of the table
-(by its inline policies, a policy resource of any kind that names the role, or a managed policy it
-attaches, AWS's included), by a reference to the table or by an ARN pattern that its name matches, or may run one that may (a
-provider's framework, which runs a handler or a waiter), reached directly or through what stands
-for it (an alias or a version of a function, a topic a function subscribes to). A table created from an import is written
-by its deployment too.
+No deployment writes an item of the pool-state table (section 11.3): a pool without a mode record is
+in its configured mode, and what the admin set there, a disabled pool or a cleared mark, only the
+admin changes. What a deployment runs is a custom resource, so `pool_state_writes` looks for one
+that writes an item of the table: by an SDK call that its properties name with the table, or through
+what serves it, a function or a state machine whose role may write an item of the table (by its
+inline policies, a policy resource of any kind that names the role, or a managed policy it attaches,
+AWS's included), by a reference to the table or by an ARN pattern that its name matches, or may run
+one that may (a provider's framework, which runs a handler or a waiter), reached directly or through
+what stands for it (an alias or a version of a function, a topic a function subscribes to). A table
+created from an import is written by its deployment too.
 
 The CDK is imported inside the fixtures, after `app_module` has started jsii (see conftest.py).
 """

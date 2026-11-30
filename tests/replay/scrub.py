@@ -32,8 +32,8 @@ safe to print in a log that is public.
 
 What no pattern can see is not checked here: a real domain written without a scheme outside a
 header, a name that the events of a stream write in pieces, the name of a student, a secret of no
-known shape. Those stay the job of whoever records a capture; e-mail addresses and the other credentials are refused in every file by the hygiene
-scanner (`tools/hygiene/`).
+known shape. Those stay the job of whoever records a capture; e-mail addresses and the other
+credentials are refused in every file by the hygiene scanner (`tools/hygiene/`).
 
 Nothing here reads a file or the network.
 """
@@ -58,7 +58,8 @@ EXAMPLE_DOMAIN = "example.com"
 HOST_HEADERS = frozenset({"host", ":authority", "x-forwarded-host"})
 
 _KEY = re.compile(KEY_PATTERN, re.ASCII)
-# A host of the example domain as it may be written, with a port or without. ASCII only: no other letter is one of these.
+# A host of the example domain as it may be written, with a port or without. ASCII only: no other
+# letter is one of these.
 _EXAMPLE = re.compile(r"(?:[a-z0-9_-]+\.)*" + re.escape(EXAMPLE_DOMAIN) + r"\.?(?::[0-9]*)?", re.ASCII | re.IGNORECASE)
 # A URL as far as its authority: `://`, whatever the scheme before it, then everything up to what ends the authority.
 # A space and a control character end it, as they end the URL; a space of another alphabet does not.

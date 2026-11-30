@@ -96,19 +96,19 @@ class PoolsStack(cdk.Stack):
     `tables` (`tables.pool_state`, `tables.heartbeats`), the model bucket, from `model_store`
     (`model_store.bucket`), which each GPU pool's instance role reads under its own pool's prefix,
     the internal load balancer with one target group per pool, which they take from `routing`
-    (`routing.target_groups[name]`), each
-    pool's instance role and log group, from `roles[name]` (`roles[name].role`, which later issues
-    grant what their resources need), each pool's bearer secret, from `secrets[name]`
-    (`secrets[name].secret`, whose `secrets[name].grant_read(grantee)` lets another construct of the
-    stage, the gateway's, allow its role to read it), each pool's launch template and Auto Scaling group, from
-    `groups[name]`, the scaler, from
-    `scaler`, whose `scaler.function` another construct of the stage may allow its role to invoke,
-    each pool's release, from `releases[name]`: its engine image and its release parameter, which
-    the next session's instances read at their start, each pool's lifecycle hooks, from
-    `hooks[name]` (`hooks[name].launch`, `hooks[name].termination`), the document that runs the
-    engine contract suite on an instance, from `contract_check` (`None` parked), and the name of each pool's
-    release parameter, from `release_parameters[name]` and, all of them, as the output
-    `release_parameters_output`. The heartbeat table's name is the output `heartbeats_table_output`."""
+    (`routing.target_groups[name]`), each pool's instance role and log group, from `roles[name]`
+    (`roles[name].role`, to which each construct that creates a resource adds its grant), each
+    pool's bearer secret, from `secrets[name]` (`secrets[name].secret`, whose
+    `secrets[name].grant_read(grantee)` lets another construct of the stage, the gateway's, allow
+    its role to read it), each pool's launch template and Auto Scaling group, from `groups[name]`,
+    the scaler, from `scaler`, whose `scaler.function` another construct of the stage may allow its
+    role to invoke, each pool's release, from `releases[name]`: its engine image and its release
+    parameter, which the next session's instances read at their start, each pool's lifecycle hooks,
+    from `hooks[name]` (`hooks[name].launch`, `hooks[name].termination`), the document that runs the
+    engine contract suite on an instance, from `contract_check` (`None` parked), and the name of
+    each pool's release parameter, from `release_parameters[name]` and, all of them, as the output
+    `release_parameters_output`. The heartbeat table's name is the output
+    `heartbeats_table_output`."""
 
     def __init__(
         self,
@@ -182,9 +182,9 @@ class PoolsStack(cdk.Stack):
             description="Each pool's name and the name of its release parameter.",
             value=release_parameters_text(self.release_parameters),
         )
-        # The groups' and the releases' AWS SDK custom resources run on one function the CDK puts at the stack's root. That
-        # function names its role's ARN, which orders the two already; its `DependsOn` on the role
-        # repeats it, and cfn-lint warns (W3005).
+        # The groups' and the releases' AWS SDK custom resources run on one function the CDK puts at
+        # the stack's root. That function names its role's ARN, which orders the two already; its
+        # `DependsOn` on the role repeats it, and cfn-lint warns (W3005).
         provider = self.node.try_find_child("AWS" + cr.AwsCustomResource.PROVIDER_FUNCTION_UUID.replace("-", ""))
         if provider is not None:
             function = provider.node.find_child("Resource")

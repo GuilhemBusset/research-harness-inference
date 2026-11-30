@@ -41,7 +41,7 @@ def settings(**changes: Any) -> dict[str, Any]:
         "heartbeat_table": "heartbeats-table",
         "pool_state_table": "pool-state-table",
         "workspace_url": WORKSPACE,
-        # A field of a later issue: ignored here.
+        # A field this version does not know: ignored here.
         "time_zone": "Etc/UTC",
     }
     data.update(changes)

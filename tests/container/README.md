@@ -1,7 +1,7 @@
 # Tests that start a container
 
 A test belongs here when the only way to make its check is to start a container: the real image
-of a component is run and the test talks to it. The first is the Grafana sign-in test of the
+of a component is run and the test talks to it. One of them is the Grafana sign-in test of the
 system design ([`docs/design/system-design.md`](../../docs/design/system-design.md), section
 7.4). A test that can make its point without a container belongs in one of the other folders
 under `tests/` (see "Where tests live" in [`AGENTS.md`](../../AGENTS.md)).

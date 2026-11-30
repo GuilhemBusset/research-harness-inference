@@ -3,8 +3,9 @@
 Each harness is a stand-in that does what the harness would through the job's real forwarder: it
 sends its requests to a gateway that answers on the loopback, leaves its folder as it chooses, and
 prints what the harness prints. OpenCode's and Pi's read the configuration the job wrote, as each
-harness reads it: the address, and the key from the variable it names, in that harness's syntax. The SDK script is the job's own, run in the test's process. The
-task's check is the real one, on what each stand-in left.
+harness reads it: the address, and the key from the variable it names, in that harness's syntax. The
+SDK script is the job's own, run in the test's process. The task's check is the real one, on what
+each stand-in left.
 """
 
 from __future__ import annotations

@@ -110,7 +110,7 @@ def test_every_vllm_name_is_one_section_7_2_gives() -> None:
     assert all(name.startswith("vllm:") for name in every_name(VLLM))
     assert set(quantity_names(VLLM)) <= given
     # The information metric is vLLM's too: section 7.2 says a label of it carries the capacity,
-    # without its name, which the issue gives.
+    # without its name, which this test fixes.
     place = cache_capacity(VLLM)
     assert place is not None
     assert place.metric == "vllm:cache_config_info"

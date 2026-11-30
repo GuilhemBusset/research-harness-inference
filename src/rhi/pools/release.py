@@ -98,7 +98,7 @@ if TYPE_CHECKING:
     from rhi_common.pool_config import Pool
 
 # The names of each group's lifecycle hooks, which the agent completes: fixed here, and given to
-# the hooks by the issue that creates them.
+# the hooks (`rhi.pools.hooks`).
 LAUNCH_HOOK = "rhi-launch"
 TERMINATION_HOOK = "rhi-termination"
 

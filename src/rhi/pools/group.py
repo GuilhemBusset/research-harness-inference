@@ -34,8 +34,7 @@ unparked), which a name CloudFormation made up would lose, since a search finds 
 that reported in the past two weeks (system design, section 7.3). One stage is deployed to an
 account and region, as the fixed names of the log groups already require. CloudFormation cannot
 replace a resource that has a name of its own; of the group's properties only its name and the
-instance it would be created from require replacing it, and neither changes. The first deployment
-that names the group replaces, once, the group CloudFormation had named, and its instances.
+instance it would be created from require replacing it, and neither changes.
 
 Zone rebalancing is suspended, because it replaces instances in service (section 4.3). No property
 of the group suspends a process for good, so a custom resource calls `SuspendProcesses` for
@@ -44,9 +43,9 @@ resource's call, and CloudFormation then updates it. The scaler resumes only the
 so rebalancing stays suspended.
 
 The launch template gives an instance the pool's role (`rhi.pools.role`), no public address and no
-key pair, requires IMDSv2, lets the instance read its own tags through the instance metadata and encrypts its volume. It tags the
-instance with its pool, `rhi-pool`, and with the name of its pool's release parameter,
-`rhi-release-parameter`: the boot program installed by the user data
+key pair, requires IMDSv2, lets the instance read its own tags through the instance metadata and
+encrypts its volume. It tags the instance with its pool, `rhi-pool`, and with the name of its pool's
+release parameter, `rhi-release-parameter`: the boot program installed by the user data
 (`services/engine/boot/user-data.sh`) reads that tag to find its release, so the user data holds no
 setting.
 
@@ -91,7 +90,7 @@ if TYPE_CHECKING:
 
     from rhi_common.pool_config import Pool
 
-# The user data of every pool's launch template (issue E2-38), carried whole.
+# The user data of every pool's launch template, carried whole.
 USER_DATA = Path(__file__).resolve().parents[3] / "services" / "engine" / "boot" / "user-data.sh"
 
 # The instance tags the boot program reads, and the parameter the second names.
@@ -103,7 +102,7 @@ ENGINE_TAG = "rhi-engine"
 
 
 def release_parameter(pool: str) -> str:
-    """The name of a pool's release parameter, which the pipeline writes (issue E2-42)."""
+    """The name of a pool's release parameter, which the pipeline writes."""
     return f"/rhi/pools/{pool}/release"
 
 

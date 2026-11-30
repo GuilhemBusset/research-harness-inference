@@ -64,7 +64,8 @@ class CountingStore:
 
 @dataclass
 class Gateway:
-    """The application with the local routes over two pools, `coursework` the default; the test sets the views and the time.
+    """The application with the local routes over two pools, `coursework` the default; the test sets
+    the views and the time.
 
     Each pool is in a session, active for an hour from `NOW`, whatever view the test sets for it,
     but a pool of `unbooked`, which has none.

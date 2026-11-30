@@ -18,8 +18,8 @@ from rhi_common.pool_config import ExpectedValues
 
 EXAMPLE = config.REPO_ROOT / "config.example.toml"
 
-# The keys of the table in the issue that introduced the loader: the values the owner writes to
-# SSM once. A key added later has a default or is optional, so this set does not grow.
+# The keys the owner's configuration first held: the values the owner writes to SSM once. A key
+# added later has a default or is optional, so this set does not grow.
 OWNERS_KEYS = {
     "domain",
     "hosted_zone_id",
@@ -364,7 +364,7 @@ def test_a_default_fills_a_missing_key(tmp_path: Path, monkeypatch: pytest.Monke
 
 
 def test_https_listener_reads_false_when_left_out(tmp_path: Path) -> None:
-    # The owner's configuration leaves the key out until the domain resolves (issue E2-47).
+    # The owner's configuration leaves the key out until the domain resolves.
     assert config.DEFAULTS["https_listener"] is False
     assert load_text(tmp_path, example_with(https_listener=None)).https_listener is False
     # The example turns the listener on, so that synthesis sees it.
@@ -373,7 +373,7 @@ def test_https_listener_reads_false_when_left_out(tmp_path: Path) -> None:
 
 
 def test_budget_alert_percentages_read_50_80_and_100_when_left_out(tmp_path: Path) -> None:
-    # Section 17, so that a configuration written before the key loads unchanged (issue E4-44).
+    # Section 17, so that a configuration written before the key loads unchanged.
     assert load_text(tmp_path, example_with(budget_alert_percentages=None)).budget_alert_percentages == (50, 80, 100)
     assert tomllib.loads(EXAMPLE.read_text(encoding="utf-8"))["budget_alert_percentages"] == [50, 80, 100]
     given = load_text(tmp_path, example_with(budget_alert_percentages="[25, 90]"))
@@ -386,7 +386,7 @@ def test_budget_alert_percentages_read_50_80_and_100_when_left_out(tmp_path: Pat
 
 
 def test_cost_anomaly_detection_reads_false_when_left_out(tmp_path: Path) -> None:
-    # An account may already hold the one monitor of the services dimension (issue E4-36).
+    # An account may already hold the one monitor of the services dimension.
     assert load_text(tmp_path, example_with(cost_anomaly_detection=None)).cost_anomaly_detection is False
     assert tomllib.loads(EXAMPLE.read_text(encoding="utf-8"))["cost_anomaly_detection"] is False
     assert load_text(tmp_path, example_with(cost_anomaly_detection="true")).cost_anomaly_detection is True
@@ -442,7 +442,7 @@ def test_the_gateway_error_alarm_reads_5_percent_over_5_minutes_when_left_out(tm
 
 
 def test_parked_reads_false_when_left_out(tmp_path: Path) -> None:
-    # A configuration written before the key loads unchanged, unparked (issue E4-17).
+    # A configuration written before the key loads unchanged, unparked.
     left_out = load_text(tmp_path, example_with(parked=None))
     assert left_out.parked is False
     assert left_out == load_text(tmp_path, example_with(parked="false"))
@@ -511,7 +511,7 @@ def test_an_optional_key_may_be_left_out(tmp_path: Path, monkeypatch: pytest.Mon
 
 
 # Keys the example sets away from their default on purpose: the listener is off by default and on
-# in the example, so that every synthesis and policy test sees it (issue E2-47).
+# in the example, so that every synthesis and policy test sees it.
 NOT_THE_DEFAULT_IN_THE_EXAMPLE = {"https_listener": True}
 
 

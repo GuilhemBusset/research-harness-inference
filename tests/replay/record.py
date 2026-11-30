@@ -791,7 +791,10 @@ class Neutral:
         return self._pattern.sub(self._replacement, text)
 
     def model(self, model: str) -> str:
-        """A request's model: a pool's name is the format's; a `claude-` name keeps its prefix, which selects its pool."""
+        """A request's model, scrubbed.
+
+        A pool's name is the format's; a `claude-` name keeps its prefix, which selects its pool.
+        """
         if model in self._pools:
             return self.format(model)
         if model.startswith(_CLAUDE_PREFIX):
@@ -799,7 +802,10 @@ class Neutral:
         return self.text(model)
 
     def _encoded(self, payload: str) -> bool:
-        """Whether a text is a base64 payload, kept as it is; `scrub.Refused` if it holds the home directory or a key."""
+        """Whether a text is a base64 payload, kept as it is.
+
+        `scrub.Refused` if it holds the home directory or a key.
+        """
         if not _BASE64.fullmatch(payload):
             return False
         try:

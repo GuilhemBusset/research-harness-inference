@@ -42,11 +42,11 @@ if TYPE_CHECKING:
 
 
 class GuardrailsStack(cdk.Stack):
-    """Holds the alerts topic and its key, as `alerts`, the cost budget, as `budget`, Cost Anomaly Detection, as `anomaly`, and the
-    fleet's alarms over the pools' groups, `groups` by the pool's name, as `alarms_fleet`, and the
-    gateway's error-rate alarm over the gateway's log group and the public `load_balancer`, as
-    `alarms_gateway`. Both are None for a parked stage, which has no load balancer: `load_balancer`
-    is then None."""
+    """Holds the alerts topic and its key, as `alerts`, the cost budget, as `budget`, Cost Anomaly
+    Detection, as `anomaly`, and the fleet's alarms over the pools' groups, `groups` by the pool's
+    name, as `alarms_fleet`, and the gateway's error-rate alarm over the gateway's log group and the
+    public `load_balancer`, as `alarms_gateway`. Both are None for a parked stage, which has no load
+    balancer: `load_balancer` is then None."""
 
     def __init__(
         self,
