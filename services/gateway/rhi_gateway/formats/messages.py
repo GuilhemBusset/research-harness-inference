@@ -163,7 +163,10 @@ def _sentence_for(block: object) -> str | None:
 
 
 def _blocks(content: object) -> object:
-    """A content list with each block of the three kinds replaced by its sentence, and each tool result's own content too."""
+    """A content list with each block of the three kinds replaced by its sentence.
+
+    Each tool result's own content is replaced in the same way.
+    """
     if not isinstance(content, list):
         return content
     replaced: list[object] = []

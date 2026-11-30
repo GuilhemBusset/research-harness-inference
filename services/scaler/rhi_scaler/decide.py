@@ -70,11 +70,12 @@ that rule's when one does, in which case the number goes up all the same.
 the input counts three launches abandoned in a row, the decision suspends the group's launches and
 sets the mark `launch_suspended` in the memory. While it stands, every run keeps the launches
 suspended and the pool is not raised: a session that asks for more than the group was asked for
-leaves the capacity where the run read it, with the reason `launch-suspended`. A size that goes
-down still does, and the instances beyond `requested` are named in either case. The admin clears the mark by setting it back to false. The run that finds it so
-resumes the launches and keeps its own time as the start of the count; it ignores the abandons it
-was given, which the group's history still holds, and decides as for any pool, so the session
-raises it. Only three abandons counted from that time suspend it again.
+leaves the capacity where the run read it, with the reason `launch-suspended`. A size that goes down
+still does, and the instances beyond `requested` are named in either case. The admin clears the mark
+by setting it back to false. The run that finds it so resumes the launches and keeps its own time as
+the start of the count; it ignores the abandons it was given, which the group's history still holds,
+and decides as for any pool, so the session raises it. Only three abandons counted from that time
+suspend it again.
 """
 
 from __future__ import annotations

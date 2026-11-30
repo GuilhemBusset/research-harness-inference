@@ -1,7 +1,7 @@
 """The scaler's function: one run, from its inputs to its calls (system design, section 5.1).
 
-The gateway calls it when a request needs a cold pool, a one-minute schedule calls it, and so does
-the admin CLI. Whoever calls, a run does the same thing, and the event is never read:
+A one-minute schedule calls it, and so does the admin CLI. Whoever calls, a run does the same thing,
+and the event is never read:
 
 1. read the settings (`rhi_scaler.settings`) and the inputs (`rhi_scaler.aws_io.read`), each
    pool's session among them, with the longest a session may last as the settings give it;

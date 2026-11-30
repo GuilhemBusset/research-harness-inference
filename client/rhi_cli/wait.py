@@ -109,7 +109,10 @@ class _Gateway:
     transport: login.Transport
 
     def records(self) -> list[Record]:
-        """The record of every pool the status lists; `LoginError`, with the gateway's cause, when it answers an error."""
+        """The record of every pool the status lists.
+
+        It raises `LoginError`, with the gateway's cause, when it answers an error.
+        """
         headers = {"Authorization": f"Bearer {self.key}"}
         status, body = self.transport(login.Call("GET", self.address + STATUS_PATH, headers=headers))
         if status != 200:

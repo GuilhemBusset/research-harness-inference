@@ -28,17 +28,17 @@ the client's answer is written here, and none of the upstream's headers is copie
 carries no `Set-Cookie`.
 
 **What comes back.** A stream (an answer of type `text/event-stream`) goes to the client as each
-chunk arrives. Each chunk is also fed to the usage parser of the request's wire format (section
-6.2, step 6): Messages and Responses read beside the stream; Chat Completions forwards what its
-parser returns, which hides the usage chunk the gateway asked for from a client that did not. On
-its way to the client the stream passes one more reader, which keeps the engine's own errors out
-of it: of an event's first line, not yet ended, only its field name (`event:`, `data:`) is
-forwarded at once, and its value once the line is whole. An event with a name is judged first by its name line, which is
+chunk arrives. Each chunk is also fed to the usage parser of the request's wire format (section 6.2,
+step 6): Messages and Responses read beside the stream; Chat Completions forwards what its parser
+returns, which hides the usage chunk the gateway asked for from a client that did not. On its way to
+the client the stream passes one more reader, which keeps the engine's own errors out of it: of an
+event's first line, not yet ended, only its field name (`event:`, `data:`) is forwarded at once, and
+its value once the line is whole. An event with a name is judged first by its name line, which is
 forwarded once whole unless it names an error; the rest of the event, and the whole of an event
 without a name (as Chat Completions sends them), is held until the event ends and judged with its
-data, however many lines carry it. An event that is an error (named `error` or `response.failed`,
-or whose data is a JSON object whose `type` is `error` or `response.failed` or whose `error` is
-set) is never forwarded: the stream ends there (below).
+data, however many lines carry it. An event that is an error (named `error` or `response.failed`, or
+whose data is a JSON object whose `type` is `error` or `response.failed` or whose `error` is set) is
+never forwarded: the stream ends there (below).
 
 An answer that is not a stream is read whole before any of it is sent. It is sent only if it is a
 whole answer of its format that reports its usage, read by the format's `read_answer` (a token
@@ -412,7 +412,10 @@ def output_of(wire_format: WireFormat, event: SseEvent) -> Output | None:
 
 
 def carries_output(wire_format: WireFormat, event: SseEvent) -> bool:
-    """Whether an event of a stream carries output: a piece, not empty, of text, reasoning or a tool call's arguments."""
+    """Whether an event of a stream carries output.
+
+    Output is a piece, not empty, of text, reasoning or a tool call's arguments.
+    """
     return output_of(wire_format, event) is not None
 
 
