@@ -20,17 +20,18 @@ over what SSM holds, and deletes nothing. `plan` reads every parameter under `co
 and prints one line per parameter, sorted by name:
 
 - `added <name>`: the writing creates it;
-- `changed <name>: <old> -> <new>`: the writing replaces its text (a private key's line ends at
-  its name);
-- `unchanged <name>`: the writing puts the value it holds (the same text, or one the ssm source
-  reads to the same value, such as `1` for `1.0`);
+- `changed <name>: <old> -> <new>`: the writing replaces its text, with any other text, one that
+  reads to the same value included. A character that is not printable, such as a line break, is
+  shown as its escape, so that each text stays on its line; a private key's line ends at its name;
+- `unchanged <name>`: the writing puts the very text it holds;
 - `kept <name>`: the writing does not touch it, such as a pool only SSM holds.
 
 It then reads what SSM would hold after the writing (its parameters, overlaid by the written
 ones) as the ssm source reads SSM, and prints `refused:` with the loader's message when that does
 not load. `write` makes the same plan first, and writes nothing when the configuration after it
 would not load, or when a parameter would change and `--accept-changes` is not given. `pull`
-writes what SSM holds to a new file with `config.write_file`, and refuses a path that exists.
+writes what SSM holds to a new file, the text `config.write_file` writes, and refuses a path that
+exists.
 
 **The zone check.** Whether a zone is one of the region's, and whether it offers an instance type,
 only EC2 can say, and synthesis has no AWS access. So `write` asks EC2 before it writes any
@@ -255,15 +256,10 @@ class Plan:
     refusal: str | None
 
 
-def _same(name: str, held: object, text: str) -> bool:
-    """Whether the parameter `name` holds the same value with the text `held` as with `text`: the
-    same text, or texts the source `ssm` reads to the same value."""
-    if held == text:
-        return True
-    try:
-        return isinstance(held, str) and config.ssm_value(name, held) == config.ssm_value(name, text)
-    except ValueError:
-        return False
+def _shown(text: object) -> str:
+    """A parameter's text on one line of the plan: a character that is not printable, a line break
+    or a tab, is written as its escape (`\\n`)."""
+    return "".join(char if char.isprintable() else char.encode("unicode_escape").decode("ascii") for char in str(text))
 
 
 def plan(loaded: config.Config, client: Any = None) -> Plan:
@@ -279,12 +275,15 @@ def plan(loaded: config.Config, client: Any = None) -> Plan:
             lines.append(f"kept {name}")
         elif held is None:
             lines.append(f"added {name}")
-        elif held.get("Type") == "String" and _same(name, held.get("Value"), written[name]):
+        elif held.get("Type") == "String" and held.get("Value") == written[name]:
             lines.append(f"unchanged {name}")
         else:
+            # Any other text is a change, one the ssm source would read to the same value included:
+            # the writing replaces it, and the owner reads that before it does.
             changed.append(name)
             private = name.removeprefix(config.SSM_PREFIX) in config.PRIVATE_KEYS
-            lines.append(f"changed {name}" if private else f"changed {name}: {held.get('Value')} -> {written[name]}")
+            shown = f"{_shown(held.get('Value'))} -> {_shown(written[name])}"
+            lines.append(f"changed {name}" if private else f"changed {name}: {shown}")
     after = stored | {name: {"Name": name, "Type": "String", "Value": text} for name, text in written.items()}
     try:
         config.from_ssm_parameters(after.values())
@@ -295,24 +294,43 @@ def plan(loaded: config.Config, client: Any = None) -> Plan:
 
 
 def pull(path: Path, client: Any = None) -> None:
-    """Writes the configuration SSM holds to a new file at `path`, which only its owner can read.
-    A path that exists, a link included, is refused and left as it is."""
-    loaded = config.read_ssm(client)
+    """Writes the configuration SSM holds to a new file at `path`, which only its owner can read:
+    the text of `config.file_text`, which `config.write_file` writes. The text goes through the
+    descriptor that created the file, never through the path again. A path that exists, a link
+    included, is refused and left as it is, and so is a file put at the path while pull writes."""
+    text = config.file_text(config.read_ssm(client))
     try:
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
         raise config.ConfigError("the path exists: pull writes a new file only, and leaves that one as it is") from None
     except OSError:
         raise config.ConfigError("the file cannot be created") from None
+    created = os.fstat(descriptor)
     try:
-        os.fchmod(descriptor, 0o600)
-    finally:
-        os.close(descriptor)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+            os.fchmod(descriptor, 0o600)
+            file.write(text)
+    except OSError:
+        _remove_if_created(path, created)
+        raise config.ConfigError("the configuration cannot be written to the file") from None
+    if not _is_created(path, created):
+        raise config.ConfigError(
+            "the path was replaced while pull wrote the file: pull leaves what is there as it is, and must be run again"
+        )
+
+
+def _is_created(path: Path, created: os.stat_result) -> bool:
+    """Whether `path` is still the file whose status `created` is, and not one put there since."""
     try:
-        config.write_file(loaded, path)
-    except config.ConfigError:
+        now = path.lstat()
+    except OSError:
+        return False
+    return (now.st_dev, now.st_ino) == (created.st_dev, created.st_ino)
+
+
+def _remove_if_created(path: Path, created: os.stat_result) -> None:
+    if _is_created(path, created):
         path.unlink(missing_ok=True)
-        raise
 
 
 def main(arguments: Sequence[str] | None = None, client: Any = None, ec2: Any = None) -> int:

@@ -885,10 +885,19 @@ def _toml_value(value: object) -> str:
         # A JSON string is a TOML basic string, but for U+007F, which TOML has escaped.
         return _json(value).replace("\x7f", "\\u007f")
     if isinstance(value, (list, tuple)):
-        return "[" + ", ".join(_toml_value(item) for item in value) + "]"
+        return "[" + ", ".join(_toml_item(item) for item in value) + "]"
     if isinstance(value, dict):
-        return "{ " + ", ".join(f"{_toml_value(str(key))} = {_toml_value(item)}" for key, item in value.items()) + " }"
+        return "{ " + ", ".join(f"{_toml_value(str(key))} = {_toml_item(item)}" for key, item in value.items()) + " }"
     return _ssm_text(value)
+
+
+def _toml_item(value: object) -> str:
+    """A value inside a list or a table, as TOML writes it inline. A decimal keeps its point (`1.0`,
+    not `1`): a pool's entry keeps the types it is given, so the file reads back to the entry whose
+    JSON text `write_ssm` writes, and a file pulled from SSM writes SSM's very texts."""
+    if type(value) is float and math.isfinite(value):
+        return repr(value)
+    return _toml_value(value)
 
 
 def _toml_text(value: object) -> str:
@@ -928,21 +937,6 @@ def ssm_texts(config: Config) -> dict[str, str]:
     return {SSM_PREFIX + key: text for key, text in texts.items()}
 
 
-def ssm_value(name: str, text: str) -> object:
-    """The value the parameter `name` under `SSM_PREFIX` holds with this text, as the source `ssm`
-    reads it: a key's typed value, or a pool's. Two texts can hold the same value: a whole number
-    in a pool's list of decimals is `1` in a file and `1.0` in what `write_ssm` writes. ValueError
-    for a name that is no key's and no pool's, and for a text its parser refuses."""
-    entry = name.removeprefix(SSM_POOLS_PREFIX)
-    if name.startswith(SSM_POOLS_PREFIX) and entry != "" and "/" not in entry:
-        return parse_pools({entry: _json_from_text(text)})
-    key = name.removeprefix(SSM_PREFIX)
-    known = KEYS | RETIRED_KEYS
-    if not name.startswith(SSM_PREFIX) or key not in known or key == "pools":
-        raise ValueError
-    return known[key].parse(known[key].from_text(text))
-
-
 def write_ssm(config: Config, client: Any = None) -> None:
     """Writes the configuration to the parameters the source `ssm` reads, those of `ssm_texts`,
     over those that exist. It deletes none. `client` is as for `read_ssm`. Nothing is written when
@@ -956,10 +950,17 @@ def write_ssm(config: Config, client: Any = None) -> None:
             raise ConfigError(f"the parameter {name!r} cannot be written") from None
 
 
-def write_file(config: Config, path: Path) -> None:
-    """Writes the configuration to a TOML file the source `file` reads, over the file if it exists."""
+def file_text(config: Config) -> str:
+    """The text of the TOML file `write_file` writes, which the source `file` reads."""
     texts = _written(config, _toml_text, lambda _key, text: tomllib.loads(f"value = {text}")["value"], "a file")
+    return "".join(f"{key} = {text}\n" for key, text in texts.items())
+
+
+def write_file(config: Config, path: Path) -> None:
+    """Writes the configuration to a TOML file the source `file` reads, over the file if it exists:
+    the text of `file_text`."""
+    text = file_text(config)
     try:
-        path.write_text("".join(f"{key} = {text}\n" for key, text in texts.items()), encoding="utf-8")
+        path.write_text(text, encoding="utf-8")
     except OSError:
         raise ConfigError("the configuration cannot be written to the file") from None

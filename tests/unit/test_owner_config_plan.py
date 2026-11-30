@@ -4,6 +4,8 @@ configuration into a new file (src/rhi/owner_config.py), against a stand-in for 
 from __future__ import annotations
 
 import dataclasses
+import json
+import os
 import stat
 from pathlib import Path
 from typing import Any
@@ -163,6 +165,26 @@ def test_a_new_key_is_written_and_a_changed_one_only_when_accepted(
     assert ssm.parameters[PREFIX + "gateway_tasks"] == str(EXAMPLE.gateway_tasks + 1)
 
 
+def test_any_other_text_is_a_change_shown_on_its_line(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    file = owner_file(tmp_path, EXAMPLE)
+    # A text the ssm source reads to the same value is still replaced: a change, refused unasked.
+    ssm = SSM(EXAMPLE)
+    ssm.parameters[PREFIX + "parked"] = "False"
+    planned = run(capsys, ssm, "plan", str(file))
+    assert f"changed {PREFIX}parked: False -> false" in planned.lines
+    assert run(capsys, ssm, "write", str(file)).status == 1
+    assert ssm.put == []
+
+    # A text of several lines stays on its line, its line breaks escaped.
+    ssm = SSM(EXAMPLE)
+    ssm.parameters[PREFIX + "allowed_instance_types"] = json.dumps(
+        [*EXAMPLE.allowed_instance_types, "c7i.large"], indent=2
+    )
+    (line,) = [line for line in run(capsys, ssm, "plan", str(file)).lines if "allowed_instance_types" in line]
+    assert line.startswith(f"changed {PREFIX}allowed_instance_types: [\\n")
+    assert "c7i.large" in line and " -> " in line
+
+
 def test_a_file_up_to_date_with_ssm_plans_every_parameter_unchanged(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -208,3 +230,21 @@ def test_pull_writes_a_new_file_of_ssms_configuration_for_its_owner_alone(
     assert refused.printed.startswith("refused: ")
     assert existing.read_text(encoding="utf-8") == "kept = true\n"
     assert ssm.put == []
+
+
+def test_pull_leaves_a_file_put_at_its_path_while_it_writes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pulled = tmp_path / "pulled.toml"
+    other = tmp_path / "other.toml"
+    other.write_text("kept = true\n", encoding="utf-8")
+    fchmod = os.fchmod
+
+    def replace_the_file(descriptor: int, mode: int) -> None:
+        fchmod(descriptor, mode)
+        other.replace(pulled)
+
+    monkeypatch.setattr(os, "fchmod", replace_the_file)
+    refused = run(capsys, SSM(EXAMPLE), "pull", str(pulled))
+    assert refused.status == 1
+    assert pulled.read_text(encoding="utf-8") == "kept = true\n"
