@@ -330,6 +330,8 @@ def test_every_dashboard_follows_the_rules(
     assert rules_broken(check.violations(students.document(), students.metrics[1:], pools)) == {"undeclared"}
     assert rules_broken(check.violations(engines.document(), engines.metrics[1:], pools)) == {"undeclared"}
     assert rules_broken(check.violations(document(graph("up")), [], pools)) == {"undeclared"}
+    # An aggregation's name followed by no parenthesis, `by` or `without` is a metric's.
+    assert rules_broken(check.violations(document(graph("sum")), [], pools)) == {"undeclared"}
     # A sample's suffix is covered after the name of a declared family, and not on its own.
     assert check.violations(document(graph("sample_request_seconds_sum")), [seconds], pools) == []
     assert rules_broken(check.violations(document(graph("_count")), [seconds], pools)) == {"undeclared"}

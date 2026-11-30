@@ -180,9 +180,17 @@ def _read(expression: str) -> _Expression:
         elif following == "(":
             calls.append(_Call(text, index + 2, _closing(texts, index + 1)))
             index += 1
-        elif text.lower() in _AGGREGATIONS:
+        elif text.lower() in _AGGREGATIONS and following.lower() in {"by", "without"}:
+            # The grouped form, `sum by (labels) (...)`: a call of the aggregation over the parentheses after its labels.
+            if texts[index + 2 : index + 3] != ["("]:
+                raise _Unreadable(f"{text} {following} names no labels")
+            opening = _closing(texts, index + 2) + 1
+            if texts[opening : opening + 1] != ["("]:
+                raise _Unreadable(f"{text} {following} (...) aggregates nothing")
+            calls.append(_Call(text, opening + 1, _closing(texts, opening)))
             index += 1
         else:
+            # Any other name is a metric, an aggregation's included: PromQL reads a bare `sum` as the metric `sum`.
             end = index + 1
             matchers: frozenset[tuple[str, str, str]] = frozenset()
             if following == "{":

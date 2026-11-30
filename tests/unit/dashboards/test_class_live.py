@@ -68,6 +68,12 @@ TRANSFORMATIONS = frozenset({"sortBy", "rowsToFields", "labelsToFields"})
 GROUPING = frozenset({"by", "without", "on", "ignoring", "group_left", "group_right"})
 # The functions that write a label.
 WRITERS = frozenset({"label_replace", "label_join", "count_values"})
+# What the Student picker may call: each only passes on, or drops, labels of the series it reads, so
+# an option is the alias of a student's series. `vector`, `absent` and the writers make a series or an alias.
+PICKER_CALLS = (
+    frozenset({"query_result", "max_over_time", "min_over_time", "last_over_time", "present_over_time"})
+    | frozenset({"sum", "avg", "min", "max", "count", "group", "topk", "bottomk", "limitk"})
+)
 
 FIRST_LINE = (
     "Students active, last 5 minutes",
@@ -224,12 +230,14 @@ def unseen(document: dict[str, Any], pools: tuple[Pool, ...]) -> list[str]:
         try:
             read = selectors(query_of(variable))
             grouped = list(groupings(query_of(variable)))
-            writers = {call.function for call in check._read(query_of(variable)).calls} & WRITERS
+            called = {call.function for call in check._read(query_of(variable)).calls}
         except ValueError:
             continue  # Reported with the other expressions.
-        # An option is the alias of a student's series, never a label a function wrote.
-        if writers:
-            found.append(f"{where} offers options a function wrote, by {sorted(writers)}")
+        # An option is the alias of a student's series, never a label a function wrote or a series one made.
+        if called & WRITERS:
+            found.append(f"{where} offers options a function wrote, by {sorted(called & WRITERS)}")
+        if called - PICKER_CALLS:
+            found.append(f"{where} offers options of series made by {sorted(called - PICKER_CALLS)}")
         if any(selector.name not in STUDENT_SERIES for selector in read):
             found.append(f"{where} offers options from other series than the students'")
         if any(labels and labels != {"alias"} or kind in {"without", "ignoring"} for kind, labels in grouped):
@@ -450,6 +458,22 @@ def picker_offering_sample_values(document: dict[str, Any]) -> None:
     variable["query"] = variable["definition"] = f"{variable['query'][:-1]} or on (alias) {offered})"
 
 
+def picker_offering_grouped_sample_values(document: dict[str, Any]) -> None:
+    variable = student_variable(document)
+    offered = 'count_values by (alias) ("alias", vector(5))'
+    variable["query"] = variable["definition"] = f"{variable['query'][:-1]} or on (alias) {offered})"
+
+
+def picker_offering_an_absent_series(document: dict[str, Any]) -> None:
+    variable = student_variable(document)
+    offered = 'absent(rhi_gateway_student_requests_total{alias!="",alias!~"canary|spike-[1-9][0-9]*",alias="canary"})'
+    variable["query"] = variable["definition"] = f"{variable['query'][:-1]} or on (alias) {offered})"
+
+
+def metric_named_like_an_aggregation(document: dict[str, Any]) -> None:
+    in_a_collapsed_row(document, "Output tokens a second")["targets"][0]["expr"] = "sum"
+
+
 def another_pool_s_engine_in_a_row(document: dict[str, Any]) -> None:
     coursework = next(panel for panel in document["panels"] if panel["title"] == "Streams running and waiting")
     in_a_collapsed_row(document, "Streams")["targets"] = coursework["targets"]
@@ -502,6 +526,9 @@ def data_link(document: dict[str, Any]) -> None:
         display_name_of_the_gpu,
         display_name_of_the_full_machine,
         picker_offering_sample_values,
+        picker_offering_grouped_sample_values,
+        picker_offering_an_absent_series,
+        metric_named_like_an_aggregation,
         another_pool_s_engine_in_a_row,
         field_named_by_the_machine,
         field_named_by_a_copy_of_the_machine,
