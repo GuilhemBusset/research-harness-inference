@@ -6,7 +6,7 @@ every SSM parameter, the configuration's included (evidence E23). The session's 
 here instead, with the five actions Session Manager needs and no other. AWS grants them only on
 every resource, so `tests/policy/acknowledged/pools_role.toml` lists each with its reason.
 
-Each grant is made by the issue that creates its resource, once both exist. This module grants
+Each grant is made by the construct that creates its resource, once both exist. This module grants
 what exists when the role does:
 
 - writing the pool's own rows in the heartbeat table, the rows whose partition key is the pool's

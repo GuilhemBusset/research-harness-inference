@@ -461,7 +461,8 @@ def test_students_are_aliases() -> None:
     key = made.keys[alias]
     for entry in routes.TABLE:
         assert call(made.app, entry.method, entry.path, key=key, body=body(entry)) == 200
-    # Refusals of an accepted key, one before the pool is known and one after: a body that is not JSON, an unknown model.
+    # Refusals of an accepted key, one before the pool is known and one after: a body that is not
+    # JSON, an unknown model.
     assert call(made.app, "POST", "/v1/messages", key=key, body="not an object") == 400
     assert call(made.app, "POST", "/v1/chat/completions", key=key, body=body(routes.CHAT_COMPLETIONS, "nowhere")) == 400
 
@@ -559,7 +560,8 @@ def test_every_request_answered_is_counted_once() -> None:
         assert sum(sample.value for sample in samples(made.metrics, REQUESTS)) == count
     # The local routes are the student's requests too: the models, the status, and here the body refused.
     assert value(made.metrics, REQUESTS, alias="otter", pool="") == 3
-    # Of no student: the hello, the two refused keys, and the two paths outside the table, answered before any key is read.
+    # Of no student: the hello, the two refused keys, and the two paths outside the table, answered
+    # before any key is read.
     assert value(made.metrics, REQUESTS, alias="", pool="") == 5
 
 

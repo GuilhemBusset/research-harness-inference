@@ -1,4 +1,7 @@
-"""The inference performance dashboard, built from the example configuration (system design, sections 4.7, 7.2 and 7.3)."""
+"""The inference performance dashboard (system design, sections 4.7, 7.2 and 7.3).
+
+Built from the example configuration.
+"""
 
 from __future__ import annotations
 

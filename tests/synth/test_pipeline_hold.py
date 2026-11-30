@@ -1,9 +1,10 @@
 """The pipeline's step that holds the stage's deployment while a session is on
 (src/rhi/pipeline/hold.py; system design, sections 5.6 and 8.2): the action named Hold, after the
-copy of the weights and before the stage's deployment actions, which runs the hold job on the
-source with a timeout of 36 hours; the pools stack's name, the pool-state table's logical ID, the
-names of the stage's pools and the longest a session lasts in its environment, as text; and a role that reads that stack's resources and that table's items and
-holds nothing else but what CDK Pipelines gives every project.
+copy of the weights and before the stage's deployment actions, which runs the hold job on the source
+with a timeout of 36 hours; the pools stack's name, the pool-state table's logical ID, the names of
+the stage's pools and the longest a session lasts in its environment, as text; and a role that reads
+that stack's resources and that table's items and holds nothing else but what CDK Pipelines gives
+every project.
 
 The tests read the app's own pipeline, the one that is deployed.
 """

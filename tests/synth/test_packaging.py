@@ -30,7 +30,7 @@ REPO = Path(__file__).resolve().parents[2]
 PYPROJECT = REPO / "pyproject.toml"
 LOCK = REPO / "uv.lock"
 
-# Each service's group and the libraries it holds (issue E1-16, the table of its Context).
+# Each service's group and the libraries it holds.
 GROUPS = {
     "gateway": {"starlette", "httpx", "uvicorn", "prometheus-client", "boto3"},
     "mock-engine": {"starlette", "uvicorn", "prometheus-client"},

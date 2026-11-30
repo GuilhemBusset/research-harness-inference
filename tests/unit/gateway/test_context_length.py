@@ -1,4 +1,5 @@
-"""An engine's refusal of a prompt longer than the pool's context (`rhi_gateway.proxy`; system design, section 6.2, step 8).
+"""An engine's refusal of a prompt longer than the pool's context (`rhi_gateway.proxy`; system
+design, section 6.2, step 8).
 
 vLLM refuses such a prompt with a 400 whose error message holds "maximum context length". The
 gateway answers it 400 `context_length_exceeded`, in the route's wire format, on which Claude Code

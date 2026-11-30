@@ -1,4 +1,7 @@
-"""The four objectives of section 7.3, each pool's measured while its session is active (`rhi_dashboards.objectives`)."""
+"""The four objectives of section 7.3 (`rhi_dashboards.objectives`).
+
+Each pool's measured while its session is active.
+"""
 
 from __future__ import annotations
 

@@ -1,17 +1,17 @@
 """The pipeline's verification step (src/rhi/pipeline/verify.py; system design, section 8.2, step
 6): the action named Verify, after the stage's deployment, which runs the decision whether the
-execution verifies on the coursework pool before the verification script, and builds no image; a post-build phase that copies the script's reason, when there is one, to the
-key verification/<execution ID>/not-run of the artifact bucket, the IDs of the smoke tests
-that failed to failed-smoke-tests beside it, the last lifecycle stage each instance reached to
-last-stages, and the reason the GPU tests did not run to gpu-not-run; inputs that are outputs of the
-stage's stacks and the execution's ID; and a role that
-reads the canary's secret, queries the stage's workspace, reads the stage's pools' release
-parameters, queries the stage's heartbeats table, and that one table, writes under
-verification/, and lists its own pipeline's executions, with no action of Auto Scaling. For
-the sessions the script books, on the mock pool and on the coursework pool, the step is given the
-pools stack's name, the pool-state table's logical ID and the configuration's two numbers, its role
-may describe that one stack's resources and read and write the items of those two pools of that one
-table, and its timeout grows with the wait for each of them.
+execution verifies on the coursework pool before the verification script, and builds no image; a
+post-build phase that copies the script's reason, when there is one, to the key
+verification/<execution ID>/not-run of the artifact bucket, the IDs of the smoke tests that failed
+to failed-smoke-tests beside it, the last lifecycle stage each instance reached to last-stages, and
+the reason the GPU tests did not run to gpu-not-run; inputs that are outputs of the stage's stacks
+and the execution's ID; and a role that reads the canary's secret, queries the stage's workspace,
+reads the stage's pools' release parameters, queries the stage's heartbeats table, and that one
+table, writes under verification/, and lists its own pipeline's executions, with no action of Auto
+Scaling. For the sessions the script books, on the mock pool and on the coursework pool, the step is
+given the pools stack's name, the pool-state table's logical ID and the configuration's two numbers,
+its role may describe that one stack's resources and read and write the items of those two pools of
+that one table, and its timeout grows with the wait for each of them.
 
 The tests read the app's own pipeline, the one that is deployed. Two of them also build the app
 from a changed configuration, with no listener and with no pool.

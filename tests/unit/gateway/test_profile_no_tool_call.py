@@ -1,4 +1,5 @@
-"""The request profile's entry for a Chat Completions request with no tools (`rhi_gateway.profile.no_tool_call_without_tools`).
+"""The request profile's entry for a Chat Completions request with no tools
+(`rhi_gateway.profile.no_tool_call_without_tools`).
 
 Each body goes through the body filter of its route with the profile the gateway's entry point
 builds, so what a test reads is what the engine would receive.

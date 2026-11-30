@@ -190,7 +190,8 @@ def aws(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
                 AttributeDefinitions=[{"AttributeName": key.name, "AttributeType": key.type.value} for key, _ in keys],
                 BillingMode="PAY_PER_REQUEST",
             )
-        # The coursework pool is booked for the hour that starts now: the student of these tests is served on it (section 5.6).
+        # The coursework pool is booked for the hour that starts now: the student of these tests is
+        # served on it (section 5.6).
         now = int(time.time())
         booked = Session("coursework", instances=1, starts_at=now, ends_at=now + 3600, set_by="owner", set_at=now)
         boto3.resource("dynamodb").Table(TABLES["RHI_POOL_STATE_TABLE"][1]).put_item(Item=booked.to_item())

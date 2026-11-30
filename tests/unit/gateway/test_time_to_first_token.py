@@ -1,4 +1,5 @@
-"""The time to the first token and to the first answer of a stream (`rhi_gateway.experience`; system design, section 7.2).
+"""The time to the first token and to the first answer of a stream (`rhi_gateway.experience`; system
+design, section 7.2).
 
 The gateway runs whole (application, proxy, experience) over the in-memory key store and ledger. The
 engine is an `httpx.MockTransport` whose stream moves the test's clock as it sends each part: a
@@ -222,7 +223,10 @@ def turn(
     stream: bool = True,
     alias: str | None = None,
 ) -> None:
-    """One request, accepted at 0 seconds, whose engine sends each named event at its second, between an opening and a closing."""
+    """One request, accepted at 0 seconds, whose engine sends each named event at its second.
+
+    Between an opening and a closing.
+    """
     events = EVENTS[wire_format]
     last = max((at for at, _ in sends), default=0.0)
     made.sends = [(0.0, events["opening"]), *((at, events[name]) for at, name in sends), (last + 1, events["closing"])]

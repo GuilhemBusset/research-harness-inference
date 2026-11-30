@@ -1,7 +1,7 @@
-"""What the spikes share (`spikes/common.py`): timing, percentiles, reading the workspace, the canary
-students' keys, how the gateway is reached, the session a job runs in, and a run's numbers sent to
-the reporter. The workspace, the secret, the gateway, the pool-state table and the bus are stubs. No number here is a measurement; the commit and
-every key are made while the tests run.
+"""What the spikes share (`spikes/common.py`): timing, percentiles, reading the workspace, the
+canary students' keys, how the gateway is reached, the session a job runs in, and a run's numbers
+sent to the reporter. The workspace, the secret, the gateway, the pool-state table and the bus are
+stubs. No number here is a measurement; the commit and every key are made while the tests run.
 """
 
 from __future__ import annotations

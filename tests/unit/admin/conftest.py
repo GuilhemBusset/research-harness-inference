@@ -1,9 +1,9 @@
 """What the admin CLI's tests run against: tables, secrets and a configuration that moto holds.
 
-The tables are found as a real run finds them, through the access stack's resources by logical
-ID, which a stub of CloudFormation answers. The configuration in SSM is the example's, written
-whole by the configuration's own writer, with the course end `COURSE_END`. pytest finds the fixture `admin` by its name, so a
-test file imports nothing from here.
+The tables are found as a real run finds them, through the access stack's resources by logical ID,
+which a stub of CloudFormation answers. The configuration in SSM is the example's, written whole by
+the configuration's own writer, with the course end `COURSE_END`. pytest finds the fixture `admin`
+by its name, so a test file imports nothing from here.
 """
 
 from __future__ import annotations

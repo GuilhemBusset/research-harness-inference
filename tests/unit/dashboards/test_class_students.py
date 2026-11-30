@@ -1,4 +1,7 @@
-"""Who is here on Class live: the populations, the Student variable and the presence panels (system design, sections 5.6, 6.4 and 7.2)."""
+"""Who is here on Class live (system design, sections 5.6, 6.4 and 7.2).
+
+The populations, the Student variable and the presence panels.
+"""
 
 from __future__ import annotations
 
