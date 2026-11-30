@@ -52,7 +52,7 @@ EXACT_VERSION = re.compile(r"\d+(\.\d+)+([.+-][0-9A-Za-z.+-]+)?")
 
 _TOKEN = re.compile(
     r"""
-      (?P<space>\s+)
+      (?P<space>\s+|\#[^\n]*)
     | (?P<string>"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`[^`]*`)
     | (?P<variable>\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*)
     | (?P<number>\.?\d[A-Za-z0-9_.]*)
@@ -65,6 +65,8 @@ _CLOSING = {"(": ")", "{": "}", "[": "]"}
 # Names that are followed by a list of labels, and the other words that are not metrics.
 _LABEL_LISTS = frozenset({"by", "without", "on", "ignoring", "group_left", "group_right"})
 _KEYWORDS = frozenset({"and", "or", "unless", "bool", "offset", "atan2", "inf", "nan"})
+# The words PromQL also reads as a metric's name where an operand stands: a bare `by` is the metric `by`.
+_METRIC_WORDS = frozenset({"by", "without", "and", "or", "unless", "offset"})
 _AGGREGATIONS = frozenset(
     {"sum", "avg", "min", "max", "count", "group", "stddev", "stdvar", "topk", "bottomk", "quantile", "count_values"}
     | {"limitk", "limit_ratio"}
@@ -116,7 +118,7 @@ class _Expression:
 
 
 def _tokens(expression: str) -> tuple[list[str], list[str]]:
-    """The expression's tokens and the kind of each, spaces left out."""
+    """The expression's tokens and the kind of each, spaces and line comments left out."""
     texts: list[str] = []
     kinds: list[str] = []
     for match in _TOKEN.finditer(expression):
@@ -139,8 +141,26 @@ def _closing(texts: Sequence[str], opening: int) -> int:
     raise _Unreadable("a bracket is never closed")
 
 
+_ESCAPES = {"a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v", "\\": "\\"}
+_ESCAPE = re.compile(r"\\(x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|[0-7]{3}|.)", re.DOTALL)
+
+
 def _unquoted(text: str) -> str:
-    return re.sub(r"\\(.)", r"\1", text[1:-1]) if text[0] != "`" else text[1:-1]
+    """A string's value, its escapes decoded as PromQL decodes them (Go's): `\\a` is a bell, not an `a`."""
+    if text[0] == "`":
+        return text[1:-1]
+
+    def decoded(match: re.Match[str]) -> str:
+        escape = match.group(1)
+        if escape in _ESCAPES or escape == text[0]:
+            return _ESCAPES.get(escape, escape)
+        if escape[0] in "xuU" and len(escape) > 1:
+            return chr(int(escape[1:], 16))
+        if len(escape) == 3 and int(escape, 8) < 256:
+            return chr(int(escape, 8))
+        raise _Unreadable(f"a string holds the escape \\{escape}")
+
+    return _ESCAPE.sub(decoded, text[1:-1])
 
 
 def _matchers(texts: Sequence[str], kinds: Sequence[str]) -> frozenset[tuple[str, str, str]]:
@@ -165,24 +185,46 @@ def _read(expression: str) -> _Expression:
     selectors: list[_Selector] = []
     calls: list[_Call] = []
     index = 0
+    # Whether an operand stands at the index: where one does, a bare `by` or `and` is a metric's name.
+    operand = True
     while index < len(texts):
         text = texts[index]
+        word = text.lower()
         following = texts[index + 1] if index + 1 < len(texts) else ""
         if text == "{":
             raise _Unreadable("a selector names no metric")
         if text == "[":
             # The range of a subquery: no metric is in it.
             index = _closing(texts, index) + 1
-        elif kinds[index] != "name" or text.lower() in _KEYWORDS:
+            operand = False
+        elif kinds[index] != "name":
+            operand = kinds[index] == "operator" and text not in {")", "]", "}"}
             index += 1
-        elif text.lower() in _LABEL_LISTS:
+        elif word in _KEYWORDS and not (operand and word in _METRIC_WORDS and following != "("):
+            # A binary operator or `offset` is followed by an operand; `inf` and `nan` are numbers.
+            operand = word not in {"inf", "nan"}
+            index += 1
+        elif word in _LABEL_LISTS and not (operand and word in _METRIC_WORDS and following != "("):
             index = _closing(texts, index + 1) + 1 if following == "(" else index + 1
+            # `sum (...) by (labels)` ends an operand; `on (labels)` and the like come before one.
+            operand = word not in {"by", "without"} or operand
         elif following == "(":
             calls.append(_Call(text, index + 2, _closing(texts, index + 1)))
-            index += 1
-        elif text.lower() in _AGGREGATIONS:
-            index += 1
+            operand = True
+            index += 2
+        elif word in _AGGREGATIONS and following.lower() in {"by", "without"}:
+            # The grouped form, `sum by (labels) (...)`: a call of the aggregation over the parentheses after its labels.
+            if texts[index + 2 : index + 3] != ["("]:
+                raise _Unreadable(f"{text} {following} names no labels")
+            opening = _closing(texts, index + 2) + 1
+            if texts[opening : opening + 1] != ["("]:
+                raise _Unreadable(f"{text} {following} (...) aggregates nothing")
+            calls.append(_Call(text, opening + 1, _closing(texts, opening)))
+            operand = True
+            index = opening + 1
         else:
+            # Any other name is a metric, an aggregation's or a keyword's included where an operand
+            # stands: PromQL reads a bare `sum` as the metric `sum`, and a bare `by` as the metric `by`.
             end = index + 1
             matchers: frozenset[tuple[str, str, str]] = frozenset()
             if following == "{":
@@ -195,6 +237,7 @@ def _read(expression: str) -> _Expression:
                 window = "".join(texts[end + 1 : closing])
                 end = closing + 1
             selectors.append(_Selector(text, matchers, window, index, end))
+            operand = False
             index = end
     return _Expression(tuple(texts), tuple(selectors), tuple(calls))
 

@@ -68,6 +68,22 @@ TRANSFORMATIONS = frozenset({"sortBy", "rowsToFields", "labelsToFields"})
 GROUPING = frozenset({"by", "without", "on", "ignoring", "group_left", "group_right"})
 # The functions that write a label.
 WRITERS = frozenset({"label_replace", "label_join", "count_values"})
+# What the Student picker may call: each only passes on, or drops, labels of the series it reads, so
+# an option is the alias of a student's series. `vector`, `absent` and the writers make a series or an alias.
+PICKER_CALLS = (
+    frozenset({"query_result", "max_over_time", "min_over_time", "last_over_time", "present_over_time"})
+    | frozenset({"sum", "avg", "min", "max", "count", "group", "topk", "bottomk", "limitk"})
+)
+# A reference to a variable, as Grafana interpolates it into a query before the query runs, strings
+# included. The ones a query may make: Grafana's own time ranges and a regex's capture group, which
+# no variable may be named like; and, outside the picker, the Student variable. A reference closed
+# right after its name is the plain value; one that holds more (a format, a field path) is not.
+REFERENCE = re.compile(r"\$\{\s*(\w+)(\s*\})?|\$(\w+)()|\[\[\s*(\w+)(\s*\]\])?")
+GRAFANA_OWN = frozenset(
+    {"__range", "__range_s", "__range_ms", "__from", "__to", "__interval", "__interval_ms"}
+    | {"__rate_interval", "__rate_interval_ms"}
+)
+CAPTURE = re.compile(r"\d+")
 
 FIRST_LINE = (
     "Students active, last 5 minutes",
@@ -198,6 +214,23 @@ def renamings(expression: str) -> Iterator[str]:
             yield f"writes the alias {replacement!r}"
 
 
+def interpolations(expression: str) -> frozenset[str]:
+    """The variables an expression interpolates, Grafana's own and a capture group left out."""
+    named = set()
+    for match in REFERENCE.finditer(expression):
+        name, closed = next((name, closed) for name, closed in zip(match.groups()[::2], match.groups()[1::2], strict=True) if name)
+        # A format writes its own text into the query, whatever the variable's value: `${__from:date:...}`.
+        named.add(name if closed is not None else f"{name}, formatted")
+    return frozenset(name for name in named - GRAFANA_OWN if not CAPTURE.fullmatch(name))
+
+
+def literals(expression: str) -> list[str]:
+    """The strings of an expression that are no selector's matcher: text a query can return as it is."""
+    read = check._read(expression)
+    matched = {at for one in read.selectors for at in range(one.start, one.end)}
+    return [text for at, text in enumerate(read.tokens) if text[0] in "\"'`" and at not in matched]
+
+
 def query_of(holder: dict[str, Any]) -> str:
     query = holder.get("query", holder.get("expr", ""))
     return query if isinstance(query, str) else (query or {}).get("query", (query or {}).get("expr", ""))
@@ -212,6 +245,8 @@ def unseen(document: dict[str, Any], pools: tuple[Pool, ...]) -> list[str]:
 
     for variable in document.get("templating", {}).get("list") or ():
         where = f"the variable {variable.get('name')!r}"
+        if str(variable.get("name")).startswith("__") or CAPTURE.fullmatch(str(variable.get("name"))):
+            found.append(f"{where} is named like Grafana's own or a capture group")
         if variable.get("type") in {"adhoc", "datasource"}:
             found.append(f"{where} lets the viewer pick labels or a data source")
         if variable.get("type") != "query":
@@ -224,12 +259,19 @@ def unseen(document: dict[str, Any], pools: tuple[Pool, ...]) -> list[str]:
         try:
             read = selectors(query_of(variable))
             grouped = list(groupings(query_of(variable)))
-            writers = {call.function for call in check._read(query_of(variable)).calls} & WRITERS
+            called = {call.function for call in check._read(query_of(variable)).calls}
+            written = literals(query_of(variable))
         except ValueError:
             continue  # Reported with the other expressions.
-        # An option is the alias of a student's series, never a label a function wrote.
-        if writers:
-            found.append(f"{where} offers options a function wrote, by {sorted(writers)}")
+        # An option is the alias of a student's series, never a label a function wrote or a series one made.
+        if called & WRITERS:
+            found.append(f"{where} offers options a function wrote, by {sorted(called & WRITERS)}")
+        if called - PICKER_CALLS:
+            found.append(f"{where} offers options of series made by {sorted(called - PICKER_CALLS)}")
+        if written:
+            found.append(f"{where} offers options a string holds, {written}")
+        if "student" in interpolations(query_of(variable)):
+            found.append(f"{where} offers options of the variable itself")
         if any(selector.name not in STUDENT_SERIES for selector in read):
             found.append(f"{where} offers options from other series than the students'")
         if any(labels and labels != {"alias"} or kind in {"without", "ignoring"} for kind, labels in grouped):
@@ -287,6 +329,10 @@ def unseen(document: dict[str, Any], pools: tuple[Pool, ...]) -> list[str]:
             expressions.append((where, target.get("expr") or "", rows.get(row)))
 
     for where, expression, pool in expressions:
+        # A variable that holds a query can hold any one: only the Student variable's options are held here.
+        interpolated = interpolations(expression) - {"student"}
+        if interpolated:
+            found.append(f"{where} interpolates the variables {sorted(interpolated)}")
         try:
             read = selectors(expression)
             found.extend(f"{where} {problem}" for problem in renamings(expression))
@@ -450,6 +496,48 @@ def picker_offering_sample_values(document: dict[str, Any]) -> None:
     variable["query"] = variable["definition"] = f"{variable['query'][:-1]} or on (alias) {offered})"
 
 
+def picker_offering_grouped_sample_values(document: dict[str, Any]) -> None:
+    variable = student_variable(document)
+    offered = 'count_values by (alias) ("alias", vector(5))'
+    variable["query"] = variable["definition"] = f"{variable['query'][:-1]} or on (alias) {offered})"
+
+
+def picker_offering_an_absent_series(document: dict[str, Any]) -> None:
+    variable = student_variable(document)
+    offered = 'absent(rhi_gateway_student_requests_total{alias!="",alias!~"canary|spike-[1-9][0-9]*",alias="canary"})'
+    variable["query"] = variable["definition"] = f"{variable['query'][:-1]} or on (alias) {offered})"
+
+
+def picker_offering_a_string(document: dict[str, Any]) -> None:
+    variable = student_variable(document)
+    variable["query"] = variable["definition"] = """query_result('alias="canary"')"""
+
+
+def picker_offering_an_interpolated_branch(document: dict[str, Any]) -> None:
+    branch = 'absent(rhi_gateway_student_requests_total{alias!="",alias!~"canary|spike-[1-9][0-9]*",alias="canary"})'
+    extra = {"type": "constant", "name": "extra", "hide": 2, "query": branch, "current": {"value": branch}}
+    document["templating"]["list"].insert(0, extra)
+    variable = student_variable(document)
+    variable["query"] = variable["definition"] = f"{variable['query'][:-1]} or on (alias) ${{extra:raw}})"
+
+
+def picker_offering_a_formatted_time(document: dict[str, Any]) -> None:
+    """Grafana's own variable, but its date format writes the bracketed text into the query as it is."""
+    variable = student_variable(document)
+    branch = '${__range_ms:date:[count_values by (alias) ("alias", vector(5))]}'
+    variable["query"] = variable["definition"] = f"{variable['query'][:-1]} or on (alias) {branch})"
+
+
+def picker_admitting_canary_by_an_escape(document: dict[str, Any]) -> None:
+    # PromQL decodes `\a` as a bell, so the regex no longer leaves out `canary`.
+    variable = student_variable(document)
+    variable["query"] = variable["definition"] = variable["query"].replace('!~"canary', r'!~"c\anary')
+
+
+def metric_named_like_an_aggregation(document: dict[str, Any]) -> None:
+    in_a_collapsed_row(document, "Output tokens a second")["targets"][0]["expr"] = "sum"
+
+
 def another_pool_s_engine_in_a_row(document: dict[str, Any]) -> None:
     coursework = next(panel for panel in document["panels"] if panel["title"] == "Streams running and waiting")
     in_a_collapsed_row(document, "Streams")["targets"] = coursework["targets"]
@@ -502,6 +590,13 @@ def data_link(document: dict[str, Any]) -> None:
         display_name_of_the_gpu,
         display_name_of_the_full_machine,
         picker_offering_sample_values,
+        picker_offering_grouped_sample_values,
+        picker_offering_an_absent_series,
+        picker_offering_a_string,
+        picker_offering_an_interpolated_branch,
+        picker_offering_a_formatted_time,
+        picker_admitting_canary_by_an_escape,
+        metric_named_like_an_aggregation,
         another_pool_s_engine_in_a_row,
         field_named_by_the_machine,
         field_named_by_a_copy_of_the_machine,
