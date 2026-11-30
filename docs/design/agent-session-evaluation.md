@@ -1,6 +1,6 @@
 # Measuring how many students a pool can serve and what their agents can finish
 
-**Proposed design.** Give the operator one skill invocation to open a GitHub experiment issue, book a bounded session on a deployed pool, exercise it through the student gateway, and post the results on the issue. The decision is specific to a class size, session shape, host count and serving configuration. A configuration qualifies when students receive usable streams **and** their agents complete the required tasks under that load. Among qualifying configurations, compare host cost per class-hour and time to a correct result.
+**Design.** Give the operator one skill invocation to open a GitHub experiment issue, book a bounded session on a deployed pool, exercise it through the student gateway, and post the results on the issue. The decision is specific to a class size, session shape, host count and serving configuration. A configuration qualifies when students receive usable streams **and** their agents complete the required tasks under that load. Among qualifying configurations, compare host cost per class-hour and time to a correct result.
 
 ## What we already know
 
@@ -17,7 +17,7 @@ The last row is the reason to run this experiment. It has the highest throughput
 
 ## How the operator runs it
 
-The proposed repository skill is **`$evaluate`** in Codex and **`/evaluate`** in Claude Code. The operator picks the pool, student count, host count and maximum booking duration. For example, this opens a new experiment issue and requests one host for up to three hours, including the capacity wait. The short screen runs as soon as the host is serving.
+The repository skill is **`$evaluate`** in Codex and **`/evaluate`** in Claude Code. The operator picks the pool, student count, host count and maximum booking duration. For example, this opens a new experiment issue and requests one host for up to three hours, including the capacity wait. The short screen runs as soon as the host is serving.
 
 ```text
 $evaluate run --profile screen --pool coursework --students 8 --instances 1 --for 3h --issue new
@@ -25,7 +25,7 @@ $evaluate run --profile screen --pool coursework --students 8 --instances 1 --fo
 
 One invocation covers booking, waiting, execution, grading, cleanup and posting the results. The model, instance type and engine configuration must already be deployed to the selected pool. Booking requests the specified number of hosts of that configuration through the existing scaler. Changing weights or vLLM settings for a candidate still goes through the project's deployment process. [Session runbook](../runbooks/sessions.md) · [Engine and image changes](../runbooks/image-and-engine-upgrade.md)
 
-The proposed shared skill is a thin front end to `scripts/evaluate.sh`. Keep the invocation instructions in the repository's paired skill directories and the workflow in one tested controller. A Linux load driver outside the fleet runs the locked uv environment and trial containers. Its location, CPU allocation and network path stay fixed across comparisons. For invocation from a coding agent, an operator-started driver accepts a typed local request through an owner-only socket and returns the run ID, issue URL and status. The driver owns the operator's scoped AWS session and GitHub issue-writer access. The skill and student harnesses receive neither credential. Exiting the chat leaves the driver processing the run. An operator in a terminal can run the same controller directly.
+The shared skill is a thin front end to `scripts/evaluate.sh`. Keep the invocation instructions in the repository's paired skill directories and the workflow in one tested controller. A Linux load driver outside the fleet runs the locked uv environment and trial containers. Its location, CPU allocation and network path stay fixed across comparisons. For invocation from a coding agent, an operator-started driver accepts a typed local request through an owner-only socket and returns the run ID, issue URL and status. The driver owns the operator's scoped AWS session and GitHub issue-writer access. The skill and student harnesses receive neither credential. Exiting the chat leaves the driver processing the run. An operator in a terminal can run the same controller directly.
 
 ```sh
 # Preview work, time and host-hours offline
@@ -145,12 +145,5 @@ Start the first comparison with one and two hosts of the same build at the same 
 - Anthropic's agent evaluations distinguish a task, a trial and the resulting environment state. That distinction motivates checking solver feasibility, tables, figures and source grounding directly. Repeated trials expose failures a single successful demonstration would hide. [Demystifying evals for AI agents](https://www.anthropic.com/research/demystifying-evals-for-ai-agents)
 
 ## Implementation and proof
-
-| Increment | Repository work | Demonstration |
-| --- | --- | --- |
-| 1. Offline contract | Add the proposed CLI wrapper, controller, manifest, suite, schemas and offline report reader under `scripts/evaluate.sh` and `tools/evaluate/`. Put tool tests under `tools/evaluate/tests/`. Pin any new direct dependencies and document setup. | Same suite/seed produces the same schedule hash. A saved numeric bundle reproduces its scorecard. A missing trial, truncated stream or incompatible reference cannot yield a pass. |
-| 2. Capacity | Extract reusable S5 readers and verdict logic where needed. Add independently scheduled seats, frozen request fixtures, release/config verification, driver lag and failure accounting. Keep the existing spike callers and status schema working. | Mock gateway exercises all routes, per-student identity, partial streams, cancellation and mixed releases. Live operator check shows the requested hosts and both class shapes with complete telemetry. |
-| 3. Quality | Package locked harnesses and the solver in a pinned trial image. Use a committed dependency lock for transitive harness installs. Add the tasks, references, offline search and graders. Implement loaded-seat substitution and bounded cleanup. | Reference artifacts pass and known-bad artifacts fail on every instance. A forced timeout counts as an attempt. On a container host, an interrupted run leaves no worker and resumes to a report with every required cell accounted for. |
-| 4. Operator workflow | Add the paired evaluate skill, operator-side driver, bounded booking and issue publisher. Render comparisons and public exports. | Exercise a competing booking, late capacity, cancellation, a changed booking and ambiguous GitHub writes with test doubles. Run one operator-launched screen on a deployed pool. Verify an issue precedes the booking, cleanup releases only the owned booking, and a publication retry posts one scorecard without running inference again. |
 
 The live proof requires an operator with a deployed pool, GPU capacity, canary and telemetry access, permission to manage its measurement booking, and GitHub issue write access. Local protocol and grader checks can use the mock engine or recorded numeric fixtures. Real benchmark runs and their verdicts belong to the operator. The normal test gate can exercise pure reporting and grading logic on fixtures.
