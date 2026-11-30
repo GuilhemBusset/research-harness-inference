@@ -5,8 +5,8 @@ This module is not a job. A spike that runs a client imports it as `forwarder`.
 
 **The clients** (`Client`): Claude Code and Codex at the versions `spikes/harnesses.py` pins and
 installs, Codex once with its default timer and once with the profile `rhi login` writes, and a
-script of each SDK of the group `spikes`. A login writes no stream timeout any more, so the two
-are the same client today.
+script of each SDK of the group `spikes`. A login writes no stream timeout, so the two are the same
+client.
 
 **The home.** Each run of a client has a home of its own, holding what `rhi login` writes there
 (`rhi_cli.harness`): Claude Code's settings, Codex's profile `rhi` (for Codex with its default
@@ -361,9 +361,8 @@ class Forwarder:
 
 
 def refused(request: Exchange) -> bool:
-    """Whether the gateway answered the request with an error rather than holding it to its answer:
-    an error status (a held stream is answered 200 at once, a held call only when it ends or when
-    the client gives up), or an error event that ended a stream, such as the end of the hold."""
+    """Whether the gateway answered the request with an error: an error status, or an error event
+    that ended a stream."""
     return request.cause is not None or (request.status is not None and request.status != HTTPStatus.OK)
 
 

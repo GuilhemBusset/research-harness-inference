@@ -11,9 +11,9 @@ no telemetry: the hosts of a cell and its counters are read elsewhere.
 concurrency limit, cache salt and gateway affinity. Slot `s` of a cell is a conversation of seat
 `s // n`, where `n` is the suite's conversations of the cell's shape: one in hands-on, two in
 several-agents, which therefore advance independently under one key. Seat `i` has key `i` of the
-keys given, each counted once, and is student `i` in the records; a key is never recorded. A live cell reserves its
-first seat (`reserved_seats`) for the live task and whatever that task fans out to: the replay
-takes the seats after it and sends nothing with that seat's key.
+keys given, each counted once, and is student `i` in the records; a key is never recorded. A live
+cell reserves its first seat (`reserved_seats`) for the live task and whatever that task fans out
+to: the replay takes the seats after it and sends nothing with that seat's key.
 
 **Independent conversations.** Each slot runs on its own: its conversation's first request is
 sent at the slot's planned arrival, and every later one when the stream of the request before has

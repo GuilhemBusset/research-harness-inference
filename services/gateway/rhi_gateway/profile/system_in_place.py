@@ -1,4 +1,5 @@
-"""The request profile's entry for system messages placed mid-conversation (system design, sections 6.1 and 6.2, step 4).
+"""The request profile's entry for system messages placed mid-conversation (system design, sections
+6.1 and 6.2, step 4).
 
 Claude Code places short system messages in the middle of a conversation and changes them from turn
 to turn. The coursework model's chat template wants system text first, so vLLM moves every system

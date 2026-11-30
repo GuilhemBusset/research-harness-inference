@@ -44,8 +44,7 @@ root = [
 ]
 
 [src]
-# What is checked: the tools, the app's entry point (app.py, which arrives with the CDK app), the
-# roots above and the tests.
+# What is checked: the tools, the app's entry point (app.py), the roots above and the tests.
 include = [
     # Every tool, the engine among them, by its folder.
     "tools",

@@ -108,26 +108,28 @@ body its filter refuses, `engine_error` for an engine it lost or that failed oth
 too large (413) counts bytes, not tokens, so a grown turn refused so is counted apart
 (`undetermined_refusals`), with the status of every refused turn.
 
-**The replay.** The Claude Code session of the task, every request the forwarder saw answered,
-side queries and token counts included, with the pauses between them, is replayed through the gateway with the load
-generator (`loadgen.replay`) as a canary student that has sent nothing in the job, so its cache
-starts empty. The engine's input and cached input token counters, by the names of the per-engine
-table (`rhi_common.engine_metrics`), are read at the replay's own start, which comes a whole
-scrape interval after the job's earlier traffic, so that the last scrape before it holds all of
-that traffic and none of the replay; the end is read for a scrape after the replay's end. Both are
-read once the workspace holds that scrape, so that the counters hold the replay's last answers. Each instance is named by its order of appearance in the job, never by its own name.
+**The replay.** The Claude Code session of the task, every request the forwarder saw answered, side
+queries and token counts included, with the pauses between them, is replayed through the gateway
+with the load generator (`loadgen.replay`) as a canary student that has sent nothing in the job, so
+its cache starts empty. The engine's input and cached input token counters, by the names of the
+per-engine table (`rhi_common.engine_metrics`), are read at the replay's own start, which comes a
+whole scrape interval after the job's earlier traffic, so that the last scrape before it holds all
+of that traffic and none of the replay; the end is read for a scrape after the replay's end. Both
+are read once the workspace holds that scrape, so that the counters hold the replay's last answers.
+Each instance is named by its order of appearance in the job, never by its own name.
 
 **The build** is the one the pool's lifecycle agents report (`rhi_lifecycle.serving.RELEASE_METRIC`)
 over the run, read once the workspace holds the scrape after it (`s5_capacity.in_service_of`); it is
 `null` when they reported none, or two, or when the workspace could not be read: the run's line is
 written all the same, and a line `step_failed` names the reading that failed.
 
-**No key and no text from AWS.** Every line goes through `Lines`, which refuses one that holds a
-key of the job. An error is recorded by the type's name, never its message, and a cause only when
-it is one of the names the gateway and the engines publish (`KNOWN_CAUSES`). An error that stops
-the job, before or between its steps, is a line `job_failed` with its type's name, and the job
-exits 1: no traceback reaches the log. The task's check, which runs the model a harness wrote,
-runs with none of the job's credentials, nor the variables that say where CodeBuild keeps them. The answers of the harnesses are read for what they hold, never copied.
+**No key and no text from AWS.** Every line goes through `Lines`, which refuses one that holds a key
+of the job. An error is recorded by the type's name, never its message, and a cause only when it is
+one of the names the gateway and the engines publish (`KNOWN_CAUSES`). An error that stops the job,
+before or between its steps, is a line `job_failed` with its type's name, and the job exits 1: no
+traceback reaches the log. The task's check, which runs the model a harness wrote, runs with none of
+the job's credentials, nor the variables that say where CodeBuild keeps them. The answers of the
+harnesses are read for what they hold, never copied.
 
 **What the job is given**, in its environment, as the owner starts it (`rhi-spike-s3_harness_task`):
 

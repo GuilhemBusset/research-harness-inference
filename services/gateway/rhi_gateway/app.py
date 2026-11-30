@@ -52,13 +52,14 @@ check, so it gets the answer a request would get. Every request the check lets t
 forwarded as it is (`rhi_gateway.proxy.Proxy.forward`): the gateway answers no request 200 before
 the engine does, sends no keep-alive of its own and asks the scaler for nothing.
 
-**In flight** (section 7.2): in the task's count (`rhi_gateway.experience`), which the gateway
-keeps with its metrics, a request counts as in flight from its forwarding, once its reservation is
-made, to its end, which the settlement marks. Token counting is never counted, and neither is
-anything the local routes answer. The student's own count of the gateway's metrics
-(`rhi_gateway.metrics.Metrics.forwarded`) starts and ends at the same two moments, by the alias
-and the key of the record confirmed once the reservation is made. `build_app` given the readiness reader runs its cycle for as long
-as the application does.
+**In flight** (section 7.2): in the task's count (`rhi_gateway.experience`), which the gateway keeps
+with its metrics, a request counts as in flight from its forwarding, once its reservation is made,
+to its end, which the settlement marks. Token counting is never counted, and neither is anything the
+local routes answer. The student's own count of the gateway's metrics
+(`rhi_gateway.metrics.Metrics.forwarded`) starts and ends at the same two moments, by the alias and
+the key of the record confirmed once the reservation is made.
+
+`build_app` given the readiness reader runs its cycle for as long as the application does.
 
 The models, status and hello routes are answered by `rhi_gateway.local`: `build_app` fills
 their slots from the `LocalRoutes` it is given.
@@ -322,7 +323,8 @@ class Pools:
 
 @dataclass(frozen=True)
 class Forwarding:
-    """What the forwarded routes are made of: who is let in, the concurrency slots, the filters, the pools and the proxy.
+    """What the forwarded routes are made of: who is let in, the concurrency slots, the filters, the
+    pools and the proxy.
 
     `filters` holds the body filter of each forwarded route of the table, under its entry. The
     longest a request may run is the proxy's.

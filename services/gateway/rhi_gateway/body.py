@@ -40,15 +40,17 @@ Every refusal is a `GatewayError` with the cause `request_refused`, which the re
 `rhi_gateway.errors` turn into the 400 of the design's step 8. Its message is one of this module's constants,
 for the gateway's own use: nothing the client sent is in it.
 
-**The allow-list** is given by the caller: each wire format has its own, written elsewhere. It is
-a `Fields` (an object: the fields kept, and what describes each), which may hold `Items` (an
-array: what describes each item), `KEEP` (a value kept whole) and `Limit` (a number clamped).
-Where it describes an object, an object is filtered, a string, a number, a boolean or a null is
-kept as it is (it holds no field to drop), and an array is refused; the same holds, turned round,
-where it describes an array. A name the format gives both shapes is a `Shapes`, which describes
-the object and the array, each as strictly as it would be alone. An object some of whose types
-keep fields the others do not is a `Kinds`, which describes each such type apart. `KEEP` is for a value that is data to the engine and holds no media:
-a tool's schema, a tool call's arguments. Nothing below a `KEEP` is looked at.
+**The allow-list** is given by the caller: each wire format has its own, written elsewhere. It is a
+`Fields` (an object: the fields kept, and what describes each), which may hold `Items` (an array:
+what describes each item), `KEEP` (a value kept whole) and `Limit` (a number clamped). Where it
+describes an object, an object is filtered, a string, a number, a boolean or a null is kept as it is
+(it holds no field to drop), and an array is refused; the same holds, turned round, where it
+describes an array. A name the format gives both shapes is a `Shapes`, which describes the object
+and the array, each as strictly as it would be alone. An object some of whose types keep fields the
+others do not is a `Kinds`, which describes each such type apart.
+
+`KEEP` is for a value that is data to the engine and holds no media: a tool's schema, a tool call's
+arguments. Nothing below a `KEEP` is looked at.
 
 **Media.** The engine can be made to fetch an address it is given, so a reference is forwarded
 only as inline data. At every level the allow-list describes, a field named `url`, `image_url`,

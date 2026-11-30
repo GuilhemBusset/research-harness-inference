@@ -142,7 +142,10 @@ def _pools(config: Config) -> str:
 
 
 def fleet_stat(config: Config) -> stat_builders.Panel:
-    """The machines in service while their pool's session is active, and those booked, over the configuration's pools, now."""
+    """The machines in service while their pool's session is active, and those booked.
+
+    Over the configuration's pools, now.
+    """
     pools = {rules.POOL: _pools(config)}
     in_service = rules.selector(rules.IN_SERVICE, matching=pools)
     active = rules.selector(rules.SESSION_ACTIVE, matching=pools)

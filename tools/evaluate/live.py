@@ -30,10 +30,10 @@ alone. Neither it nor `resolve` looks up the students' tables or reads the whole
 
 The release every selected host must serve is the release parameter's image digest and model
 revision; `releases` gives what each host's lifecycle agent reports of the same two in its latest
-scrape, from the workspace (`current_releases`): a host whose latest scrape says two releases
-serves none the driver admits. The gateway is ready when its status says the pool is `ready`, as a canary student
-reads it. A lookup that cannot be made is `Unresolved`, naming the preflight check it fails: the
-controller reports it and creates, books and sends nothing. Nothing resolved here is printed or
+scrape, from the workspace (`current_releases`): a host whose latest scrape says two releases serves
+none the driver admits. The gateway is ready when its status says the pool is `ready`, as a canary
+student reads it. A lookup that cannot be made is `Unresolved`, naming the preflight check it fails:
+the controller reports it and creates, books and sends nothing. Nothing resolved here is printed or
 written: the keys, the addresses and the identifiers stay in the driver's process.
 
 What the load driver records of itself (`contracts.Run`): the checkout's commit, the lock's digest,

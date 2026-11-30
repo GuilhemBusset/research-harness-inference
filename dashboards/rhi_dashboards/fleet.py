@@ -1,4 +1,5 @@
-"""The fleet and scaling dashboard: what each session requested against what is available, and each instance's telemetry.
+"""The fleet and scaling dashboard: what each session requested against what is available, and each
+instance's telemetry.
 
 The first of the six dashboards of the system design (section 7.3), for requirement R5. Its first
 row shows the four objectives of section 7.3 (`rhi_dashboards.objectives`), each against its
@@ -215,7 +216,10 @@ def session(pool: Pool) -> stat_builders.Panel:
 
 
 def counts(pool: Pool) -> timeseries_builders.Panel:
-    """The instances the pool's session requests, those asked of AWS, and those waiting for capacity, starting and in service."""
+    """The instances the pool's session requests.
+
+    Those asked of AWS, and those waiting for capacity, starting and in service.
+    """
     queries = {legend: rules.selector(metric, {rules.POOL: pool.name}) for legend, metric in COUNTS.items()}
     return _queries(_graph(COUNTS_TITLE), queries).decimals(0).min(0)
 

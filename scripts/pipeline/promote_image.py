@@ -21,8 +21,8 @@ list. In this order it:
 5. terminates the canary, whatever came of it;
 6. only when the line said the engine served, writes the candidate's ID to the pool's image
    parameter, `/rhi/images/<pool>` (`rhi.pools.image`), and then, only once that write has
-   succeeded, starts an execution of this project's pipeline, so that the next deployment takes
-   the image and refreshes the pool.
+   succeeded, starts an execution of this project's pipeline, so that the next deployment writes the
+   image into the pool's launch template.
 
 Any other end writes nothing, starts nothing, and exits non-zero with a cause from `Cause`. The job
 prints the pool, the image and the cause, and never a message of AWS.
@@ -240,8 +240,9 @@ class Promotion:
         raise Refused(Cause.NOT_STARTED)
 
     def watch(self, instance: str) -> tuple[bool, str | None]:
-        """Whether the canary's line says its engine served, and the stage it failed at. Raises `Refused` when the instance
-        stops before it writes a line, or when the time limit passes first."""
+        """Whether the canary's line says its engine served, and the stage it failed at. Raises
+        `Refused` when the instance stops before it writes a line, or when the time limit passes
+        first."""
         from botocore.exceptions import BotoCoreError, ClientError
 
         end = self.clock() + self.timeout

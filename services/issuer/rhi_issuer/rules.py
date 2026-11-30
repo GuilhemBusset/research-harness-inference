@@ -253,7 +253,10 @@ def _release_lock(github_id: int, holder: str, keys: Any) -> None:
 
 
 def _ledger(record: StudentKey, existing: list[StudentKey], replaced: list[StudentKey], now: int) -> list[str]:
-    """What the new key's `ledger` names: the keys left active, and the keys issued over this UTC day, itself included."""
+    """What the new key's `ledger` names.
+
+    The keys left active, and the keys issued over this UTC day, itself included.
+    """
     revoked = {old.key_hash for old in replaced}
     day_start = _day_start(now)
     named = {record.key_hash}

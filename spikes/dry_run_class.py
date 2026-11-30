@@ -34,10 +34,9 @@ have. A conversation that ends on a request not answered 200, or that failed, is
 next after `AFTER_REFUSAL_SECONDS`. A request that failed, or whose stream carried the gateway's
 error event, ends its conversation as a refusal does: the next one opens with a first turn.
 
-**Whether a request was held** is the gateway's own decision, which its answer carries in the
-header `loadgen.HELD_HEADER` (`loadgen.Record.held`), whether or not the hold lasted long
-enough for a keep-alive. A keep-alive in the stream decides nothing: an engine may open its own
-stream with a comment or a `ping`, which a warm request then gets too.
+**Whether a request was held** is read from the header `loadgen.HELD_HEADER`
+(`loadgen.Record.held`). The gateway holds no request (section 5.3), so it reads false on every
+request.
 
 **The hour's bounds.** The hour starts once the pool is ready and ends `duration` seconds later,
 both written in `hour_started`. The readings of the start and the end are of the workspace as it

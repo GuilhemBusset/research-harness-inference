@@ -10,9 +10,9 @@ limit and workaround is read later, from the first real run's data, by an issue 
 
 **The harness** is the Claude Code `spikes/harnesses.py` pins, with its default settings, as spike
 S3's first part runs it (`s3_harness_task`): what `rhi login` writes, the auto-compact window
-included, its key from `rhi token`, no model, effort or window of its own, through a forwarder that sends every request to the gateway
-with the pool's name as its model and records each exchange. It runs with no one to ask, so the
-tools of the steps may be used without asking (`ALLOWED_TOOLS`).
+included, its key from `rhi token`, no model, effort or window of its own, through a forwarder that
+sends every request to the gateway with the pool's name as its model and records each exchange. It
+runs with no one to ask, so the tools of the steps may be used without asking (`ALLOWED_TOOLS`).
 
 **The session** is one conversation in one folder, a turn (`claude -p`) for each step, each turn
 after the first resuming it by the id Claude Code gave (`--resume`):
@@ -30,11 +30,11 @@ The skill and the tool both arrive in the middle of the session, as a pack's do.
 `echo` on keeps the MCP configuration, so the tool is not removed again. Each step's line holds,
 besides its result, what shows how the result came about: whether the skill was called, whether a
 request declared echo, whether Claude Code sent the PDF as a document block, whether a tool returned
-its text and whether the answer names the PDF's word, how many agents it started and how many in one message, and whether the web
-search was called, failed, and returned addresses. An agent asked for counts as started only once a
-subagent's message names its call or its call returned no error. A reply that says the search could
-not be made is no search answer: only an address the search itself returned counts, its path as
-written.
+its text and whether the answer names the PDF's word, how many agents it started and how many in one
+message, and whether the web search was called, failed, and returned addresses. An agent asked for
+counts as started only once a subagent's message names its call or its call returned no error. A
+reply that says the search could not be made is no search answer: only an address the search itself
+returned counts, its path as written.
 
 **What is recorded**, one JSON object a line on standard output, which the spike jobs' log group
 keeps (`s3_harness_task.Lines`). Every line has `at`, its UTC time, and `kind`:

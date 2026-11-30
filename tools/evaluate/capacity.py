@@ -45,11 +45,12 @@ repetitions is reported beside them.
 - `pass`: every floor met.
 
 **Times and speeds.** Time to first output runs from the send to the first output-bearing event
-(`first_output_ms`), of every request that had one, failed or not, as S5 reads it; time to the
-first answer that is not reasoning is shown beside it. First turns (turn 0) and later turns are
-read apart, and only later turns are held to the floor. A stream's speed is `(output_tokens - 1) / (last_output - first_output)` for a
-completed request with at least two output tokens and two distinct times, as
-`streams.Attempt.output_tokens_per_second` reads it. Percentiles are `common.percentile`.
+(`first_output_ms`), of every request that had one, failed or not, as S5 reads it; time to the first
+answer that is not reasoning is shown beside it. First turns (turn 0) and later turns are read
+apart, and only later turns are held to the floor. A stream's speed is
+`(output_tokens - 1) / (last_output - first_output)` for a completed request with at least two
+output tokens and two distinct times, as `streams.Attempt.output_tokens_per_second` reads it.
+Percentiles are `common.percentile`.
 
 **Failures** are every request that did not complete, midstream (a cut stream, an error event in
 a 200) or before (a transport error, an HTTP refusal), over every attempt sent: a count, a share,
