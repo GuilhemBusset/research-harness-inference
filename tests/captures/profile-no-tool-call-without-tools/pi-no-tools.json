@@ -1,0 +1,101 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {
+      "host": "gateway.example.com",
+      "content-type": "application/json",
+      "user-agent": "rhi-capture-recorder"
+    },
+    "body": "{\"model\":\"coursework\",\"messages\":[{\"role\":\"developer\",\"content\":\"You are a research assistant. Be concise.\\n\\n<cwd>\\n/some/workspace\\n</cwd>\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What is in README.md?\"}]}],\"stream\":true,\"stream_options\":{\"include_usage\":true},\"store\":false,\"max_completion_tokens\":32000,\"reasoning_effort\":\"low\"}"
+  },
+  "profile": {
+    "request_profile": [
+      "no_tool_call_without_tools"
+    ]
+  },
+  "forward": {
+    "model": "coursework",
+    "messages": [
+      {
+        "role": "developer",
+        "content": "You are a research assistant. Be concise.\n\n<cwd>\n/some/workspace\n</cwd>"
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "What is in README.md?"
+          }
+        ]
+      }
+    ],
+    "stream": true,
+    "stream_options": {
+      "include_usage": true
+    },
+    "max_completion_tokens": 32000,
+    "reasoning_effort": "low",
+    "bad_words": [
+      "<tool_call>",
+      "<function="
+    ]
+  },
+  "answer": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/event-stream; charset=utf-8"
+    },
+    "body": [
+      "data: {\"id\":\"chatcmpl-6f1d2b9a4c8e07d35a1b2c3d\",\"object\":\"chat.completion.chunk\",\"created\":1800000000,\"model\":\"coursework\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n",
+      "\n",
+      "data: {\"id\":\"chatcmpl-6f1d2b9a4c8e07d35a1b2c3d\",\"object\":\"chat.completion.chunk\",\"created\":1800000000,\"model\":\"coursework\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"The user\"},\"finish_reason\":null}]}\n",
+      "\n",
+      "data: {\"id\":\"chatcmpl-6f1d2b9a4c8e07d35a1b2c3d\",\"object\":\"chat.completion.chunk\",\"created\":1800000000,\"model\":\"coursework\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\" asks what\"},\"finish_reason\":null}]}\n",
+      "\n",
+      "data: {\"id\":\"chatcmpl-6f1d2b9a4c8e07d35a1b2c3d\",\"object\":\"chat.completion.chunk\",\"created\":1800000000,\"model\":\"coursework\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\" README.md\"},\"finish_reason\":null}]}\n",
+      "\n",
+      "data: {\"id\":\"chatcmpl-6f1d2b9a4c8e07d35a1b2c3d\",\"object\":\"chat.completion.chunk\",\"created\":1800000000,\"model\":\"coursework\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\" holds.\"},\"finish_reason\":null}]}\n",
+      "\n",
+      "data: {\"id\":\"chatcmpl-6f1d2b9a4c8e07d35a1b2c3d\",\"object\":\"chat.completion.chunk\",\"created\":1800000000,\"model\":\"coursework\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\" I have no\"},\"finish_reason\":null}]}\n",
+      "\n",
+      "data: {\"id\":\"chatcmpl-6f1d2b9a4c8e07d35a1b2c3d\",\"object\":\"chat.completion.chunk\",\"created\":1800000000,\"model\":\"coursework\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\" tool to read\"},\"finish_reason\":null}]}\n",
+      "\n",
+      "data: {\"id\":\"chatcmpl-6f1d2b9a4c8e07d35a1b2c3d\",\"object\":\"chat.completion.chunk\",\"created\":1800000000,\"model\":\"coursework\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\" it, so I\"},\"finish_reason\":null}]}\n",
+      "\n",
+      "data: {\"id\":\"chatcmpl-6f1d2b9a4c8e07d35a1b2c3d\",\"object\":\"chat.completion.chunk\",\"created\":1800000000,\"model\":\"coursework\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\" say so.\"},\"finish_reason\":null}]}\n",
+      "\n",
+      "data: {\"id\":\"chatcmpl-6f1d2b9a4c8e07d35a1b2c3d\",\"object\":\"chat.completion.chunk\",\"created\":1800000000,\"model\":\"coursework\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"I cannot\"},\"finish_reason\":null}]}\n",
+      "\n",
+      "data: {\"id\":\"chatcmpl-6f1d2b9a4c8e07d35a1b2c3d\",\"object\":\"chat.completion.chunk\",\"created\":1800000000,\"model\":\"coursework\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" read files\"},\"finish_reason\":null}]}\n",
+      "\n",
+      "data: {\"id\":\"chatcmpl-6f1d2b9a4c8e07d35a1b2c3d\",\"object\":\"chat.completion.chunk\",\"created\":1800000000,\"model\":\"coursework\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" here: no\"},\"finish_reason\":null}]}\n",
+      "\n",
+      "data: {\"id\":\"chatcmpl-6f1d2b9a4c8e07d35a1b2c3d\",\"object\":\"chat.completion.chunk\",\"created\":1800000000,\"model\":\"coursework\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" tool was\"},\"finish_reason\":null}]}\n",
+      "\n",
+      "data: {\"id\":\"chatcmpl-6f1d2b9a4c8e07d35a1b2c3d\",\"object\":\"chat.completion.chunk\",\"created\":1800000000,\"model\":\"coursework\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" given. Run\"},\"finish_reason\":null}]}\n",
+      "\n",
+      "data: {\"id\":\"chatcmpl-6f1d2b9a4c8e07d35a1b2c3d\",\"object\":\"chat.completion.chunk\",\"created\":1800000000,\"model\":\"coursework\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" `cat README.md`\"},\"finish_reason\":null}]}\n",
+      "\n",
+      "data: {\"id\":\"chatcmpl-6f1d2b9a4c8e07d35a1b2c3d\",\"object\":\"chat.completion.chunk\",\"created\":1800000000,\"model\":\"coursework\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" and paste\"},\"finish_reason\":null}]}\n",
+      "\n",
+      "data: {\"id\":\"chatcmpl-6f1d2b9a4c8e07d35a1b2c3d\",\"object\":\"chat.completion.chunk\",\"created\":1800000000,\"model\":\"coursework\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" its text,\"},\"finish_reason\":null}]}\n",
+      "\n",
+      "data: {\"id\":\"chatcmpl-6f1d2b9a4c8e07d35a1b2c3d\",\"object\":\"chat.completion.chunk\",\"created\":1800000000,\"model\":\"coursework\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" and I will\"},\"finish_reason\":null}]}\n",
+      "\n",
+      "data: {\"id\":\"chatcmpl-6f1d2b9a4c8e07d35a1b2c3d\",\"object\":\"chat.completion.chunk\",\"created\":1800000000,\"model\":\"coursework\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" summarize it.\"},\"finish_reason\":null}]}\n",
+      "\n",
+      "data: {\"id\":\"chatcmpl-6f1d2b9a4c8e07d35a1b2c3d\",\"object\":\"chat.completion.chunk\",\"created\":1800000000,\"model\":\"coursework\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n",
+      "\n",
+      "data: {\"id\":\"chatcmpl-6f1d2b9a4c8e07d35a1b2c3d\",\"object\":\"chat.completion.chunk\",\"created\":1800000000,\"model\":\"coursework\",\"choices\":[],\"usage\":{\"prompt_tokens\":41,\"completion_tokens\":46,\"total_tokens\":87,\"completion_tokens_details\":{\"reasoning_tokens\":21}}}\n",
+      "\n",
+      "data: [DONE]\n",
+      "\n"
+    ]
+  },
+  "usage": {
+    "input_tokens": 41,
+    "output_tokens": 46
+  }
+}
