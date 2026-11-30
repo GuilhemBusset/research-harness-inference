@@ -49,7 +49,7 @@ the example's coursework pool, whose `max_instances` is 2.
 - **Ahead of a class:** the day before, for the checks; then, hours before the class, the booking
   (Act, step 1), and the reading of what arrives (Act, step 2).
 - **During a session:** the class needs more instances or fewer, or ends later or sooner (Act,
-  step 3).
+  step 3); the class watches the Class live dashboard on the room's screen (Act, step 5).
 - **When the class is over,** or when a pool must stop now, whatever it serves: the stop (Act,
   step 4). The end gives the GPUs back, and getting them again may take as long as the first time.
 
@@ -256,6 +256,40 @@ Do these the day before the class.
    pool's `drain_seconds` (300 by default) to finish, and the instances leave (section 5.1). A pool
    with no session booked or active has nothing to stop, which the command says, and that is no
    failure. Booking the pool again asks AWS for instances anew.
+
+5. **Project Class live to the class** while the session serves (system design, section 7.3). It
+   shows each student by alias, whether the student is idle, active or generating, the tokens each
+   one used, and how each pool's machines are booked and used. Before it is first projected, the
+   students have the signed privacy notice (`docs/privacy-notice.md`), which says what the class
+   sees.
+
+   Sign in to Grafana in the browser before you share the screen, so that the sign-in page is
+   never projected. Then open the dashboard in kiosk mode, in a tab of its own, at
+   https://example.com/grafana/d/class-live/class-live?kiosk&theme=dark&from=now-1h&to=now&refresh=30s
+   with the deployment's own domain in place of `example.com`: the last hour, refreshed every 30
+   seconds, with no menu and no controls. To follow one student, add `&var-student=<alias>` to the
+   address, with the student's roster alias; or leave kiosk mode and pick them in the Student
+   control at the top, one, several or All. Esc leaves kiosk mode. The Student control narrows the
+   student panels only: the machine panels always show the whole pool.
+
+   What the class sees:
+
+   - **Who's here** has one tile for each student seen in the time range, in the order of their
+     aliases. Grey: idle, seen in the range but not in the last 5 minutes. Blue: active, a request
+     or a generation in the last 5 minutes. Green: generating now, a generation still streaming.
+     One grey tile, "Nobody yet", while no student is there.
+   - **Tokens appear when a request ends**: the gateway counts a request's tokens once its answer
+     is complete, so a long generation turns its tile green at once, and its tokens show in the
+     minute of the first reading after it ended.
+   - **The machine panels** of a pool read "no session" while the scaler reports the pool's
+     session inactive, and "waiting for capacity" while the session is active and no machine is in
+     service. Allocation always shows the pool's four counts: requested, waiting for capacity,
+     starting and in service. The row of the configuration's `default_pool` is open; another pool's
+     row opens with one click on its title.
+
+   Share that tab only, never the whole screen or another window, and stop sharing before you
+   open any other dashboard: the others show what the class must not see, such as the per-student
+   errors and the instances.
 
 ## Verify
 

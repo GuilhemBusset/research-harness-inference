@@ -27,6 +27,7 @@ REPO = Path(__file__).resolve().parents[2]
 IMAGE_FOLDER = REPO / "services" / "grafana"
 EXAMPLE = config.load({"RHI_CONFIG": "example"})
 FLEET = "dashboards/fleet.json"
+CLASS_LIVE = "dashboards/class-live.json"
 OBJECTIVES_ROW = "Objectives, each pool's while its session is active"
 
 
@@ -102,6 +103,12 @@ def test_the_image_holds_its_folder_s_files_and_the_dashboards_of_the_configurat
 
     assert FLEET in dashboards
     assert built.fleet_rows() == [pool.name for pool in EXAMPLE.pools] == ["coursework", "mock"]
+
+
+def test_the_image_holds_the_class_live_dashboard_under_its_uid(cloud_assembly: Path) -> None:
+    held = image(cloud_assembly).files()
+    assert CLASS_LIVE in held
+    assert json.loads(held[CLASS_LIVE])["uid"] == "class-live"
 
 
 def test_the_same_configuration_gives_the_same_image(cloud_assembly: Path, tmp_path: Path) -> None:
