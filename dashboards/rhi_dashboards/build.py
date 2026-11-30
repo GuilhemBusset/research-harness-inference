@@ -6,9 +6,11 @@ defines, itself, these two names.
 - `dashboard(config)` returns the Grafana Foundation SDK's dashboard builder
   (`grafana_foundation_sdk.builders.dashboard.Dashboard`), with a fixed identifier (`uid`) and a
   title; or a tuple of them, the dashboard and a companion view of its numbers that needs a time
-  range of its own (Grafana gives every panel of a dashboard the dashboard's fixed dates). `config` is the configuration (`rhi.config.Config`): a pool is one of its entries and one
-  row of a dashboard (system design, section 4.2), so a module builds its rows from
-  `config.pools`, with the helpers of `rhi_dashboards.rules`.
+  range of its own (Grafana gives every panel of a dashboard the dashboard's fixed dates).
+
+  `config` is the configuration (`rhi.config.Config`): a pool is one of its entries and one row of a
+  dashboard (system design, section 4.2), so a module builds its rows from `config.pools`, with the
+  helpers of `rhi_dashboards.rules`.
 - `METRICS` declares where each metric name the dashboard queries comes from
   (`rhi_dashboards.rules.Declared`).
 

@@ -51,16 +51,16 @@ first rule), by the samples Prometheus took inside the window, from its start to
 series rose by since its sample before, or all of its value where it had none in the five minutes
 before or fell. The gateway creates a series on its first settlement for an alias (a new alias, a
 new task), already holding those tokens, and removes it when the alias's key is revoked, to create
-it again from zero if the alias is given a key: each time the series appears, or restarts lower,
-its value is tokens settled since, and is counted. A series is read by its latest sample in the
-five minutes up to each minute (`last_over_time`), not by Prometheus's instant value, so a series
-that settled and was removed between two minutes is counted. At every minute of the window after
-its start, the series' latest sample is compared with its latest a minute before, or, at the first
+it again from zero if the alias is given a key: each time the series appears, or restarts lower, its
+value is tokens settled since, and is counted. A series is read by its latest sample in the five
+minutes up to each minute (`last_over_time`), not by Prometheus's instant value, so a series that
+settled and was removed between two minutes is counted. At every minute of the window after its
+start, the series' latest sample is compared with its latest a minute before, or, at the first
 minute, with its latest at the window's start, so nothing settled before the start is counted and a
 restart in that first minute keeps what the series settled after it; from the last minute to the
-window's end, the same, from the window's start where no minute falls inside it. A restart inside a minute leaves out what the series settled in that minute
-before it. Grafana's server-side expressions divide the dollars, from CloudWatch, by the tokens,
-from Prometheus, in millions.
+window's end, the same, from the window's start where no minute falls inside it. A restart inside a
+minute leaves out what the series settled in that minute before it. Grafana's server-side
+expressions divide the dollars, from CloudWatch, by the tokens, from Prometheus, in millions.
 
 **The calendar windows are the dashboard's own range**: "this month" is from the start of the month
 to now, in UTC, as AWS bills, and "today" is the part of it from the start of the day. Grafana

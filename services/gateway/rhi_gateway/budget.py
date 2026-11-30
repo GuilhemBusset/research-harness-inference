@@ -86,24 +86,24 @@ block, and the caller keeps them off the event loop.
 **The affinity cookie** (section 5.5). The same two writes carry the cookie the internal load
 balancer set for the student and the request's pool, which keeps the student on one instance
 (`rhi_gateway.affinity`). It is the record's `affinity_cookies`, a map from a pool's name to the
-cookie, which holds no pool until a cookie is stored. The reservation's write returns the cookie
-the record holds for the request's pool (`Reservation.cookie`), and the settlement's write stores
-the one the request ended with, when it ended with one. So affinity costs no call of its own,
-whatever else is in flight, and every gateway task sees the same cookie. No other write touches
-the map: not the write that takes a reservation back, not the removal of expired leases, and a
-settlement that finds nothing to settle stores nothing. Only a withdrawal (`Ledger.withdraw`, and
-a reservation refused once written) deletes a day with its map, and only a day that holds what its
-opening carried from the day before, which the next opening carries again. The opening records in
-the day it writes the cookies and rebalance numbers it carried (`carried_maps`). A withdrawal
-deletes the day only while its maps still equal that record, with stand-ins alone and no tokens but 0
-(which only an earlier release can have added). The test reads the stored values, not a mark that every writer would have to maintain. So
-a settlement stored by a gateway task that predates the record, during a rollout where old and new
-tasks share the table, keeps the day as surely as one stored by a current task. A day written
-without the record, as every day before it existed was, is never deleted. A day's first
-reservation, which reads the day before for its stand-ins, writes the new day with the cookies that day held, so that a student
-keeps their instance across midnight. A request that started the day before settles into that
-day's item, and its cookie stays there. A student's requests in flight at once each store theirs,
-and for one pool the last settlement's stays.
+cookie, which holds no pool until a cookie is stored. The reservation's write returns the cookie the
+record holds for the request's pool (`Reservation.cookie`), and the settlement's write stores the
+one the request ended with, when it ended with one. So affinity costs no call of its own, whatever
+else is in flight, and every gateway task sees the same cookie. No other write touches the map: not
+the write that takes a reservation back, not the removal of expired leases, and a settlement that
+finds nothing to settle stores nothing. Only a withdrawal (`Ledger.withdraw`, and a reservation
+refused once written) deletes a day with its map, and only a day that holds what its opening carried
+from the day before, which the next opening carries again. The opening records in the day it writes
+the cookies and rebalance numbers it carried (`carried_maps`). A withdrawal deletes the day only
+while its maps still equal that record, with stand-ins alone and no tokens but 0 (which only an
+earlier release can have added). The test reads the stored values, not a mark that every writer
+would have to maintain. So a settlement stored by a gateway task that predates the record, during a
+rollout where old and new tasks share the table, keeps the day as surely as one stored by a current
+task. A day written without the record, as every day before it existed was, is never deleted. A
+day's first reservation, which reads the day before for its stand-ins, writes the new day with the
+cookies that day held, so that a student keeps their instance across midnight. A request that
+started the day before settles into that day's item, and its cookie stays there. A student's
+requests in flight at once each store theirs, and for one pool the last settlement's stays.
 
 **The rebalance number** (section 5.5). For each new rebalance number of a pool the gateway drops
 the cookie of a share of its students, and a number acts once on a student because the record
@@ -210,10 +210,10 @@ class Ledger(Protocol):
         """Take a slot for the request, or raise the refusal, `concurrency_limit`.
 
         `request_id` is the gateway's own ID for the request, and `longest_request_seconds` the
-        gateway's setting. An ID that is empty, that holds a reservation already, or that reads as a stand-in (a date, then `/`) is a `ValueError`.
-        `pool` is the name of the pool the request is for: the reservation returns the load
-        balancer's cookie the record holds for it, and the last rebalance number the record has
-        applied for it. Without one, it returns neither.
+        gateway's setting. An ID that is empty, that holds a reservation already, or that reads as a
+        stand-in (a date, then `/`) is a `ValueError`. `pool` is the name of the pool the request is
+        for: the reservation returns the load balancer's cookie the record holds for it, and the
+        last rebalance number the record has applied for it. Without one, it returns neither.
         """
         ...
 
@@ -228,14 +228,15 @@ class Ledger(Protocol):
         """Free the slot, however the request ended: whether this call removed the lease.
 
         Nothing is written, and `False` returned, when the reservation is settled already, by an
-        earlier call or by a reservation that removed it after its expiry. Nothing is charged
-        either way. `cookie` is the load balancer's cookie the request ended with: the same write stores it for the reservation's pool. `None`, for a request that
-        ended with none, leaves the record's cookies as they are, unless `cookie_dropped` says
-        that the request's rebalance number dropped its cookie: the write then removes the
-        pool's cookie from the record. `rebalance_number` is the pool's rebalance number the
-        request was judged on, which the same write stores as the last one applied for the
-        reservation's pool; `None`, for a request that was not judged, leaves the record's
-        numbers as they are. A settlement that finds no lease stores and removes nothing.
+        earlier call or by a reservation that removed it after its expiry. Nothing is charged either
+        way. `cookie` is the load balancer's cookie the request ended with: the same write stores it
+        for the reservation's pool. `None`, for a request that ended with none, leaves the record's
+        cookies as they are, unless `cookie_dropped` says that the request's rebalance number
+        dropped its cookie: the write then removes the pool's cookie from the record.
+        `rebalance_number` is the pool's rebalance number the request was judged on, which the same
+        write stores as the last one applied for the reservation's pool; `None`, for a request that
+        was not judged, leaves the record's numbers as they are. A settlement that finds no lease
+        stores and removes nothing.
         """
         ...
 
@@ -243,14 +244,15 @@ class Ledger(Protocol):
         """Take back a reservation whose key no longer passes.
 
         The day's row is then deleted if what is left in it is only what a day's opening carries
-        from the day before (`_carried_only`): no tokens other than 0, no lease but stand-ins, and cookies and
-        rebalance numbers equal to those the opening carried and recorded. All of that a later
-        opening carries again from the day before, if that day is still there. A day a request
-        stored a cookie or a number in keeps it, even one equal to what the opening
-        carried, and whichever gateway task wrote it, and so does a day written without the record. A reservation refused after its write (its day
-        ended meanwhile) is taken back in the same way. A request whose student was erased while
-        its body arrived thus leaves no row behind, however many such requests take theirs back and in
-        whatever order, and what other requests hold or stored stays.
+        from the day before (`_carried_only`): no tokens other than 0, no lease but stand-ins, and
+        cookies and rebalance numbers equal to those the opening carried and recorded. All of that a
+        later opening carries again from the day before, if that day is still there. A day a request
+        stored a cookie or a number in keeps it, even one equal to what the opening carried, and
+        whichever gateway task wrote it, and so does a day written without the record. A reservation
+        refused after its write (its day ended meanwhile) is taken back in the same way. A request
+        whose student was erased while its body arrived thus leaves no row behind, however many such
+        requests take theirs back and in whatever order, and what other requests hold or stored
+        stays.
         """
         ...
 
@@ -597,19 +599,19 @@ def _stand_in_updates(stand_ins: Mapping[str, Lease], values: dict[str, object])
 class DynamoDBLedger:
     """The ledger in the usage table (`rhi_common.tables.USAGE`).
 
-    `client` is a DynamoDB client of the AWS SDK, which threads may share, `table_name` the
-    deployed table's name, and `course_end` the course's end date. Every write to an item, the
-    reservation's and the settlement's, sets its expiry to the course end plus 90 days, so an item
-    written before by another rule keeps it no longer than that. A reservation is one call, and more only when that call writes
-    nothing: for the student's first request of a day, whose item is not there yet and is written
-    after a read of the day before (and, within a minute of midnight, followed by a second read and
-    taken back in one more call if the day before gained a live lease in between), for the first
-    request after such a day, which reads the day before and confirms it, and for a request that
-    expired leases or stand-ins are in the way of (for stand-ins, with one read of the day
-    before). It gives up, with
-    `concurrency_limit`, after ten calls that each found the record changed by another request. A
-    reservation whose write answers after its day has ended reads the next day's item, and is
-    taken back, in one call, only if that day was opened without it. A settlement is one call.
+    `client` is a DynamoDB client of the AWS SDK, which threads may share, `table_name` the deployed
+    table's name, and `course_end` the course's end date. Every write to an item, the reservation's
+    and the settlement's, sets its expiry to the course end plus 90 days, so an item written before
+    by another rule keeps it no longer than that. A reservation is one call, and more only when that
+    call writes nothing: for the student's first request of a day, whose item is not there yet and
+    is written after a read of the day before (and, within a minute of midnight, followed by a
+    second read and taken back in one more call if the day before gained a live lease in between),
+    for the first request after such a day, which reads the day before and confirms it, and for a
+    request that expired leases or stand-ins are in the way of (for stand-ins, with one read of the
+    day before). It gives up, with `concurrency_limit`, after ten calls that each found the record
+    changed by another request. A reservation whose write answers after its day has ended reads the
+    next day's item, and is taken back, in one call, only if that day was opened without it. A
+    settlement is one call.
 
     The reservation's write returns the item as it wrote it, which holds the student's cookies, so
     the cookie costs no call. The settlement's write stores the request's cookie under its pool's
@@ -810,13 +812,14 @@ class DynamoDBLedger:
     ) -> tuple[UsageDay | None, Mapping[str, Any] | None]:
         """The reservation as one write to an item that is there: `_admits` and `_reserved`, restated.
 
-        Removing `gone` gives back their slots, so the condition allows for them, and holds only while each of them is still in the item. The item must be a
-        confirmed day, unless `carried` is given: then the write confirms the day itself, adding
-        those stand-ins, which take their slots, and holds only while the day is still unconfirmed.
-        For a reservation that names a pool, it leaves an empty map of cookies where there is none,
-        and an empty map of rebalance numbers. Like every write of the ledger, it sets the item's expiry.
-        Returns the day as this write left it, which the write itself returns, or `None` and the
-        item it found when it wrote nothing.
+        Removing `gone` gives back their slots, so the condition allows for them, and holds only
+        while each of them is still in the item. The item must be a confirmed day, unless `carried`
+        is given: then the write confirms the day itself, adding those stand-ins, which take their
+        slots, and holds only while the day is still unconfirmed. For a reservation that names a
+        pool, it leaves an empty map of cookies where there is none, and an empty map of rebalance
+        numbers. Like every write of the ledger, it sets the item's expiry. Returns the day as this
+        write left it, which the write itself returns, or `None` and the item it found when it wrote
+        nothing.
         """
         lease = reservation.lease
         values: dict[str, object] = {

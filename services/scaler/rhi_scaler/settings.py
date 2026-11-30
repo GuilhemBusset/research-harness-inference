@@ -22,8 +22,8 @@ session may last, in hours, a whole number from 1 up, which is the bound every p
 read under (`rhi_common.sessions`). Settings that hold none read as 12, the configuration's default.
 
 A refusal is a `SettingsError` that names the field, never its value. A key this reader does not
-know is ignored: later issues add fields, each with a default, so that an older construct's
-settings still read.
+know is ignored: a field added later has a default, so that an older construct's settings still
+read.
 """
 
 from __future__ import annotations

@@ -213,7 +213,8 @@ def _read(expression: str) -> _Expression:
             operand = True
             index += 2
         elif word in _AGGREGATIONS and following.lower() in {"by", "without"}:
-            # The grouped form, `sum by (labels) (...)`: a call of the aggregation over the parentheses after its labels.
+            # The grouped form, `sum by (labels) (...)`: a call of the aggregation over the
+            # parentheses after its labels.
             if texts[index + 2 : index + 3] != ["("]:
                 raise _Unreadable(f"{text} {following} names no labels")
             opening = _closing(texts, index + 2) + 1
