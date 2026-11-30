@@ -1154,7 +1154,8 @@ class _Invocation:
                 return self.stop_short(journal, f"{refused.reason.value}, nothing was booked")
             except ControllerError as refused:
                 return self.stop_short(journal, f"{refused.reason}, nothing was booked")
-            except Exception as error:  # noqa: BLE001 - a driver fault before the booking still releases what the run holds
+            except Exception as error:  # noqa: BLE001 - a driver fault before the booking still
+                # releases what the run holds
                 return self.stop_short(journal, f"driver-error: {type(error).__name__}, nothing was booked")
             url = issue_url(self.github.repository, number)
             self.say(f"issue: {url}")
@@ -1167,7 +1168,8 @@ class _Invocation:
                 # Evidence the report rejects is invalid: the run did not complete, whatever it measured.
                 self.say(f"report: refused, {refused.reason.value}")
                 made, ending, self.reason = None, Ending.FAILED, Reason.INVALID_EVIDENCE
-            except Exception as error:  # noqa: BLE001 - a report that cannot be written ends the run failed, and is named
+            except Exception as error:  # noqa: BLE001 - a report that cannot be written ends the
+                # run failed, and is named
                 self.say(f"report: failed, {type(error).__name__}")
                 made, ending, self.reason = None, Ending.FAILED, Reason.DRIVER_ERROR
             if made is None and ending is Ending.COMPLETED:

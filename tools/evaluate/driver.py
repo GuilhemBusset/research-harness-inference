@@ -759,7 +759,8 @@ class Driver:
                     cancelled=lambda: self._cancel_requested(record),
                 )
             _write_new(self.submissions / f"{record['submission']}.exit", {"exit": int(code)})
-        except BaseException:  # noqa: BLE001 - the run is left to the journal and the next driver, as if the process had ended
+        except BaseException:  # noqa: BLE001 - the run is left to the journal and the next driver,
+            # as if the process had ended
             return
 
     def shown(self, record: Mapping[str, Any]) -> dict[str, Any]:
