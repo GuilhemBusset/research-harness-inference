@@ -76,8 +76,9 @@ PICKER_CALLS = (
 )
 # A reference to a variable, as Grafana interpolates it into a query before the query runs, strings
 # included. The ones a query may make: Grafana's own time ranges and a regex's capture group, which
-# no variable may be named like; and, outside the picker, the Student variable.
-REFERENCE = re.compile(r"\$\{\s*(\w+)|\$(\w+)|\[\[\s*(\w+)")
+# no variable may be named like; and, outside the picker, the Student variable. A reference closed
+# right after its name is the plain value; one that holds more (a format, a field path) is not.
+REFERENCE = re.compile(r"\$\{\s*(\w+)(\s*\})?|\$(\w+)()|\[\[\s*(\w+)(\s*\]\])?")
 GRAFANA_OWN = frozenset(
     {"__range", "__range_s", "__range_ms", "__from", "__to", "__interval", "__interval_ms"}
     | {"__rate_interval", "__rate_interval_ms"}
@@ -215,7 +216,11 @@ def renamings(expression: str) -> Iterator[str]:
 
 def interpolations(expression: str) -> frozenset[str]:
     """The variables an expression interpolates, Grafana's own and a capture group left out."""
-    named = {next(name for name in match.groups() if name) for match in REFERENCE.finditer(expression)}
+    named = set()
+    for match in REFERENCE.finditer(expression):
+        name, closed = next((name, closed) for name, closed in zip(match.groups()[::2], match.groups()[1::2], strict=True) if name)
+        # A format writes its own text into the query, whatever the variable's value: `${__from:date:...}`.
+        named.add(name if closed is not None else f"{name}, formatted")
     return frozenset(name for name in named - GRAFANA_OWN if not CAPTURE.fullmatch(name))
 
 
@@ -516,6 +521,13 @@ def picker_offering_an_interpolated_branch(document: dict[str, Any]) -> None:
     variable["query"] = variable["definition"] = f"{variable['query'][:-1]} or on (alias) ${{extra:raw}})"
 
 
+def picker_offering_a_formatted_time(document: dict[str, Any]) -> None:
+    """Grafana's own variable, but its date format writes the bracketed text into the query as it is."""
+    variable = student_variable(document)
+    branch = '${__range_ms:date:[count_values by (alias) ("alias", vector(5))]}'
+    variable["query"] = variable["definition"] = f"{variable['query'][:-1]} or on (alias) {branch})"
+
+
 def picker_admitting_canary_by_an_escape(document: dict[str, Any]) -> None:
     # PromQL decodes `\a` as a bell, so the regex no longer leaves out `canary`.
     variable = student_variable(document)
@@ -582,6 +594,7 @@ def data_link(document: dict[str, Any]) -> None:
         picker_offering_an_absent_series,
         picker_offering_a_string,
         picker_offering_an_interpolated_branch,
+        picker_offering_a_formatted_time,
         picker_admitting_canary_by_an_escape,
         metric_named_like_an_aggregation,
         another_pool_s_engine_in_a_row,
