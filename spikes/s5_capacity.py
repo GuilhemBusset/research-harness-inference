@@ -88,15 +88,15 @@ scrape of the run shows, however short the run. Rates are over the run's seconds
 start (`rhi_lifecycle.cache.METRIC`), the last reported from a scrape before the run to a scrape
 after it, and its release (`rhi_lifecycle.serving.RELEASE_METRIC`), which an instance writes only
 while in service: the build, its `model_revision`, and from the times of its samples, the seconds
-the instance was in service during the window, within a scrape of a sample, so that a warm instance
-stopped between two periods of service is not charged for the gap. The run reports the instances
-that served in it, and only those. The samples are read on the same fine grid to one
-scrape past the window's end, so that an instance in service at the end is seen there, and a run
-shorter than a scrape, whose instances are first scraped after it ends, is still labelled. An
-instance whose last sample is older than a scrape before the window, which the workspace still
-returns for some minutes, or whose first is a whole scrape after it, did not serve in it and is
-left out, as is a release an instance reported only that far from the window. A pool whose
-instances report two builds in one window is refused: the run is no one build's.
+the instance was in service during the window, within a scrape of a sample, so that an instance is
+not charged for a gap between two periods of service. The run reports the instances that served in
+it, and only those. The samples are read on the same fine grid to one scrape past the window's end,
+so that an instance in service at the end is seen there, and a run shorter than a scrape, whose
+instances are first scraped after it ends, is still labelled. An instance whose last sample is older
+than a scrape before the window, which the workspace still returns for some minutes, or whose first
+is a whole scrape after it, did not serve in it and is left out, as is a release an instance
+reported only that far from the window. A pool whose instances report two builds in one window is
+refused: the run is no one build's.
 
 **What the students got**, from the load generator's records (`experience_of`): the time to first
 token at the median and the 95th percentile, for later turns and for first turns apart; the speed
@@ -174,17 +174,16 @@ every instance reported its count.
 has a 95th-percentile time to first token of later turns under `target_ttft_p95_seconds`, a median
 stream at `target_stream_median_tokens_per_second` or more, a slowest tenth at
 `target_stream_p10_tokens_per_second` or more, no preemption, and a failed share at
-`target_failed_requests_percent` or less. The first three keys of the configuration (`rhi.config`,
-issue E4-31) default to section 17's 5 seconds, 15 and 10 tokens a second. The times and the speeds
-come from the requests that got an answer, so the failed share is read beside them: without it the
-survivors of a failing run could pass. The design gives no floor for it; the key's default, 0.5, is
-the share of failures that section 7.3's objective for the gateway's answers allows, until the
-owner confirms it or names another. A class-size number that misses its floor fails the job, a
-preemption or a failed share among them, whatever else is missing. Short of that, a job whose
-class-size runs lack one of those numbers (an engine that does not count preemptions, a run that
-sent no request and so has no failed share) has no verdict, and is posted as not measured. The
-numbers of a job are one build's: a run served by another build than the job's earlier runs stops
-the job, as not measured.
+`target_failed_requests_percent` or less. The first three keys of the configuration (`rhi.config`)
+default to section 17's 5 seconds, 15 and 10 tokens a second. The times and the speeds come from the
+requests that got an answer, so the failed share is read beside them: without it the survivors of a
+failing run could pass. The design gives no floor for it; the key's default, 0.5, is the share of
+failures that section 7.3's objective for the gateway's answers allows, until the owner confirms it
+or names another. A class-size number that misses its floor fails the job, a preemption or a failed
+share among them, whatever else is missing. Short of that, a job whose class-size runs lack one of
+those numbers (an engine that does not count preemptions, a run that sent no request and so has no
+failed share) has no verdict, and is posted as not measured. The numbers of a job are one build's: a
+run served by another build than the job's earlier runs stops the job, as not measured.
 
 **The record.** The run label is `<build>-<lever>-<instances>`. `record_statuses` writes a commit's
 runs of S5 into `docs/measurements/s5.md` (`tools/measurements/record.py`), and then gives each
@@ -578,12 +577,12 @@ def in_service_of(release: Sequence[common.Series], start: float, end: float) ->
     (`release_query`, read to a scrape past `end`): in service within a scrape of each sample, since
     a sample shows the instance in service at some time in the scrape before it, so from a scrape
     before its first sample to a scrape after its last, inside the window, but not across a gap in
-    its samples longer than two scrapes, a warm instance stopped and started again. Only the
-    releases whose samples so give some seconds in the window count: an instance with none did not
-    serve in the window and is not in the answer, and a release it reported only a whole scrape
-    before or after the window, one it served outside the run, labels nothing; one first scraped
-    after a short window ended still labels it. ValueError for an instance whose releases in the
-    window carry no instance type, or are two."""
+    its samples longer than two scrapes, an instance that left and came back. Only the releases
+    whose samples so give some seconds in the window count: an instance with none did not serve in
+    the window and is not in the answer, and a release it reported only a whole scrape before or
+    after the window, one it served outside the run, labels nothing; one first scraped after a short
+    window ended still labels it. ValueError for an instance whose releases in the window carry no
+    instance type, or are two."""
     times: dict[str, dict[tuple[str, str], list[float]]] = {}
     for one in release:
         instance = one.labels.get("instance", "")
@@ -1343,8 +1342,8 @@ class Floors:
 
 
 def floors_of(settings: config.Config) -> Floors:
-    """The floors the configuration holds (issue E4-31), section 17's unless it gives others, and
-    its floor on the failed requests, `target_failed_requests_percent`."""
+    """The floors the configuration holds, section 17's unless it gives others, and its floor on the
+    failed requests, `target_failed_requests_percent`."""
     return Floors(
         ttft_p95_seconds=settings.target_ttft_p95_seconds,
         stream_median_tokens_per_second=settings.target_stream_median_tokens_per_second,

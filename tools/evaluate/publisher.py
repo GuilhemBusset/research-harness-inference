@@ -4,16 +4,17 @@ per run and a final comment per paired comparison (docs/design/agent-session-eva
 
 **What is published.** Only the fields of `Experiment`, `RunResult` and `Comparison`, each checked
 before anything is rendered: a fixed vocabulary (`Ending`, `Reason`, `Verdict`, `Cleanup`,
-`Relative`, a comparison's `Label` and verified `Lever`s, and the shapes, harnesses and profiles of `evaluate.contracts`), a count, a measured
-number as it was measured, a digest, a commit, or the permalink of a reviewed bundle on GitHub. A
-configuration is the public serving settings of `contracts.Settings`, each held to its own rule
-(an image digest, a GPU's public name, ...), and the floors are the suite's `contracts.Objectives`,
-signed where the suite's are. The experiment's question is the one free text, on one line and
-without a marker or a mention. A field that is none of these refuses the whole record
-(`Refusal.FIELD_REJECTED`) before anything is queued or sent. A completed run accounts for every
-planned cell; a run that failed or was interrupted is published with its completed cells and the
-fixed reason it ended for, its absent measurements read as not measured. Booking times, schedules,
-identifiers of resources, tool output and prompts are not fields, so nothing renders them.
+`Relative`, a comparison's `Label` and verified `Lever`s, and the shapes, harnesses and profiles of
+`evaluate.contracts`), a count, a measured number as it was measured, a digest, a commit, or the
+permalink of a reviewed bundle on GitHub. A configuration is the public serving settings of
+`contracts.Settings`, each held to its own rule (an image digest, a GPU's public name, ...), and the
+floors are the suite's `contracts.Objectives`, signed where the suite's are. The experiment's
+question is the one free text, on one line and without a marker or a mention. A field that is none
+of these refuses the whole record (`Refusal.FIELD_REJECTED`) before anything is queued or sent. A
+completed run accounts for every planned cell; a run that failed or was interrupted is published
+with its completed cells and the fixed reason it ended for, its absent measurements read as not
+measured. Booking times, schedules, identifiers of resources, tool output and prompts are not
+fields, so nothing renders them.
 
 **Scanned before each write.** The public hygiene scanner (`tools/hygiene/scan.py`, loaded from
 its file and never changed) reads every text a write sends, exactly as it goes into the request:
@@ -35,10 +36,10 @@ sent: it is ruled out and saved again with the login before anything is sent.
 `publish_comparison` the final comment of each pair the run is the candidate of, each a `DELIVER`
 intent that holds the rendered body and its marker before anything is posted. A run resumed in a
 later booking posts one comment for each invocation. A second comment for the same invocation of a
-run, or the same pair, is refused (`Refusal.ALREADY_QUEUED`). They are delivered one at a time, in the order they were
-queued, so a comparison ready while its run's comment is still in doubt is saved whole and posted
-after it. A delivery that GitHub does not answer keeps its intent pending: the bundle stays where it
-is, and the result counts it as waiting, apart from the run's verdicts.
+run, or the same pair, is refused (`Refusal.ALREADY_QUEUED`). They are delivered one at a time, in
+the order they were queued, so a comparison ready while its run's comment is still in doubt is saved
+whole and posted after it. A delivery that GitHub does not answer keeps its intent pending: the
+bundle stays where it is, and the result counts it as waiting, apart from the run's verdicts.
 
 **One destination.** Every write and every reconciliation of a run goes to the repository and as
 the writer its journal saved with the issue. A publisher for another repository, or with another

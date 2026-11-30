@@ -133,12 +133,11 @@ version = "3.57.0"
 route = "chat_completions"
 features = []
 
-# The tasks, in the order of their IDs: one for each family, three instances each. `background` is the replay shape the other
-# seats keep up while the task runs at class size, and the shape of the seat that runs it.
-# `features` is what the task needs of every harness it is assigned to.
+# The tasks, in the order of their IDs: one for each family, three instances each. `background` is
+# the replay shape the other seats keep up while the task runs at class size, and the shape of the
+# seat that runs it. `features` is what the task needs of every harness it is assigned to.
 #
-# The fixtures and the graders arrive with the tasks. Until an instance has its own, both of its
-# digests are the one of no file, sixty-four zeros.
+# The fixtures and the graders are those of each task's package under `tools/evaluate/course/`.
 
 # Parallel analysis: overlapping workers, the plotted data, and the named comparison.
 # Its instances and its grader are tools/evaluate/course/analysis/, whose `fixture_digest` and

@@ -12,10 +12,10 @@ figure and result, copied, are no answer to either.
 
 **What stays outside** is everything else here: the grader (`grader.py`), and `SEALED`, the folder
 of the reference solution (`reference/analysis.py`) and of what it produces on each instance
-(`reference/<instance>/`). `grade` reads what a run wrote, against the trusted copy of the
-instance, with the lifecycle of the run's workers that the trusted side observed (the trial's
-`Delegation`, or the `Span` of each worker): never anything the run could change. What the reference produced is committed; it is made again by
-running the reference in a workspace, which the tests do.
+(`reference/<instance>/`). `grade` reads what a run wrote, against the trusted copy of the instance,
+with the lifecycle of the run's workers that the trusted side observed (the trial's `Delegation`, or
+the `Span` of each worker): never anything the run could change. What the reference produced is
+committed; it is made again by running the reference in a workspace, which the tests do.
 
 **Versions.** The instances and the grader are files of this folder, and the suite
 (`suites/course-v1.toml`) names each instance with the digest of what a trial is given

@@ -30,10 +30,11 @@ usage event keeps the input it reported and has no output count.
 
 **Documents.** `Manifest`, `Suite`, `GraderOutcome`, `RequestRecord`, `TrialRecord`, `HostSample`,
 `CellRecord` and `Checkpoint` (the end of an attempt of a cell, with what the scheduler and the
-telemetry give beside its records) are the documents. Each is written with its `kind` and the `schema_version`, as
-one line of canonical JSON (`dumps`): keys sorted, no white space, a measurement always as a
-decimal. `content_hash` is the SHA-256 of those bytes. `loads` and `parse` read a document back
-and hold it to the same rules as its constructor, and read only the version of this module.
+telemetry give beside its records) are the documents. Each is written with its `kind` and the
+`schema_version`, as one line of canonical JSON (`dumps`): keys sorted, no white space, a
+measurement always as a decimal. `content_hash` is the SHA-256 of those bytes. `loads` and `parse`
+read a document back and hold it to the same rules as its constructor, and read only the version of
+this module.
 
 **Identities.** A manifest has three, each a digest of one part of it (`Manifest.workload_id`,
 `treatment_id`, `run_id`): what was planned, the serving settings that were requested, and the

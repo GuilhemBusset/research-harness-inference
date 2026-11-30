@@ -14,22 +14,23 @@ exports a reviewed public bundle (docs/design/agent-session-evaluation.md, "Read
 - the derived files, which `regenerate` writes from the evidence alone: `summary.json`,
   `report.md` and `summary.sha256`, the digest of `summary.json`.
 
-An attempt is kept as the driver's journal (`evaluate.journal`) keeps it, a checkpoint and a file
-of observations sealed by their count and digest, so a line that goes missing from the file is
-refused, not read. Its checkpoint also holds the numbers the capacity reading takes from outside
-the request rows: the scheduler's own tally of its sends (`replay.Summary.tally`), so a request row
-that was never written cannot leave both sides of the reconciliation, and the seconds each host
-was in service, with the launch fingerprint the telemetry read of it. `write_evidence` writes a bundle; `load` reads
-one and refuses anything else in the directory.
+An attempt is kept as the driver's journal (`evaluate.journal`) keeps it, a checkpoint and a file of
+observations sealed by their count and digest, so a line that goes missing from the file is refused,
+not read. Its checkpoint also holds the numbers the capacity reading takes from outside the request
+rows: the scheduler's own tally of its sends (`replay.Summary.tally`), so a request row that was
+never written cannot leave both sides of the reconciliation, and the seconds each host was in
+service, with the launch fingerprint the telemetry read of it. `write_evidence` writes a bundle;
+`load` reads one and refuses anything else in the directory.
 
 **Reading it.** The plan is found again from the manifest: the suite of `evaluate/suites/` whose
 expansion, under the manifest's profile, class size and seeds, is the manifest's workload, by its
-identity, but for the floors and the sample budgets. Those are read as the manifest stored them:
-the run read the deployed values once, and they need not be the suite's examples. The capacity is `capacity.read` over the measured attempts, the quality is `quality.read`
-over every trial and cell record. Nothing reads a clock, the network or an account: the same bundle
-and the same host price give the same bytes of `summary.json`, so the same digest, on any machine.
-The host price is a bounded number with a source of a fixed vocabulary (`PRICE_SOURCES`), and the
-summary keeps it as given: `saved_price` reads it back, so a regenerated bundle keeps its digest.
+identity, but for the floors and the sample budgets. Those are read as the manifest stored them: the
+run read the deployed values once, and they need not be the suite's examples. The capacity is
+`capacity.read` over the measured attempts, the quality is `quality.read` over every trial and cell
+record. Nothing reads a clock, the network or an account: the same bundle and the same host price
+give the same bytes of `summary.json`, so the same digest, on any machine. The host price is a
+bounded number with a source of a fixed vocabulary (`PRICE_SOURCES`), and the summary keeps it as
+given: `saved_price` reads it back, so a regenerated bundle keeps its digest.
 
 **What the summary shows.** The requested and the observed settings side by side, neither filled
 from the other. Capacity at the class size for each shape, each repetition with its rows, its
@@ -43,43 +44,43 @@ tokens, cached share, tool delay and turns per task, the route mix and the fan-o
 evidence lacks is `null`, never zero). Task time, completions per hour and emitted tokens per turn
 under the run's tokenizer. And the recommendation.
 
-**The recommendation** is made for each shape at the class size, from runs that were measured:
-the run's observed host count is a candidate only when every scheduled repetition passed capacity
-(`ShapeVerdict.PASS`) sent from the class's seats (each student of the class, each with the
-shape's conversations side by side, all the seats at once: `_seats_shown`), every required family/harness cell of the
-shape meets the absolute floor at class load, the paired relative check at class load passes, the
-class load was there (each live cell read at class load has every counted send as a row, a driver
-within its lag tolerance, a request of each trial, one trial at a time, the live task alone on the first seat, and on
-every other seat its shape's conversations side by side through each trial, never idle longer
-than its schedule pauses, a trial that ends during such a pause included: `load_evidence`), and
-that host count served (requested and observed in the manifest, and the hosts each attempt the
-shape is read on observed and accounted for). A low-load miss is shown in its own rows and decides
-nothing at class size. A run with no paired decision of its own is never recommended: one read
-alone, and the reference of a comparison, the baseline the change is measured from. The smallest
-qualifying host count is recommended; a class size or a host count that was not measured is never
-projected, it stays unknown. A common host count is given only when one run qualifies for both
-shapes.
+**The recommendation** is made for each shape at the class size, from runs that were measured: the
+run's observed host count is a candidate only when every scheduled repetition passed capacity
+(`ShapeVerdict.PASS`) sent from the class's seats (each student of the class, each with the shape's
+conversations side by side, all the seats at once: `_seats_shown`), every required family/harness
+cell of the shape meets the absolute floor at class load, the paired relative check at class load
+passes, the class load was there (each live cell read at class load has every counted send as a row,
+a driver within its lag tolerance, a request of each trial, one trial at a time, the live task alone
+on the first seat, and on every other seat its shape's conversations side by side through each
+trial, never idle longer than its schedule pauses, a trial that ends during such a pause included:
+`load_evidence`), and that host count served (requested and observed in the manifest, and the hosts
+each attempt the shape is read on observed and accounted for). A low-load miss is shown in its own
+rows and decides nothing at class size. A run with no paired decision of its own is never
+recommended: one read alone, and the reference of a comparison, the baseline the change is measured
+from. The smallest qualifying host count is recommended; a class size or a host count that was not
+measured is never projected, it stays unknown. A common host count is given only when one run
+qualifies for both shapes.
 
 **Comparing** two bundles (`compare`) prints the treatment diff first, from the manifests alone,
-before the rest of either bundle is read: the requested settings that differ, the observed ones
-that differ, any setting a run observed other than it requested, the run's settings that differ,
-and the lever each changed setting belongs to (`Lever`). A run whose observed settings contradict
-its requested ones, where it requested a value, is refused (`CONTRADICTED_SETTING`): no change can be attributed to what it
-requested. Observed settings that differ with their lever not declared changed are refused as
-undeclared, setting by setting: a declared host count does not cover another instance type
-observed. A paired decision is withheld (inconclusive, `LOAD_UNSHOWN`) unless both runs show the
-load it is read at, the reference as much as the candidate: at low load, each live task alone,
-one trial after another, with nothing sent beside it.
-Two runs compare only when they are one planned workload: a changed floor (`objectives`) or sample
-budget (`sampling`) is refused by name, any other change of the workload as incompatible. Each
-lever that changed must be shown to have served, in both runs: the hosts and the release by the
-observed settings, the launch settings by every serving host's launch fingerprint, through each
-attempt and equal to the one the run's manifest requests and its checkpoints say (and the two
-runs' requests differ), with every host the attempt observed accounted for, and by no setting its
-engines expose contradicting one the run requested a value for; the gateway profile by the
-observed one, beside the engines' fingerprints. A change that lacks that evidence is refused as
-unverified, a gateway profile while no gateway observation exists in particular, and so are
-launch fingerprints that differ when no launch setting was declared changed. A change of several levers is labelled `combined`.
+before the rest of either bundle is read: the requested settings that differ, the observed ones that
+differ, any setting a run observed other than it requested, the run's settings that differ, and the
+lever each changed setting belongs to (`Lever`). A run whose observed settings contradict its
+requested ones, where it requested a value, is refused (`CONTRADICTED_SETTING`): no change can be
+attributed to what it requested. Observed settings that differ with their lever not declared changed
+are refused as undeclared, setting by setting: a declared host count does not cover another instance
+type observed. A paired decision is withheld (inconclusive, `LOAD_UNSHOWN`) unless both runs show
+the load it is read at, the reference as much as the candidate: at low load, each live task alone,
+one trial after another, with nothing sent beside it. Two runs compare only when they are one
+planned workload: a changed floor (`objectives`) or sample budget (`sampling`) is refused by name,
+any other change of the workload as incompatible. Each lever that changed must be shown to have
+served, in both runs: the hosts and the release by the observed settings, the launch settings by
+every serving host's launch fingerprint, through each attempt and equal to the one the run's
+manifest requests and its checkpoints say (and the two runs' requests differ), with every host the
+attempt observed accounted for, and by no setting its engines expose contradicting one the run
+requested a value for; the gateway profile by the observed one, beside the engines' fingerprints. A
+change that lacks that evidence is refused as unverified, a gateway profile while no gateway
+observation exists in particular, and so are launch fingerprints that differ when no launch setting
+was declared changed. A change of several levers is labelled `combined`.
 
 **Exporting** (`export`) is explicit and writes a new directory under `docs/evaluations/` and
 nowhere else. It reads the bundle as `load` does, which holds every value to the contracts (an

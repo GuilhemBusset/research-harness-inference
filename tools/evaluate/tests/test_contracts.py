@@ -844,7 +844,10 @@ def test_a_suite_lists_each_task_instance_and_harness_once() -> None:
         lambda: task("analysis.t01", CODEX, CLAUDE_CODE),
         lambda: task("analysis.t01", CLAUDE_CODE, required_properties=0),
         lambda: HarnessAssignment(harness=Harness.PI, features=(HarnessFeature.SKILLS, HarnessFeature.DELEGATION)),
-        lambda: HarnessAssignment(harness=Harness.PI, features=("delegation",)),  # ty: ignore[invalid-argument-type] - the refusal under test
+        lambda: HarnessAssignment(
+            harness=Harness.PI,
+            features=("delegation",),  # ty: ignore[invalid-argument-type] - the refusal under test
+        ),
     ]
     for build in refused:
         with pytest.raises(ContractError):

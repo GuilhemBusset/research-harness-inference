@@ -2,8 +2,8 @@
 
 An agent re-sends its whole transcript on every turn, so a pool is measured with sessions, not with
 independent requests (evidence E31). `replay` sends sessions through the gateway, as students do, so
-that the per-student cache salt, the request profile, the hold and affinity are all in the path and
-the numbers are what a student gets. The spikes S3, S5 and S6 and the dry-run class call it; it has no
+that the per-student cache salt, the request profile and affinity are all in the path and the
+numbers are what a student gets. The spikes S3, S5 and S6 and the dry-run class call it; it has no
 command line.
 
 **A session** is an ordered list of requests, each sent when the answer to the one before has
@@ -64,11 +64,12 @@ sessions, run at once. Both draw their sizes from a seed, so a run can be repeat
   cause is one of its own (`rhi_common.causes.Cause`); nothing else of an error is kept.
 
 A session ends at its first request that is not answered 200, that failed, or whose stream carried
-the gateway's error event: a transcript cannot grow by an answer that did not come. A connection that fails raises, and ends the replay: a run with one is
-not a measurement. A replay given `keep_failures` records such a request instead, with what was
-seen of it before it failed and the fixed kind of its failure (`Failure`), ends its session alone,
-and goes on with the others. `on_record` is given each record as soon as it is made, so that what a
-replay saw is kept even when it ends early.
+the gateway's error event: a transcript cannot grow by an answer that did not come. A connection
+that fails raises, and ends the replay: a run with one is not a measurement. A replay given
+`keep_failures` records such a request instead, with what was seen of it before it failed and the
+fixed kind of its failure (`Failure`), ends its session alone, and goes on with the others.
+`on_record` is given each record as soon as it is made, so that what a replay saw is kept even when
+it ends early.
 
 `replay` takes its clock and its `sleep`, so a test controls both.
 """
@@ -100,13 +101,13 @@ PAUSE_SECONDS = (5.0, 10.0)
 # The sessions one student runs at once in the second session's shape.
 AGENTS_PER_STUDENT = 2
 
-# Seconds. The read is the idle timeout of the load balancers (section 5.3): a held stream is kept
-# alive well inside it, and a quiet one is the engine computing.
+# Seconds. The read is the idle timeout of the load balancers (section 5.3): a quiet stream is the
+# engine computing.
 TIMEOUT = httpx.Timeout(connect=10.0, read=1200.0, write=60.0, pool=None)
 
 MESSAGES_PATH = "/v1/messages"
 STREAM_TYPE = "text/event-stream"
-# A keep-alive on a Messages stream, the gateway's or the engine's; on the OpenAI formats, an SSE comment.
+# The engine's keep-alive on a Messages stream; on the OpenAI formats, an SSE comment.
 PING_EVENT = "ping"
 _CAUSES = frozenset(cause.value for cause in Cause)
 # The headers of a capture that are not replayed: the recording's host and length, and a key.

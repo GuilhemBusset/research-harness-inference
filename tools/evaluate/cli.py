@@ -15,9 +15,9 @@ their price.
 
 **The window and the rate.** A booking is at most `--for` long, the capacity wait included. Left
 out, it is `session_max_hours` of `config.example.toml`. The price is the booked time at `--rate`,
-in dollars a host-hour, rounded once, to the cent. Left out, the rate is the example
-configuration's price of its default pool. Each is labelled `supplied` or `example`: no real rate or session limit is in the
-repository, and the deployed ones are read by `run`, not here.
+in dollars a host-hour, rounded once, to the cent. Left out, the rate is the example configuration's
+price of its default pool. Each is labelled `supplied` or `example`: no real rate or session limit
+is in the repository, and the deployed ones are read by `run`, not here.
 
 **The commands.** The batch commands name `run`, and leave the pool and the experiment issue to
 the operator's shell (`$pool`, `$experiment_issue`): neither is known offline.
@@ -59,20 +59,21 @@ measured cells are kept, its interrupted ones run again. The run journals are un
 `run` prints its progress and the time left in the invocation, the issue's URL, the capacity and
 quality verdicts with their limiting rows, the report's paths, the cleanup, and the publication:
 `delivered` once GitHub confirmed every write, `pending` while the issue's creation or a comment
-waits, `refused` for a comment the hygiene scan or a field check refused, `none` before anything
-was written. **Its exit code is the verdict's**: 0 for a completed profile that meets its applicable
+waits, `refused` for a comment the hygiene scan or a field check refused, `none` before anything was
+written. **Its exit code is the verdict's**: 0 for a completed profile that meets its applicable
 floors, at every load it measured; 1 for a measured miss of a completed profile; 2 for invalid,
-incomplete or inconclusive evidence, an invocation that failed (a fault of the driver among
-them) or was interrupted (whatever it measured: its verdict rows still show a miss), or a refusal. The publication changes no exit code:
-`status` shows it, and `publish --resume` delivers what waits, which needs no booking and no GPU
-and exits 0 once nothing is pending, 2 otherwise. `--for` bounds the whole invocation from its
-start, the preflight, the issue and the wait for capacity included; the cells chosen keep the planner's allowance for that wait
-out of the window, as `plan` prints the batches. The report prices the deployed pool's instance
-type unless `--rate` is given. `status` reads a run without taking it, even while a driver runs it,
-and `cancel` asks that driver to stop: it stops admissions and releases the booking it made.
-`compare --issue` compares two runs of the same experiment issue, in the same repository, from their
-local bundles and posts the comparison once on it. A malformed `--repository`, or an issue number
-that is not one, is refused with 2 before anything is connected to.
+incomplete or inconclusive evidence, an invocation that failed (a fault of the driver among them) or
+was interrupted (whatever it measured: its verdict rows still show a miss), or a refusal. The
+publication changes no exit code: `status` shows it, and `publish --resume` delivers what waits,
+which needs no booking and no GPU and exits 0 once nothing is pending, 2 otherwise. `--for` bounds
+the whole invocation from its start, the preflight, the issue and the wait for capacity included;
+the cells chosen keep the planner's allowance for that wait out of the window, as `plan` prints the
+batches. The report prices the deployed pool's instance type unless `--rate` is given. `status`
+reads a run without taking it, even while a driver runs it, and `cancel` asks that driver to stop:
+it stops admissions and releases the booking it made. `compare --issue` compares two runs of the
+same experiment issue, in the same repository, from their local bundles and posts the comparison
+once on it. A malformed `--repository`, or an issue number that is not one, is refused with 2 before
+anything is connected to.
 
     scripts/evaluate.sh driver
     scripts/evaluate.sh submit --profile screen --pool coursework --students 8 --instances 1 --for 3h --issue new

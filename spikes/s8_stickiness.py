@@ -60,9 +60,10 @@ nothing else: the scaler alone moves the instances (section 5.1).
    joined, the run is not measured (`Departed`), since a student moved by a departure did not leave
    an instance that was there, and one on a third instance is not on the two whose zones were
    recorded. The scaler's gauge is read fresh across the gap between two of its runs
-   (`FRESH_SECONDS`), so the wait for its next sample is not a departure. The phase ends `SETTLE_SECONDS` after the last request,
-   and the scaler asks Auto Scaling for fewer instances before it writes its note, so a scale-in
-   the scaler began while a student's requests were sent shows at the phase's end.
+   (`FRESH_SECONDS`), so the wait for its next sample is not a departure. The phase ends
+   `SETTLE_SECONDS` after the last request, and the scaler asks Auto Scaling for fewer instances
+   before it writes its note, so a scale-in the scaler began while a student's requests were sent
+   shows at the phase's end.
    When a student's requests were split, the job looks again every `POLL_SECONDS` for
    `SPLIT_RECHECK_SECONDS`, for a departure the scaler did not ask for (an instance that stopped
    writing, or one the group replaced) and that had not yet shown in the workspace: that makes the
@@ -93,18 +94,18 @@ closes `SETTLE_SECONDS` after its last, so the collector's scrape has carried th
 workspace.
 
 **Whose first request an instance served.** The two first requests are sent at once, so their window
-cannot say which student each instance served. The mock's cache imitation can (section 5.5, issue
-E2-75): an instance keeps, for each student, the input of the last request of that student it
-served, and a request it serves has as cached the input it shares with that one from its start. A
-student's second request repeats its first whole, so it has all of the first's input cached exactly
-when it reached the instance that served the first, as each answer's usage reports. The two first
-requests are then given to the two students in the ways that agree with this: a student that
-kept its first's instance has its first on an instance its window reached; one that did not, when
-its window reached a single instance, has it on another. A student whose window reached two
-instances is split wherever its first was. The firsts are given only when their window counts one
-request per student and each student's window counts exactly the requests it sent: a miscount in
-one window is never made up by another. Counts with a miscount, that no way agrees with, or that two
-ways agree with and give the students different counts, are measured again.
+cannot say which student each instance served. The mock's cache imitation can (section 5.5): an
+instance keeps, for each student, the input of the last request of that student it served, and a
+request it serves has as cached the input it shares with that one from its start. A student's second
+request repeats its first whole, so it has all of the first's input cached exactly when it reached
+the instance that served the first, as each answer's usage reports. The two first requests are then
+given to the two students in the ways that agree with this: a student that kept its first's instance
+has its first on an instance its window reached; one that did not, when its window reached a single
+instance, has it on another. A student whose window reached two instances is split wherever its
+first was. The firsts are given only when their window counts one request per student and each
+student's window counts exactly the requests it sent: a miscount in one window is never made up by
+another. Counts with a miscount, that no way agrees with, or that two ways agree with and give the
+students different counts, are measured again.
 
 **The rebalance number.** For each new rebalance number the gateway drops about one student in ten
 of its cookies (section 5.5), which would move a student for a reason that is not the one measured.
@@ -113,12 +114,13 @@ the scaler has no cause to raise it, but the job checks: it reads the pool's num
 scaler's note at the start and the end of each measured phase, and measures a phase again when it
 changed. A gateway task judges a request on the number it last read, every readiness cycle, so a
 phase sends nothing until `GATEWAY_SECONDS` after the job first read the number it started with:
-a number the scaler wrote just before the phase then acts before it, not during it. It does the same when a student's counts do not add up to the requests it sent, which is
-another request on the pool during the window. After `ATTEMPTS` disturbed attempts it gives up, and
-the run is not measured. The note is read with a strongly consistent read, so the reading at a
-phase's end sees a change the scaler wrote during it. Each attempt is a new conversation, and each
-run draws its first conversation at random, so that neither an earlier attempt's cache nor that
-of an earlier run of the job, with the same canary students, answers for this one's.
+a number the scaler wrote just before the phase then acts before it, not during it. It does the same
+when a student's counts do not add up to the requests it sent, which is another request on the pool
+during the window. After `ATTEMPTS` disturbed attempts it gives up, and the run is not measured. The
+note is read with a strongly consistent read, so the reading at a phase's end sees a change the
+scaler wrote during it. Each attempt is a new conversation, and each run draws its first
+conversation at random, so that neither an earlier attempt's cache nor that of an earlier run of the
+job, with the same canary students, answers for this one's.
 
 **The numbers** (`Number`): the zones of the two instances, and for each student and phase the
 requests it sent and the most any one instance served. A student stayed on one instance in a phase
@@ -157,15 +159,13 @@ already ended, and has nothing to stop.
 The pool's `target_concurrency` and `max_instances`, the bound `session_max_hours`, and the
 per-address rate limit `rate_limits.per_address`, under half of which the held load is spaced (step
 1), come from the deployed configuration (`rhi.config.read_ssm`), and the region from CodeBuild's
-`AWS_REGION`. The
-job's role may write the mock pool's records of the pool-state table and no other pool's
-(`rhi.pipeline.spikes`): given another pool, the booking is refused by the role, and nothing is
-sent. The canary students need keys for the two measured students and enough others to hold the
+`AWS_REGION`. The job's role may write the mock pool's records of the pool-state table and no other
+pool's (`rhi.pipeline.spikes`): given another pool, the booking is refused by the role, and nothing
+is sent. The canary students need keys for the two measured students and enough others to hold the
 load, three streams each (`STREAMS_PER_STUDENT`). Run it while nothing else sends to the pool:
 another request in a student's window is measured again, and one that lands after the departure on
-an instance other than the remaining one stops the run. The scaler releases an instance of a
-lowered session from issue E6-15 on: before it is deployed, the departure does not come, and the
-run ends not measured, with its session stopped.
+an instance other than the remaining one stops the run. The scaler releases an instance of a lowered
+session.
 """
 
 from __future__ import annotations
