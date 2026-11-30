@@ -470,6 +470,12 @@ def picker_offering_an_absent_series(document: dict[str, Any]) -> None:
     variable["query"] = variable["definition"] = f"{variable['query'][:-1]} or on (alias) {offered})"
 
 
+def picker_admitting_canary_by_an_escape(document: dict[str, Any]) -> None:
+    # PromQL decodes `\a` as a bell, so the regex no longer leaves out `canary`.
+    variable = student_variable(document)
+    variable["query"] = variable["definition"] = variable["query"].replace('!~"canary', r'!~"c\anary')
+
+
 def metric_named_like_an_aggregation(document: dict[str, Any]) -> None:
     in_a_collapsed_row(document, "Output tokens a second")["targets"][0]["expr"] = "sum"
 
@@ -528,6 +534,7 @@ def data_link(document: dict[str, Any]) -> None:
         picker_offering_sample_values,
         picker_offering_grouped_sample_values,
         picker_offering_an_absent_series,
+        picker_admitting_canary_by_an_escape,
         metric_named_like_an_aggregation,
         another_pool_s_engine_in_a_row,
         field_named_by_the_machine,

@@ -330,8 +330,12 @@ def test_every_dashboard_follows_the_rules(
     assert rules_broken(check.violations(students.document(), students.metrics[1:], pools)) == {"undeclared"}
     assert rules_broken(check.violations(engines.document(), engines.metrics[1:], pools)) == {"undeclared"}
     assert rules_broken(check.violations(document(graph("up")), [], pools)) == {"undeclared"}
-    # An aggregation's name followed by no parenthesis, `by` or `without` is a metric's.
-    assert rules_broken(check.violations(document(graph("sum")), [], pools)) == {"undeclared"}
+    # An aggregation's name followed by no parenthesis, `by` or `without` is a metric's, and so is
+    # a keyword where an operand stands; a line comment is no part of the expression.
+    for bare in ("sum", "by", "without", "and", "or", "unless", "offset", "up and by", "up offset 5m or offset"):
+        assert rules_broken(check.violations(document(graph(bare)), [], pools)) == {"undeclared"}, bare
+    commented = "sum by (alias) # per student\n (rhi_gateway_student_requests_total)"
+    assert check.violations(document(graph(commented)), students.metrics, pools) == []
     # A sample's suffix is covered after the name of a declared family, and not on its own.
     assert check.violations(document(graph("sample_request_seconds_sum")), [seconds], pools) == []
     assert rules_broken(check.violations(document(graph("_count")), [seconds], pools)) == {"undeclared"}
