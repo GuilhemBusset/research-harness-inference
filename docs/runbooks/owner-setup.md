@@ -331,20 +331,54 @@ setup/owner-setup.sh --step configuration --config "$HOME/.config/rhi/config.tom
 ```
 
 The step refuses a file inside the working tree, and a link in the tree to a file outside it.
-It then runs two commands, the second after a `y`:
+It then runs three commands, the third after a `y`:
 
 ```sh
 env PYTHONPATH=src:services/common uv run --locked --no-dev python -m rhi.owner_config check <file>
-env PYTHONPATH=src:services/common uv run --locked --no-dev python -m rhi.owner_config write <file>
+env PYTHONPATH=src:services/common uv run --locked --no-dev python -m rhi.owner_config plan <file>
+env PYTHONPATH=src:services/common uv run --locked --no-dev python -m rhi.owner_config write <file> --accept-changes
 ```
 
 The first is the configuration loader (`src/rhi/config.py`), reading the file as the pipeline
 will read it: a file it refuses stops the step, with a message that names the key and never its
-value. The second is the configuration writer: one String parameter per key under `/rhi/config/`,
+value. The third is the configuration writer: one String parameter per key under `/rhi/config/`,
 over those that exist. It deletes none. A dry run runs the first command too, since it reads the
-file and calls nothing.
+file and calls nothing; it shows the other two and runs neither.
 
-Before it writes any parameter, the second command checks the zones with EC2, in the region of
+**The file is the whole configuration.** The writer does not skip a key the file leaves out:
+`allowed_instance_types` and `default_pool` are derived from the file's pools, every other key
+takes its default, and that overwrites what SSM holds. A file older than SSM therefore reverts
+every value written to SSM since, and a pool that only SSM holds is left in place, against keys
+that may no longer allow it.
+
+The second command, the plan, shows what the writing would do before you confirm it. It reads
+every parameter under `/rhi/config/` with your credentials (`ssm:GetParametersByPath`) and writes
+nothing. It prints one line per parameter:
+
+| Line | What the writing does |
+| --- | --- |
+| `added <name>` | Creates the parameter, which SSM does not hold yet |
+| `changed <name>: <old> -> <new>` | Replaces the text SSM holds. A private key (the domain, the hosted zone ID, the admin e-mail address, the instructor's phone number, the login App's client ID) is shown by its name alone, never its value |
+| `unchanged <name>` | Writes the text SSM already holds |
+| `kept <name>` | Leaves a parameter SSM holds and the file does not give, such as a pool only SSM holds |
+
+It then reads what SSM would hold after the writing, as the pipeline reads it. When that does not
+load, the plan prints `refused:` with the loader's message, which names a key and never a value,
+and the step stops with nothing written. **Read every `changed` line before you confirm the
+writing**: the step's `y` writes the changes too (`--accept-changes`). Run on its own, `write`
+without `--accept-changes` writes only when every parameter is added or unchanged, and refuses
+otherwise.
+
+**When SSM was changed directly** (a value written with `aws ssm put-parameter`, or a pool added
+by another file), bring your file up to date before you run this step: write what SSM holds into a
+new file, which the command creates readable by you alone and refuses to write over a file that
+exists, and work from that one. Keep the old file until the new one is checked.
+
+```sh
+env PYTHONPATH=src:services/common uv run --locked --no-dev python -m rhi.owner_config pull <new file>
+```
+
+After the plan, and before it writes any parameter, the writer checks the zones with EC2, in the region of
 your credentials, which need `ec2:DescribeAvailabilityZones` and
 `ec2:DescribeInstanceTypeOfferings`. It refuses the file, and writes nothing, when:
 
@@ -359,8 +393,9 @@ The refusal names the pool, and the zone and the instance type by their position
 (the pool's third zone, its second instance type), never by name. A pool whose instance type one
 of the first three zones does not offer is refused until it lists its zones.
 
-**To change the configuration later**, edit the file and run the same command again. Other
-runbooks and the owner's steps of later changes use this step for that.
+**To change the configuration later**, edit the file and run the same command again: the plan
+then shows the change you made as `changed` or `added`, and every other parameter as `unchanged`.
+Other runbooks and the owner's steps of later changes use this step for that.
 
 **Check.** The names of the parameters, not their values: one per key of the table, except
 `pools`, which has a parameter per entry, `/rhi/config/pools/<name>`, holding the entry as a JSON

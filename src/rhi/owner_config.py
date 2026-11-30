@@ -3,13 +3,35 @@ checked by the configuration loader and written to SSM by the configuration writ
 half writes the file's private values to the hygiene scanner's list of local values.
 
     python -m rhi.owner_config check <file>   # the loader reads the file; nothing is written
-    python -m rhi.owner_config write <file>   # the same check, the zone check, then one parameter per key in SSM
+    python -m rhi.owner_config plan <file>    # the check, then what the writing would change in SSM; nothing is written
+    python -m rhi.owner_config write <file> [--accept-changes]   # the plan, the zone check, then one parameter per key
+    python -m rhi.owner_config pull <file>    # what SSM holds, to a new file only its owner can read
     python -m rhi.owner_config values <file> --list <list>   # the private values, onto the list
 
 The file goes through the loader's own `file` source and to SSM through `write_ssm`
 (src/rhi/config.py), so the walkthrough and the pipeline read the same keys the same way. A file
 the loader refuses is refused here, before anything is written, in the loader's words: they name
-a key or a source and never a value. Nothing this module prints holds a value of the file.
+a key or a source and never a value. Nothing this module prints holds a value of a private key
+(`config.PRIVATE_KEYS`).
+
+**The plan.** The file is the whole configuration: the writer writes every key of it, a key it
+leaves out derived from its pools (`allowed_instance_types`, `default_pool`) or at its default,
+over what SSM holds, and deletes nothing. `plan` reads every parameter under `config.SSM_PREFIX`
+and prints one line per parameter, sorted by name:
+
+- `added <name>`: the writing creates it;
+- `changed <name>: <old> -> <new>`: the writing replaces its text, with any other text, one that
+  reads to the same value included. A character that is not printable, such as a line break, is
+  shown as its escape, so that each text stays on its line; a private key's line ends at its name;
+- `unchanged <name>`: the writing puts the very text it holds;
+- `kept <name>`: the writing does not touch it, such as a pool only SSM holds.
+
+It then reads what SSM would hold after the writing (its parameters, overlaid by the written
+ones) as the ssm source reads SSM, and prints `refused:` with the loader's message when that does
+not load. `write` makes the same plan first, and writes nothing when the configuration after it
+would not load, or when a parameter would change and `--accept-changes` is not given. `pull`
+writes what SSM holds to a new file, the text `config.write_file` writes, and refuses a path that
+exists.
 
 **The zone check.** Whether a zone is one of the region's, and whether it offers an instance type,
 only EC2 can say, and synthesis has no AWS access. So `write` asks EC2 before it writes any
@@ -37,14 +59,16 @@ input, to the list the scanner reports as `local-value` (tools/hygiene/README.md
 the owner knows"): one value per line, in a file only its owner can read.
 
 That the file and the list lie outside the working tree is the walkthrough's check, made before
-it starts this module. Only `write` reaches AWS, with the caller's credentials and region: it
-needs `ec2:DescribeAvailabilityZones` and `ec2:DescribeInstanceTypeOfferings` for the zone check,
-and `ssm:PutParameter` on the configuration's parameters.
+it starts this module. `plan`, `write` and `pull` reach AWS, with the caller's credentials and
+region: each needs `ssm:GetParametersByPath` on the configuration's parameters; `write` also needs
+`ec2:DescribeAvailabilityZones` and `ec2:DescribeInstanceTypeOfferings` for the zone check, and
+`ssm:PutParameter` on the configuration's parameters.
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import os
 import sys
 from pathlib import Path
@@ -222,25 +246,140 @@ def check_zones(loaded: config.Config, client: Any = None) -> None:
                     )
 
 
+@dataclasses.dataclass(frozen=True)
+class Plan:
+    """What writing a configuration to SSM would do: a line per parameter, the names of those it
+    would change, and the loader's refusal of what SSM would then hold, or None when that loads."""
+
+    lines: list[str]
+    changed: list[str]
+    refusal: str | None
+
+
+def _shown(text: object) -> str:
+    """A parameter's text on one line of the plan: a character that is not printable, a line break
+    or a tab, is written as its escape (`\\n`)."""
+    return "".join(char if char.isprintable() else char.encode("unicode_escape").decode("ascii") for char in str(text))
+
+
+def plan(loaded: config.Config, client: Any = None) -> Plan:
+    """The plan of `config.write_ssm(loaded, client)` (the module's docstring, "The plan"). It reads
+    every parameter under `config.SSM_PREFIX` and writes none. `client` is as for `config.read_ssm`."""
+    written = config.ssm_texts(loaded)
+    stored = {str(parameter["Name"]): parameter for parameter in config.ssm_parameters(client)}
+    lines: list[str] = []
+    changed: list[str] = []
+    for name in sorted(stored.keys() | written.keys()):
+        held = stored.get(name)
+        if name not in written:
+            lines.append(f"kept {name}")
+        elif held is None:
+            lines.append(f"added {name}")
+        elif held.get("Type") == "String" and held.get("Value") == written[name]:
+            lines.append(f"unchanged {name}")
+        else:
+            # Any other text is a change, one the ssm source would read to the same value included:
+            # the writing replaces it, and the owner reads that before it does.
+            changed.append(name)
+            private = name.removeprefix(config.SSM_PREFIX) in config.PRIVATE_KEYS
+            shown = f"{_shown(held.get('Value'))} -> {_shown(written[name])}"
+            lines.append(f"changed {name}" if private else f"changed {name}: {shown}")
+    after = stored | {name: {"Name": name, "Type": "String", "Value": text} for name, text in written.items()}
+    try:
+        config.from_ssm_parameters(after.values())
+    except config.ConfigError as error:
+        # The loader's message names a key or a parameter, never a value.
+        return Plan(lines, changed, str(error))
+    return Plan(lines, changed, None)
+
+
+def pull(path: Path, client: Any = None) -> None:
+    """Writes the configuration SSM holds to a new file at `path`, which only its owner can read:
+    the text of `config.file_text`, which `config.write_file` writes. The text goes through the
+    descriptor that created the file, never through the path again. A path that exists, a link
+    included, is refused and left as it is, and so is a file put at the path while pull writes.
+    Pull removes nothing, not even the file it created when writing it fails: whatever is at the
+    path by then may be another writer's, and no check of it can hold until a removal."""
+    text = config.file_text(config.read_ssm(client))
+    try:
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        raise config.ConfigError("the path exists: pull writes a new file only, and leaves that one as it is") from None
+    except OSError:
+        raise config.ConfigError("the file cannot be created") from None
+    created = os.fstat(descriptor)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+            os.fchmod(descriptor, 0o600)
+            file.write(text)
+    except OSError:
+        raise config.ConfigError(
+            "the configuration cannot be written to the file: pull leaves what is at the path, which may be "
+            "incomplete, and must be run again with a new path"
+        ) from None
+    if not _is_created(path, created):
+        raise config.ConfigError(
+            "the path was replaced while pull wrote the file: pull leaves what is there as it is, and must be run again"
+        )
+
+
+def _is_created(path: Path, created: os.stat_result) -> bool:
+    """Whether `path` is still the file whose status `created` is, and not one put there since."""
+    try:
+        now = path.lstat()
+    except OSError:
+        return False
+    return (now.st_dev, now.st_ino) == (created.st_dev, created.st_ino)
+
+
 def main(arguments: Sequence[str] | None = None, client: Any = None, ec2: Any = None) -> int:
-    """Checks the file, and writes it to SSM, or its private values to the list, when asked to.
-    `client` is as for `config.write_ssm`, and `ec2` as the client of `check_zones`. Returns the
-    exit status: 0, or 1 on a refusal."""
+    """Checks the file, and plans or makes its writing to SSM, writes SSM's configuration to a new
+    file, or writes the file's private values to the list, when asked to. `client` is as for
+    `config.write_ssm`, and `ec2` as the client of `check_zones`. Returns the exit status: 0, or 1
+    on a refusal."""
     parser = argparse.ArgumentParser(prog="python -m rhi.owner_config", description=__doc__.partition("\n\n")[0])
     parser.add_argument(
         "action",
-        choices=("check", "write", "values"),
-        help="check the file; check it and write it to SSM; or add its private values to the list",
+        choices=("check", "plan", "write", "pull", "values"),
+        help="check the file; show what writing it to SSM would change; check it and write it to SSM; "
+        "write what SSM holds to a new file; or add the file's private values to the list",
     )
     parser.add_argument("file", help="the owner's configuration file, kept outside the working tree")
     parser.add_argument("--list", type=Path, help="values: the scanner's list of local values, outside the tree too")
+    parser.add_argument(
+        "--accept-changes", action="store_true", help="write: write the parameters the plan shows as changed too"
+    )
     options = parser.parse_args(arguments)
     held = 0
     if (options.action == "values") != (options.list is not None):
         parser.error("--list goes with values, and only with it")
+    if options.accept_changes and options.action != "write":
+        parser.error("--accept-changes goes with write, and only with it")
     try:
+        if options.action == "pull":
+            pull(Path(options.file), client)
+            print("the configuration SSM holds is written to the file, readable by its owner alone")
+            return 0
         loaded = config.load({"RHI_CONFIG": "file", "RHI_CONFIG_FILE": options.file})
+        if options.action == "plan":
+            planned = plan(loaded, client)
+            for line in planned.lines:
+                print(line)
+            if planned.refusal is not None:
+                print(f"refused: SSM's configuration would not load after the writing: {planned.refusal}")
+                return 1
+            print("SSM's configuration loads after the writing")
+            return 0
         if options.action == "write":
+            planned = plan(loaded, client)
+            if planned.refusal is not None:
+                raise config.ConfigError(f"SSM's configuration would not load after the writing: {planned.refusal}")
+            if planned.changed and not options.accept_changes:
+                names = ", ".join(planned.changed)
+                raise config.ConfigError(
+                    f"the writing would change parameters that SSM holds: {names}. Read them with plan, "
+                    "and write with --accept-changes to change them"
+                )
             # Before any parameter: a configuration the zone check refuses writes nothing.
             check_zones(loaded, ec2)
             config.write_ssm(loaded, client)

@@ -104,10 +104,14 @@ class Zones:
 
 
 class Parameters:
-    """An SSM client, as far as the writer uses one: it records what is put."""
+    """An SSM client, as far as the module's write uses one: it holds no parameter before the
+    writing, and records what is put."""
 
     def __init__(self) -> None:
         self.put: list[dict[str, Any]] = []
+
+    def get_parameters_by_path(self, **_request: Any) -> dict[str, Any]:
+        return {"Parameters": []}
 
     def put_parameter(self, **request: Any) -> dict[str, Any]:
         self.put.append(request)
