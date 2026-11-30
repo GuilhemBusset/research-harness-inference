@@ -15,7 +15,7 @@
 # linux/arm64. No platform is fixed here: the pipeline gives the one of the pool's instance
 # types, linux/amd64 for the GPU pools. An update is a change to this line and to VERSION, which
 # records the upstream version this digest is.
-FROM vllm/vllm-openai:v0.33.0@sha256:d825baf9ce4b1b6bfc5ecc7b79880c7e6748c65a72d697ce3d47607aafa84c6e
+FROM vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
 
 # The contract settings (section 4.1). The first two each turn off vLLM's usage report
 # (vllm/envs.py and vllm/usage/usage_lib.py at the tag); with the third, vLLM and the Hugging
