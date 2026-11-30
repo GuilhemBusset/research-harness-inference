@@ -56,8 +56,9 @@ pool's configuration names. That holds for the contract's quantities (`Quantity`
 further ones a row may leave out (`Further`): `engine_reports` says whether the pool's row names
 one, and a panel draws no series of a quantity its pool's engine does not give. A further name that
 is only part of its family carries the labels that select it (vLLM's computed input is
-`source="local_compute"`), and every selector the helpers write for it holds them. Every query a helper builds names its data source by the fixed
-identifier the Grafana image provisions (`services/grafana/provisioning/datasources/`).
+`source="local_compute"`), and every selector the helpers write for it holds them. Every query a
+helper builds names its data source by the fixed identifier the Grafana image provisions
+(`services/grafana/provisioning/datasources/`).
 
 A dashboard module also declares where each metric name it queries comes from, in its `METRICS`:
 `FromEngineTable`, `EmittedBy` a file of this repository, or `ExportedBy` an outside exporter at
@@ -573,7 +574,10 @@ def engine_percentile_timeseries(
     quantiles: Sequence[float] = (0.5, 0.95),
     window: str = WINDOW,
 ) -> timeseries_builders.Panel:
-    """`percentile_timeseries` for a histogram of the pool's engine: it reads the pool's state as `engine_timeseries` does."""
+    """`percentile_timeseries` for a histogram of the pool's engine.
+
+    It reads the pool's state as `engine_timeseries` does.
+    """
     histogram = metric_names(pool.engine)[quantity]
     if quantity.kind is not Kind.HISTOGRAM:
         message = f"{quantity.value} is not a histogram"

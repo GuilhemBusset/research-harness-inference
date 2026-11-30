@@ -37,11 +37,11 @@ these items, its shell and its other tools as `Function`, and its patch tool as 
 - the settings of the tools OpenAI runs itself (file search, web search, MCP, code interpreter,
   image generation, tool search, programmatic tool calling: such a `tools` entry keeps its `type`
   and nothing else), `max_tool_calls`, which counts their calls, and what serves only them on a
-  client's tool: its programmatic callers and its tool search (`allowed_callers`,
-  `defer_loading`, `output_schema`), and the container OpenAI creates for a `Shell`
-  (`ContainerAuto` keeps its `type` and nothing else). The items that carry the calls and results of OpenAI's tools (web
-  search, file search, MCP, tool search and the others) keep the fields they share with the items
-  above and lose the rest;
+  client's tool: its programmatic callers and its tool search (`allowed_callers`, `defer_loading`,
+  `output_schema`), and the container OpenAI creates for a `Shell` (`ContainerAuto` keeps its `type`
+  and nothing else). The items that carry the calls and results of OpenAI's tools (web search, file
+  search, MCP, tool search and the others) keep the fields they share with the items above and lose
+  the rest;
 - every field that is the engine's own and not the format's, and every field a client adds of its
   own (Codex's `client_metadata`, its `stream_options.reasoning_summary_delivery`).
 

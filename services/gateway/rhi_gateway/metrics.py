@@ -18,15 +18,15 @@ configuration scrapes. Any other route answers 404.
 | `rhi_gateway_student_requests_in_flight` | gauge | `alias`, `pool` | The generations this task has forwarded for the student and not yet ended |
 
 **One request, one count.** `Metrics.count` is given the log record of each request when it ends
-(`rhi_gateway.telemetry`), so the counters and the log agree: every request the gateway answers
-is counted once, a local route, a refusal and a path outside the table included. The tokens are
-those the request's settlement observed. A token count (`POST /v1/messages/count_tokens`) is a
-count asked, not a generation (section 11.3): the count it answered is counted in
+(`rhi_gateway.telemetry`), so the counters and the log agree: every request the gateway answers is
+counted once, a local route, a refusal and a path outside the table included. The tokens are those
+the request's settlement observed. A token count (`POST /v1/messages/count_tokens`) is a count
+asked, not a generation (section 11.3): the count it answered is counted in
 `rhi_gateway_student_counted_tokens_total` alone, and in neither the input nor the output tokens.
-The cached input tokens are part of the input tokens, counted apart as well. A request counts as an error when its record names a
-cause: one of `rhi_common.causes`, or `none` for the gateway's own fault, which is what the error
-rate reads (section 7.3). An answer that states a cause is counted under it whatever its status,
-so the error event that ends a stream answered 200 counts too.
+The cached input tokens are part of the input tokens, counted apart as well. A request counts as an
+error when its record names a cause: one of `rhi_common.causes`, or `none` for the gateway's own
+fault, which is what the error rate reads (section 7.3). An answer that states a cause is counted
+under it whatever its status, so the error event that ends a stream answered 200 counts too.
 
 **The gateway's own faults** (section 7.3) are counted apart, with no label at all: an answer of
 500 or above whose record names no cause of section 6.2 (`none`), which the objective of the

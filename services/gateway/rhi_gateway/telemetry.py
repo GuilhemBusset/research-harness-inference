@@ -220,7 +220,8 @@ class Telemetry:
         token = _CURRENT.set(record)
         try:
             await self._app(scope, receive, sending)
-        except Exception:  # noqa: BLE001 - any exception is the gateway's own fault: answered 500, logged as cause none, never its text.
+        except Exception:  # noqa: BLE001 - any exception is the gateway's own fault: answered 500,
+            # logged as cause none, never its text.
             if record.status is None:
                 record.cause = NO_CAUSE
                 await _answer_fault(sending)

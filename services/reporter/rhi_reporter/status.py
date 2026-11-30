@@ -32,12 +32,12 @@ space and the full SHA of the commit whose execution covers the superseded one. 
 from this repository, not text from AWS, and the function checks that it is one. No event gives
 that description: the execution-level state it answers has no stage, and names no covering commit.
 
-**A verification that ran no test is not a verification that passed.** The verification step ends
-in success without running a test while there is nothing to test, and leaves its reason
+**A verification that ran no test is not a verification that passed.** The verification step ends in
+success without running a test while there is nothing to test, and leaves its reason
 (`scripts/pipeline/verify.py`), or, while the system is parked, the reason `parked` without running
-the script (`src/rhi/pipeline/verify.py`). No event carries that reason, so `status_for` cannot tell: whoever
-holds it passes the status through `as_it_ran`, which gives a verification's success the
-description of `not_run_description` in place of `VERIFIED_DESCRIPTION`: one member per known
+the script (`src/rhi/pipeline/verify.py`). No event carries that reason, so `status_for` cannot
+tell: whoever holds it passes the status through `as_it_ran`, which gives a verification's success
+the description of `not_run_description` in place of `VERIFIED_DESCRIPTION`: one member per known
 reason, `NOT_RUN_REASONS`, and one for any other. The reason is only compared, never written.
 
 **A verification whose GPU tests did not run says so.** When the step books the coursework pool and

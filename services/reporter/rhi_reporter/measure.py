@@ -40,10 +40,10 @@ is read:
 `read_event` checks the shape of each, then hands them to `encode`, which checks them again as it
 checks a job's own call: whatever either refuses raises ValueError, and no status is built.
 
-**A posting cut short.** `still_to_post` says which of a run's statuses a commit does not hold
-yet: those of the parts its newest posting lacks, when every part that posting holds is the run's
-own and none is held twice, and every one of them otherwise. The reporter reads it before it posts, and so completes a
-posting that stopped part-way rather than begin another.
+**A posting cut short.** `still_to_post` says which of a run's statuses a commit does not hold yet:
+those of the parts its newest posting lacks, when every part that posting holds is the run's own and
+none is held twice, and every one of them otherwise. The reporter reads it before it posts, and so
+completes a posting that stopped part-way rather than begin another.
 """
 
 from __future__ import annotations
@@ -119,8 +119,9 @@ def encode(
     commit: str,
 ) -> list[CommitStatus]:
     """The statuses of one run, in the order of their parts. `names` is the enumeration the job
-    declares: every member has the shape of a name, and every key of `numbers` is one of them. ValueError, before any status is built,
-    for anything the module's rules do not allow."""
+    declares: every member has the shape of a name, and every key of `numbers` is one of them. It
+    raises `ValueError`, before any status is built, for anything the module's rules do not
+    allow."""
     if measurement not in IDS:
         raise ValueError("the id is not a measurement's")
     if not isinstance(label, str) or not _RUN_LABEL.fullmatch(label):

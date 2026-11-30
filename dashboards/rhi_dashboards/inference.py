@@ -51,12 +51,13 @@ alias.
 
 **The cost is the cost dashboard's** (`rhi_dashboards.cost`): Auto Scaling's count of the pool's
 running instances, summed over the window and times the pool's configured hourly price, over the
-output tokens the gateway settled for the pool in that same window, in millions. It is an estimate, and its title says so. The panel reads the dashboard's
-range, a past session's fixed dates included, as the cost dashboard's companion does. The month's
-estimate, from the start of the month to now, in UTC, as AWS bills, is the cost dashboard's own,
-and the panel links to it: CloudWatch answers only inside a panel's range, and on fixed dates
-Grafana gives every panel the dashboard's range, whatever relative time the panel asks for, so no
-panel of a dashboard with a time picker can hold the month. The dashboard is in UTC, as that one.
+output tokens the gateway settled for the pool in that same window, in millions. It is an estimate,
+and its title says so. The panel reads the dashboard's range, a past session's fixed dates included,
+as the cost dashboard's companion does. The month's estimate, from the start of the month to now, in
+UTC, as AWS bills, is the cost dashboard's own, and the panel links to it: CloudWatch answers only
+inside a panel's range, and on fixed dates Grafana gives every panel the dashboard's range, whatever
+relative time the panel asks for, so no panel of a dashboard with a time picker can hold the month.
+The dashboard is in UTC, as that one.
 
 Every panel follows the rules of `rhi_dashboards.rules`: a rate is taken per series and then
 summed, a percentile comes with the count of requests behind it over the same window and labels,

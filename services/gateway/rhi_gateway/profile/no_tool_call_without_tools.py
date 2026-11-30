@@ -1,4 +1,5 @@
-"""The request profile's entry for a Chat Completions request with no tools (system design, sections 6.1 and 6.2, step 4).
+"""The request profile's entry for a Chat Completions request with no tools (system design, sections
+6.1 and 6.2, step 4).
 
 **The branch that loses the text.** A pool whose engine runs vLLM 0.33 with automatic tool choice
 and the `qwen3_coder` tool-call parser hands every request's output to that parser, whatever the

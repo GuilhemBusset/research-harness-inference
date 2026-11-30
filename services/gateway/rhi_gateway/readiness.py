@@ -26,10 +26,10 @@ the request path and the status both apply:
 | The session is active, no target is healthy, the note counts none starting, or there is no note | `capacity_unavailable` |
 
 `Readiness.run` repeats the cycle every 5 seconds for every pool, whether or not anyone asks, and
-keeps the last values. Callers read only the kept values (`Readiness.pool`, `Readiness.views`): no request causes a
-read of the AWS API or of the table. A failed health read keeps the pool not ready; a failed read
-of a record keeps the value the previous cycle read. Nothing here sends a request through the
-load balancer: the only calls are `describe_target_health` and the table's `get_item`.
+keeps the last values. Callers read only the kept values (`Readiness.pool`, `Readiness.views`): no
+request causes a read of the AWS API or of the table. A failed health read keeps the pool not ready;
+a failed read of a record keeps the value the previous cycle read. Nothing here sends a request
+through the load balancer: the only calls are `describe_target_health` and the table's `get_item`.
 
 The clients are those of the AWS SDK, given by whoever builds the gateway: `elbv2` is
 `boto3.client("elbv2")`, `table` is `boto3.resource("dynamodb").Table(...)` on the pool-state

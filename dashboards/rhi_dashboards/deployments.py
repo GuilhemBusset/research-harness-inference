@@ -3,14 +3,14 @@
 One of the six dashboards of the system design (section 7.3). It reads two sources (section 7.2):
 
 - **The pipeline's executions**, from the log group the pipeline keeps its state changes in
-  (`rhi.pipeline.events.LOG_GROUP_NAME`, `/rhi/pipeline/events`), through the CloudWatch data source. Each record holds the
-  fields of `rhi.pipeline.events.FIELDS`. The panel keeps the executions' own state changes, not
-  those of a stage or an action, and shows one line for each execution: the pipeline, the
-  execution ID, the times of its first and its last state change within the dashboard's range,
-  and its last state, which is its result (`SUCCEEDED`, `FAILED`, `SUPERSEDED`, `STOPPED`, or
-  `STARTED` while it runs). The most recent change first. The first change seen is not called the
-  start: a run that started before the range begins shows only its later changes, and a record
-  holds no start time of its own.
+  (`rhi.pipeline.events.LOG_GROUP_NAME`, `/rhi/pipeline/events`), through the CloudWatch data
+  source. Each record holds the fields of `rhi.pipeline.events.FIELDS`. The panel keeps the
+  executions' own state changes, not those of a stage or an action, and shows one line for each
+  execution: the pipeline, the execution ID, the times of its first and its last state change within
+  the dashboard's range, and its last state, which is its result (`SUCCEEDED`, `FAILED`,
+  `SUPERSEDED`, `STOPPED`, or `STARTED` while it runs). The most recent change first. The first
+  change seen is not called the start: a run that started before the range begins shows only its
+  later changes, and a record holds no start time of its own.
 - **The release each instance serves**, from the lifecycle agent's identity report,
   `rhi_lifecycle_release_info` (section 4.1). The engine does not know its image digest, so the
   agent reports it: one series of value 1, whose labels `image_digest` and `model_revision` are the
@@ -18,10 +18,10 @@ One of the six dashboards of the system design (section 7.3). It reads two sourc
 
 A deployment does not reach an instance that is already running, and replaces none: the next
 session's instances start on the new release, and the pipeline's verification asserts that the
-served release equals the deployed one (section 4.3). The release panels show the admin the same thing. There is one row for each pool of
-the configuration, in its order, and its panel draws one band for each instance and the release it
-serves, over the dashboard's range. When an instance's release changes, or a new instance replaces
-it, one band ends and another starts.
+served release equals the deployed one (section 4.3). The release panels show the admin the same
+thing. There is one row for each pool of the configuration, in its order, and its panel draws one
+band for each instance and the release it serves, over the dashboard's range. When an instance's
+release changes, or a new instance replaces it, one band ends and another starts.
 
 The release series is not an engine metric: it is the agent's, and the agent reports it from the
 moment its instance serves. Nothing in this dashboard is read from the per-engine table, so it has
