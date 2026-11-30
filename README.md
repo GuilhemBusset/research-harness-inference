@@ -14,15 +14,15 @@ verified and merged changes come out, and nobody is in the loop during a run.
 
 ## Status
 
-**Design, factory and backlog in place. Nothing is deployed.**
+**Live.** The endpoint is deployed only by AWS CodePipeline, from `main`, and the instructor books
+its sessions.
 
-- The system design is accepted ([ADR 0002](docs/adr/0002-accept-the-system-design.md)).
+- The system design is accepted ([ADR 0002](docs/adr/0002-accept-the-system-design.md)) and
+  amended by [ADR 0003](docs/adr/0003-sessions-only-and-usage-logged.md).
 - The repository is public. `main` takes changes only through pull requests whose `required`
   check is green, and the backlog is published as GitHub issues: one epic per phase of the
-  design's rollout, each with its issues as sub-issues. The owner turns the factory on with
-  [`docs/factory/green-light.md`](docs/factory/green-light.md); its last steps (the factory's own
-  token, the doctor) come before the implement loop's first run.
-- There is no CDK application yet. The first backlog epic adds it.
+  design's rollout, each with its issues as sub-issues. The implement loop runs when the owner
+  launches it ([`docs/factory/operating.md`](docs/factory/operating.md)).
 
 ## Where to read
 
@@ -38,25 +38,32 @@ verified and merged changes come out, and nobody is in the loop during a run.
 ## Layout
 
 ```
-docs/                       design, ADRs, factory runbooks
+app.py                      the CDK app: environment-agnostic; loads configuration through one loader
+src/rhi/                    constructs: network, pools, gateway, access, observability, pipeline, guardrails
+services/                   the services and their images: common, gateway, issuer, scaler, reporter, engine, Grafana
+dashboards/                 dashboards as Python
+client/                     the rhi CLI: login, token, wait, revoke
+admin/                      the admin CLI: roster, keys, sessions, export and erase
+models/                     SHA-256 manifests of the model files
+spikes/                     spike jobs and their measurement records
+tests/                      unit, synth assertions, policy invariants, contract tests, replayed captures, container tests
+tools/                      the factory's own tools: implement loop, hygiene scanner, backlog
+docs/                       design, ADRs, runbooks, factory, measurements, student guide
 backlog/                    the issue format, and drafts waiting to be published as GitHub issues
-tools/implementation-loop/  the implement loop engine, vendored (see its UPSTREAM.md)
-tools/hygiene/              the public-repository scanner: no account ID, ARN or secret gets committed
-tools/backlog/              lints and publishes the backlog
-tools/measurements/         writes the numbers a spike or a canary posted into docs/measurements/
-scripts/                    check.sh (the one gate script), implement.sh, ship.sh, backlog.sh
-setup/                      one-time setup: git hooks, the GitHub ruleset
-.githooks/, .github/        the local and server-side gates
+scripts/                    check.sh (the one gate script), implement.sh, ship.sh, backlog.sh; pipeline/, the scripts the pipeline's steps run
+setup/                      one-time setup: git hooks, the GitHub ruleset, the bootstrap
+.githooks/                  the local gates: no commit or push to main, a hygiene scan
+.github/                    the server-side gates: CI and its required check
 ```
 
-The CDK application, its constructs, the services and their tests will follow the "Repository
-layout" section of the [system design](docs/design/system-design.md).
+The whole tree, down to each service and construct, is in the "Repository layout" section (8.1)
+of the [system design](docs/design/system-design.md).
 
 ## Checking a change
 
 ```sh
 scripts/check.sh fast   # hygiene scan, syntax, lockfile, ruff, ty
-scripts/check.sh all    # the above, every test, the backlog lint, and `cdk synth` once there is an app
+scripts/check.sh all    # the above, every test, the backlog lint, and `cdk synth`
 ```
 
 It needs `git`, `bash`, Python 3.12 or newer and [uv](https://docs.astral.sh/uv/); see

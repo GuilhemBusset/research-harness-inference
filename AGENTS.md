@@ -14,10 +14,8 @@ follows the "Repository layout" section of the system design (section 8.1).
 
 **Status: live.** The repository is public, `main` takes changes only through pull requests
 (the ruleset), and the backlog is published as GitHub issues. The implement loop runs when the
-owner launches it, after the last steps of
-[`docs/factory/green-light.md`](docs/factory/green-light.md) (the factory's own token, the
-doctor). No agent launches it on its own initiative, and no agent changes the repository's
-settings, its ruleset or its tokens on GitHub.
+owner launches it. No agent launches it on its own initiative, and no agent changes the
+repository's settings, its ruleset or its tokens on GitHub.
 
 ## Toolchain
 
@@ -31,7 +29,7 @@ settings, its ruleset or its tokens on GitHub.
 - Ruff and ty are configured in `ruff.toml` and `ty.toml`. ty is beta: a bump is its own pull
   request. Ruff's pin is also `required-version` in `ruff.toml`; the pytest pins are also in
   `scripts/check.sh` and in the implement loop. Bump every place together.
-- The CDK CLI will be pinned in `package.json` and `package-lock.json` and run from
+- The CDK CLI is pinned in `package.json` and `package-lock.json` and run from
   `node_modules`, on Node 22 or 24. Never use a global `cdk`.
 - Everything here only needs to work on Linux.
 
