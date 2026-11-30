@@ -248,3 +248,22 @@ def test_pull_leaves_a_file_put_at_its_path_while_it_writes(
     refused = run(capsys, SSM(EXAMPLE), "pull", str(pulled))
     assert refused.status == 1
     assert pulled.read_text(encoding="utf-8") == "kept = true\n"
+
+
+def test_pull_whose_writing_fails_removes_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pulled = tmp_path / "pulled.toml"
+    other = tmp_path / "other.toml"
+    other.write_text("kept = true\n", encoding="utf-8")
+
+    def replace_then_fail(descriptor: int, mode: int) -> None:
+        other.replace(pulled)
+        raise OSError("the writing fails")
+
+    monkeypatch.setattr(os, "fchmod", replace_then_fail)
+    refused = run(capsys, SSM(EXAMPLE), "pull", str(pulled))
+    assert refused.status == 1
+    assert refused.printed.startswith("refused: ")
+    # What another writer put at the path while pull failed is still there.
+    assert pulled.read_text(encoding="utf-8") == "kept = true\n"

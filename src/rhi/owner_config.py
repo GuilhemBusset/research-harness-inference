@@ -297,7 +297,9 @@ def pull(path: Path, client: Any = None) -> None:
     """Writes the configuration SSM holds to a new file at `path`, which only its owner can read:
     the text of `config.file_text`, which `config.write_file` writes. The text goes through the
     descriptor that created the file, never through the path again. A path that exists, a link
-    included, is refused and left as it is, and so is a file put at the path while pull writes."""
+    included, is refused and left as it is, and so is a file put at the path while pull writes.
+    Pull removes nothing, not even the file it created when writing it fails: whatever is at the
+    path by then may be another writer's, and no check of it can hold until a removal."""
     text = config.file_text(config.read_ssm(client))
     try:
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -311,8 +313,10 @@ def pull(path: Path, client: Any = None) -> None:
             os.fchmod(descriptor, 0o600)
             file.write(text)
     except OSError:
-        _remove_if_created(path, created)
-        raise config.ConfigError("the configuration cannot be written to the file") from None
+        raise config.ConfigError(
+            "the configuration cannot be written to the file: pull leaves what is at the path, which may be "
+            "incomplete, and must be run again with a new path"
+        ) from None
     if not _is_created(path, created):
         raise config.ConfigError(
             "the path was replaced while pull wrote the file: pull leaves what is there as it is, and must be run again"
@@ -326,11 +330,6 @@ def _is_created(path: Path, created: os.stat_result) -> bool:
     except OSError:
         return False
     return (now.st_dev, now.st_ino) == (created.st_dev, created.st_ino)
-
-
-def _remove_if_created(path: Path, created: os.stat_result) -> None:
-    if _is_created(path, created):
-        path.unlink(missing_ok=True)
 
 
 def main(arguments: Sequence[str] | None = None, client: Any = None, ec2: Any = None) -> int:
