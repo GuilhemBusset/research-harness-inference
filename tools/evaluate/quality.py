@@ -56,17 +56,18 @@ points of the weighted rate, on the planned trials that count in both runs; a fa
 planned trial that does not count in one of them makes its shape inconclusive.
 
 The interval is a bootstrap. A draw resamples the instances of each family, with all their
-harnesses, and within each sampled instance the repeat indices, the same ones for both runs and
-for every harness. The generator of a family is seeded from the workload's identity and the
-family, and only its `random()` is used, whose sequence Python keeps: the same records give the
-same interval. The instances of a family that are planned on different harnesses are resampled
-apart, each among those planned on the same ones: every draw then has every harness of the
-family, on as many instances as were planned, and the equal weight of the harnesses is the same
-in every draw as in the observed difference. In the course suite every instance of a family is on
-all its harnesses, so these are the instances of the family. The bounds are the 2.5th and 97.5th percentiles of the draws, interpolated as
-`common.percentile` does. A lower bound at or above the margin passes, an interval wholly below
-it fails, and one that spans it is inconclusive. When every draw gives the same difference there
-is no interval: the observed difference is reported and the decision is inconclusive.
+harnesses, and within each sampled instance the repeat indices, the same ones for both runs and for
+every harness. The generator of a family is seeded from the workload's identity and the family, and
+only its `random()` is used, whose sequence Python keeps: the same records give the same interval.
+The instances of a family that are planned on different harnesses are resampled apart, each among
+those planned on the same ones: every draw then has every harness of the family, on as many
+instances as were planned, and the equal weight of the harnesses is the same in every draw as in the
+observed difference. In the course suite every instance of a family is on all its harnesses, so
+these are the instances of the family. The bounds are the 2.5th and 97.5th percentiles of the draws,
+interpolated as `common.percentile` does. A lower bound at or above the margin passes, an interval
+wholly below it fails, and one that spans it is inconclusive. When every draw gives the same
+difference there is no interval: the observed difference is reported and the decision is
+inconclusive.
 
 Differences are kept as whole numbers over one denominator until they are reported, so that
 equal differences are equal and a bound on the margin is exactly on it.

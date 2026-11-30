@@ -132,13 +132,13 @@ session, and nothing else: the scaler alone moves the instances. The steps, in o
    as the job ends.
 
 **A stream's line** (`Read`): when the request was sent, its first part, and when its body was sent
-whole; when its first event and its last arrived, and the events it received. The gateway may write
-a keep-alive, `ping` on Messages, while it holds a stream: the keep-alives are counted among the
-events and as `pings`, and `first_engine_event_at` is the first event that is neither a keep-alive
-nor an error event, the engine's first, which says the request reached an instance that served it.
-It ended (`Ending`) with the format's closing event, `message_stop`; with an error event; with the
-connection closed, the body ending without either or the read failing; with a status other than
-200; at the job's own bound once the body was whole; or with its last byte never sent.
+whole; when its first event and its last arrived, and the events it received. The engine may write a
+keep-alive, `ping` on Messages: the keep-alives are counted among the events and as `pings`, and
+`first_engine_event_at` is the first event that is neither a keep-alive nor an error event, the
+engine's first, which says the request reached an instance that served it. It ended (`Ending`) with
+the format's closing event, `message_stop`; with an error event; with the connection closed, the
+body ending without either or the read failing; with a status other than 200; at the job's own bound
+once the body was whole; or with its last byte never sent.
 
 **What the job is given**, in its environment, as the owner starts it (`rhi-spike-s7_drain`):
 
@@ -164,9 +164,7 @@ Its engine and `max_instances` and the bound `session_max_hours` come from the d
 configuration (`rhi.config.read_ssm`), and the region from CodeBuild's `AWS_REGION`. The job's role
 may write the mock pool's records of the pool-state table and no other pool's
 (`rhi.pipeline.spikes`). Run it while nothing else sends to the pool. The scaler releases the
-instances of a lowered session from issue E6-15 on: before it is deployed, a lowered session
-releases nothing, the waits of steps 2 to 4 run out, and only the stop of the session makes
-instances leave.
+instances of a lowered session.
 
 **Across a deployment.** The pipeline holds a stage's deployment while a session is active on any
 pool, this job's on the mock pool included (section 8.2, step 5): a release made once the job has
@@ -264,7 +262,7 @@ PADDING = b" "
 START_TOKENS = 200
 CLOSING_EVENT = "message_stop"
 ERROR_EVENT = "error"
-# The gateway's keep-alive on a Messages stream it holds.
+# The engine's keep-alive on a Messages stream.
 PING_EVENT = "ping"
 
 

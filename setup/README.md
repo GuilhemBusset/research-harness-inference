@@ -28,13 +28,13 @@ from the shell an agent runs in. Deployment is CodePipeline's.
 uv sync --locked
 ```
 
-Creates `.venv/` (ignored by git) with the packages locked in [`uv.lock`](../uv.lock), at the
-exact versions in [`pyproject.toml`](../pyproject.toml): the CDK libraries the app runs on
-(aws-cdk-lib, constructs and cdk-nag), boto3 (the AWS SDK, with which the app reads its
-configuration from SSM and writes it there), the Grafana Foundation SDK (with which the dashboards
-are written), the tools (pytest, pytest-xdist, PyYAML, Ruff, ty,
-moto and cfn-lint), the libraries the services import and the ones the spikes import (the HiGHS solver among them).
-`scripts/check.sh` does this itself. Remove it with `rm -rf .venv`.
+Creates `.venv/` (ignored by git) with the packages locked in [`uv.lock`](../uv.lock), at the exact
+versions in [`pyproject.toml`](../pyproject.toml): the CDK libraries the app runs on (aws-cdk-lib,
+constructs and cdk-nag), boto3 (the AWS SDK, with which the app reads its configuration from SSM and
+writes it there), the Grafana Foundation SDK (with which the dashboards are written), the tools
+(pytest, pytest-xdist, PyYAML, Ruff, ty, moto and cfn-lint), the libraries the services import and
+the ones the spikes import (the HiGHS solver among them). `scripts/check.sh` does this itself.
+Remove it with `rm -rf .venv`.
 
 The services' libraries are in dependency groups, one per service and named after it, listed in
 the [installation inventory](#installation-inventory); the group `spikes` holds what the validation
@@ -141,13 +141,14 @@ uv run --locked python tools/evaluate/image --refresh
 uv run --locked pytest tools/evaluate/tests/test_image.py
 ```
 
-The first command rewrites `package-lock.json` from the npm registry and installs nothing. A
-package whose install script must run is named in `allowScripts` of `package.json`, at its
-version, and npm runs no other: today the scripts that put the native binary of Claude Code and of
-OpenCode in place. After a bump of one of the two, change its entry there too. The second rewrites `requirements.txt` from
-`uv.lock`, with no network, and `inventory.json` from the recipe. The test then checks the recipe,
-the locks and the inventory against the pins. `tests/container/test_evaluate_image.py` builds the
-image and runs it; CI's job `container-tests` runs that test.
+The first command rewrites `package-lock.json` from the npm registry and installs nothing. A package
+whose install script must run is named in `allowScripts` of `tools/evaluate/image/package.json`, at
+its version, and npm runs no other: the scripts that put the native binary of Claude Code and of
+OpenCode in place. After a bump of one of the two, change its entry there too. The second rewrites
+`requirements.txt` from `uv.lock`, with no network, and `inventory.json` from the recipe. The test
+then checks the recipe, the locks and the inventory against the pins.
+`tests/container/test_evaluate_image.py` builds the image and runs it; CI's job `container-tests`
+runs that test.
 
 ## `git-hooks.sh`: activate the git hooks (every clone, after the green light)
 

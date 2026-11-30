@@ -10,20 +10,20 @@ skill's driver (docs/design/agent-session-evaluation.md, "How the operator runs 
    resolved, the harness versions, the cohort the plan runs as, the pool's telemetry answering as a
    reading asks it). A failed check is named from `Check` and nothing is created, booked or sent;
    a restart that fails it still releases what its run booked before (below).
-2. **The record, then the booking.** The run journal (`journal.Journal`) is created, which saves
-   the run ID, or the run named by `--resume` is opened. The experiment's issue is created or
-   adopted (`publisher.Publisher.open_experiment`) and its number journaled. A selected issue is
-   read from GitHub (`publisher.Publisher.experiment`), so any driver can add a run to it, and the
-   request must be its workload under its seeds (`Refusal.EXPERIMENT_MISMATCH` otherwise). Only then is the
-   booking intended in the run journal (`journal.Action.BOOK`, which the journal refuses before
-   the issue) and made (`booking.Capacity.acquire`): a managed booking for `--for`, or the
-   designated session with `--session existing`. `acquire` waits for the hosts itself, and its
-   outcome is used as it is: a refusal keeps its reason (`pool-already-booked`,
-   `capacity-unavailable`, ...). The invocation has one deadline, set at its start: `--for` from
-   then, or the designated session's end if that is earlier. A managed booking is written for the
-   whole minutes left before it, so that the pool's record expires by it. The wait for capacity and the batch
-   both end by it, and the cells chosen keep the planner's allowance for that wait out of the
-   window (`plan.schedule`), so the batch `plan` printed runs when the hosts come within it.
+2. **The record, then the booking.** The run journal (`journal.Journal`) is created, which saves the
+   run ID, or the run named by `--resume` is opened. The experiment's issue is created or adopted
+   (`publisher.Publisher.open_experiment`) and its number journaled. A selected issue is read from
+   GitHub (`publisher.Publisher.experiment`), so any driver can add a run to it, and the request
+   must be its workload under its seeds (`Refusal.EXPERIMENT_MISMATCH` otherwise). Only then is the
+   booking intended in the run journal (`journal.Action.BOOK`, which the journal refuses before the
+   issue) and made (`booking.Capacity.acquire`): a managed booking for `--for`, or the designated
+   session with `--session existing`. `acquire` waits for the hosts itself, and its outcome is used
+   as it is: a refusal keeps its reason (`pool-already-booked`, `capacity-unavailable`, ...). The
+   invocation has one deadline, set at its start: `--for` from then, or the designated session's end
+   if that is earlier. A managed booking is written for the whole minutes left before it, so that
+   the pool's record expires by it. The wait for capacity and the batch both end by it, and the
+   cells chosen keep the planner's allowance for that wait out of the window (`plan.schedule`), so
+   the batch `plan` printed runs when the hosts come within it.
 3. **Measuring.** `Runtime.measure` runs the selected cells (`phases.run` in the live runtime)
    against the admitted booking, with the cancel event and the invocation's deadline. The cells are
    the plan's remaining ones that fit the window (`journal.Journal.resume`): a cell checkpointed
@@ -1590,9 +1590,9 @@ def _limit(summary: Mapping[str, Any], shape: Shape) -> publisher.Limit | None:
 
 
 def comparison_of(compared: Mapping[str, Any], reference_run: str, candidate_run: str) -> publisher.Comparison:
-    """The comparison's comment fields: the treatment diff's label and verified levers; capacity
-    by shape from the two scorecards, with each shape's limiting row in both runs; quality by shape from the paired decision at class load,
-    with the reason of one that decides nothing."""
+    """The comparison's comment fields: the treatment diff's label and verified levers; capacity by
+    shape from the two scorecards, with each shape's limiting row in both runs; quality by shape
+    from the paired decision at class load, with the reason of one that decides nothing."""
     ours, theirs = scorecard(compared["candidate"]), scorecard(compared["reference"])
     quality: dict[Shape, publisher.Relative] = {}
     undecided: dict[Shape, publisher.Undecided] = {}

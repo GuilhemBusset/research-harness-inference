@@ -1,33 +1,34 @@
 """Holds the stage's deployment while a session is active on any pool (system design, sections 5.6
 and 8.2).
 
-There is one environment: a deployment that touches a pool refreshes its instances, and a gateway
-deployment drains for up to 30 minutes, so a deployment during a class or a measurement would cost
-it its warm instances (sections 4.3 and 8.5). The job reads one thing from the deployed stage's
-pool-state table, and exits 0 once it does not hold the deployment: the session of every pool
-`RHI_HOLD_POOLS` names, the item of the pool's name and the record
-`rhi_common.records.SESSION_RECORD`. A session holds the deployment while it is active, as
-`rhi_common.sessions.is_active` reads it at the time of the read, with `RHI_HOLD_SESSION_MAX_HOURS`
-as the longest a session lasts. The job does not ask whose session it is. A pool with no session
-item has no session, and a session that is booked and has not started holds nothing. The job reads
-no other item.
+There is one environment, and a deployment during a class or a measurement would change what serves
+it: a gateway deployment drains for up to 30 minutes, and a pool's next instances start on the new
+release (sections 4.3 and 8.5). The job reads one thing from the deployed stage's pool-state table,
+and exits 0 once it does not hold the deployment: the session of every pool `RHI_HOLD_POOLS` names,
+the item of the pool's name and the record `rhi_common.records.SESSION_RECORD`. A session holds the
+deployment while it is active, as `rhi_common.sessions.is_active` reads it at the time of the read,
+with `RHI_HOLD_SESSION_MAX_HOURS` as the longest a session lasts. The job does not ask whose session
+it is. A pool with no session item has no session, and a session that is booked and has not started
+holds nothing. The job reads no other item.
 
 **What the step tells it** (`src/rhi/pipeline/hold.py`), as text. `RHI_HOLD_POOLS_STACK` and
 `RHI_HOLD_TABLE_LOGICAL_ID` name the pools stack and the table's logical ID in it: the job finds the
 table as the admin CLI finds its tables (`admin/rhi_admin/main.py`),
 `cloudformation:DescribeStackResource` gives the table's name. `RHI_HOLD_POOLS` holds the names of
 the stage's pools, separated by commas: empty for a stage with no pool, whose deployment then waits
-on nothing, and the job then looks up no table and reads no item. `RHI_HOLD_SESSION_MAX_HOURS` is the configuration's `session_max_hours`, a
-whole number above zero. A variable that is missing, a pool's name that is empty beside others, or
-hours that are not such a number fail the job before it reads anything.
+on nothing, and the job then looks up no table and reads no item. `RHI_HOLD_SESSION_MAX_HOURS` is
+the configuration's `session_max_hours`, a whole number above zero. A variable that is missing, a
+pool's name that is empty beside others, or hours that are not such a number fail the job before it
+reads anything.
 
 **When it passes at once.** When the stage has no pool, before any call to AWS. When no session is
-active, which is also how a pool with no session item reads, and when the pools stack, or its table, does not exist yet, as
-before the stage's first deployment: CloudFormation then answers `ValidationError` saying that the stack or
-the resource does not exist, or names the resource with no physical ID (its creation failed before
-the table existed), and DynamoDB answers `ResourceNotFoundException`. Any other error, a
-`ValidationError` for another cause among them, and an item that is not a session, fail the job:
-the hold is never released without every pool's session read.
+active, which is also how a pool with no session item reads, and when the pools stack, or its table,
+does not exist yet, as before the stage's first deployment: CloudFormation then answers
+`ValidationError` saying that the stack or the resource does not exist, or names the resource with
+no physical ID (its creation failed before the table existed), and DynamoDB answers
+`ResourceNotFoundException`. Any other error, a `ValidationError` for another cause among them, and
+an item that is not a session, fail the job: the hold is never released without every pool's session
+read.
 
 **While it holds**, the job reads every pool's session again every `INTERVAL` seconds. A session
 that ends, or is stopped, releases the hold at the next read. The step's timeout, CodeBuild's limit

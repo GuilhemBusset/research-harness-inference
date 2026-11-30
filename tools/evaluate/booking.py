@@ -26,9 +26,10 @@ session in the other. `wait` polls every `POLL_SECONDS` and says ready only when
 all of:
 
 - the pool's record still that one, and its start come;
-- the selected pool's scaler note (`rhi_admin.session.supply`, which reads no other pool) no older than `SUPPLY_FRESH_SECONDS`, not written
-  before the session was, and counting *exactly* the selected hosts in service: one of two is not
-  enough, and two where one was selected would spread a one-host measurement over both;
+- the selected pool's scaler note (`rhi_admin.session.supply`, which reads no other pool) no older
+  than `SUPPLY_FRESH_SECONDS`, not written before the session was, and counting *exactly* the
+  selected hosts in service: one of two is not enough, and two where one was selected would spread a
+  one-host measurement over both;
 - the gateway ready, by the driver's probe;
 - exactly the selected number of hosts reporting a release, each the expected one;
 - and, once those have answered, the record read again and still that one, its end at least the

@@ -32,15 +32,16 @@ when it carries anything credential-like: a field whose name says so, a value wi
 authorization or key header or a bearer token in it, or a value the public hygiene scanner finds
 anything in. A refused request reaches no service and writes nothing.
 
-**Admission.** A valid `submit` is then checked against the deployment, as `controller.admit`
-checks it, which only reads and starts nothing on this host: the selected pool deployed with room
-for the hosts and the minutes (its `max_instances` and `session_max_hours`), the experiment's
-destination answering as the driver (its repository there and open for issues; a selected issue
-read from GitHub: it must exist, be the driver's and record the request's workload), the designated session with `--session existing`
-(on the pool, of the selected hosts, with time left), and a writable journal root. A request that
-fails is refused with the failed checks and nothing of it is kept. The runtime's own checks, which
-may prepare the trial image and start its containers, are the run's preflight, after step 2. One
-that passes is admitted, in this order, before anything outside the driver is touched:
+**Admission.** A valid `submit` is then checked against the deployment, as `controller.admit` checks
+it, which only reads and starts nothing on this host: the selected pool deployed with room for the
+hosts and the minutes (its `max_instances` and `session_max_hours`), the experiment's destination
+answering as the driver (its repository there and open for issues; a selected issue read from
+GitHub: it must exist, be the driver's and record the request's workload), the designated session
+with `--session existing` (on the pool, of the selected hosts, with time left), and a writable
+journal root. A request that fails is refused with the failed checks and nothing of it is kept. The
+runtime's own checks, which may prepare the trial image and start its containers, are the run's
+preflight, after step 2. One that passes is admitted, in this order, before anything outside the
+driver is touched:
 
 1. The submission's record is saved under `<runs>/submissions/`, created whole and never
    replaced: the submission ID, the digest of its fields, the whole typed request, the run ID

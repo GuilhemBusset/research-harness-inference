@@ -96,16 +96,16 @@ booking, the same hosts, the same release); a probe that cannot answer is a cont
 be established (`pool-state-unreadable`). A pending probe does not hold the other two back: a
 cancellation or the deadline cuts it short, and the stop is set without waiting for the probe's
 cleanup, which the run awaits once its traffic has stopped; both are read again once a probe has
-answered. When one trips, the cell's stop is set: no route and no
-replay request is sent after it and the replay cuts what it has open, the live attempt is told to
-stop and is recorded invalid, `interrupted`, and what is still running after the cell's drain (and,
-for a live cell, the worker's `forwarding.CANCEL_S`) is cancelled. A stop while the window's
-scrapes are awaited stops the cell as well, and so does a continuity that no longer holds once they
-are read. What the cell observed stays in its attempt, which is interrupted, never checkpointed:
-its observations stay readable (`Journal.observations`), its record, if it has one, is
-`incomplete`, so that it cannot qualify, offline either, and a resume runs it again; a driver that
-raises interrupts it too, and a live attempt that raises before it is graded (its worker's cleanup
-failed) leaves the requests its forwarder measured in the attempt all the same. No cell starts after that, nor one that the time
+answered. When one trips, the cell's stop is set: no route and no replay request is sent after it
+and the replay cuts what it has open, the live attempt is told to stop and is recorded invalid,
+`interrupted`, and what is still running after the cell's drain (and, for a live cell, the worker's
+`forwarding.CANCEL_S`) is cancelled. A stop while the window's scrapes are awaited stops the cell as
+well, and so does a continuity that no longer holds once they are read. What the cell observed stays
+in its attempt, which is interrupted, never checkpointed: its observations stay readable
+(`Journal.observations`), its record, if it has one, is `incomplete`, so that it cannot qualify,
+offline either, and a resume runs it again; a driver that raises interrupts it too, and a live
+attempt that raises before it is graded (its worker's cleanup failed) leaves the requests its
+forwarder measured in the attempt all the same. No cell starts after that, nor one that the time
 left cannot hold (`plan.reserved_ms`). Why the run ended is `Result.ended`, apart from any
 measurement.
 
