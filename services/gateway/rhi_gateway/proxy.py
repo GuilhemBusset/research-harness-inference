@@ -414,7 +414,7 @@ def output_of(wire_format: WireFormat, event: SseEvent) -> Output | None:
 def carries_output(wire_format: WireFormat, event: SseEvent) -> bool:
     """Whether an event of a stream carries output.
 
-    Output is a piece, not empty, of text, reasoning or a tool call's arguments.
+    A piece, not empty, of text, reasoning or a tool call's arguments.
     """
     return output_of(wire_format, event) is not None
 

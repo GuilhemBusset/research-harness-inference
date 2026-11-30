@@ -216,9 +216,9 @@ def session(pool: Pool) -> stat_builders.Panel:
 
 
 def counts(pool: Pool) -> timeseries_builders.Panel:
-    """The instances the pool's session requests, and those asked of AWS.
+    """The instances the pool's session requests.
 
-    It also shows those waiting for capacity, starting and in service.
+    Those asked of AWS, and those waiting for capacity, starting and in service.
     """
     queries = {legend: rules.selector(metric, {rules.POOL: pool.name}) for legend, metric in COUNTS.items()}
     return _queries(_graph(COUNTS_TITLE), queries).decimals(0).min(0)
