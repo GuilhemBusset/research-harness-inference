@@ -32,7 +32,8 @@ output format and streaming.
 **What the request profile rewrites is kept as it is sent** (sections 6.1 and 6.2, step 4):
 `reasoning_effort` with any value, and a `system` or a `developer` message wherever it sits in
 `messages`. One description serves every role, so no message is moved, merged or refused for its
-role or its place.
+role or its place. vLLM's `bad_words` is not listed, so what a client sends there is dropped: an
+entry of the profile writes it itself (`rhi_gateway.profile.no_tool_call_without_tools`).
 
 **Media.** An image part is described down to `image_url.url` and a file part down to
 `file.file_id`, so the shared filter meets both: an image given as a `data:` URL is kept whole,
