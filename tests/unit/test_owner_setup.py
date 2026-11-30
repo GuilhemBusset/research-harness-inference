@@ -106,6 +106,8 @@ class Walkthrough:
             '[ "$6" != rhi.owner_secret ] || exit 0\n'
             '[ "$6" = rhi.owner_config ] || [ "$6" = rhi.owner_apps ] || exit 64\n'
             '[ "$7" != write ] || exit 0\n'
+            # The plan reads SSM: recorded, and its exit status is the test's to set.
+            '[ "$7" != plan ] || exit "${STAND_IN_PLAN_STATUS:-0}"\n'
             "shift 4\n"
             f'exec {shlex.quote(sys.executable)} "$@"',
         )
@@ -205,7 +207,7 @@ def test_the_dry_run_prints_the_nine_steps_in_order(walkthrough: Walkthrough) ->
     started = "aws service-quotas, aws ssm, aws cloudformation, cdk bootstrap, gh repo edit, setup/apply-ruleset.sh"
     started += ", rhi.owner_apps reporter, rhi.owner_apps login, rhi.owner_apps factory"
     started += f", rhi.owner_secret {SECRET}, aws secretsmanager"
-    started += ", rhi.owner_config values"
+    started += ", rhi.owner_config plan, rhi.owner_config write, rhi.owner_config values"
     for tool in started.split(", "):
         assert any(tool in command for command in printed), tool
     assert walkthrough.called("aws", "gh", "cdk", "npm", "uv") == []
@@ -527,7 +529,7 @@ def test_only_aws_region_gives_the_region_to_every_command(walkthrough: Walkthro
         seen.write_text("", encoding="utf-8")
         done = walkthrough.run("--step", "configuration", "--config", file, answers="y\ny\nn\n", env=only)
         assert done.returncode == 0, done.stderr
-        assert seen.read_text(encoding="utf-8").split() == [expected, expected]  # the check and the writing
+        assert seen.read_text(encoding="utf-8").split() == [expected] * 3  # the check, the plan and the writing
 
 
 def test_the_configuration_comes_from_outside_the_tree(walkthrough: Walkthrough) -> None:
@@ -535,10 +537,14 @@ def test_the_configuration_comes_from_outside_the_tree(walkthrough: Walkthrough)
         return walkthrough.run("--dry-run", "--step", "configuration", "--config", file)
 
     # A file outside the tree that the loader accepts: checked, and nothing is written.
-    accepted = step(walkthrough.owner_file())
+    file = walkthrough.owner_file()
+    accepted = step(file)
     assert accepted.returncode == 0, accepted.stderr
     assert [call.split()[7] for call in walkthrough.called("uv")] == ["check"]
     assert walkthrough.called("aws") == []
+    # The plan and the writing are shown, and neither is run: both reach AWS.
+    shown = [command.split()[9:] for command in commands(accepted.stdout) if "rhi.owner_config" in command]
+    assert shown == [["check", str(file)], ["plan", str(file)], ["write", str(file), "--accept-changes"]]
 
     # The same file inside the tree, and a link in the tree to the file outside: refused unread.
     (walkthrough.tree / "owner.toml").write_text(EXAMPLE, encoding="utf-8")
@@ -569,16 +575,29 @@ def test_the_configuration_step_asks_before_it_writes(walkthrough: Walkthrough) 
     assert done.returncode == 0, done.stderr
     assert walkthrough.called("uv", "aws") == []
 
-    # Yes to the check, no to the writing.
+    # Yes to the check: the plan runs, unasked, since it writes nothing. No to the writing.
     done = walkthrough.run("--step", "configuration", "--config", file, answers="y\nn\n")
     assert done.returncode == 0, done.stderr
-    assert [call.split()[7] for call in walkthrough.called("uv")] == ["check"]
+    assert [call.split()[7] for call in walkthrough.called("uv")] == ["check", "plan"]
 
-    # Yes to both, no to the read that lists the parameters' names: the module is asked to write.
+    # Yes to both, no to the read that lists the parameters' names: the module is asked to write,
+    # the changes the owner has just read included.
     done = walkthrough.run("--step", "configuration", "--config", file, answers="y\ny\nn\n")
     assert done.returncode == 0, done.stderr
-    assert [call.split()[7:] for call in walkthrough.called("uv")] == [["check", str(file)], ["write", str(file)]]
+    assert [call.split()[7:] for call in walkthrough.called("uv")] == [
+        ["check", str(file)],
+        ["plan", str(file)],
+        ["write", str(file), "--accept-changes"],
+    ]
     assert walkthrough.called("aws") == []
+
+    # A plan that refuses stops the step before the writing is offered.
+    env = {"STAND_IN_PLAN_STATUS": "1"}
+    done = walkthrough.run("--step", "configuration", "--config", file, answers="y\ny\ny\n", env=env)
+    assert done.returncode != 0
+    assert "Nothing was written" in done.stderr
+    assert [call.split()[7] for call in walkthrough.called("uv")] == ["check", "plan"]
+    assert not [command for command in commands(done.stdout) if " write " in command]
 
     # A file the loader refuses stops the step before the writing is offered.
     refused = walkthrough.owner_file(REFUSED, "refused.toml")
@@ -588,10 +607,14 @@ def test_the_configuration_step_asks_before_it_writes(walkthrough: Walkthrough) 
 
 
 class Parameters:
-    """An SSM client, as far as the writer uses one: it records what is put."""
+    """An SSM client, as far as the module's write uses one: it holds no parameter before the
+    writing, and records what is put."""
 
     def __init__(self) -> None:
         self.put: list[dict[str, Any]] = []
+
+    def get_parameters_by_path(self, **_request: Any) -> dict[str, Any]:
+        return {"Parameters": []}
 
     def put_parameter(self, **request: Any) -> dict[str, Any]:
         self.put.append(request)

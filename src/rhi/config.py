@@ -24,8 +24,11 @@ no key, like an unknown key. No value is a credential (system design, section 10
 SecureString. The module names no region and no account.
 
 `write_ssm` and `write_file` write a configuration back out, in the form the ssm source and the
-file source read: each source loads what its writer wrote as the same object. The AWS SDK is
-imported by the ssm source and by `write_ssm` only, when one of them runs.
+file source read: each source loads what its writer wrote as the same object. `ssm_texts` is what
+`write_ssm` writes, parameter by parameter, and `from_ssm_parameters` reads a set of parameters as
+the ssm source reads SSM's: with both, a caller can tell what a writing would change and whether
+SSM would still load after it (`rhi.owner_config`, the action plan). The AWS SDK is imported by
+the ssm source and by `write_ssm` only, when one of them runs.
 
 **The pools.** The `pools` table maps each pool's name to its entry (`[pools.<name>]` in TOML),
 which the pool parser of `rhi_common.pool_config` validates when the configuration loads. Two keys
@@ -78,7 +81,7 @@ from typing import TYPE_CHECKING, Any
 from rhi_common.pool_config import ZONE_NAME, Pool, PoolConfigError, parse_pools
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXAMPLE_FILE = "config.example.toml"
@@ -757,6 +760,12 @@ def _ssm(client: Any) -> tuple[Any, tuple[type[Exception], ...]]:
 def read_ssm(client: Any = None) -> Config:
     """The configuration the parameters under `SSM_PREFIX` hold: the source `ssm`. `client` is an
     SSM client of the AWS SDK; without one, the caller's credentials and region make it."""
+    return from_ssm_parameters(ssm_parameters(client))
+
+
+def ssm_parameters(client: Any = None) -> list[Mapping[str, Any]]:
+    """Every parameter under `SSM_PREFIX`, as SSM gives them (each with its `Name`, `Type` and
+    `Value`), from every page. `client` is as for `read_ssm`."""
     client, errors = _ssm(client)
     stored: list[Mapping[str, Any]] = []
     request: dict[str, Any] = {"Path": SSM_PREFIX, "Recursive": True}
@@ -765,11 +774,15 @@ def read_ssm(client: Any = None) -> Config:
             page = client.get_parameters_by_path(**request)
             stored += page["Parameters"]
             if not page.get("NextToken"):
-                break
+                return stored
             request["NextToken"] = page["NextToken"]
     except errors:
         raise ConfigError(f"the configuration source 'ssm' cannot be read: the parameters under {SSM_PREFIX}") from None
 
+
+def from_ssm_parameters(stored: Iterable[Mapping[str, Any]]) -> Config:
+    """The configuration these parameters hold, read as the source `ssm` reads the parameters under
+    `SSM_PREFIX`."""
     data: dict[str, object] = {}
     entries: dict[str, object] = {}
     stray: list[str] = []
@@ -905,17 +918,38 @@ def _written(
     return texts
 
 
-def write_ssm(config: Config, client: Any = None) -> None:
-    """Writes the configuration to the parameters the source `ssm` reads, over those that exist.
-    It deletes none. `client` is as for `read_ssm`. Nothing is written when a key is refused; a
-    parameter SSM refuses stops the writing there."""
+def ssm_texts(config: Config) -> dict[str, str]:
+    """Each parameter `write_ssm` writes, by its name, with its text. A key the configuration leaves
+    out (an optional key that is None) has none; every other key has one, its default included."""
     texts = _written(config, _ssm_text, lambda key, text: key.from_text(text), "SSM")
     # The pools table has no parameter of its own: each entry is one, under the pool's name.
     del texts["pools"]
     texts |= {f"pools/{pool.name}": _json(pool_entry(pool)) for pool in config.pools}
+    return {SSM_PREFIX + key: text for key, text in texts.items()}
+
+
+def ssm_value(name: str, text: str) -> object:
+    """The value the parameter `name` under `SSM_PREFIX` holds with this text, as the source `ssm`
+    reads it: a key's typed value, or a pool's. Two texts can hold the same value: a whole number
+    in a pool's list of decimals is `1` in a file and `1.0` in what `write_ssm` writes. ValueError
+    for a name that is no key's and no pool's, and for a text its parser refuses."""
+    entry = name.removeprefix(SSM_POOLS_PREFIX)
+    if name.startswith(SSM_POOLS_PREFIX) and entry != "" and "/" not in entry:
+        return parse_pools({entry: _json_from_text(text)})
+    key = name.removeprefix(SSM_PREFIX)
+    known = KEYS | RETIRED_KEYS
+    if not name.startswith(SSM_PREFIX) or key not in known or key == "pools":
+        raise ValueError
+    return known[key].parse(known[key].from_text(text))
+
+
+def write_ssm(config: Config, client: Any = None) -> None:
+    """Writes the configuration to the parameters the source `ssm` reads, those of `ssm_texts`,
+    over those that exist. It deletes none. `client` is as for `read_ssm`. Nothing is written when
+    a key is refused; a parameter SSM refuses stops the writing there."""
+    texts = ssm_texts(config)
     client, errors = _ssm(client)
-    for key, text in texts.items():
-        name = SSM_PREFIX + key
+    for name, text in texts.items():
         try:
             client.put_parameter(Name=name, Value=text, Type="String", Overwrite=True)
         except errors:

@@ -23,7 +23,8 @@
 #
 # With --dry-run no answer is read and neither AWS nor GitHub is called: `aws`, `gh` and `cdk` are
 # never started. The one command a dry run does run is the configuration loader, on the file
-# --config names: it reads that file and calls nothing.
+# --config names: it reads that file and calls nothing. The plan of the writing, which reads SSM,
+# is shown and not run.
 set -euo pipefail
 
 started_in="$PWD"
@@ -502,6 +503,16 @@ pool, the `[pools.mock]` table of the example.
 The configuration loader checks the file before anything is written, and the configuration
 writer then writes one parameter per key under /rhi/config/, in the region of your credentials.
 
+The file is the whole configuration. A key it leaves out is not skipped: allowed_instance_types
+and default_pool are derived from the file's pools, every other key takes its default, and that
+overwrites what SSM holds. So, after the check, the plan reads SSM with your credentials and shows
+what the writing would do to each parameter: added, changed (with its old and new text; a
+private key by its name alone), unchanged, or kept (SSM holds it and the writing does not touch
+it, such as a pool only SSM holds). Read every changed line before you confirm the writing. When
+SSM's configuration would no longer load after the writing, the plan refuses it and nothing is
+written. When SSM was changed directly, bring the file up to date first, with pull
+(docs/runbooks/owner-setup.md, step 4).
+
 Before it writes, the writer asks EC2 for the region's zones and for the zones that offer the
 pools' instance types. It refuses, with nothing written, a key `zones` that names a zone the
 region does not have or that does not begin with the region's first three zones by name, and a
@@ -536,7 +547,20 @@ EOF
   fi
   if [ -z "$checked" ]; then
     say "    The file was not checked, so nothing is written."
-  elif run "${tool[@]}" write "$file"; then
+    pause
+    return 0
+  fi
+  say ""
+  say "What the writing would do to each parameter in SSM. The plan reads SSM and writes nothing."
+  show "${tool[@]}" plan "$file"
+  if [ "$dry_run" = 1 ]; then
+    say "      (dry run: not run)"
+  elif ! "${tool[@]}" plan "$file"; then
+    die "the plan refused the writing, or could not read SSM. Nothing was written."
+  fi
+  say ""
+  say "The writing puts every parameter of the plan, the changed ones included."
+  if run "${tool[@]}" write "$file" --accept-changes; then
     say "    To check: the names of the parameters, not their values."
     run aws ssm get-parameters-by-path --path /rhi/config/ --recursive \
       --query 'Parameters[].Name' --output text || true
