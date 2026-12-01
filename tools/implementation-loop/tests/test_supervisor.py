@@ -1,14 +1,17 @@
 """The supervisor resumes runs by itself, within fixed bounds (ADR 0012)."""
 
 import json
+import os
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
-from helpers import TempRepo
+from helpers import TempRepo, git
 from implement_loop.engine import Engine
 from implement_loop.model import IssueState, Phase
 from implement_loop.state import FaultOutbox, RunStore, runs_root
 from implement_loop.supervisor import BACKOFF_S, Supervisor
+from test_temp_repo import traced
 
 ROOT = 1
 
@@ -164,6 +167,50 @@ class SupervisorTests(unittest.TestCase):
         out = self.sup(lambda args: None).supervise()
         self.assertTrue(out.finished)
         self.assertIn(2, out.failed)
+
+
+class FastForwardTests(unittest.TestCase):
+    """The supervisor's own pull of the main checkout, before each run it launches."""
+
+    def setUp(self):
+        # Every git of the test reads the checkout's own configuration: none given through the
+        # environment, as the engine's own verifier and sandbox give some, outranks it.
+        patcher = mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name in [n for n in os.environ if n in ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
+                     or n.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))]:
+            del os.environ[name]
+        self.repo = TempRepo()
+        self.addCleanup(self.repo.cleanup)
+        # The checkout asks for maintenance, as a clone does by default (the test repositories turn
+        # it off, `helpers.NO_MAINTENANCE`), and in the foreground, so none outlives the test.
+        for key, value in (("maintenance.auto", "true"), ("maintenance.autoDetach", "false"),
+                           ("gc.autoDetach", "false")):
+            git("config", key, value, cwd=self.repo.work)
+
+    def main_moves(self, name: str) -> None:
+        seed = self.repo.tmp / "seed"
+        (seed / name).write_text("y\n")
+        git("add", name, cwd=seed)
+        git("commit", "-q", "-m", f"main moves: {name}", cwd=seed)
+        git("push", "-q", "origin", "HEAD:main", cwd=seed)
+
+    def test_the_pull_starts_no_background_maintenance(self):
+        # From git 2.56 that maintenance prunes worktrees, and the run launched right after the
+        # pull adds one after a fetch: the prune deletes its entry and the `add` dies.
+        self.main_moves("one.txt")
+        sup = Supervisor(self.repo.work, ROOT, "claude", log=lambda m: None)
+        with traced(self.repo) as started:
+            self.assertEqual(sup._fast_forward(), "main checkout updated")
+        self.assertEqual(started, [])
+        self.assertTrue((self.repo.work / "one.txt").is_file())
+
+        # Without the engine's settings the same pull starts maintenance, and the trace shows it.
+        self.main_moves("two.txt")
+        with traced(self.repo) as started:
+            git("pull", "--ff-only", "--quiet", cwd=self.repo.work)
+        self.assertTrue(started)
 
 
 if __name__ == "__main__":
