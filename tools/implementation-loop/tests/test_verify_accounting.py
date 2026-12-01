@@ -246,8 +246,12 @@ class RunCheckTests(TempTree):
                 import implement_loop
                 assert implement_loop.WHO == "worktree"
         """)
-        ev, _ = self.check(f"{PY} -m pytest -q tests/test_engine_copy.py")
-        self.assertTrue(ev.passed, ev.note + ev.output_tail)
+        # also when the command asks for the plugin by its own name, which imports the engine's
+        # package from the verifier's PYTHONPATH before any test runs
+        for criterion, option in (("A1", ""), ("A2", f"-p {verify.PLUGIN} ")):
+            with self.subTest(option=option):
+                ev, _ = self.check(f"{PY} -m pytest -q {option}tests/test_engine_copy.py", criterion)
+                self.assertTrue(ev.passed, ev.note + ev.output_tail)
 
     def test_a_plugin_planted_in_the_tree_is_not_the_one_that_records(self):
         """The tree holds a file where the plugin's name would find it, which records a pass for
@@ -279,7 +283,8 @@ class RunCheckTests(TempTree):
 
     def test_a_command_that_asks_for_the_plugin_by_its_name_is_recorded_once(self):
         """The plugin's file then loads twice, under the verifier's name for it and under its own;
-        the first loaded records, and the other leaves no record of a pytest that never finished."""
+        the session registers one recorder, whichever copy registers it, and neither leaves a
+        record of a pytest that never finished."""
         self.write("tests/test_a.py", "def test_a():\n    pass\n")
         for criterion, command, ini in (
                 ("A1", f"{PY} -m pytest -q -p {verify.PLUGIN} tests/test_a.py", "[pytest]\n"),
@@ -339,6 +344,27 @@ class RunCheckTests(TempTree):
                 self.assertFalse(ev.passed, ev.output_tail)
                 self.assertEqual((cases["passed"], cases["skipped"], cases["processes"], cases["foreign"]),
                                  (["tests/test_a.py::test_a"], ["tests/test_b.py::test_b"], 2, 0))
+
+    def test_a_pytest_that_fails_on_its_options_after_a_pass_is_accounted(self):
+        """One interpreter records a passing session, then a pytest invocation that stops while
+        reading its options: that invocation leaves its record of a pytest that did not finish,
+        and the check fails although the command exits 0."""
+        self.write("tests/test_a.py", "def test_a():\n    pass\n")
+        # The second variant loads the plugin for the second invocation only through the project's
+        # configuration, by its own name: a copy imported again after the first invocation shares
+        # the interpreter's account of unfinished invocations.
+        for criterion, ini, between in (("A1", "[pytest]\n", ""),
+                                        ("A2", f"[pytest]\naddopts = -p {verify.PLUGIN}\n",
+                                         "import os; os.environ.pop('PYTEST_ADDOPTS'); ")):
+            with self.subTest(ini=ini):
+                self.write("pytest.ini", ini)
+                ev, cases = self.check(f"{PY} -c \"import pytest; pytest.main(['-q', 'tests/test_a.py']); "
+                                       f"{between}pytest.main(['--no-such-option'])\"", criterion)
+                self.assertEqual(ev.exit_code, 0)
+                self.assertFalse(ev.passed, ev.output_tail)
+                self.assertEqual((cases["passed"], cases["processes"], cases["bad_exit"]),
+                                 (["tests/test_a.py::test_a"], 2, [None]))
+                self.assertIn("pytest stopped before running any test", ev.note)
 
     def test_a_check_inside_a_verified_pytest_drops_the_outer_plugin_option(self):
         """The engine's own tests verify in turn, inside a pytest an outer verification gave its

@@ -38,10 +38,19 @@ REPORT_DIR = os.environ.get("LOOP_REPORT_DIR") or ""
 REPO_ROOT = os.environ.get("LOOP_REPO_ROOT") or ""
 OWNER = "LOOP_PYTEST_PID"   # the recording pytest process; its child processes inherit it
 NESTED = os.environ.get(OWNER, str(os.getpid())) != str(os.getpid())
-WROTE = "LOOP_PYTEST_WROTE"   # the process in which a copy of this file wrote a record
 ACTIVE = bool(REPORT_DIR and REPO_ROOT) and not NESTED
 if ACTIVE:
     os.environ[OWNER] = str(os.getpid())
+
+# The pytest invocations of this interpreter (one plugin manager each: a command line, a
+# `pytest.main`) that have not recorded a session yet, with the directory each started in. Every
+# copy of this file the interpreter loads shares it, on `sys`; nothing outside the interpreter
+# (its environment, which a command can set and `exec` keeps) says an invocation recorded.
+_KEY = "_implement_loop_pytest_unfinished"
+_FIRST = not hasattr(sys, _KEY)   # this copy makes it, and registers the exit record: once per interpreter
+if _FIRST:
+    setattr(sys, _KEY, {})
+UNFINISHED: dict = getattr(sys, _KEY)
 
 # a later outcome of the same test only ever makes it worse
 SEVERITY = {"passed": 0, "xfailed": 1, "skipped": 2, "xpassed": 3, "failed": 4, "error": 5}
@@ -60,16 +69,28 @@ def _write(record: dict) -> bool:
     except OSError as e:
         sys.stderr.write(f"implement-loop: cannot write the pytest result record: {e}\n")
         return False
-    os.environ[WROTE] = str(os.getpid())
     return True
 
 
 def _at_exit() -> None:
-    """pytest ended before any session could record itself (a bad option, a broken plugin):
-    leave a record anyway, so the verifier knows pytest ran and did not finish. Once per process,
-    however many copies of this file it loaded (WROTE)."""
-    if os.environ.get(WROTE) != str(os.getpid()):
-        _write({"cwd": os.getcwd(), "rootdir": None, "exitstatus": None, "cases": [], "collected": []})
+    """An invocation ended before its session could record itself (a bad option, a broken
+    plugin): leave a record of it anyway, so the verifier knows a pytest ran and did not finish.
+    One per such invocation, however many copies of this file the interpreter loaded."""
+    for cwd in list(UNFINISHED.values()):
+        _write({"cwd": cwd, "rootdir": None, "exitstatus": None, "cases": [], "collected": []})
+    UNFINISHED.clear()
+
+
+def _forget_engine_package() -> None:
+    """A command or the project's configuration that asks for the plugin by its own name
+    (`-p implement_loop.loop_pytest`) can import the engine's `implement_loop` package. Drop it
+    from the module cache, so tests of a worktree's own `implement_loop` import that copy, not
+    this one."""
+    here = os.path.dirname(THIS_FILE)
+    for name in [n for n in sys.modules if n == "implement_loop" or n.startswith("implement_loop.")]:
+        path = getattr(sys.modules[name], "__file__", None) or ""
+        if path and os.path.dirname(os.path.realpath(path)) == here:
+            del sys.modules[name]
 
 
 class Recorder:
@@ -136,8 +157,23 @@ class Recorder:
         record = {"cwd": os.getcwd(), "rootdir": self.rootdir, "exitstatus": int(status),
                   "cases": [{"id": k, "outcome": v} for k, v in self.outcomes.items()],
                   "collected": self.collected}
-        if not _write(record):
+        if _write(record):
+            UNFINISHED.pop(self.config.pluginmanager, None)
+        else:
             session.exitstatus = 3   # no record means no evidence: fail rather than pass unaccounted
+
+
+def pytest_addoption(parser, pluginmanager) -> None:
+    """Called as the plugin is registered for an invocation, before pytest reads its options:
+    the invocation is unfinished until its session records itself."""
+    if ACTIVE:
+        UNFINISHED.setdefault(pluginmanager, os.getcwd())
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_load_initial_conftests(early_config) -> None:
+    if ACTIVE:
+        _forget_engine_package()
 
 
 def pytest_configure(config) -> None:
@@ -145,5 +181,5 @@ def pytest_configure(config) -> None:
         config.pluginmanager.register(Recorder(config), "implement-loop-recorder")
 
 
-if ACTIVE:
+if ACTIVE and _FIRST:
     atexit.register(_at_exit)
