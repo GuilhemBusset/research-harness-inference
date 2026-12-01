@@ -25,6 +25,19 @@ git diff --no-index <empty dir>/tools/implementation-loop tools/implementation-l
 
 The reason for each local change is in the pull request that made it.
 
+## The supervisor's own pull runs none of git's background maintenance (2026-12-01)
+
+A local patch, not in upstream, that extends the next one to the supervisor. Before each run it
+launches, the supervisor fast-forwards the main checkout with `git pull --ff-only`, in its own
+process, which `engine_git_env` does not reach. A pull ends by starting `git maintenance run
+--auto`, which detaches; from git 2.56 it prunes worktrees, and the run launched right after the
+pull adds one after a fetch. The engine's version stays 1.2.22: nothing waits for this change.
+
+| File | What changed |
+| --- | --- |
+| `implement_loop/supervisor.py` | `_fast_forward` runs its git with the engine's own settings (`sandbox.ENGINE_GIT_CONFIG`: no file-system monitor, no `ext::` transport, no background maintenance), given on the command line (`git -c`), which outranks every file of the checkout. |
+| `tests/test_supervisor.py` | With the checkout asking for maintenance, the supervisor's pull starts none, read from git's own trace (`test_temp_repo.traced`), which shows one for the same pull made without the engine's settings. |
+
 ## The engine's own git runs none of git's background maintenance (2026-11-27)
 
 A local patch, not in upstream, that extends "The tests' repositories run none of git's background
@@ -34,8 +47,7 @@ the entry of a worktree that `git worktree add` is still creating, so the `add` 
 adds a worktree right after a fetch. The loop's host has an older git today; this holds once it is
 upgraded. The supervisor's own `git pull --ff-only` of the main checkout (`supervisor.py`, before
 it launches the engine) runs in its own process, without `engine_git_env`, so it is not covered:
-that stays a follow-up for the owner. The engine's version stays 1.2.22: nothing waits for this
-change.
+the patch above covers it. The engine's version stays 1.2.22: nothing waits for this change.
 
 | File | What changed |
 | --- | --- |
