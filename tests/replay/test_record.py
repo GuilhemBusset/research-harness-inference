@@ -729,7 +729,10 @@ def test_a_property_a_schema_only_requires_keeps_a_name_of_its_own(stack: tuple[
 
 def test_the_public_urls_of_a_harness_become_its_example_host(stack: tuple[str, str], tmp_path: Path) -> None:
     address, key = stack
-    image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": base64.b64encode(_png()).decode()}}
+    image = {
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": base64.b64encode(_png()).decode()},
+    }
     system = "Report issues at https://github.com/anthropics/claude-code/issues; read https://docs.claude.com/en/docs."
     first = [{"type": "text", "text": "Made with https://claude.com/claude-code"}, image]
     with recording(address, tmp_path) as (session, client):
@@ -742,7 +745,7 @@ def test_the_public_urls_of_a_harness_become_its_example_host(stack: tuple[str, 
     sent = json.loads(capture.body)
     host = record.HARNESS_HOST
     assert host != record.EXAMPLE_HOST
-    assert sent["system"] == f"Report issues at https://{host}/claude-code/issues; read https://docs.{host}/en/docs."
+    assert sent["system"] == f"Report issues at https://{host}/claude-code/issues; read https://{host}/en/docs."
     assert sent["messages"][0]["content"] == [{"type": "text", "text": f"Made with https://{host}/claude-code"}, image]
     assert_replays(capture)
 
@@ -751,17 +754,18 @@ def test_the_public_urls_of_a_harness_are_replaced_in_any_spelling(stack: tuple[
     address, key = stack
     host = record.HARNESS_HOST
     # In capitals, percent-encoded after an encoded slash, and escaped in a piece of JSON that does not parse whole.
-    # An encoded dot before a name below one, and the escaped `/` after a path, are written plainly; an
-    # underscore is no letter of a name, and an escaped letter is one.
+    # A name below one goes with it, however its labels are written; an escaped `/` after a host or a
+    # path is written plainly. An underscore, as an escaped letter, continues a name.
     spelled = {
         "See https://CLAUDE.com/Claude-Code.": f"See https://{host}/Claude-Code.",
         "next=https%3A%2F%2Fclaude.com%2Fen": f"next=https%3A%2F%2F{host}%2Fen",
         '{"url":"https:\\/\\/GitHub.com\\/anthropics\\/x","at":"\\u0061nthropic.com': (
             f'{{"url":"https:\\/\\/{host}/x","at":"{host}'
         ),
-        "https://docs%2Eclaude.com/en": f"https://docs.{host}/en",
+        "https://docs%2Eclaude.com/en and https://d%6fcs.claude.com/en": f"https://{host}/en and https://{host}/en",
+        "https://anthr\\u006Fpic.com\\/docs and Domain=.claude.com;": f"https://{host}/docs and Domain=.{host};",
         "https://github.com\\/anthropics\\/claude-code/issues": f"https://{host}/claude-code/issues",
-        "See _claude.com_.": f"See _{host}_.",
+        "See _claude.com_.": "See _claude.com_.",
         "See \\u00E9claude.com and claude.com%C3%A9.": "See \\u00E9claude.com and claude.com%C3%A9.",
     }
     blocks = [{"type": "text", "text": text} for text in spelled]
@@ -777,6 +781,7 @@ def test_the_public_urls_of_a_harness_are_replaced_in_any_spelling(stack: tuple[
     "url",
     [
         "https://notclaude.com/x",
+        "https://not_claude.com/x",
         "https://docs-claude.com/x",
         "https://claude.com%78/x",
         "https://github.com/other/repo",
