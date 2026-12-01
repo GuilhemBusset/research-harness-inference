@@ -49,10 +49,17 @@ def test_a_regular_file_with_the_same_bytes_fails_and_names_the_skill(tree: Path
     assert "ship" in result.stderr
 
 
-def test_a_link_to_another_skills_file_fails_and_names_the_skill(tree: Path) -> None:
+@pytest.mark.parametrize(
+    "target",
+    [
+        "../../../.agents/skills/evaluate/SKILL.md",  # another skill's file
+        "../../../.agents/skills/backlog/SKILL.md\n",  # the path plus a trailing newline
+    ],
+)
+def test_a_link_with_another_target_fails_and_names_the_skill(tree: Path, target: str) -> None:
     claude = tree / ".claude/skills/backlog/SKILL.md"
     claude.unlink()
-    claude.symlink_to("../../../.agents/skills/evaluate/SKILL.md")
+    claude.symlink_to(target)
     result = run_skills(tree)
     assert result.returncode != 0
     assert "backlog" in result.stderr

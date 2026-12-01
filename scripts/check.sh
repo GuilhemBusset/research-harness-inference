@@ -153,7 +153,9 @@ do_skills() {
   # file. Claude Code reads .claude/skills/<name>/SKILL.md, which must be a symbolic link whose
   # target is exactly ../../../.agents/skills/<name>/SKILL.md, so the two can never differ. A
   # skill whose pair is anything else fails the step, and the step names it.
-  local rc=0 name shared claude want
+  # The target is read with a sentinel after readlink's own newline, because $(...) strips every
+  # trailing newline and a target that ends in one would otherwise compare equal.
+  local rc=0 name shared claude want target
   for name in "${skills[@]}"; do
     shared=".agents/skills/$name/SKILL.md"
     claude=".claude/skills/$name/SKILL.md"
@@ -165,8 +167,13 @@ do_skills() {
     if [ ! -L "$claude" ]; then
       echo "[check] skills: $name: $claude is not a symbolic link to $want" >&2
       rc=1
-    elif [ "$(readlink "$claude")" != "$want" ]; then
-      echo "[check] skills: $name: $claude links to $(readlink "$claude"), not to $want" >&2
+      continue
+    fi
+    target="$(readlink -- "$claude" && printf x)"
+    target="${target%x}"
+    target="${target%$'\n'}"
+    if [ "$target" != "$want" ]; then
+      echo "[check] skills: $name: $claude does not link to exactly $want" >&2
       rc=1
     fi
   done
