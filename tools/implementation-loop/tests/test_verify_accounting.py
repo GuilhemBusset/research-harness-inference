@@ -366,6 +366,21 @@ class RunCheckTests(TempTree):
                                  (["tests/test_a.py::test_a"], 2, [None]))
                 self.assertIn("pytest stopped before running any test", ev.note)
 
+    def test_a_pytest_main_a_test_runs_is_the_tests_business(self):
+        """A test may run `pytest.main` itself and expect it to stop on its options: that inner
+        invocation is no invocation of the check, and leaves no record of a pytest that did not
+        finish."""
+        self.write("tests/test_inner.py", """
+            import pytest
+
+            def test_an_unknown_option_is_a_usage_error():
+                assert pytest.main(["--no-such-option"]) == pytest.ExitCode.USAGE_ERROR
+        """)
+        ev, cases = self.check(f"{PY} -m pytest -q tests/test_inner.py")
+        self.assertTrue(ev.passed, ev.note + ev.output_tail)
+        self.assertEqual((cases["passed"], cases["processes"]),
+                         (["tests/test_inner.py::test_an_unknown_option_is_a_usage_error"], 1))
+
     def test_a_check_inside_a_verified_pytest_drops_the_outer_plugin_option(self):
         """The engine's own tests verify in turn, inside a pytest an outer verification gave its
         `-p` (named in LOOP_PYTEST_PLUGIN): the check loads its own plugin, once."""

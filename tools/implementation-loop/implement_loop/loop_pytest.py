@@ -43,14 +43,16 @@ if ACTIVE:
     os.environ[OWNER] = str(os.getpid())
 
 # The pytest invocations of this interpreter (one plugin manager each: a command line, a
-# `pytest.main`) that have not recorded a session yet, with the directory each started in. Every
-# copy of this file the interpreter loads shares it, on `sys`; nothing outside the interpreter
-# (its environment, which a command can set and `exec` keeps) says an invocation recorded.
-_KEY = "_implement_loop_pytest_unfinished"
-_FIRST = not hasattr(sys, _KEY)   # this copy makes it, and registers the exit record: once per interpreter
+# `pytest.main`) that have not recorded a session yet, with the directory each started in, and
+# the sessions recording now: a `pytest.main` that a test of one of them runs is that test's
+# business, not an invocation of the check. Every copy of this file the interpreter loads shares
+# them, on `sys`; nothing outside the interpreter (its environment, which a command can set and
+# `exec` keeps) says an invocation recorded.
+_KEY = "_implement_loop_pytest"
+_FIRST = not hasattr(sys, _KEY)   # this copy makes them, and registers the exit record: once per interpreter
 if _FIRST:
-    setattr(sys, _KEY, {})
-UNFINISHED: dict = getattr(sys, _KEY)
+    setattr(sys, _KEY, ({}, []))
+UNFINISHED, RUNNING = getattr(sys, _KEY)
 
 # a later outcome of the same test only ever makes it worse
 SEVERITY = {"passed": 0, "xfailed": 1, "skipped": 2, "xpassed": 3, "failed": 4, "error": 5}
@@ -151,8 +153,13 @@ class Recorder:
         elif report.skipped:  # skipped in setup: skip marks, skipif, xfail(run=False)
             self.note(report.nodeid, "xfailed" if xfail else "skipped")
 
+    def pytest_sessionstart(self, session) -> None:
+        RUNNING.append(self)
+
     @pytest.hookimpl(trylast=True)
     def pytest_sessionfinish(self, session, exitstatus) -> None:
+        if self in RUNNING:
+            RUNNING.remove(self)
         status = getattr(session, "exitstatus", exitstatus)
         record = {"cwd": os.getcwd(), "rootdir": self.rootdir, "exitstatus": int(status),
                   "cases": [{"id": k, "outcome": v} for k, v in self.outcomes.items()],
@@ -165,8 +172,9 @@ class Recorder:
 
 def pytest_addoption(parser, pluginmanager) -> None:
     """Called as the plugin is registered for an invocation, before pytest reads its options:
-    the invocation is unfinished until its session records itself."""
-    if ACTIVE:
+    the invocation is unfinished until its session records itself, unless a test of a session
+    recording now runs it."""
+    if ACTIVE and not RUNNING:
         UNFINISHED.setdefault(pluginmanager, os.getcwd())
 
 
