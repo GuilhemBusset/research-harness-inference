@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .model import Phase
+from .sandbox import ENGINE_GIT_CONFIG
 from .state import RunStore, runs_root
 
 MAX_RUNS = 10
@@ -207,8 +208,15 @@ class Supervisor:
         return vendor_reachable(vendor)
 
     def _fast_forward(self) -> str:
+        """Fast-forward the main checkout. Its git runs with the engine's own settings
+        (`sandbox.ENGINE_GIT_CONFIG`), given on the command line, which outranks every file of the
+        checkout: no file-system monitor, no `ext::` transport and no background maintenance. A
+        pull ends by starting `git maintenance run --auto`, which detaches; from git 2.56 it prunes
+        worktrees, and the run launched right after the pull adds one after a fetch."""
+        pinned = [arg for key, value in ENGINE_GIT_CONFIG for arg in ("-c", f"{key}={value}")]
+
         def git(*a):
-            return subprocess.run(["git", *a], cwd=self.repo_root, capture_output=True, text=True, check=False)
+            return subprocess.run(["git", *pinned, *a], cwd=self.repo_root, capture_output=True, text=True, check=False)
         branch = git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
         if branch != "main":
             return f"main checkout is on {branch}; not updated"
