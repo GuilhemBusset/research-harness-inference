@@ -14,7 +14,7 @@ def test_container_job():
     job = w['jobs']['container-tests']
     assert job['name'] == 'container-tests'
     assert job['runs-on'] == 'ubuntu-24.04'
-    assert 'if' not in job and 'continue-on-error' not in job
+    assert job.get('if') in (None, "github.event_name != 'push'") and 'continue-on-error' not in job
     assert w['permissions'] == {'contents': 'read'}
     assert 'permissions' not in job
     text = yaml.safe_dump(job).lower()

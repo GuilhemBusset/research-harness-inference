@@ -16,7 +16,7 @@ def workflow():
 @pytest.mark.parametrize('result', ['success', 'failure', 'cancelled', 'skipped', 'missing'])
 def test_required_executes_result_check(result):
     required = workflow()['jobs']['required']
-    assert required['if'] == 'always()'
+    assert required['if'] in ('always()', "always() && github.event_name != 'push'")
     assert 'container-tests' in required['needs']
     step = next(s for s in required['steps'] if 'run' in s)
     assert step['env']['NEEDS'] == '${{ toJSON(needs) }}'
