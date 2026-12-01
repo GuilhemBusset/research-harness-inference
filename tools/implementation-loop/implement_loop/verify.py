@@ -262,10 +262,13 @@ def _notes(cases: dict | None, output: str, plugin: str) -> list[str]:
     """Why the pytest runs of a command do not prove anything, in words. `plugin` is the name the
     run gave the verifier's plugin in `-p`; the plugin's own name, which a command or a project's
     configuration may ask for, stops pytest as well when it cannot be imported. A pytest that
-    stopped so leaves no record, so it fails the check beside the records of other runs too."""
+    stopped so leaves no record, so it fails the check beside the records of other runs too. It
+    is read from the line pytest's error ends with, not from any mention of the text (a test's
+    name in a verbose run may hold it)."""
     lost = [("pytest could not load the verifier's result plugin; if the command sets PYTHONPATH, "
              "extend it (PYTHONPATH=src:$PYTHONPATH) instead of replacing it")]
-    if not any(f'Error importing plugin "{name}"' in output for name in (plugin, PLUGIN)):
+    names = "|".join(re.escape(name) for name in (plugin, PLUGIN))
+    if not re.search(rf'^ImportError: Error importing plugin "(?:{names})"', output, re.MULTILINE):
         lost = []
     if cases is None:
         return lost

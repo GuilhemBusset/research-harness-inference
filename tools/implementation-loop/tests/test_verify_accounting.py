@@ -442,6 +442,20 @@ class RunCheckTests(TempTree):
         self.assertEqual(cases["passed"], ["tests/test_a.py::test_a"])
         self.assertIn("pytest could not load the verifier's result plugin", ev.note)
 
+    def test_a_verbose_run_that_names_the_error_in_a_test_id_passes(self):
+        """`pytest -vv` prints each test's id, and a parametrized test's id may hold the text of
+        pytest's error for a plugin it could not import: that is no lost run."""
+        self.write("tests/test_p.py", f"""
+            import pytest
+
+            @pytest.mark.parametrize("output", ['Error importing plugin "{verify.PLUGIN}"'])
+            def test_p(output):
+                assert output
+        """)
+        ev, cases = self.check(f"{PY} -m pytest -vv tests/test_p.py")
+        self.assertTrue(ev.passed, ev.note + ev.output_tail)
+        self.assertEqual(len(cases["passed"]), 1)
+
     def test_a_pytest_main_a_test_runs_without_the_verifiers_variables_records_nothing(self):
         """A test clears LOOP_REPORT_DIR and runs `pytest.main` on a fixture that fails on
         purpose: that run records nothing, and the check passes on the outer test."""
