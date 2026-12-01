@@ -2061,8 +2061,8 @@ class Engine:
     def _run_reproduction(self, wt: Path, command: str, cwd: str, probe: tuple[str, str] | None,
                           plugin: Path | None = None) -> tuple[Evidence, dict | None] | None:
         """One run of `command` in a throwaway copy of the head with the probe written into it (and
-        `plugin`, read-only, where the command may see it): what `verify.run_check` returns, or
-        None when the probe's path leads out of the copy."""
+        `plugin`, read-only, where the command may see it, the plugin then loaded by its name): what
+        `verify.run_check` returns, or None when the probe's path leads out of the copy."""
         with self.ws.disposable(wt) as scratch:
             if probe:
                 target = scratch / probe[0]
@@ -2074,7 +2074,8 @@ class Engine:
             spec = CheckSpec(criterion="repro", command=command, cwd=cwd)
             mounts = self._mounts(scratch).plus(readable=[plugin] if plugin else [])
             return verify.run_check(scratch, spec, self.ws.head(wt), self.store.issue_dir(0) / "repro",
-                                    self.caps.check_timeout_s, extra_env=self.check_env, mounts=mounts)
+                                    self.caps.check_timeout_s, extra_env=self.check_env, mounts=mounts,
+                                    plugin_by_name=plugin is not None)
 
     @staticmethod
     def _replace_file(target: Path, text: str) -> None:

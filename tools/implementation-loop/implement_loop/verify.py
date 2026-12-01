@@ -20,6 +20,8 @@ import hashlib
 import json
 import os
 import re
+import secrets
+import shlex
 import shutil
 import signal
 import subprocess
@@ -155,6 +157,13 @@ def unconditional_failures(root: Path, files: list[str]) -> list[str]:
 
 PLUGIN = "implement_loop.loop_pytest"
 ENGINE_DIR = Path(__file__).resolve().parent.parent   # what PYTHONPATH needs for PLUGIN
+PLUGIN_FILE = ENGINE_DIR.joinpath(*PLUGIN.split(".")).with_suffix(".py")   # the engine's own plugin
+# A check's pytest loads PLUGIN_FILE under a module name drawn for that check (`_bound_plugin`):
+# never by PLUGIN's name, which any `implement_loop` package found earlier on `sys.path` would
+# answer, the tree under judgement's among them (the current directory of `python -m pytest`, a
+# PYTHONPATH the command puts first).
+BOUND_PLUGIN = "loop_recorder_"
+_OURS = re.compile(rf"{re.escape(PLUGIN)}|{BOUND_PLUGIN}[0-9a-f]+")   # the verifier's plugin, by either name
 # outcome -> what it means for a check; a worse outcome of the same test wins (as in loop_pytest)
 OUTCOMES = {"passed": "passed", "xfailed": "skipped", "skipped": "skipped", "xpassed": "failed",
             "failed": "failed", "error": "failed"}
@@ -243,7 +252,7 @@ def _pytest_said(output: str, status: int | None) -> str:
 def _notes(cases: dict | None, output: str) -> list[str]:
     """Why the pytest runs of a command do not prove anything, in words."""
     if cases is None:
-        if f'Error importing plugin "{PLUGIN}"' in output:
+        if re.search(rf'Error importing plugin "(?:{_OURS.pattern})"', output):
             return [("pytest could not load the verifier's result plugin; if the command sets PYTHONPATH, "
                      "extend it (PYTHONPATH=src:$PYTHONPATH) instead of replacing it")]
         return []
@@ -266,6 +275,43 @@ def _notes(cases: dict | None, output: str) -> list[str]:
     return notes + stopped
 
 
+def _bound_plugin(report_dir: Path) -> tuple[str, Path]:
+    """(module name, directory) of the verifier's plugin for one check: a directory of the
+    verifier's beside the check's record directory, made afresh, that holds one file, a link to
+    the engine's own plugin (`PLUGIN_FILE`) under a module name drawn for this check. With that
+    name in `-p` and the directory first on PYTHONPATH, pytest loads the engine's file: no file of
+    the tree under judgement bears that name, which did not exist before the check."""
+    directory = report_dir.with_name(f"{report_dir.name}.plugin")
+    shutil.rmtree(directory, ignore_errors=True)
+    directory.mkdir(parents=True)
+    name = f"{BOUND_PLUGIN}{secrets.token_hex(8)}"
+    (directory / f"{name}.py").symlink_to(PLUGIN_FILE)
+    return name, directory
+
+
+def _without_our_plugins(addopts: str) -> str:
+    """PYTEST_ADDOPTS without the verifier's plugin, by either of its names (`-p NAME` or
+    `-pNAME`): what an outer verification gave a check that verifies in turn (the engine's own
+    tests). The check loads its own, once. Read and written as pytest reads it (`shlex`); left
+    as it is when it names none, or when pytest could not read it either."""
+    try:
+        words = shlex.split(addopts)
+    except ValueError:
+        return addopts
+    kept: list[str] = []
+    i = 0
+    while i < len(words):
+        if words[i] == "-p" and i + 1 < len(words) and _OURS.fullmatch(words[i + 1].strip()):
+            i += 2
+            continue
+        if words[i].startswith("-p") and _OURS.fullmatch(words[i][2:].strip()):
+            i += 1
+            continue
+        kept.append(words[i])
+        i += 1
+    return addopts if len(kept) == len(words) else shlex.join(kept)
+
+
 CREDENTIAL_VARS = sandbox.GITHUB_VARS
 
 
@@ -277,8 +323,8 @@ def scrubbed_env(env: dict[str, str], work_dir: Path) -> dict[str, str]:
 
 
 def run_check(root: Path, spec: CheckSpec, head_sha: str, work_dir: Path, default_timeout: int = 900,
-              extra_env: dict[str, str] | None = None,
-              mounts: sandbox.Mounts | None = None) -> tuple[Evidence, dict | None]:
+              extra_env: dict[str, str] | None = None, mounts: sandbox.Mounts | None = None,
+              plugin_by_name: bool = False) -> tuple[Evidence, dict | None]:
     """Run one check command. Returns its evidence, and what its pytest processes reported:
     `{"passed", "failed", "skipped", "collected": [ids], "processes": n, "bad_exit": [status]}`
     (failed includes errors and xpasses, skipped includes xfails), or None when no pytest ran.
@@ -286,6 +332,11 @@ def run_check(root: Path, spec: CheckSpec, head_sha: str, work_dir: Path, defaul
     The command runs in the sandbox. `mounts` is what the engine lets it see of the tree under
     judgement and its git (default: `root`, read-write); the verifier's plugin, the record
     directory and the run's package caches are added here.
+
+    pytest loads the engine's own plugin file under a name drawn for this check (`_bound_plugin`),
+    never a module of the tree that bears the plugin's name. `plugin_by_name` is for the second
+    run of a reproduction alone (`Engine._reproduction`), whose command puts a copy of the plugin
+    on its own PYTHONPATH (`Engine._plugin_only`): it is loaded by its name (`PLUGIN`).
 
     The command passes when it exits 0, no test failed, erred, xpassed, xfailed or was skipped,
     and, if pytest ran at all, at least one test ran and every pytest ended with a test result
@@ -306,8 +357,13 @@ def run_check(root: Path, spec: CheckSpec, head_sha: str, work_dir: Path, defaul
     env.pop("LOOP_PYTEST_PID", None)   # a verification is never nested in an outer one's pytest
     env["LOOP_REPORT_DIR"] = str(report_dir)
     env["LOOP_REPO_ROOT"] = str(Path(root).resolve())
-    env["PYTEST_ADDOPTS"] = (env.get("PYTEST_ADDOPTS", "") + f" -p {PLUGIN} -p no:cacheprovider").strip()
-    env["PYTHONPATH"] = os.pathsep.join([str(ENGINE_DIR)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
+    if plugin_by_name:   # the command's own PYTHONPATH holds a copy of it (`Engine._plugin_only`)
+        plugin, plugin_dirs, addopts = PLUGIN, [ENGINE_DIR], env.get("PYTEST_ADDOPTS", "")
+    else:
+        plugin, bound = _bound_plugin(report_dir)
+        plugin_dirs, addopts = [bound, ENGINE_DIR], _without_our_plugins(env.get("PYTEST_ADDOPTS", ""))
+    env["PYTEST_ADDOPTS"] = (addopts + f" -p {plugin} -p no:cacheprovider").strip()
+    env["PYTHONPATH"] = os.pathsep.join([str(d) for d in plugin_dirs] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
     cwd = root / spec.cwd
     timeout = spec.timeout_s or default_timeout
     start = time.monotonic()
@@ -324,7 +380,7 @@ def run_check(root: Path, spec: CheckSpec, head_sha: str, work_dir: Path, defaul
         notes.append(output)
     else:
         box = (mounts if mounts is not None else sandbox.Mounts(writable=(Path(root),))).plus(
-            readable=[ENGINE_DIR], writable=[report_dir, *sandbox.cache_dirs(extra_env)])
+            readable=plugin_dirs, writable=[report_dir, *sandbox.cache_dirs(extra_env)])
         code, output, timed_out = _run(spec.command, cwd, timeout, env, box)
         if timed_out:
             notes.append(f"timed out after {timeout} s")

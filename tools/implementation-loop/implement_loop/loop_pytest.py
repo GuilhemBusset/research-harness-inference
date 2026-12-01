@@ -1,9 +1,11 @@
 """pytest plugin of the trusted verifier: every pytest process a check command starts records
 what it selected and how each test ended.
 
-The verifier loads it with `-p implement_loop.loop_pytest` through PYTEST_ADDOPTS, with the
-engine's own `tools/implementation-loop` on PYTHONPATH, so it reaches pytest however the
-command starts it (`pytest A && pytest B`, `bash run.sh`, `uv run pytest`, `make test`).
+The verifier loads it through PYTEST_ADDOPTS (`-p`), so it reaches pytest however the command
+starts it (`pytest A && pytest B`, `bash run.sh`, `uv run pytest`, `make test`): this file, under
+a module name drawn for each check, from a directory of the verifier's first on PYTHONPATH
+(`verify.run_check`). Only the second run of a reproduction loads a copy by its own name,
+`implement_loop.loop_pytest` (`Engine._plugin_only`).
 Each pytest session writes `<LOOP_REPORT_DIR>/run-<pid>-<time_ns>.json`:
 
     {"cwd", "rootdir", "exitstatus", "cases": [{"id", "outcome"}], "collected": [ids]}

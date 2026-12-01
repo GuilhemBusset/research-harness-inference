@@ -542,7 +542,8 @@ class LaunchSiteTests(SandboxCase):
         self.assertEqual((launch.vendor, launch.argv, launch.cwd), (None, ["bash", "-c", "true"], root))
         report = (work / f"pytest-D1-{'a' * 12}").resolve()
         self.assertEqual(launch.mounts.writable, (root, report, self.cache / "npm"))
-        self.assertEqual(launch.mounts.readable, (verify.ENGINE_DIR,), "the verifier's plugin, read-only")
+        self.assertEqual(launch.mounts.readable, (report.with_name(f"{report.name}.plugin"), verify.ENGINE_DIR),
+                         "the verifier's plugin, read-only")
 
     def test_the_standing_checks_are_sandboxed(self):
         root = self.tmp / "tree"

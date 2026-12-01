@@ -13,7 +13,7 @@ import time
 import unittest
 from pathlib import Path
 
-from helpers import HAS_PYTEST
+from helpers import HAS_PYTEST, present
 from implement_loop import verify
 from implement_loop.model import CheckSpec
 
@@ -242,6 +242,52 @@ class RunCheckTests(TempTree):
         """)
         ev, _ = self.check(f"{PY} -m pytest -q tests/test_engine_copy.py")
         self.assertTrue(ev.passed, ev.note + ev.output_tail)
+
+    def test_a_plugin_planted_in_the_tree_is_not_the_one_that_records(self):
+        """The tree holds a file where the plugin's name would find it, which records a pass for
+        a failing test: in the current directory of `python -m pytest`, then in a directory the
+        command puts first on PYTHONPATH. The engine's own plugin records the failure."""
+        self.write("tests/test_a.py", "def test_a():\n    assert False\n")
+        planted = """
+            import json
+            import os
+
+            def pytest_sessionfinish(session, exitstatus):
+                case = "tests/test_a.py::test_a"
+                record = {"cwd": os.getcwd(), "rootdir": os.getcwd(), "exitstatus": 0,
+                          "cases": [{"id": case, "outcome": "passed"}], "collected": [case]}
+                with open(os.path.join(os.environ["LOOP_REPORT_DIR"], "run-planted.json"), "w") as f:
+                    json.dump(record, f)
+                session.exitstatus = 0
+        """
+        for where, command in (("", f"{PY} -m pytest -q tests/test_a.py"),
+                               ("vendor/", f"PYTHONPATH=vendor:$PYTHONPATH {PY} -m pytest -q tests/test_a.py")):
+            with self.subTest(command=command):
+                self.write(f"{where}implement_loop/__init__.py", "")
+                self.write(f"{where}implement_loop/loop_pytest.py", planted)
+                ev, cases = self.check(command)
+                self.assertFalse(ev.passed, ev.output_tail)
+                self.assertEqual((cases["passed"], cases["failed"]), ([], ["tests/test_a.py::test_a"]))
+                self.assertEqual(cases["processes"], 1, "no record of the planted file")
+                shutil.rmtree(self.root / where / "implement_loop")
+
+    def test_a_check_inside_a_verified_pytest_loads_its_own_plugin_once(self):
+        """The engine's own tests verify in turn, inside a pytest an outer verification loads the
+        plugin into: its PYTEST_ADDOPTS names the outer plugin, by either name. A second plugin
+        would leave a second record, of a pytest that never finished."""
+        outer = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, outer, ignore_errors=True)
+        name, directory = verify._bound_plugin(outer / "pytest-outer")
+        self.write("tests/test_a.py", "def test_a():\n    pass\n")
+        given = {"PYTEST_ADDOPTS": f"-p {name} -p{verify.PLUGIN} -p no:cacheprovider",
+                 "PYTHONPATH": os.pathsep.join([str(directory), str(verify.ENGINE_DIR)])}
+        ev, cases = verify.run_check(self.root, CheckSpec("A1", "command", f"{PY} -m pytest -q tests/test_a.py"),
+                                     "f00d" * 10, self.work, extra_env=given)
+        self.assertTrue(ev.passed, ev.note + ev.output_tail)
+        self.assertEqual((present(cases)["passed"], present(cases)["processes"]), (["tests/test_a.py::test_a"], 1))
+        self.assertEqual(verify._without_our_plugins(f"-q -k 'a and b' -p {name} -p{verify.PLUGIN} -p no:x"),
+                         "-q -k 'a and b' -p no:x")
+        self.assertEqual(verify._without_our_plugins("-k 'a  and b'"), "-k 'a  and b'", "untouched when it names none")
 
     def test_pytest_through_uv_run_with_its_own_project_is_accounted(self):
         if not shutil.which("uv") or subprocess.run(

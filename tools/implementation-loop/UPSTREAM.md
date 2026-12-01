@@ -25,6 +25,24 @@ git diff --no-index <empty dir>/tools/implementation-loop tools/implementation-l
 
 The reason for each local change is in the pull request that made it.
 
+## A check's pytest loads the engine's own plugin file (2026-12-01)
+
+A local patch, not in upstream. The verifier loaded its pytest result plugin by its module name,
+`-p implement_loop.loop_pytest`, with the engine's directory first on `PYTHONPATH`. Python looks
+in the current directory of `python -m pytest`, and in any directory a command puts before
+`$PYTHONPATH`, first: an `implement_loop/loop_pytest.py` of the tree under judgement there, a
+vendored copy of the engine or a planted file, was the plugin that recorded the result, and it
+could record a pass for a failing test. The engine's version stays 1.2.22: the next verification
+of any head runs this way.
+
+| File | What changed |
+| --- | --- |
+| `implement_loop/verify.py` | For each check, `run_check` makes a directory of its own beside the check's record directory (`_bound_plugin`) holding one file: a link to the engine's `loop_pytest.py` (`PLUGIN_FILE`) under a module name drawn for that check (`loop_recorder_` and 16 random hex digits). That name goes in `PYTEST_ADDOPTS` (`-p`) and that directory first on `PYTHONPATH`, before the engine's directory, which stays; the directory is read-only in the sandbox. No file of the tree bears a name that did not exist before the check, so pytest loads the engine's file. The verifier's plugin, by either name, is taken out of an inherited `PYTEST_ADDOPTS` first (`_without_our_plugins`, read and written with `shlex`, as pytest reads it): a check run inside a pytest an outer verification recorded (the engine's own tests) loads one plugin, not two. The note for a pytest that could not load the plugin knows both names. Only the second run of a reproduction (`run_check(plugin_by_name=True)`) loads it by its module name, as before, from the copy `Engine._plugin_only` puts on its command's `PYTHONPATH`. |
+| `implement_loop/engine.py` | `_run_reproduction` asks for `plugin_by_name` on the second run of a reproduction, the run that has a `plugin` directory. |
+| `implement_loop/loop_pytest.py`, `prompts/examine.md` | How the plugin is loaded, and what the verifier's `PYTHONPATH` starts with, in words. |
+| `tests/test_verify_accounting.py` | A file of the tree at `implement_loop/loop_pytest.py`, in the current directory of `python -m pytest` or first on the command's `PYTHONPATH`, that records a pass for a failing test, records nothing: the engine's plugin records the failure. A check inside a pytest whose `PYTEST_ADDOPTS` names the outer plugin by both names leaves one record. |
+| `tests/test_sandbox.py` | A check command sees the plugin's directory and the engine's, read-only. |
+
 ## The engine's own git runs none of git's background maintenance (2026-11-27)
 
 A local patch, not in upstream, that extends "The tests' repositories run none of git's background
