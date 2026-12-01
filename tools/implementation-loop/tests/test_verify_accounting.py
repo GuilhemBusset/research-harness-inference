@@ -103,7 +103,8 @@ class PluginRecordTests(TempTree):
             p + "test_xpasses": "xpassed", p + "test_setup_error": "error", p + "test_teardown_error": "error"})
         self.assertEqual(record["exitstatus"], 1)
         self.assertEqual(len(record["collected"]), 9)
-        self.assertEqual(set(record), {"cwd", "rootdir", "exitstatus", "cases", "collected"})
+        self.assertEqual(set(record), {"cwd", "rootdir", "exitstatus", "cases", "collected", "plugin"})
+        self.assertEqual(record["plugin"], os.path.realpath(verify.PLUGIN_FILE), "the file that wrote it")
 
     def test_ids_are_repo_relative_when_the_rootdir_is_a_subfolder(self):
         self.write("packages/01-x/pyproject.toml", """
@@ -289,6 +290,30 @@ class RunCheckTests(TempTree):
                 self.assertTrue(ev.passed, ev.note + ev.output_tail)
                 self.assertEqual((cases["passed"], cases["processes"]), (["tests/test_a.py::test_a"], 1))
 
+    def test_a_copy_of_the_plugin_the_projects_configuration_loads_is_no_evidence(self):
+        """pytest reads the project's configured options before PYTEST_ADDOPTS: a copy of the
+        plugin there, the vendored engine's as the work under review left it, loads first and
+        records in the verifier's stead. Its records are refused, whether the copy is the
+        engine's code or was changed to record a failure as a pass."""
+        self.write("pytest.ini", f"[pytest]\naddopts = -p {verify.PLUGIN}\n")
+        self.write("implement_loop/__init__.py", "")
+        engine_code = verify.PLUGIN_FILE.read_text()
+        changed = engine_code.replace('self.note(report.nodeid, "failed")', 'self.note(report.nodeid, "passed")')
+        self.assertNotEqual(changed, engine_code)
+        for criterion, code, test in (("A1", engine_code, "pass"), ("A2", changed, "assert False")):
+            with self.subTest(changed=code is changed):
+                self.write("implement_loop/loop_pytest.py", code)
+                self.write("tests/test_a.py", f"def test_a():\n    {test}\n")
+                ev, cases = self.check(f"{PY} -m pytest -q tests/test_a.py", criterion)
+                self.assertFalse(ev.passed, ev.output_tail)
+                self.assertEqual((cases["passed"], cases["foreign"]), ([], 1))
+                self.assertIn("not written by the verifier's own plugin", ev.note)
+
+    def test_an_import_error_another_check_printed_is_not_this_ones(self):
+        ev, cases = self.check(f"echo 'Error importing plugin \"{verify.BOUND_PLUGIN}{'0' * 16}\": handled'")
+        self.assertIsNone(cases)
+        self.assertTrue(ev.passed, ev.note)
+
     def test_a_check_inside_a_verified_pytest_drops_the_outer_plugin_option(self):
         """The engine's own tests verify in turn, inside a pytest an outer verification gave its
         `-p` (named in LOOP_PYTEST_PLUGIN): the check loads its own plugin once, and the second
@@ -314,6 +339,8 @@ class RunCheckTests(TempTree):
         self.assertEqual(present(cases)["passed"], ["tests/test_a.py::test_a"])
 
         self.assertEqual(verify._without_our_plugin(f"-q -k 'a and b' -p {name} -p no:x", name), "-q -k 'a and b' -p no:x")
+        self.assertEqual(verify._without_our_plugin(f"-p {verify.PLUGIN} -q -p {verify.PLUGIN} -p no:x", verify.PLUGIN),
+                         f"-p {verify.PLUGIN} -q -p no:x", "the last one, which the outer one added; an earlier one stays")
         self.assertEqual(verify._without_our_plugin(f"-p {verify.BOUND_PLUGIN}a -k 'a  and b'", name),
                          f"-p {verify.BOUND_PLUGIN}a -k 'a  and b'", "only the exact option the outer one added")
 

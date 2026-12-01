@@ -210,15 +210,18 @@ def _run(command: str, cwd: Path, timeout: int, env: dict[str, str],
         raise
 
 
-def _read_records(report_dir: Path) -> dict | None:
+def _read_records(report_dir: Path, plugin_file: str | None = None) -> dict | None:
     """Every pytest process's record, merged: ids by outcome, what was collected, how many
-    processes ran, and the exit statuses that are not results. None when no pytest ran."""
+    processes ran, the exit statuses that are not results, and how many records another file
+    than `plugin_file` wrote (`foreign`; none is counted without `plugin_file`): those are no
+    evidence. None when no pytest ran."""
     records = sorted(report_dir.glob("run-*.json"))
     if not records:
         return None
     worst: dict[str, str] = {}
     collected: dict[str, None] = {}
     bad_exit: list[int | None] = []
+    foreign = 0
     for path in records:
         try:
             data = json.loads(path.read_text())
@@ -227,6 +230,9 @@ def _read_records(report_dir: Path) -> dict | None:
             selected = [str(i) for i in data.get("collected") or []]
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             bad_exit.append(None)   # unreadable: no evidence either way
+            continue
+        if plugin_file is not None and data.get("plugin") != plugin_file:
+            foreign += 1
             continue
         if status not in (0, 1):
             bad_exit.append(status)
@@ -237,7 +243,7 @@ def _read_records(report_dir: Path) -> dict | None:
     out: dict = {"passed": [], "failed": [], "skipped": []}
     for test_id, outcome in sorted(worst.items()):
         out[OUTCOMES[outcome]].append(test_id)
-    out.update(collected=list(collected), processes=len(records), bad_exit=bad_exit)
+    out.update(collected=list(collected), processes=len(records), bad_exit=bad_exit, foreign=foreign)
     return out
 
 
@@ -253,14 +259,18 @@ def _pytest_said(output: str, status: int | None) -> str:
     return ""
 
 
-def _notes(cases: dict | None, output: str) -> list[str]:
-    """Why the pytest runs of a command do not prove anything, in words."""
+def _notes(cases: dict | None, output: str, plugin: str = PLUGIN) -> list[str]:
+    """Why the pytest runs of a command do not prove anything, in words. `plugin` is the name the
+    run gave the verifier's plugin in `-p`."""
     if cases is None:
-        if re.search(rf'Error importing plugin "(?:{re.escape(PLUGIN)}|{BOUND_PLUGIN}[0-9a-f]{{16}})"', output):
+        if f'Error importing plugin "{plugin}"' in output:
             return [("pytest could not load the verifier's result plugin; if the command sets PYTHONPATH, "
                      "extend it (PYTHONPATH=src:$PYTHONPATH) instead of replacing it")]
         return []
     notes = []
+    if cases.get("foreign"):
+        notes.append(f"{cases['foreign']} pytest record(s) not written by the verifier's own plugin: a copy of it "
+                     f"that the command or the project's pytest configuration loads ({PLUGIN}) is not the verifier's")
     if cases["failed"]:
         notes.append(f"failed tests: {cases['failed'][:5]}")
     if cases["skipped"]:
@@ -295,24 +305,17 @@ def _bound_plugin(report_dir: Path) -> tuple[str, Path]:
 
 def _without_our_plugin(addopts: str, name: str | None) -> str:
     """PYTEST_ADDOPTS without the option `-p <name>` an outer verification added to it (`name`
-    is what it recorded in PLUGIN_VAR), for a check that verifies in turn (the engine's own
-    tests): the check loads its own plugin, and a name the outer one drew may not even be
-    importable there (a command that replaces PYTHONPATH). Read and written as pytest reads it
-    (`shlex`); left as it is when it does not hold that option, or when pytest could not read it
-    either."""
+    is what it recorded in PLUGIN_VAR; it added it last), for a check that verifies in turn (the
+    engine's own tests): the check loads its own plugin, and a name the outer one drew may not
+    even be importable there (a command that replaces PYTHONPATH). An earlier `-p <name>` is
+    someone else's and stays. Read and written as pytest reads it (`shlex`); left as it is when
+    it does not hold that option, or when pytest could not read it either."""
     try:
         words = shlex.split(addopts)
     except ValueError:
         return addopts
-    kept: list[str] = []
-    i = 0
-    while i < len(words):
-        if name and words[i] == "-p" and i + 1 < len(words) and words[i + 1] == name:
-            i += 2
-            continue
-        kept.append(words[i])
-        i += 1
-    return addopts if len(kept) == len(words) else shlex.join(kept)
+    last = [i for i in range(len(words) - 1) if name and words[i] == "-p" and words[i + 1] == name]
+    return shlex.join(words[:last[-1]] + words[last[-1] + 2:]) if last else addopts
 
 
 CREDENTIAL_VARS = sandbox.GITHUB_VARS
@@ -390,8 +393,9 @@ def run_check(root: Path, spec: CheckSpec, head_sha: str, work_dir: Path, defaul
         if timed_out:
             notes.append(f"timed out after {timeout} s")
     duration = round(time.monotonic() - start, 2)
-    cases = _read_records(report_dir)
-    notes += _notes(cases, output)
+    # The records of the engine's own file alone; the second run of a reproduction loads a copy.
+    cases = _read_records(report_dir, None if plugin_by_name else os.path.realpath(PLUGIN_FILE))
+    notes += _notes(cases, output, plugin)
     ev = Evidence(criterion=spec.criterion, kind="command", command=spec.command, cwd=spec.cwd, head_sha=head_sha,
                   exit_code=code, passed=code == 0 and not notes, duration_s=duration,
                   output_tail=output[-OUTPUT_TAIL:], output_sha256=hashlib.sha256(output.encode()).hexdigest(),

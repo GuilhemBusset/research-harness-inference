@@ -8,12 +8,13 @@ a module name drawn for each check, from a directory of the verifier's first on 
 `implement_loop.loop_pytest` (`Engine._plugin_only`).
 Each pytest session writes `<LOOP_REPORT_DIR>/run-<pid>-<time_ns>.json`:
 
-    {"cwd", "rootdir", "exitstatus", "cases": [{"id", "outcome"}], "collected": [ids]}
+    {"cwd", "rootdir", "exitstatus", "cases": [{"id", "outcome"}], "collected": [ids], "plugin"}
 
 `outcome` is passed, failed, skipped, error (setup or teardown failed, or a file failed to
 collect), xfailed or xpassed. Ids are relative to LOOP_REPO_ROOT, whatever pytest's rootdir
 is: `services/api/tests/test_x.py::TestA::test_b[1]`. `collected` is what the
-session selected, after `-k`/`-m` deselection.
+session selected, after `-k`/`-m` deselection. `plugin` is the resolved path of the file that
+wrote the record: the verifier takes the records of the engine's own file alone.
 
 Without both LOOP_REPORT_DIR and LOOP_REPO_ROOT it does nothing. Nor does it in a pytest
 started by a test of another recording pytest (a test of a test runner, an xdist worker): that
@@ -35,8 +36,10 @@ REPORT_DIR = os.environ.get("LOOP_REPORT_DIR") or ""
 REPO_ROOT = os.environ.get("LOOP_REPO_ROOT") or ""
 OWNER = "LOOP_PYTEST_PID"   # the recording pytest process; its child processes inherit it
 NESTED = os.environ.get(OWNER, str(os.getpid())) != str(os.getpid())
-# Another copy of this file already records this process: the verifier's, and the command asked
-# for the plugin again by its own name (`-p implement_loop.loop_pytest`). The first loaded records.
+# Another copy of this file already records this process: the command, or the project's pytest
+# configuration, asked for the plugin by its own name (`-p implement_loop.loop_pytest`) as well as
+# the verifier. The first loaded records; when that copy is not the engine's file, the verifier
+# refuses its records (`plugin`).
 LOADED = os.environ.get(OWNER) == str(os.getpid())
 ACTIVE = bool(REPORT_DIR and REPO_ROOT) and not NESTED and not LOADED
 if ACTIVE:
@@ -46,6 +49,7 @@ if ACTIVE:
 SEVERITY = {"passed": 0, "xfailed": 1, "skipped": 2, "xpassed": 3, "failed": 4, "error": 5}
 
 _written = []   # records this process wrote, for the exit fallback
+THIS_FILE = os.path.realpath(__file__)
 
 
 def _write(record: dict) -> bool:
@@ -54,7 +58,7 @@ def _write(record: dict) -> bool:
         name = f"run-{os.getpid()}-{time.time_ns()}.json"
         tmp = os.path.join(REPORT_DIR, f".{name}.tmp")
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(record, f)
+            json.dump({**record, "plugin": THIS_FILE}, f)
         os.replace(tmp, os.path.join(REPORT_DIR, name))
     except OSError as e:
         sys.stderr.write(f"implement-loop: cannot write the pytest result record: {e}\n")
