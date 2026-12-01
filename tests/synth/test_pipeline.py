@@ -71,6 +71,10 @@ def test_the_pipeline_is_v2_and_superseded(templates: dict[str, dict[str, Any]])
     assert pipeline["ExecutionMode"] == "SUPERSEDED"
 
 
+def test_a_self_update_that_changes_the_pipeline_starts_a_new_execution(templates: dict[str, dict[str, Any]]) -> None:
+    assert the_pipeline(templates)["RestartExecutionOnUpdate"] is True
+
+
 def test_one_source_on_main_from_the_stacks_connection(templates: dict[str, dict[str, Any]]) -> None:
     template = templates[PIPELINE_TEMPLATE]
     pipeline = the_pipeline(templates)
