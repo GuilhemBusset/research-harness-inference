@@ -1,8 +1,10 @@
 """The supervisor resumes runs by itself, within fixed bounds (ADR 0012)."""
 
 import json
+import os
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 from helpers import TempRepo, git
 from implement_loop.engine import Engine
@@ -171,6 +173,14 @@ class FastForwardTests(unittest.TestCase):
     """The supervisor's own pull of the main checkout, before each run it launches."""
 
     def setUp(self):
+        # Every git of the test reads the checkout's own configuration: none given through the
+        # environment, as the engine's own verifier and sandbox give some, outranks it.
+        patcher = mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name in [n for n in os.environ if n in ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
+                     or n.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))]:
+            del os.environ[name]
         self.repo = TempRepo()
         self.addCleanup(self.repo.cleanup)
         # The checkout asks for maintenance, as a clone does by default (the test repositories turn
