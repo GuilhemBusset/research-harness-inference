@@ -4,8 +4,10 @@ what it selected and how each test ended.
 The verifier loads it through PYTEST_ADDOPTS (`-p`), so it reaches pytest however the command
 starts it (`pytest A && pytest B`, `bash run.sh`, `uv run pytest`, `make test`): this file, under
 a module name drawn for each check, from a directory of the verifier's first on PYTHONPATH
-(`verify.run_check`). Only the second run of a reproduction loads a copy by its own name,
-`implement_loop.loop_pytest` (`Engine._plugin_only`).
+(`verify.run_check`). A process may load it more than once, when the command or the project's
+pytest configuration asks for `-p implement_loop.loop_pytest` too: each pytest session then
+registers one recorder, whichever copy registers it first, and the verifier refuses the records
+of a copy that is not the engine's file (`plugin`).
 Each pytest session writes `<LOOP_REPORT_DIR>/run-<pid>-<time_ns>.json`:
 
     {"cwd", "rootdir", "exitstatus", "cases": [{"id", "outcome"}], "collected": [ids], "plugin"}
@@ -36,19 +38,14 @@ REPORT_DIR = os.environ.get("LOOP_REPORT_DIR") or ""
 REPO_ROOT = os.environ.get("LOOP_REPO_ROOT") or ""
 OWNER = "LOOP_PYTEST_PID"   # the recording pytest process; its child processes inherit it
 NESTED = os.environ.get(OWNER, str(os.getpid())) != str(os.getpid())
-# Another copy of this file already records this process: the command, or the project's pytest
-# configuration, asked for the plugin by its own name (`-p implement_loop.loop_pytest`) as well as
-# the verifier. The first loaded records; when that copy is not the engine's file, the verifier
-# refuses its records (`plugin`).
-LOADED = os.environ.get(OWNER) == str(os.getpid())
-ACTIVE = bool(REPORT_DIR and REPO_ROOT) and not NESTED and not LOADED
+WROTE = "LOOP_PYTEST_WROTE"   # the process in which a copy of this file wrote a record
+ACTIVE = bool(REPORT_DIR and REPO_ROOT) and not NESTED
 if ACTIVE:
     os.environ[OWNER] = str(os.getpid())
 
 # a later outcome of the same test only ever makes it worse
 SEVERITY = {"passed": 0, "xfailed": 1, "skipped": 2, "xpassed": 3, "failed": 4, "error": 5}
 
-_written = []   # records this process wrote, for the exit fallback
 THIS_FILE = os.path.realpath(__file__)
 
 
@@ -63,25 +60,16 @@ def _write(record: dict) -> bool:
     except OSError as e:
         sys.stderr.write(f"implement-loop: cannot write the pytest result record: {e}\n")
         return False
-    _written.append(name)
+    os.environ[WROTE] = str(os.getpid())
     return True
 
 
 def _at_exit() -> None:
     """pytest ended before any session could record itself (a bad option, a broken plugin):
-    leave a record anyway, so the verifier knows pytest ran and did not finish."""
-    if not _written:
+    leave a record anyway, so the verifier knows pytest ran and did not finish. Once per process,
+    however many copies of this file it loaded (WROTE)."""
+    if os.environ.get(WROTE) != str(os.getpid()):
         _write({"cwd": os.getcwd(), "rootdir": None, "exitstatus": None, "cases": [], "collected": []})
-
-
-def _forget_engine_package() -> None:
-    """Loading this plugin imported the engine's `implement_loop` package. Drop it from the
-    module cache, so tests of a worktree's own `implement_loop` import that copy, not this one."""
-    here = os.path.dirname(os.path.realpath(__file__))
-    for name in [n for n in sys.modules if n == "implement_loop" or n.startswith("implement_loop.")]:
-        path = getattr(sys.modules[name], "__file__", None) or ""
-        if path and os.path.dirname(os.path.realpath(path)) == here:
-            del sys.modules[name]
 
 
 class Recorder:
@@ -150,12 +138,6 @@ class Recorder:
                   "collected": self.collected}
         if not _write(record):
             session.exitstatus = 3   # no record means no evidence: fail rather than pass unaccounted
-
-
-@pytest.hookimpl(tryfirst=True)
-def pytest_load_initial_conftests(early_config) -> None:
-    if ACTIVE:
-        _forget_engine_package()
 
 
 def pytest_configure(config) -> None:

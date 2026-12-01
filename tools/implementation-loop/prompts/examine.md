@@ -78,9 +78,7 @@ Return, in **one** pass:
   as CI does).
   The verifier loads its own pytest plugin through that `PYTHONPATH`: a reproduction or probe
   command that runs pytest extends it (`PYTHONPATH=src:$PYTHONPATH`), never replaces or unsets
-  it, or pytest fails on every commit. When pytest could not load the plugin, the engine runs the
-  command once more with a plain `PYTHONPATH=<paths>` that opens it extended; it extends nothing
-  else.
+  it, or pytest fails on every commit, and the finding never closes.
 - `probes`: optional, only to reproduce a finding (the finding names it in `probe`). No item needs
   a probe, and no probe is ever committed: the engine keeps it with its finding and writes it into
   its own copy of each later head, until it passes. There is no test file per issue or per

@@ -156,7 +156,7 @@ def unconditional_failures(root: Path, files: list[str]) -> list[str]:
 # ------------------------------------------------------------------ running checks
 
 PLUGIN = "implement_loop.loop_pytest"
-ENGINE_DIR = Path(__file__).resolve().parent.parent   # what PYTHONPATH needs for PLUGIN
+ENGINE_DIR = Path(__file__).resolve().parent.parent   # the engine, which holds PLUGIN
 PLUGIN_FILE = ENGINE_DIR.joinpath(*PLUGIN.split(".")).with_suffix(".py")   # the engine's own plugin
 # A check's pytest loads PLUGIN_FILE under a module name drawn for that check (`_bound_plugin`):
 # never by PLUGIN's name, which any `implement_loop` package found earlier on `sys.path` would
@@ -210,11 +210,10 @@ def _run(command: str, cwd: Path, timeout: int, env: dict[str, str],
         raise
 
 
-def _read_records(report_dir: Path, plugin_file: str | None = None) -> dict | None:
+def _read_records(report_dir: Path, plugin_file: str) -> dict | None:
     """Every pytest process's record, merged: ids by outcome, what was collected, how many
     processes ran, the exit statuses that are not results, and how many records another file
-    than `plugin_file` wrote (`foreign`; none is counted without `plugin_file`): those are no
-    evidence. None when no pytest ran."""
+    than `plugin_file` wrote (`foreign`): those are no evidence. None when no pytest ran."""
     records = sorted(report_dir.glob("run-*.json"))
     if not records:
         return None
@@ -231,7 +230,7 @@ def _read_records(report_dir: Path, plugin_file: str | None = None) -> dict | No
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             bad_exit.append(None)   # unreadable: no evidence either way
             continue
-        if plugin_file is not None and data.get("plugin") != plugin_file:
+        if data.get("plugin") != plugin_file:
             foreign += 1
             continue
         if status not in (0, 1):
@@ -259,7 +258,7 @@ def _pytest_said(output: str, status: int | None) -> str:
     return ""
 
 
-def _notes(cases: dict | None, output: str, plugin: str = PLUGIN) -> list[str]:
+def _notes(cases: dict | None, output: str, plugin: str) -> list[str]:
     """Why the pytest runs of a command do not prove anything, in words. `plugin` is the name the
     run gave the verifier's plugin in `-p`."""
     if cases is None:
@@ -329,8 +328,8 @@ def scrubbed_env(env: dict[str, str], work_dir: Path) -> dict[str, str]:
 
 
 def run_check(root: Path, spec: CheckSpec, head_sha: str, work_dir: Path, default_timeout: int = 900,
-              extra_env: dict[str, str] | None = None, mounts: sandbox.Mounts | None = None,
-              plugin_by_name: bool = False) -> tuple[Evidence, dict | None]:
+              extra_env: dict[str, str] | None = None,
+              mounts: sandbox.Mounts | None = None) -> tuple[Evidence, dict | None]:
     """Run one check command. Returns its evidence, and what its pytest processes reported:
     `{"passed", "failed", "skipped", "collected": [ids], "processes": n, "bad_exit": [status]}`
     (failed includes errors and xpasses, skipped includes xfails), or None when no pytest ran.
@@ -340,9 +339,8 @@ def run_check(root: Path, spec: CheckSpec, head_sha: str, work_dir: Path, defaul
     directory and the run's package caches are added here.
 
     pytest loads the engine's own plugin file under a name drawn for this check (`_bound_plugin`),
-    never a module of the tree that bears the plugin's name. `plugin_by_name` is for the second
-    run of a reproduction alone (`Engine._reproduction`), whose command puts a copy of the plugin
-    on its own PYTHONPATH (`Engine._plugin_only`): it is loaded by its name (`PLUGIN`).
+    never a module of the tree that bears the plugin's name, and a record that another file wrote
+    is no evidence.
 
     The command passes when it exits 0, no test failed, erred, xpassed, xfailed or was skipped,
     and, if pytest ran at all, at least one test ran and every pytest ended with a test result
@@ -363,15 +361,11 @@ def run_check(root: Path, spec: CheckSpec, head_sha: str, work_dir: Path, defaul
     env.pop("LOOP_PYTEST_PID", None)   # a verification is never nested in an outer one's pytest
     env["LOOP_REPORT_DIR"] = str(report_dir)
     env["LOOP_REPO_ROOT"] = str(Path(root).resolve())
-    if plugin_by_name:   # the command's own PYTHONPATH holds a copy of it (`Engine._plugin_only`)
-        plugin, plugin_dirs = PLUGIN, [ENGINE_DIR]
-    else:
-        plugin, bound = _bound_plugin(report_dir)
-        plugin_dirs = [bound, ENGINE_DIR]
+    plugin, bound = _bound_plugin(report_dir)
     addopts = _without_our_plugin(env.get("PYTEST_ADDOPTS", ""), env.get(PLUGIN_VAR))
     env["PYTEST_ADDOPTS"] = (addopts + f" -p {plugin} -p no:cacheprovider").strip()
     env[PLUGIN_VAR] = plugin
-    env["PYTHONPATH"] = os.pathsep.join([str(d) for d in plugin_dirs] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
+    env["PYTHONPATH"] = os.pathsep.join([str(bound), str(ENGINE_DIR)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
     cwd = root / spec.cwd
     timeout = spec.timeout_s or default_timeout
     start = time.monotonic()
@@ -388,13 +382,12 @@ def run_check(root: Path, spec: CheckSpec, head_sha: str, work_dir: Path, defaul
         notes.append(output)
     else:
         box = (mounts if mounts is not None else sandbox.Mounts(writable=(Path(root),))).plus(
-            readable=plugin_dirs, writable=[report_dir, *sandbox.cache_dirs(extra_env)])
+            readable=[bound, ENGINE_DIR], writable=[report_dir, *sandbox.cache_dirs(extra_env)])
         code, output, timed_out = _run(spec.command, cwd, timeout, env, box)
         if timed_out:
             notes.append(f"timed out after {timeout} s")
     duration = round(time.monotonic() - start, 2)
-    # The records of the engine's own file alone; the second run of a reproduction loads a copy.
-    cases = _read_records(report_dir, None if plugin_by_name else os.path.realpath(PLUGIN_FILE))
+    cases = _read_records(report_dir, os.path.realpath(PLUGIN_FILE))   # the records of the engine's own file alone
     notes += _notes(cases, output, plugin)
     ev = Evidence(criterion=spec.criterion, kind="command", command=spec.command, cwd=spec.cwd, head_sha=head_sha,
                   exit_code=code, passed=code == 0 and not notes, duration_s=duration,
