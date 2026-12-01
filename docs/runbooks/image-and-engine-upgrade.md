@@ -211,11 +211,13 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
    other executions may have deployed before: what the commit's statuses say can be theirs.
    Verify reads this execution only.
 
-   The pipeline is not set to restart an execution when its self-update (the stage
-   `UpdatePipeline`, its action `SelfMutate`) changes it. Read the actions of `<execution>`,
-   whichever way it was started (Verify, step 1): when it ended without any action of the stage
-   `Rhi`, and no newer execution is in progress, start one with the command of step 2; from then
-   on `<execution>` is that new execution, whose ID the command printed.
+   When the execution's self-update (the stage `UpdatePipeline`, its action `SelfMutate`) changes
+   the pipeline, the execution ends there, cancelled, and the pipeline starts the next execution
+   by itself, from the latest commit of `main`. Read the actions of `<execution>`, whichever way it
+   was started (Verify, step 1): when it ended without any action of the stage `Rhi`, run the
+   command above again; from then on `<execution>` is the execution the pipeline started after it,
+   a newer row whose trigger's detail does not name the job's role, whose actions of the stage
+   `Rhi` ran.
 
    The deployment writes the candidate into the pool's launch template. It replaces no instance:
    the instances of the pool's next session launch on the new image.
@@ -289,20 +291,14 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
    ```
 
    A new engine image changes the pipeline's asset steps, so the execution's self-update (the
-   stage `UpdatePipeline`, its action `SelfMutate`) updates the pipeline, and the pipeline is not
-   set to restart an execution when it is updated: the execution can end there without any action
-   of the stage `Rhi` (Verify, step 1, lists them), and no other execution starts on its own. Then,
-   when no newer execution is in progress, start one; the command prints its ID:
-
-   ```sh
-   aws codepipeline start-pipeline-execution --name <pipeline> --query pipelineExecutionId --output text
-   ```
-
-   It deploys the head of `main`, which is `<sha>` while nothing was merged after it, and the
-   query above lists it too. `<execution>` is the execution of `<sha>` whose actions of the stage
-   `Rhi` ran. The pipeline builds the new engine image into ECR, and every pool served by vLLM
-   gets a new release. No instance is replaced: the release is what the instances of each pool's
-   next session read at their start.
+   stage `UpdatePipeline`, its action `SelfMutate`) updates the pipeline: the execution ends
+   there, cancelled, without any action of the stage `Rhi` (Verify, step 1, lists them), and the
+   pipeline starts the next execution by itself. It deploys the latest commit of `main`, which is
+   `<sha>` while nothing was merged after it, so the query above, run again, lists it too.
+   `<execution>` is the execution of `<sha>` whose actions of the stage `Rhi` ran. The pipeline
+   builds the new engine image into ECR, and every pool served by vLLM gets a new release. No
+   instance is replaced: the release is what the instances of each pool's next session read at
+   their start.
 
 ### What a release reaches, and what it costs
 

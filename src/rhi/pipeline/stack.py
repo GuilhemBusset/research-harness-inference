@@ -232,6 +232,12 @@ class PipelineStack(cdk.Stack):
             # to the configuration in SSM, deploy. The overtaken commit takes the verdict of the
             # execution that overtook it, which deploys a commit that holds it.
             execution_mode=codepipeline.ExecutionMode.SUPERSEDED,
+            # CDK Pipelines sets restart on update only on a pipeline it creates; one handed to it
+            # keeps CodePipeline's default, not to restart. A self-update that changes the pipeline
+            # (parking, unparking, a new engine image) cancels its execution; with this, the update
+            # starts a new one from the head of `main`, which synthesizes from SSM again and runs
+            # through, instead of waiting for someone to release a change by hand.
+            restart_execution_on_update=True,
         )
         self.pipeline = pipelines.CodePipeline(self, "Pipeline", code_pipeline=underlying, synth=synth)
         # After every deployment action of the stage: the smoke tests, against what was deployed. The
