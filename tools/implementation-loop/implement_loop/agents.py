@@ -56,7 +56,6 @@ class IssueRequest:
 class ItemPlan:
     id: str
     reading: str
-    quote: str
     proof: str                        # test | command | review | owner | deferred
     capability: str | None = None     # owner: the capability the host lacks
     agent_part: str | None = None     # owner: what agents still build and prove
@@ -262,20 +261,19 @@ class FakeAgents:
         items = []
         deferred = dict(s.deferred)
         for item in req.spec.ledger:
-            words = " ".join(item.text.split()[:4])
             if item.id in s.owner_items:
-                items.append(ItemPlan(item.id, "needs real hardware", words, "owner",
+                items.append(ItemPlan(item.id, "needs real hardware", "owner",
                                       capability="hardware:laptop", agent_part="time it on this host"))
             elif item.id in s.bad_owner_items:
-                items.append(ItemPlan(item.id, "claimed as owner", words, "owner", capability="network:internet",
+                items.append(ItemPlan(item.id, "claimed as owner", "owner", capability="network:internet",
                                       agent_part="none"))
             elif item.id in deferred:
-                items.append(ItemPlan(item.id, "needs another issue", words, "deferred",
+                items.append(ItemPlan(item.id, "needs another issue", "deferred",
                                       depends_on=deferred[item.id], depends_quote="Prerequisite widget"))
             elif item.id in s.review_items:
-                items.append(ItemPlan(item.id, "judged by the examiner", words, "review"))
+                items.append(ItemPlan(item.id, "judged by the examiner", "review"))
             else:
-                items.append(ItemPlan(item.id, "proven by the test", words, "test"))
+                items.append(ItemPlan(item.id, "proven by the test", "test"))
         result = PlanResult(items=items, decisions=[{"id": "approach", "choice": "the simplest variant",
                                                      "rationale": "fake"}])
         return self._metered(n, "plan", vendor, lambda: result)

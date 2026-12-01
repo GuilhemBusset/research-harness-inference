@@ -1,7 +1,7 @@
 Plan this issue. {{branch_note}}
 
 For **every** ledger item ({{ledger_ids}}) return one entry:
-- `reading`: how you read it, and `quote`: words copied from the item that your reading relies on.
+- `reading`: how you read it.
 - `proof`, one of:
   - `test`: a durable test you will commit (pytest through uv; for infrastructure, assertions on
     the synthesized template);
