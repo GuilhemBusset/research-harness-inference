@@ -442,6 +442,18 @@ class RunCheckTests(TempTree):
         self.assertEqual(cases["passed"], ["tests/test_a.py::test_a"])
         self.assertIn("pytest could not load the verifier's result plugin", ev.note)
 
+    def test_a_lost_run_whose_output_a_formatter_prefixes_fails_the_check(self):
+        """The same two runs, the second's output passed through a formatter that prefixes each
+        line: pytest's error for the name drawn for the check still shows, and fails it."""
+        self.write("tests/test_a.py", "def test_a():\n    pass\n")
+        self.write("tests/test_b.py", "def test_b():\n    assert False\n")
+        ev, cases = self.check(f"{PY} -m pytest -q tests/test_a.py && PYTHONPATH={verify.ENGINE_DIR} "
+                               f"{PY} -m pytest -q tests/test_b.py 2>&1 | sed 's/^/[contract] /'; true")
+        self.assertEqual(ev.exit_code, 0)
+        self.assertFalse(ev.passed)
+        self.assertEqual(cases["passed"], ["tests/test_a.py::test_a"])
+        self.assertIn("pytest could not load the verifier's result plugin", ev.note)
+
     def test_a_verbose_run_that_names_the_error_in_a_test_id_passes(self):
         """`pytest -vv` prints each test's id, and a parametrized test's id may hold the text of
         pytest's error for a plugin it could not import: that is no lost run."""

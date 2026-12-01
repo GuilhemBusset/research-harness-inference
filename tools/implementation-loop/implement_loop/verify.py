@@ -260,19 +260,16 @@ def _pytest_said(output: str, status: int | None) -> str:
 
 def _notes(cases: dict | None, output: str, plugin: str) -> list[str]:
     """Why the pytest runs of a command do not prove anything, in words. `plugin` is the name the
-    run gave the verifier's plugin in `-p`; the plugin's own name, which a command or a project's
-    configuration may ask for, stops pytest as well when it cannot be imported. A pytest that
-    stopped so leaves no record, so it fails the check beside the records of other runs too. It
-    is read from the line pytest's error ends with, not from any mention of the text (a test's
-    name in a verbose run may hold it)."""
+    run gave the verifier's plugin in `-p`. No test's output holds that name, drawn for this check,
+    so pytest's error for it, wherever it shows, means a pytest of the command ran without the
+    plugin and left no record: it fails the check beside the records of other runs too. The
+    plugin's own name, which a command or a project's configuration may ask for, is counted only
+    when no pytest recorded (a test's id may hold its text)."""
     lost = [("pytest could not load the verifier's result plugin; if the command sets PYTHONPATH, "
              "extend it (PYTHONPATH=src:$PYTHONPATH) instead of replacing it")]
-    names = "|".join(re.escape(name) for name in (plugin, PLUGIN))
-    if not re.search(rf'^ImportError: Error importing plugin "(?:{names})"', output, re.MULTILINE):
-        lost = []
     if cases is None:
-        return lost
-    notes = list(lost)
+        return lost if any(f'Error importing plugin "{name}"' in output for name in (plugin, PLUGIN)) else []
+    notes = list(lost) if f'Error importing plugin "{plugin}"' in output else []
     if cases.get("foreign"):
         notes.append(f"{cases['foreign']} pytest record(s) not written by the verifier's own plugin: a copy of it "
                      f"that the command or the project's pytest configuration loads ({PLUGIN}) is not the verifier's")
