@@ -19,8 +19,9 @@ false, each acceptance item naming what shows it.
 
 Issues are drafted as files under `backlog/drafts/`, linted, and published later by the owner.
 `backlog/README.md` is the reference for the format; the lint enforces all of it. This skill body
-is checked in byte-identically at `.agents/skills/backlog/SKILL.md` (Codex) and
-`.claude/skills/backlog/SKILL.md` (Claude Code); CI enforces the match.
+is checked in once, at `.agents/skills/backlog/SKILL.md` (Codex reads it); the Claude Code file
+`.claude/skills/backlog/SKILL.md` is a symbolic link to it, and `scripts/check.sh skills` checks
+the link.
 
 ## 1. Read before you write
 
