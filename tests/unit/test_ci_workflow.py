@@ -7,7 +7,8 @@ the implement loop reads the result of the tests that start a container from the
 `container-tests` (ADR 0001, amendment 5), so the job that runs that step of the gate script
 carries that name.
 
-The rules hold whether or not the workflow has the job `container-tests`.
+The rules hold whether or not the workflow has the job `container-tests`. A pull request, the
+schedule and a dispatch run every job; a push to main runs only the scan of the whole history.
 The test of the local gate is about the other side of that job: the local gate starts no container.
 
 The other workflows: the advisory check (system design, section 9) is the only workflow whose token
@@ -25,6 +26,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[2]
@@ -177,6 +179,52 @@ def test_detects_a_job_given_a_secret() -> None:
     for_every_job = sound_workflow()
     for_every_job["env"] = {"TOKEN": "${{ secrets['DEPLOY_TOKEN'] }}"}
     assert problems(for_every_job) == ["the workflow's env gives every job a secret"]
+
+
+HISTORY = "history"
+EVENTS = ("pull_request", "push", "schedule", "workflow_dispatch")
+# One term of a job's condition: a status function, or the event compared with a quoted name.
+CONDITION_TERM = re.compile(r"(always|success)\(\)|github\.event_name\s*(==|!=)\s*'(\w+)'")
+
+
+def runs_on(condition: str | None, event: str) -> bool:
+    """Whether a job with this `if` runs on the event, every job before it having succeeded.
+
+    Reads only the forms CI's jobs use (`always()`, `success()`, `github.event_name` compared
+    with a name, joined by `&&` or `||`); any other condition is refused, not guessed at."""
+    if condition is None:
+        return True
+    text = condition.strip()
+    if text.startswith("${{") and text.endswith("}}"):
+        text = text[3:-2].strip()
+
+    def term(part: str) -> bool:
+        match = CONDITION_TERM.fullmatch(part.strip())
+        assert match, f"a condition this test cannot read: {condition!r}"
+        if match.group(1):
+            return True
+        return (event == match.group(3)) == (match.group(2) == "==")
+
+    return any(all(term(part) for part in alternative.split("&&")) for alternative in text.split("||"))
+
+
+def test_a_push_to_main_runs_the_history_scan_alone() -> None:
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    triggers = workflow.get("on", workflow.get(True))  # PyYAML reads the key `on` as true
+    assert set(triggers) == set(EVENTS)
+    jobs: dict[str, dict[str, Any]] = workflow["jobs"]
+    assert {HISTORY, REQUIRED, CONTAINER_TESTS} <= set(jobs), "the workflow was not read"
+
+    for event in EVENTS:
+        running = {name for name, job in jobs.items() if runs_on(job.get("if"), event)}
+        assert running == ({HISTORY} if event == "push" else set(jobs)), event
+
+    # The reader refuses what it does not know rather than counting it as true.
+    assert not runs_on("always() && github.event_name != 'push'", "push")
+    assert runs_on("github.event_name == 'push' || success()", "schedule")
+    for unknown in ("failure()", "github.ref == 'refs/heads/main'", "!cancelled()"):
+        with pytest.raises(AssertionError, match="cannot read"):
+            runs_on(unknown, "push")
 
 
 def arm(script: str, name: str) -> list[tuple[str, str]]:

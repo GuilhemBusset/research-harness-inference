@@ -13,8 +13,16 @@ name: CI
 #   - Every action is pinned by commit SHA, with its tag in a comment; tools are pinned by
 #     version and, when downloaded, by SHA-256. Dependabot proposes the bumps.
 #
-# Every push to main, a nightly schedule and a manual dispatch run the same jobs: the canary for
-# runner and toolchain drift.
+# Which jobs each event runs:
+#   - a pull request, the nightly schedule and a manual dispatch run every job, ending in
+#     `required`, which needs and checks every other job. The nightly run and a dispatch are the
+#     canary for runner and toolchain drift;
+#   - a push to main runs the job `history` alone. Every change reaches main through a pull
+#     request whose run already tested its merge with main, and the nightly run catches drift.
+#     What a push to main adds is the scan of the whole history: a pull request's run scans only
+#     the branch's commits. So every other job carries `if: github.event_name != 'push'`.
+#     `required` does not run on a push either: the ruleset reads it on pull requests only, and
+#     the implement loop reads it on the head it is about to merge.
 
 on:
   pull_request:
@@ -42,6 +50,7 @@ jobs:
   # anywhere in the history (gitleaks, default rules). The job `history` reads the history with
   # the project's own rules.
   hygiene:
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -73,6 +82,7 @@ jobs:
   # Shell and JSON syntax, the lock, ruff, ty; the skill links; the backlog drafts; the
   # workflows themselves; and, on a pull request, the acceptance checks the implement loop locked.
   checks:
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -130,6 +140,7 @@ jobs:
   # assertion and policy tests (tests/, tests/policy/) as the backlog adds them. Then the ship
   # script's test, which runs offline against a throwaway remote with the real git hooks.
   tests:
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -164,6 +175,7 @@ jobs:
   # is given no secret and no AWS credential.
   container-tests:
     name: container-tests
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -189,6 +201,7 @@ jobs:
   # The implement loop engine's own tests (tools/implementation-loop/). A skipped test fails
   # this job (scripts/check.sh engine-tests, under CI), so everything they need is prepared here.
   engine-tests:
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -229,6 +242,7 @@ jobs:
   # `cdk synth` with no credentials and no context lookups, once the CDK app exists. Until then
   # the step says so and passes. Node 24: the CDK CLI supports Node 22 and 24.
   synth:
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -289,7 +303,7 @@ jobs:
   # The single required status check. Every job above must have succeeded: a missing, skipped,
   # cancelled or failed result never counts as green.
   required:
-    if: always()
+    if: always() && github.event_name != 'push'
     needs: [hygiene, history, checks, tests, container-tests, engine-tests, synth]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
