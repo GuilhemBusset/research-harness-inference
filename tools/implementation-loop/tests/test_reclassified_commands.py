@@ -23,8 +23,8 @@ PROBE = {"criterion": "A2", "command": "pytest -q checks/probe.py", "cwd": ".", 
 
 
 def plan(a2: str) -> dict:
-    return {"items": [{"id": "A1", "reading": "r", "quote": TEXT["A1"], "proof": "command"},
-                      {"id": "A2", "reading": "r", "quote": TEXT["A2"], "proof": a2}], "notes": ""}
+    return {"items": [{"id": "A1", "reading": "r", "proof": "command"},
+                      {"id": "A2", "reading": "r", "proof": a2}], "notes": ""}
 
 
 class Agents:

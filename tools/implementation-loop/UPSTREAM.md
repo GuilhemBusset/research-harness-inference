@@ -25,6 +25,27 @@ git diff --no-index <empty dir>/tools/implementation-loop tools/implementation-l
 
 The reason for each local change is in the pull request that made it.
 
+## A plan entry no longer quotes its item (2026-12-01)
+
+A local patch, not in upstream, approved by the owner on 2026-11-29. Each entry of a builder's
+plan carried a `quote` of its ledger item, and the plan lint refused an entry whose quote was not
+two words of the item. It proved nothing the entry's id does not: the id names the item, and the
+engine holds the item's text. The field and its check go. Every other quote stays, checked by
+`quote_ok` as before: a triage objection's (`keep_objection`), a finding's (`classify`), an `unmet`
+verdict's (`review_verdicts`), and a `deferred` entry's, a triage dependency's and a `depends`
+request's `depends_quote`. A plan saved before this change may still hold a `quote` in its
+entries; nothing reads it. The live adapter (`live.py`) builds each `ItemPlan` from the schema's
+fields and is unchanged. The engine's version stays 1.2.22: nothing waits for this change.
+
+| File | What changed |
+| --- | --- |
+| `implement_loop/schemas.py` | `ITEM_PLAN` has no `quote` field; `depends_quote` stays. |
+| `implement_loop/agents.py` | The dataclass `ItemPlan` has no `quote` field, and the fake planner builds its entries without one. |
+| `implement_loop/gate.py` | `lint_plan` no longer asks an entry to quote its item, and `repair_plan` writes no `quote`. |
+| `prompts/plan.md` | No longer asks for `quote`; still asks for `depends_quote` on a `deferred` entry. |
+| `tests/test_live.py`, `tests/test_reclassified_commands.py`, `tests/test_protected_paths.py` | Their plan entries carry no `quote`. |
+| `tests/test_plan_lint.py` | New: a complete plan whose entries quote nothing and whose readings share no word with their items lints clean; a `deferred` entry whose `depends_quote` is not words of the issue it names is still reported; a repaired entry carries no `quote`; a misreading objection that does not quote its item is still dropped, and one that does is kept. |
+
 ## The supervisor's own pull runs none of git's background maintenance (2026-12-01)
 
 A local patch, not in upstream, that extends the next one to the supervisor. Before each run it

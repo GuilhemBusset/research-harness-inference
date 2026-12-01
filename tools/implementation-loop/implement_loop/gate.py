@@ -69,8 +69,6 @@ def lint_plan(items: list[dict], ledger_ids: list[str], item_text: dict[str, str
         if i["proof"] not in PROOF_KINDS:
             problems.append(f"{i['id']}: proof {i['proof']!r} is not one of {', '.join(PROOF_KINDS)}")
             continue
-        if i["id"] in item_text and not quote_ok(item_text[i["id"]], i.get("quote"), 2):
-            problems.append(f"{i['id']}: its reading must quote words of the item")
         if i["proof"] == "owner":
             if i.get("capability") not in lacks:
                 problems.append(f"{i['id']}: `owner` needs a capability this host lacks ({', '.join(lacks) or 'none'}); "
@@ -97,8 +95,7 @@ def repair_plan(items: list[dict], ledger_ids: list[str], item_text: dict[str, s
         if i is None or i["proof"] not in PROOF_KINDS:
             decisions.append({"id": f"engine-{item_id}", "choice": f"{item_id} is proven by the examiner's review",
                               "rationale": "the plan gave it no usable proof"})
-            i = {"id": item_id, "reading": item_text.get(item_id, ""), "quote": item_text.get(item_id, ""),
-                 "proof": "review"}
+            i = {"id": item_id, "reading": item_text.get(item_id, ""), "proof": "review"}
         fixed.append(i)
     return fixed, decisions
 
