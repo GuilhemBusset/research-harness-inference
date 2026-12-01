@@ -725,3 +725,66 @@ def test_a_property_a_schema_only_requires_keeps_a_name_of_its_own(stack: tuple[
     saved = json.loads(capture.body)["tools"][0]["input_schema"]
     (required,) = saved["allOf"][0]["required"]
     assert required not in ("operator", "user") and list(saved["properties"]) == ["user"]
+
+
+def test_the_public_urls_of_a_harness_become_its_example_host(stack: tuple[str, str], tmp_path: Path) -> None:
+    address, key = stack
+    image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": base64.b64encode(_png()).decode()}}
+    system = "Report issues at https://github.com/anthropics/claude-code/issues; read https://docs.claude.com/en/docs."
+    first = [{"type": "text", "text": "Made with https://claude.com/claude-code"}, image]
+    with recording(address, tmp_path) as (session, client):
+        body = messages(system=system, messages=[{"role": "user", "content": first}])
+        assert client.post("/v1/messages", headers=anthropic(key), json=body).status_code == 200
+    (path,) = session.written
+    written = path.read_text(encoding="utf-8").lower()
+    assert "claude.com" not in written and "github.com" not in written
+    capture = harness.load(path)  # Read by the scrubber.
+    sent = json.loads(capture.body)
+    host = record.HARNESS_HOST
+    assert host != record.EXAMPLE_HOST
+    assert sent["system"] == f"Report issues at https://{host}/claude-code/issues; read https://docs.{host}/en/docs."
+    assert sent["messages"][0]["content"] == [{"type": "text", "text": f"Made with https://{host}/claude-code"}, image]
+    assert_replays(capture)
+
+
+def test_the_public_urls_of_a_harness_are_replaced_in_any_spelling(stack: tuple[str, str], tmp_path: Path) -> None:
+    address, key = stack
+    host = record.HARNESS_HOST
+    # In capitals, percent-encoded after an encoded slash, and escaped in a piece of JSON that does not parse whole.
+    spelled = {
+        "See https://CLAUDE.com/Claude-Code.": f"See https://{host}/Claude-Code.",
+        "next=https%3A%2F%2Fclaude.com%2Fen": f"next=https%3A%2F%2F{host}%2Fen",
+        '{"url":"https:\\/\\/GitHub.com\\/anthropics\\/x","at":"\\u0061nthropic.com': (
+            f'{{"url":"https:\\/\\/{host}\\/x","at":"{host}'
+        ),
+    }
+    blocks = [{"type": "text", "text": text} for text in spelled]
+    with recording(address, tmp_path) as (session, client):
+        body = messages(messages=[{"role": "user", "content": blocks}])
+        assert client.post("/v1/messages", headers=anthropic(key), json=body).status_code == 200
+    (path,) = session.written
+    sent = json.loads(harness.load(path).body)
+    assert [block["text"] for block in sent["messages"][0]["content"]] == list(spelled.values())
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://notclaude.com/x",
+        "https://docs-claude.com/x",
+        "https://claude.com%78/x",
+        "https://github.com/other/repo",
+        "https://other.github.com/anthropics/repo",
+    ],
+)
+def test_a_public_url_outside_the_list_of_a_harness_is_not_written(
+    stack: tuple[str, str], tmp_path: Path, capsys: pytest.CaptureFixture[str], url: str
+) -> None:
+    address, key = stack
+    first = [{"type": "text", "text": "Made with https://claude.com/claude-code"}]
+    with recording(address, tmp_path) as (session, client):
+        body = messages(system=f"See {url}.", messages=[{"role": "user", "content": first}])
+        assert client.post("/v1/messages", headers=anthropic(key), json=body).status_code == 200
+    assert session.written == [] and list(tmp_path.iterdir()) == []
+    printed = capsys.readouterr().err
+    assert f"`{scrub.HOST}`" in printed and url not in printed

@@ -220,3 +220,9 @@ def test_a_host_header_of_the_example_domain_passes() -> None:
         found = capture()
         found["request"]["headers"] = {"host": host, ":authority": host, "x-forwarded-host": host}
         scrub.check(found)
+
+
+@pytest.mark.parametrize("place", PLACES, ids=lambda place: place.__name__)
+def test_the_product_page_of_a_harness_is_refused(place: Callable[[str], dict[str, Any]]) -> None:
+    # The recorder replaces it (`record.HARNESS_URLS`); the scrubber itself lets no such host through.
+    assert refused(place("https://claude.com/claude-code")).rule == scrub.HOST

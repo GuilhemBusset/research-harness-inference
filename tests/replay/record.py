@@ -27,7 +27,14 @@ recording machine's home directory becomes `NEUTRAL_HOME` and its user name beco
 wherever any of them appears in a request or an answer, percent-encoded as in a URL or escaped as
 in a JSON text as well; what the wire format itself writes (its field names, block types, media
 types, roles, a pool's name, the `claude-` of a model's name, a stream's `[DONE]`) keeps a user name
-that happens to be one of its words. A string that holds JSON (a tool call's `arguments`) is
+that happens to be one of its words. A harness writes public URLs of its vendor in its own text:
+Claude Code writes its product page in the first user block of every request, and its system
+prompt and tools can name its documentation and its issue tracker. The scrubber's rule `host`
+refuses any host outside `example.com`, so each name of `HARNESS_URLS` (`claude.com` and
+`anthropic.com` with the names below them, `github.com/anthropics/`) becomes `HARNESS_HOST`, in the
+same spellings, where it stands as a whole name: a host that only ends with one of them is kept, and
+refused. Any other public URL a harness writes is still refused; its name joins the list by a
+reviewed change. A string that holds JSON (a tool call's `arguments`) is
 rewritten as JSON, its literals kept. The headers that carry the key are dropped. A body whose JSON
 writes a name twice is rewritten as text. An image's or a document's base64 bytes are kept as they
 are, and a capture is not written whose decoded bytes hold the home directory, the endpoint's host or a key, or whose
@@ -285,6 +292,11 @@ EXAMPLE_HOST = "gateway.example.com"
 NEUTRAL_HOME = "/home/user"
 NEUTRAL_USER = "user"
 KEY_PLACEHOLDER = "the-student-key"  # Not in the shape of a key: the scrubber passes it.
+# The public names a harness writes in its own text (its product page, its documentation, its issue
+# tracker), each replaced by `HARNESS_HOST`. A name alone stands for itself and every name below it; a
+# name with a path stands for that host alone, under that path. A name joins only by a reviewed change.
+HARNESS_URLS = ("claude.com", "anthropic.com", "github.com/anthropics/")
+HARNESS_HOST = "harness.example.com"
 # Headers left out of a capture's request: those that carry the key, the connection's own, and the
 # cookie, which may hold the load balancer's stickiness. The host is written as `EXAMPLE_HOST`.
 _UNRECORDED = frozenset(
@@ -343,6 +355,13 @@ _MODEL_TEXTS = frozenset(
 )
 # The fields of a stream's event that say which block, call or output item a piece belongs to.
 _PLACES = ("index", "output_index", "content_index", "summary_index", "item_id")
+# What continues a name, as a host's letter would (`HARNESS_URLS`): a letter, a digit, an underscore or a
+# hyphen, written as it is, percent-encoded, or escaped as in a JSON text. The two hexadecimal digits of
+# an ASCII one: `-`, `0`-`9`, `A`-`Z`, `_`, `a`-`z`; and `.`, which only continues a name that has a path.
+_NAME_HEX = "2[Dd]|3[0-9]|4[1-9A-Fa-f]|5[0-9AaFf]|6[1-9A-Fa-f]|7[0-9Aa]"
+_DOT_HEX = "2[Ee]"
+# The end of an escape, `%2F`, `/`, `\n`: its last character is no letter of a name.
+_ESCAPE_END = r"(?<=%[0-9A-Fa-f]{2})|(?<=\\u[0-9A-Fa-f]{4})|(?<=\\[bfnrt])"
 _JSON_ESCAPE = re.compile(r"\\(u[0-9A-Fa-f]{4}|.)", re.DOTALL)
 _JSON_ESCAPED = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f"}
 # A schema's keywords whose subschemas describe the same instance as it does: they name its properties.
@@ -648,6 +667,27 @@ def _spelled(value: str) -> str:
     return "".join(spellings(char) for char in value)
 
 
+def _harness_names() -> str:
+    """A pattern of each value of `HARNESS_URLS` where it stands as a whole name, spelled as `_spelled` spells it.
+
+    Nothing that continues a name stands just before it (`_NAME_HEX`), however it is written; the end
+    of an escape is none (`%2F` before `claude.com`). A name alone may follow a dot, as a name below it
+    does; a name with a path may not, since it stands for that host alone. Nothing that continues a
+    name follows a name alone; a path's last `/` is only looked at, so that it stays in the text.
+    """
+    alternatives = []
+    for value in HARNESS_URLS:
+        has_path = "/" in value
+        continuing, hexed = (r"[\w.-]", f"{_NAME_HEX}|{_DOT_HEX}") if has_path else (r"[\w-]", _NAME_HEX)
+        before = rf"(?<!%(?:{hexed}))(?<!\\u00(?:{hexed}))(?:(?<!{continuing})|{_ESCAPE_END})"
+        if value.endswith("/"):
+            after = f"(?={_spelled('/')})"
+        else:
+            after = rf"(?![\w-]|%(?:{_NAME_HEX})|\\u00(?:{_NAME_HEX}))"
+        alternatives.append(f"{before}(?i:{_spelled(value.removesuffix('/'))}){after}")
+    return "|".join(alternatives)
+
+
 def _same_instance(schema: Mapping[str, Any]) -> Iterator[Any]:
     """The subschemas of a schema that describe the same instance as it does (`_SAME_INSTANCE_LISTS`,
     `_SAME_INSTANCE`, the dependent schemas)."""
@@ -719,7 +759,8 @@ def _distinct(fields: Sequence[tuple[str, str, Any]]) -> dict[str, Any]:
 
 
 class Neutral:
-    """What a recorded text has in place of the endpoint's host, the key, the home directory and the user name.
+    """What a recorded text has in place of the endpoint's host, the key, the home directory, the user name
+    and the public names of a harness's vendor (`HARNESS_URLS`, each where it stands as a whole name).
 
     Each value is replaced wherever it appears, inside a longer word as well, and with any of its
     characters percent-encoded as in a URL or escaped as in a JSON text that a string holds (a tool
@@ -755,7 +796,10 @@ class Neutral:
         # The root of the file system is no home directory: replacing every `/` would write nonsense.
         homes = [home] if home.strip("/") else []
         keys = [key for key in keys if key]
-        common = f"(?P<host>(?i:{literal(hosts)}))|(?P<key>{literal(keys)}|{_ANY_KEY})|(?P<home>{literal(homes)})"
+        common = (
+            f"(?P<host>(?i:{literal(hosts)}))|(?P<key>{literal(keys)}|{_ANY_KEY})|(?P<home>{literal(homes)})"
+            f"|(?P<harness>{_harness_names()})"
+        )
         self._pattern = re.compile(f"{common}|(?P<user>(?i:{literal([user])}))")
         self._field_pattern = re.compile(common)
         self._home_bytes = in_bytes(homes)
@@ -772,7 +816,9 @@ class Neutral:
         self._hosts_left = _occurrences([host for host in hosts if host], re.IGNORECASE)
         self._users_left = _occurrences([user] if user else [], re.IGNORECASE)
         self._neutral_values = re.compile(
-            "|".join(re.escape(value) for value in (NEUTRAL_HOME, EXAMPLE_HOST, KEY_PLACEHOLDER, NEUTRAL_USER))
+            "|".join(
+                re.escape(value) for value in (NEUTRAL_HOME, EXAMPLE_HOST, HARNESS_HOST, KEY_PLACEHOLDER, NEUTRAL_USER)
+            )
         )
         # The names of the pools a request may name as its model: the format's, whatever the user name.
         self._pools = frozenset({*(pool.name for pool in harness.POOLS), *pools})
@@ -891,9 +937,13 @@ class Neutral:
 
     @staticmethod
     def _replacement(found: re.Match[str]) -> str:
-        return {"host": EXAMPLE_HOST, "key": KEY_PLACEHOLDER, "home": NEUTRAL_HOME, "user": NEUTRAL_USER}[
-            str(found.lastgroup)
-        ]
+        return {
+            "host": EXAMPLE_HOST,
+            "key": KEY_PLACEHOLDER,
+            "home": NEUTRAL_HOME,
+            "harness": HARNESS_HOST,
+            "user": NEUTRAL_USER,
+        }[str(found.lastgroup)]
 
     def value(self, value: Any, *, data: bool = False, names: Mapping[str, str] | None = None) -> Any:
         """A JSON value, each of its names and strings made neutral; `data` for what a tool or a person wrote.
