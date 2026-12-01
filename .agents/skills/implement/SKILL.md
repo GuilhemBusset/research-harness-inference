@@ -23,9 +23,8 @@ passed to the engine is always `claude`, whichever harness you run in.
 
 The user hears from you twice: once to confirm the launch, once with the final report.
 
-This skill body is checked in once, at `.agents/skills/implement/SKILL.md` (Codex reads it); the
-Claude Code file `.claude/skills/implement/SKILL.md` is a symbolic link to it, and
-`scripts/check.sh skills` checks the link. Implicit invocation
+This skill body is checked in byte-identically at `.agents/skills/implement/SKILL.md` (Codex)
+and `.claude/skills/implement/SKILL.md` (Claude Code); CI enforces the match. Implicit invocation
 is disabled in both harnesses.
 
 The argument is an issue number: an epic (all its open sub-issues) or a single issue (plus its
