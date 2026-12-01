@@ -21,6 +21,12 @@ PY = sys.executable
 PLUGIN_PATH = str(Path(verify.__file__).resolve().parent.parent)
 
 
+def own_env() -> dict[str, str]:
+    """The environment of a pytest a test starts with the plugin's own options: without what a
+    verification that runs these tests gave them (its records' variables, its `-p`)."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("LOOP_") and k != "PYTEST_ADDOPTS"}
+
+
 class TempTree(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
@@ -42,8 +48,7 @@ class PluginRecordTests(TempTree):
 
     def pytest(self, *args: str, cwd: Path | None = None, env: dict | None = None) -> list[dict]:
         reports = self.root / ".reports"
-        base = {k: v for k, v in os.environ.items() if not k.startswith("LOOP_")}
-        base |= {"LOOP_REPORT_DIR": str(reports), "LOOP_REPO_ROOT": str(self.root), "PYTHONPATH": PLUGIN_PATH}
+        base = own_env() | {"LOOP_REPORT_DIR": str(reports), "LOOP_REPO_ROOT": str(self.root), "PYTHONPATH": PLUGIN_PATH}
         subprocess.run([PY, "-m", "pytest", "-p", "implement_loop.loop_pytest", "-p", "no:cacheprovider", *args],
                        cwd=cwd or self.root, env=base | (env or {}), capture_output=True, text=True, check=False)
         return [json.loads(p.read_text()) for p in sorted(reports.glob("run-*.json"))]
@@ -130,7 +135,7 @@ class PluginRecordTests(TempTree):
     def test_without_its_environment_the_plugin_does_nothing(self):
         self.write("tests/test_a.py", "def test_a():\n    pass\n")
         reports = self.root / ".reports"
-        env = {k: v for k, v in os.environ.items() if not k.startswith("LOOP_")} | {"PYTHONPATH": PLUGIN_PATH}
+        env = own_env() | {"PYTHONPATH": PLUGIN_PATH}
         proc = subprocess.run([PY, "-m", "pytest", "-p", "implement_loop.loop_pytest", "tests/test_a.py"],
                               cwd=self.root, env=env, capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -271,23 +276,46 @@ class RunCheckTests(TempTree):
                 self.assertEqual(cases["processes"], 1, "no record of the planted file")
                 shutil.rmtree(self.root / where / "implement_loop")
 
-    def test_a_check_inside_a_verified_pytest_loads_its_own_plugin_once(self):
-        """The engine's own tests verify in turn, inside a pytest an outer verification loads the
-        plugin into: its PYTEST_ADDOPTS names the outer plugin, by either name. A second plugin
-        would leave a second record, of a pytest that never finished."""
+    def test_a_command_that_asks_for_the_plugin_by_its_name_is_recorded_once(self):
+        """The plugin's file then loads twice, under the verifier's name for it and under its own;
+        the first loaded records, and the other leaves no record of a pytest that never finished."""
+        self.write("tests/test_a.py", "def test_a():\n    pass\n")
+        for criterion, command, ini in (
+                ("A1", f"{PY} -m pytest -q -p {verify.PLUGIN} tests/test_a.py", "[pytest]\n"),
+                ("A2", f"{PY} -m pytest -q tests/test_a.py", f"[pytest]\naddopts = -p {verify.PLUGIN}\n")):
+            with self.subTest(command=command, ini=ini):
+                self.write("pytest.ini", ini)
+                ev, cases = self.check(command, criterion)
+                self.assertTrue(ev.passed, ev.note + ev.output_tail)
+                self.assertEqual((cases["passed"], cases["processes"]), (["tests/test_a.py::test_a"], 1))
+
+    def test_a_check_inside_a_verified_pytest_drops_the_outer_plugin_option(self):
+        """The engine's own tests verify in turn, inside a pytest an outer verification gave its
+        `-p` (named in LOOP_PYTEST_PLUGIN): the check loads its own plugin once, and the second
+        run of a reproduction, whose command replaces PYTHONPATH, is not asked for the outer one,
+        which it could not import."""
+        from implement_loop.engine import Engine
         outer = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, outer, ignore_errors=True)
         name, directory = verify._bound_plugin(outer / "pytest-outer")
-        self.write("tests/test_a.py", "def test_a():\n    pass\n")
-        given = {"PYTEST_ADDOPTS": f"-p {name} -p{verify.PLUGIN} -p no:cacheprovider",
+        given = {"PYTEST_ADDOPTS": f"-p {name} -p no:cacheprovider", verify.PLUGIN_VAR: name,
                  "PYTHONPATH": os.pathsep.join([str(directory), str(verify.ENGINE_DIR)])}
+        self.write("tests/test_a.py", "def test_a():\n    pass\n")
         ev, cases = verify.run_check(self.root, CheckSpec("A1", "command", f"{PY} -m pytest -q tests/test_a.py"),
                                      "f00d" * 10, self.work, extra_env=given)
         self.assertTrue(ev.passed, ev.note + ev.output_tail)
         self.assertEqual((present(cases)["passed"], present(cases)["processes"]), (["tests/test_a.py::test_a"], 1))
-        self.assertEqual(verify._without_our_plugins(f"-q -k 'a and b' -p {name} -p{verify.PLUGIN} -p no:x"),
-                         "-q -k 'a and b' -p no:x")
-        self.assertEqual(verify._without_our_plugins("-k 'a  and b'"), "-k 'a  and b'", "untouched when it names none")
+
+        plugin_only = Engine._plugin_only(outer / "plugin-only")
+        ev, cases = verify.run_check(
+            self.root, CheckSpec("A2", "command", f"PYTHONPATH={plugin_only} {PY} -m pytest -q tests/test_a.py"),
+            "f00d" * 10, self.work, extra_env=given, plugin_by_name=True)
+        self.assertTrue(ev.passed, ev.note + ev.output_tail)
+        self.assertEqual(present(cases)["passed"], ["tests/test_a.py::test_a"])
+
+        self.assertEqual(verify._without_our_plugin(f"-q -k 'a and b' -p {name} -p no:x", name), "-q -k 'a and b' -p no:x")
+        self.assertEqual(verify._without_our_plugin(f"-p {verify.BOUND_PLUGIN}a -k 'a  and b'", name),
+                         f"-p {verify.BOUND_PLUGIN}a -k 'a  and b'", "only the exact option the outer one added")
 
     def test_pytest_through_uv_run_with_its_own_project_is_accounted(self):
         if not shutil.which("uv") or subprocess.run(

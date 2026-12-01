@@ -161,9 +161,13 @@ PLUGIN_FILE = ENGINE_DIR.joinpath(*PLUGIN.split(".")).with_suffix(".py")   # the
 # A check's pytest loads PLUGIN_FILE under a module name drawn for that check (`_bound_plugin`):
 # never by PLUGIN's name, which any `implement_loop` package found earlier on `sys.path` would
 # answer, the tree under judgement's among them (the current directory of `python -m pytest`, a
-# PYTHONPATH the command puts first).
+# PYTHONPATH the command puts first). That closes a file of the tree that bears the plugin's name
+# before the check runs: a vendored copy of the engine, changed by the work under review or not,
+# or a planted one. It does not close code that runs inside the check: that code can read the
+# drawn name from PYTEST_ADDOPTS and put a module under it, as a conftest or a plugin the project
+# loads can tamper with the recorder in the pytest process; the examiner reviews what the tree runs.
 BOUND_PLUGIN = "loop_recorder_"
-_OURS = re.compile(rf"{re.escape(PLUGIN)}|{BOUND_PLUGIN}[0-9a-f]+")   # the verifier's plugin, by either name
+PLUGIN_VAR = "LOOP_PYTEST_PLUGIN"   # the name the verifier gave `-p` in the environment it made
 # outcome -> what it means for a check; a worse outcome of the same test wins (as in loop_pytest)
 OUTCOMES = {"passed": "passed", "xfailed": "skipped", "skipped": "skipped", "xpassed": "failed",
             "failed": "failed", "error": "failed"}
@@ -252,7 +256,7 @@ def _pytest_said(output: str, status: int | None) -> str:
 def _notes(cases: dict | None, output: str) -> list[str]:
     """Why the pytest runs of a command do not prove anything, in words."""
     if cases is None:
-        if re.search(rf'Error importing plugin "(?:{_OURS.pattern})"', output):
+        if re.search(rf'Error importing plugin "(?:{re.escape(PLUGIN)}|{BOUND_PLUGIN}[0-9a-f]{{16}})"', output):
             return [("pytest could not load the verifier's result plugin; if the command sets PYTHONPATH, "
                      "extend it (PYTHONPATH=src:$PYTHONPATH) instead of replacing it")]
         return []
@@ -289,11 +293,13 @@ def _bound_plugin(report_dir: Path) -> tuple[str, Path]:
     return name, directory
 
 
-def _without_our_plugins(addopts: str) -> str:
-    """PYTEST_ADDOPTS without the verifier's plugin, by either of its names (`-p NAME` or
-    `-pNAME`): what an outer verification gave a check that verifies in turn (the engine's own
-    tests). The check loads its own, once. Read and written as pytest reads it (`shlex`); left
-    as it is when it names none, or when pytest could not read it either."""
+def _without_our_plugin(addopts: str, name: str | None) -> str:
+    """PYTEST_ADDOPTS without the option `-p <name>` an outer verification added to it (`name`
+    is what it recorded in PLUGIN_VAR), for a check that verifies in turn (the engine's own
+    tests): the check loads its own plugin, and a name the outer one drew may not even be
+    importable there (a command that replaces PYTHONPATH). Read and written as pytest reads it
+    (`shlex`); left as it is when it does not hold that option, or when pytest could not read it
+    either."""
     try:
         words = shlex.split(addopts)
     except ValueError:
@@ -301,11 +307,8 @@ def _without_our_plugins(addopts: str) -> str:
     kept: list[str] = []
     i = 0
     while i < len(words):
-        if words[i] == "-p" and i + 1 < len(words) and _OURS.fullmatch(words[i + 1].strip()):
+        if name and words[i] == "-p" and i + 1 < len(words) and words[i + 1] == name:
             i += 2
-            continue
-        if words[i].startswith("-p") and _OURS.fullmatch(words[i][2:].strip()):
-            i += 1
             continue
         kept.append(words[i])
         i += 1
@@ -358,11 +361,13 @@ def run_check(root: Path, spec: CheckSpec, head_sha: str, work_dir: Path, defaul
     env["LOOP_REPORT_DIR"] = str(report_dir)
     env["LOOP_REPO_ROOT"] = str(Path(root).resolve())
     if plugin_by_name:   # the command's own PYTHONPATH holds a copy of it (`Engine._plugin_only`)
-        plugin, plugin_dirs, addopts = PLUGIN, [ENGINE_DIR], env.get("PYTEST_ADDOPTS", "")
+        plugin, plugin_dirs = PLUGIN, [ENGINE_DIR]
     else:
         plugin, bound = _bound_plugin(report_dir)
-        plugin_dirs, addopts = [bound, ENGINE_DIR], _without_our_plugins(env.get("PYTEST_ADDOPTS", ""))
+        plugin_dirs = [bound, ENGINE_DIR]
+    addopts = _without_our_plugin(env.get("PYTEST_ADDOPTS", ""), env.get(PLUGIN_VAR))
     env["PYTEST_ADDOPTS"] = (addopts + f" -p {plugin} -p no:cacheprovider").strip()
+    env[PLUGIN_VAR] = plugin
     env["PYTHONPATH"] = os.pathsep.join([str(d) for d in plugin_dirs] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
     cwd = root / spec.cwd
     timeout = spec.timeout_s or default_timeout

@@ -35,7 +35,10 @@ REPORT_DIR = os.environ.get("LOOP_REPORT_DIR") or ""
 REPO_ROOT = os.environ.get("LOOP_REPO_ROOT") or ""
 OWNER = "LOOP_PYTEST_PID"   # the recording pytest process; its child processes inherit it
 NESTED = os.environ.get(OWNER, str(os.getpid())) != str(os.getpid())
-ACTIVE = bool(REPORT_DIR and REPO_ROOT) and not NESTED
+# Another copy of this file already records this process: the verifier's, and the command asked
+# for the plugin again by its own name (`-p implement_loop.loop_pytest`). The first loaded records.
+LOADED = os.environ.get(OWNER) == str(os.getpid())
+ACTIVE = bool(REPORT_DIR and REPO_ROOT) and not NESTED and not LOADED
 if ACTIVE:
     os.environ[OWNER] = str(os.getpid())
 
