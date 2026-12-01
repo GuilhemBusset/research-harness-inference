@@ -64,6 +64,27 @@ failing test. The engine's version stays 1.2.22: the next verification of any he
 | `tests/test_verify_accounting.py` | A file of the tree at `implement_loop/loop_pytest.py`, in the current directory of `python -m pytest` or first on the command's `PYTHONPATH`, that records a pass for a failing test, records nothing: the engine's plugin records the failure. A distinct copy in the tree, changed to record a failure as a pass and loaded by `pytest.ini`, records nothing, and the engine's plugin records the failure; the same copy asked for on the command line records, and its record is refused. A passing command that asks for the plugin by its own name, on its command line or in `pytest.ini`, passes with one record when that name finds the engine's file. Two `pytest.main` sessions in one process are both recorded, with and without the project's configuration loading the plugin too. A passing session followed in the same interpreter by an invocation that stops on its options fails the check, also when that invocation loads the plugin only through the project's configuration. A test that runs `pytest.main` with an unknown option and expects a usage error passes; a `pytest.main` of another thread that stops on its options fails the check. A configuration that asks for the plugin by a name the tree cannot import fails the check. After an `--assert=plain` session, a session with `filterwarnings = error` passes. A test that imports the tree's own `implement_loop` gets it, also when the command asks for the plugin by its own name. A command that prints another run's plugin import error is not told it lost the plugin. Inside a pytest an outer verification gave its `-p`, a check passes with one record; only the last such option is taken out, and an earlier identical one stays. The plugin's own record tests start pytest without what an outer verification gave them (`own_env`), and a record names the engine's file. |
 | `tests/test_sandbox.py` | A check command sees the plugin's directory and the engine's, read-only. |
 
+## A plan entry no longer quotes its item (2026-12-01)
+
+A local patch, not in upstream, approved by the owner on 2026-11-29. Each entry of a builder's
+plan carried a `quote` of its ledger item, and the plan lint refused an entry whose quote was not
+two words of the item. It proved nothing the entry's id does not: the id names the item, and the
+engine holds the item's text. The field and its check go. Every other quote stays, checked by
+`quote_ok` as before: a triage objection's (`keep_objection`), a finding's (`classify`), an `unmet`
+verdict's (`review_verdicts`), and a `deferred` entry's, a triage dependency's and a `depends`
+request's `depends_quote`. A plan saved before this change may still hold a `quote` in its
+entries; nothing reads it. The live adapter (`live.py`) builds each `ItemPlan` from the schema's
+fields and is unchanged. The engine's version stays 1.2.22: nothing waits for this change.
+
+| File | What changed |
+| --- | --- |
+| `implement_loop/schemas.py` | `ITEM_PLAN` has no `quote` field; `depends_quote` stays. |
+| `implement_loop/agents.py` | The dataclass `ItemPlan` has no `quote` field, and the fake planner builds its entries without one. |
+| `implement_loop/gate.py` | `lint_plan` no longer asks an entry to quote its item, and `repair_plan` writes no `quote`. |
+| `prompts/plan.md` | No longer asks for `quote`; still asks for `depends_quote` on a `deferred` entry. |
+| `tests/test_live.py`, `tests/test_reclassified_commands.py`, `tests/test_protected_paths.py` | Their plan entries carry no `quote`. |
+| `tests/test_plan_lint.py` | New: a complete plan whose entries quote nothing and whose readings share no word with their items lints clean; a `deferred` entry whose `depends_quote` is not words of the issue it names is still reported; a repaired entry carries no `quote`; a misreading objection that does not quote its item is still dropped, and one that does is kept. |
+
 ## The supervisor's own pull runs none of git's background maintenance (2026-12-01)
 
 A local patch, not in upstream, that extends the next one to the supervisor. Before each run it
