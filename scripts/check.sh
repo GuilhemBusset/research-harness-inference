@@ -148,10 +148,27 @@ do_container_tests() {
   return "$rc"
 }
 
-do_skills() {   # Claude Code reads .claude/skills/, Codex reads .agents/skills/: the copies never differ
-  local rc=0 name
+do_skills() {
+  # Each skill is checked in once, at .agents/skills/<name>/SKILL.md (Codex reads it), a regular
+  # file. Claude Code reads .claude/skills/<name>/SKILL.md, which must be a symbolic link whose
+  # target is exactly ../../../.agents/skills/<name>/SKILL.md, so the two can never differ. A
+  # skill whose pair is anything else fails the step, and the step names it.
+  local rc=0 name shared claude want
   for name in "${skills[@]}"; do
-    diff -u ".claude/skills/$name/SKILL.md" ".agents/skills/$name/SKILL.md" || rc=1
+    shared=".agents/skills/$name/SKILL.md"
+    claude=".claude/skills/$name/SKILL.md"
+    want="../../../.agents/skills/$name/SKILL.md"
+    if [ ! -f "$shared" ] || [ -L "$shared" ]; then
+      echo "[check] skills: $name: $shared is not a regular file" >&2
+      rc=1
+    fi
+    if [ ! -L "$claude" ]; then
+      echo "[check] skills: $name: $claude is not a symbolic link to $want" >&2
+      rc=1
+    elif [ "$(readlink "$claude")" != "$want" ]; then
+      echo "[check] skills: $name: $claude links to $(readlink "$claude"), not to $want" >&2
+      rc=1
+    fi
   done
   return "$rc"
 }

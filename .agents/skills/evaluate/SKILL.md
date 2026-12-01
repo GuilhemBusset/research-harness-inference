@@ -16,8 +16,9 @@ requests to its owner-only socket and report what it answers. The procedure, its
 and its recovery steps are in `docs/runbooks/agent-session-evaluation.md`. The design is
 `docs/design/agent-session-evaluation.md`, "How the operator runs it".
 
-This skill body is checked in byte-identically at `.agents/skills/evaluate/SKILL.md` (Codex) and
-`.claude/skills/evaluate/SKILL.md` (Claude Code), and `scripts/check.sh skills` enforces the match.
+This skill body is checked in once, at `.agents/skills/evaluate/SKILL.md` (Codex reads it); the
+Claude Code file `.claude/skills/evaluate/SKILL.md` is a symbolic link to it, and
+`scripts/check.sh skills` checks the link.
 Implicit invocation is disabled in both harnesses: a run books GPU hosts and writes a public issue.
 
 Run every command from the repository's root, exactly as shown, and nothing else that reaches AWS

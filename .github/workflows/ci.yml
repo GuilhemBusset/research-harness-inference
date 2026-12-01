@@ -70,7 +70,7 @@ jobs:
         run: |
           "$RUNNER_TEMP/bin/gitleaks" git --no-banner --redact --verbose --log-opts=--all .
 
-  # Shell and JSON syntax, the lock, ruff, ty; the skill copies; the backlog drafts; the
+  # Shell and JSON syntax, the lock, ruff, ty; the skill links; the backlog drafts; the
   # workflows themselves; and, on a pull request, the acceptance checks the implement loop locked.
   checks:
     runs-on: ubuntu-24.04
@@ -90,9 +90,9 @@ jobs:
       - name: Hygiene, syntax, lock, lint, types
         run: bash scripts/check.sh fast
 
-      # Each skill is checked in twice (Claude Code reads .claude/skills/, Codex reads
-      # .agents/skills/). The two copies must never drift.
-      - name: Skill copies are byte-identical
+      # Each skill is checked in once, under .agents/skills/ (Codex reads it); the Claude Code file
+      # under .claude/skills/ is a symbolic link to it. The step checks every link.
+      - name: Claude Code skill files link to the one copy under .agents/skills
         run: bash scripts/check.sh skills
 
       # Every issue draft under backlog/drafts/ is one the implement loop can finish.
