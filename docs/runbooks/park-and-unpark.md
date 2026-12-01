@@ -132,13 +132,13 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
 
    **The pipeline's self-update.** The flag also changes the pipeline itself (the weekly canary
    goes, and the verification no longer runs tests), so the execution's self-update (the stage
-   `UpdatePipeline`, its action `SelfMutate`) updates the pipeline. The pipeline is not set to
-   restart an execution when it is updated: the execution you started can end at or after the
-   self-update without reaching the stage `Rhi`, and no other execution starts on its own. Read
-   its actions (Verify, step 1). When none of the stage `Rhi` ran, and the history above shows no
-   newer execution in progress, start one more with **Release change**: the pipeline already has
-   its new shape, so that one runs through. `<execution>` below is the execution whose actions of
-   the stage `Rhi` ran, whichever it is.
+   `UpdatePipeline`, its action `SelfMutate`) updates the pipeline. The execution you started then
+   ends there, cancelled, without reaching the stage `Rhi`, and the pipeline starts the next
+   execution by itself, from the latest commit of `main`: it synthesizes from SSM again, finds the
+   pipeline already in its new shape, and runs through. Run the command above again: that
+   execution is the newer row, which you did not start. Read its actions (Verify, step 1).
+   `<execution>` below is the execution whose actions of the stage `Rhi` ran: the one the pipeline
+   started, or the one you started when its self-update changed nothing.
 
    **A newer merge.** The pipeline runs in superseded mode: a newer merge can supersede an
    execution waiting between stages, the one you started with **Release change** included, which
@@ -182,7 +182,9 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
 
    Then start an execution with **Release change**, and find `<execution>` as in step 1: the
    pipeline updates itself again, since the weekly canary and the verification's tests come back,
-   and the execution you started may end at the self-update with none started after it. As in
+   so the execution you started ends at the self-update and the pipeline starts the next execution
+   by itself. That newer row of the history, which you did not start, is the execution whose
+   actions of the stage `Rhi` ran (Verify, step 1), and so `<execution>`. As in
    step 1, a newer merge can also supersede the execution you started while it waits between
    stages: the newer one deploys its commit and the configuration SSM holds, and is then
    `<execution>`.
