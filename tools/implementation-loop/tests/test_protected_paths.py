@@ -95,7 +95,7 @@ class ProtectedProblemsTests(unittest.TestCase):
 
 class Agents:
     def plan(self, vendor, req, wt):
-        items = [ItemPlan(id=k, reading="r", quote=v, proof="review") for k, v in TEXT.items()]
+        items = [ItemPlan(id=k, reading="r", proof="review") for k in TEXT]
         return PlanResult(items=items, decisions=[])
 
     def triage(self, vendor, req, plan):

@@ -28,7 +28,7 @@ EXPLORE = obj(notes=STR)
 SMOKE = obj(ok=BOOL)
 
 PROOF = {"type": "string", "enum": ["test", "command", "review", "owner", "deferred"]}
-ITEM_PLAN = obj(id=STR, reading=STR, quote=STR, proof=PROOF, capability=NSTR, agent_part=NSTR,
+ITEM_PLAN = obj(id=STR, reading=STR, proof=PROOF, capability=NSTR, agent_part=NSTR,
                 depends_on=NINT, depends_quote=NSTR)
 PLAN = obj(items=arr(ITEM_PLAN), decisions=arr(DECISION), notes=STR)
 TRIAGE = obj(objections=arr(obj(

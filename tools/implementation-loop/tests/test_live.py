@@ -48,15 +48,15 @@ else:
     print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 12, "output_tokens": 3}}}}))
 '''
 
-PLAN = {"items": [{"id": "D1", "reading": "a lab page", "quote": "type-to-tokenize colored chips", "proof": "test"}],
+PLAN = {"items": [{"id": "D1", "reading": "a lab page", "proof": "test"}],
         "notes": "the plan's own notes"}
 
 ANSWERS = {
     "explore": {"notes": "x"},
     "plan": {"items": [
-        {"id": "D1", "reading": "a lab page", "quote": "type-to-tokenize colored chips", "proof": "test",
+        {"id": "D1", "reading": "a lab page", "proof": "test",
          "capability": None, "agent_part": None, "depends_on": None, "depends_quote": None},
-        {"id": "A1", "reading": "fast on a laptop", "quote": "updates in under 50 ms", "proof": "owner",
+        {"id": "A1", "reading": "fast on a laptop", "proof": "owner",
          "capability": "hardware:laptop", "agent_part": "measure it on this host", "depends_on": None,
          "depends_quote": None}],
         "decisions": [{"id": "lib", "choice": "gpt-tokenizer", "rationale": "UMD build"}], "notes": "plan notes"},
