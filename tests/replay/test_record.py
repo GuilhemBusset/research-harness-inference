@@ -751,12 +751,18 @@ def test_the_public_urls_of_a_harness_are_replaced_in_any_spelling(stack: tuple[
     address, key = stack
     host = record.HARNESS_HOST
     # In capitals, percent-encoded after an encoded slash, and escaped in a piece of JSON that does not parse whole.
+    # An encoded dot before a name below one, and the escaped `/` after a path, are written plainly; an
+    # underscore is no letter of a name, and an escaped letter is one.
     spelled = {
         "See https://CLAUDE.com/Claude-Code.": f"See https://{host}/Claude-Code.",
         "next=https%3A%2F%2Fclaude.com%2Fen": f"next=https%3A%2F%2F{host}%2Fen",
         '{"url":"https:\\/\\/GitHub.com\\/anthropics\\/x","at":"\\u0061nthropic.com': (
-            f'{{"url":"https:\\/\\/{host}\\/x","at":"{host}'
+            f'{{"url":"https:\\/\\/{host}/x","at":"{host}'
         ),
+        "https://docs%2Eclaude.com/en": f"https://docs.{host}/en",
+        "https://github.com\\/anthropics\\/claude-code/issues": f"https://{host}/claude-code/issues",
+        "See _claude.com_.": f"See _{host}_.",
+        "See \\u00E9claude.com and claude.com%C3%A9.": "See \\u00E9claude.com and claude.com%C3%A9.",
     }
     blocks = [{"type": "text", "text": text} for text in spelled]
     with recording(address, tmp_path) as (session, client):
@@ -775,6 +781,7 @@ def test_the_public_urls_of_a_harness_are_replaced_in_any_spelling(stack: tuple[
         "https://claude.com%78/x",
         "https://github.com/other/repo",
         "https://other.github.com/anthropics/repo",
+        "https://anthrop\u0131c.com/x",
     ],
 )
 def test_a_public_url_outside_the_list_of_a_harness_is_not_written(
