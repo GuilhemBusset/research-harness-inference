@@ -71,7 +71,7 @@ def test_the_pipeline_is_v2_and_superseded(templates: dict[str, dict[str, Any]])
     assert pipeline["ExecutionMode"] == "SUPERSEDED"
 
 
-def test_a_self_update_that_changes_the_pipeline_starts_a_new_execution(templates: dict[str, dict[str, Any]]) -> None:
+def test_the_pipeline_restarts_an_execution_on_its_own_update(templates: dict[str, dict[str, Any]]) -> None:
     assert the_pipeline(templates)["RestartExecutionOnUpdate"] is True
 
 

@@ -295,9 +295,10 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
    there, cancelled, without any action of the stage `Rhi` (Verify, step 1, lists them), and the
    pipeline starts the next execution by itself. It deploys the latest commit of `main`, which is
    `<sha>` while nothing was merged after it, so the query above, run again, lists it too.
-   `<execution>` is the execution of `<sha>` whose actions of the stage `Rhi` ran. The pipeline builds the new engine image into ECR, and every pool served by vLLM
-   gets a new release. No instance is replaced: the release is what the instances of each pool's
-   next session read at their start.
+   `<execution>` is the execution of `<sha>` whose actions of the stage `Rhi` ran. The pipeline
+   builds the new engine image into ECR, and every pool served by vLLM gets a new release. No
+   instance is replaced: the release is what the instances of each pool's next session read at
+   their start.
 
 ### What a release reaches, and what it costs
 
