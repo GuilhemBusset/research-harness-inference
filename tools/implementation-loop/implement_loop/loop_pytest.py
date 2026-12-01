@@ -1,5 +1,6 @@
 """pytest plugin of the trusted verifier: every pytest process a check command starts records
-what it selected and how each test ended.
+what it selected and how each test ended. PYTEST_DONT_REWRITE: it holds no assertion, and a
+process that runs pytest again keeps the module it imported.
 
 The verifier loads it through PYTEST_ADDOPTS (`-p`), so it reaches pytest however the command
 starts it (`pytest A && pytest B`, `bash run.sh`, `uv run pytest`, `make test`): this file, under
@@ -30,6 +31,7 @@ import atexit
 import json
 import os
 import sys
+import threading
 import time
 
 import pytest
@@ -43,16 +45,23 @@ if ACTIVE:
     os.environ[OWNER] = str(os.getpid())
 
 # The pytest invocations of this interpreter (one plugin manager each: a command line, a
-# `pytest.main`) that have not recorded a session yet, with the directory each started in, and
-# the sessions recording now: a `pytest.main` that a test of one of them runs is that test's
-# business, not an invocation of the check. Every copy of this file the interpreter loads shares
-# them, on `sys`; nothing outside the interpreter (its environment, which a command can set and
-# `exec` keeps) says an invocation recorded.
+# `pytest.main`) that have not recorded a session yet, with the directory each started in, and,
+# per thread, the sessions recording now: a `pytest.main` that a test of one of them runs, in
+# that thread, is that test's business, not an invocation of the check. Every copy of this file
+# the interpreter loads shares them, on `sys`; nothing outside the interpreter (its environment,
+# which a command can set and `exec` keeps) says an invocation recorded.
 _KEY = "_implement_loop_pytest"
 _FIRST = not hasattr(sys, _KEY)   # this copy makes them, and registers the exit record: once per interpreter
 if _FIRST:
-    setattr(sys, _KEY, ({}, []))
-UNFINISHED, RUNNING = getattr(sys, _KEY)
+    setattr(sys, _KEY, ({}, threading.local()))
+UNFINISHED, _THREAD = getattr(sys, _KEY)
+
+
+def _running() -> list:
+    """The sessions recording now in this thread."""
+    if not hasattr(_THREAD, "sessions"):
+        _THREAD.sessions = []
+    return _THREAD.sessions
 
 # a later outcome of the same test only ever makes it worse
 SEVERITY = {"passed": 0, "xfailed": 1, "skipped": 2, "xpassed": 3, "failed": 4, "error": 5}
@@ -154,12 +163,12 @@ class Recorder:
             self.note(report.nodeid, "xfailed" if xfail else "skipped")
 
     def pytest_sessionstart(self, session) -> None:
-        RUNNING.append(self)
+        running = _running()
+        running.append(self)
+        self.config.add_cleanup(lambda: running.remove(self) if self in running else None)
 
     @pytest.hookimpl(trylast=True)
     def pytest_sessionfinish(self, session, exitstatus) -> None:
-        if self in RUNNING:
-            RUNNING.remove(self)
         status = getattr(session, "exitstatus", exitstatus)
         record = {"cwd": os.getcwd(), "rootdir": self.rootdir, "exitstatus": int(status),
                   "cases": [{"id": k, "outcome": v} for k, v in self.outcomes.items()],
@@ -174,7 +183,7 @@ def pytest_addoption(parser, pluginmanager) -> None:
     """Called as the plugin is registered for an invocation, before pytest reads its options:
     the invocation is unfinished until its session records itself, unless a test of a session
     recording now runs it."""
-    if ACTIVE and not RUNNING:
+    if ACTIVE and not _running():
         UNFINISHED.setdefault(pluginmanager, os.getcwd())
 
 

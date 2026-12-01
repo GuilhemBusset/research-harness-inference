@@ -381,6 +381,54 @@ class RunCheckTests(TempTree):
         self.assertEqual((cases["passed"], cases["processes"]),
                          (["tests/test_inner.py::test_an_unknown_option_is_a_usage_error"], 1))
 
+    def test_a_configured_plugin_name_pytest_cannot_import_fails_the_check(self):
+        """The project's configuration asks for the plugin by its own name, and the tree's
+        `implement_loop` has no such module: pytest stops before it loads the verifier's plugin,
+        and a command that exits 0 is told so."""
+        self.write("implement_loop/__init__.py", "")
+        self.write("pytest.ini", f"[pytest]\naddopts = -p {verify.PLUGIN}\n")
+        self.write("tests/test_a.py", "def test_a():\n    pass\n")
+        ev, cases = self.check(f"{PY} -m pytest -q tests/test_a.py; true")
+        self.assertIsNone(cases)
+        self.assertFalse(ev.passed)
+        self.assertIn("pytest could not load the verifier's result plugin", ev.note)
+
+    def test_a_pytest_main_in_another_thread_is_an_invocation_of_the_check(self):
+        """A session recording in one thread does not make a `pytest.main` of another thread its
+        test's business: that one stops on its options and leaves its record of a pytest that
+        did not finish."""
+        self.write("tests/test_slow.py", "import time\n\ndef test_slow():\n    time.sleep(2)\n")
+        self.write("run.py", """
+            import threading
+            import time
+
+            import pytest
+
+            session = threading.Thread(target=pytest.main, args=(["-q", "tests/test_slow.py"],))
+            session.start()
+            time.sleep(1)
+            pytest.main(["--no-such-option"])
+            session.join()
+        """)
+        ev, cases = self.check(f"{PY} run.py")
+        self.assertEqual(ev.exit_code, 0)
+        self.assertFalse(ev.passed, ev.output_tail)
+        self.assertEqual((cases["passed"], cases["bad_exit"]), (["tests/test_slow.py::test_slow"], [None]))
+
+    def test_a_second_session_that_rewrites_assertions_with_warnings_as_errors_passes(self):
+        """The plugin's module stays imported from a first session run with `--assert=plain`; a
+        second session that rewrites assertions does not warn about it, so warnings as errors
+        (`filterwarnings = error`) do not stop it. Autoloaded plugins are left out: they warn of
+        their own."""
+        self.write("tests/test_a.py", "def test_a():\n    pass\n")
+        self.write("strict/pytest.ini", "[pytest]\nfilterwarnings =\n    error\n")
+        self.write("strict/test_s.py", "def test_s():\n    assert 1 == 1\n")
+        ev, cases = self.check(f"PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 {PY} -c \"import pytest, sys; "
+                               "a = pytest.main(['-q', '--assert=plain', 'tests/test_a.py']); "
+                               "b = pytest.main(['-q', 'strict']); sys.exit(int(a) or int(b))\"")
+        self.assertTrue(ev.passed, ev.note + ev.output_tail)
+        self.assertEqual(cases["passed"], ["strict/test_s.py::test_s", "tests/test_a.py::test_a"])
+
     def test_a_check_inside_a_verified_pytest_drops_the_outer_plugin_option(self):
         """The engine's own tests verify in turn, inside a pytest an outer verification gave its
         `-p` (named in LOOP_PYTEST_PLUGIN): the check loads its own plugin, once."""

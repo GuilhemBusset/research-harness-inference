@@ -260,9 +260,10 @@ def _pytest_said(output: str, status: int | None) -> str:
 
 def _notes(cases: dict | None, output: str, plugin: str) -> list[str]:
     """Why the pytest runs of a command do not prove anything, in words. `plugin` is the name the
-    run gave the verifier's plugin in `-p`."""
+    run gave the verifier's plugin in `-p`; the plugin's own name, which a command or a project's
+    configuration may ask for, stops pytest as well when it cannot be imported."""
     if cases is None:
-        if f'Error importing plugin "{plugin}"' in output:
+        if any(f'Error importing plugin "{name}"' in output for name in (plugin, PLUGIN)):
             return [("pytest could not load the verifier's result plugin; if the command sets PYTHONPATH, "
                      "extend it (PYTHONPATH=src:$PYTHONPATH) instead of replacing it")]
         return []
