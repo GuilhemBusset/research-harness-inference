@@ -754,18 +754,21 @@ def test_the_public_urls_of_a_harness_are_replaced_in_any_spelling(stack: tuple[
     address, key = stack
     host = record.HARNESS_HOST
     # In capitals, percent-encoded after an encoded slash, and escaped in a piece of JSON that does not parse whole.
-    # A name below one goes with it, however its labels are written; an escaped `/` after a host or a
-    # path is written plainly. An underscore, as an escaped letter, continues a name.
+    # A name below one goes with it, however its labels are written, in any alphabet; an encoded or escaped
+    # `/` after a host or a path is written plainly. Markdown's underscores around a name are kept; a
+    # letter, as an escaped one, continues a name.
     spelled = {
         "See https://CLAUDE.com/Claude-Code.": f"See https://{host}/Claude-Code.",
-        "next=https%3A%2F%2Fclaude.com%2Fen": f"next=https%3A%2F%2F{host}%2Fen",
+        "next=https%3A%2F%2Fclaude.com%2Fen": f"next=https%3A%2F%2F{host}/en",
+        "https://%63laude.com%2Fclaude-code": f"https://{host}/claude-code",
+        "https://caf%C3%A9.claude.com/en and https://caf\\u00e9.claude.com/en": f"https://{host}/en and https://{host}/en",
         '{"url":"https:\\/\\/GitHub.com\\/anthropics\\/x","at":"\\u0061nthropic.com': (
             f'{{"url":"https:\\/\\/{host}/x","at":"{host}'
         ),
         "https://docs%2Eclaude.com/en and https://d%6fcs.claude.com/en": f"https://{host}/en and https://{host}/en",
         "https://anthr\\u006Fpic.com\\/docs and Domain=.claude.com;": f"https://{host}/docs and Domain=.{host};",
         "https://github.com\\/anthropics\\/claude-code/issues": f"https://{host}/claude-code/issues",
-        "See _claude.com_.": "See _claude.com_.",
+        "See _claude.com_ and __docs.claude.com__.": f"See _{host}_ and __docs.{host}__.",
         "See \\u00E9claude.com and claude.com%C3%A9.": "See \\u00E9claude.com and claude.com%C3%A9.",
     }
     blocks = [{"type": "text", "text": text} for text in spelled]
@@ -782,6 +785,8 @@ def test_the_public_urls_of_a_harness_are_replaced_in_any_spelling(stack: tuple[
     [
         "https://notclaude.com/x",
         "https://not_claude.com/x",
+        "https://docs._claude.com/x",
+        "https://docs..claude.com/x",
         "https://docs-claude.com/x",
         "https://claude.com%78/x",
         "https://github.com/other/repo",
