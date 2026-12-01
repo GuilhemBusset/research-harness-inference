@@ -19,8 +19,10 @@ is: `services/api/tests/test_x.py::TestA::test_b[1]`. `collected` is what the
 session selected, after `-k`/`-m` deselection. `plugin` is the resolved path of the file that
 wrote the record: the verifier takes the records of the engine's own file alone.
 
-Without both LOOP_REPORT_DIR and LOOP_REPO_ROOT it does nothing. Nor does it in a pytest
-started by a test of another recording pytest (a test of a test runner, an xdist worker): that
+A pytest invocation started without both LOOP_REPORT_DIR and LOOP_REPO_ROOT records nothing;
+this is read for each invocation, as the plugin is registered for it, so a test that clears or
+sets them around a `pytest.main` of its own is followed. Nor does a pytest record that a
+recording pytest started as another process (a test of a test runner, an xdist worker): that
 run's tests are fixtures of the outer test, not the check's. It runs inside whatever Python the
 command uses, so it keeps to the standard library and to Python 3.8 syntax.
 """
@@ -36,25 +38,31 @@ import time
 
 import pytest
 
-REPORT_DIR = os.environ.get("LOOP_REPORT_DIR") or ""
-REPO_ROOT = os.environ.get("LOOP_REPO_ROOT") or ""
 OWNER = "LOOP_PYTEST_PID"   # the recording pytest process; its child processes inherit it
-NESTED = os.environ.get(OWNER, str(os.getpid())) != str(os.getpid())
-ACTIVE = bool(REPORT_DIR and REPO_ROOT) and not NESTED
-if ACTIVE:
-    os.environ[OWNER] = str(os.getpid())
 
-# The pytest invocations of this interpreter (one plugin manager each: a command line, a
-# `pytest.main`) that have not recorded a session yet, with the directory each started in, and,
-# per thread, the sessions recording now: a `pytest.main` that a test of one of them runs, in
-# that thread, is that test's business, not an invocation of the check. Every copy of this file
-# the interpreter loads shares them, on `sys`; nothing outside the interpreter (its environment,
-# which a command can set and `exec` keeps) says an invocation recorded.
+# The pytest invocations of this interpreter that record (one plugin manager each: a command
+# line, a `pytest.main`), each with its directories, the directory it started in, and whether it
+# is unfinished: from the moment the plugin is registered for it until its session records
+# itself, unless a test of a session recording now in the same thread runs it (that is the
+# test's business, not an invocation of the check); and, per thread, the sessions recording now.
+# Every copy of this file the interpreter loads shares them, on `sys`; nothing outside the
+# interpreter (its environment, which a command can set and `exec` keeps) says an invocation
+# recorded.
 _KEY = "_implement_loop_pytest"
 _FIRST = not hasattr(sys, _KEY)   # this copy makes them, and registers the exit record: once per interpreter
 if _FIRST:
     setattr(sys, _KEY, ({}, threading.local()))
-UNFINISHED, _THREAD = getattr(sys, _KEY)
+INVOCATIONS, _THREAD = getattr(sys, _KEY)
+
+
+def _recording() -> dict | None:
+    """What an invocation that starts now records into: the verifier's directories, or None when
+    they are not both set or another process records this one (OWNER)."""
+    report_dir, repo_root = os.environ.get("LOOP_REPORT_DIR"), os.environ.get("LOOP_REPO_ROOT")
+    if not (report_dir and repo_root) or os.environ.get(OWNER, str(os.getpid())) != str(os.getpid()):
+        return None
+    os.environ[OWNER] = str(os.getpid())
+    return {"report_dir": report_dir, "repo_root": repo_root}
 
 
 def _running() -> list:
@@ -69,14 +77,14 @@ SEVERITY = {"passed": 0, "xfailed": 1, "skipped": 2, "xpassed": 3, "failed": 4, 
 THIS_FILE = os.path.realpath(__file__)
 
 
-def _write(record: dict) -> bool:
+def _write(record: dict, report_dir: str) -> bool:
     try:
-        os.makedirs(REPORT_DIR, exist_ok=True)
+        os.makedirs(report_dir, exist_ok=True)
         name = f"run-{os.getpid()}-{time.time_ns()}.json"
-        tmp = os.path.join(REPORT_DIR, f".{name}.tmp")
+        tmp = os.path.join(report_dir, f".{name}.tmp")
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({**record, "plugin": THIS_FILE}, f)
-        os.replace(tmp, os.path.join(REPORT_DIR, name))
+        os.replace(tmp, os.path.join(report_dir, name))
     except OSError as e:
         sys.stderr.write(f"implement-loop: cannot write the pytest result record: {e}\n")
         return False
@@ -87,9 +95,11 @@ def _at_exit() -> None:
     """An invocation ended before its session could record itself (a bad option, a broken
     plugin): leave a record of it anyway, so the verifier knows a pytest ran and did not finish.
     One per such invocation, however many copies of this file the interpreter loaded."""
-    for cwd in list(UNFINISHED.values()):
-        _write({"cwd": cwd, "rootdir": None, "exitstatus": None, "cases": [], "collected": []})
-    UNFINISHED.clear()
+    for invocation in list(INVOCATIONS.values()):
+        if invocation["unfinished"]:
+            invocation["unfinished"] = False
+            _write({"cwd": invocation["cwd"], "rootdir": None, "exitstatus": None, "cases": [], "collected": []},
+                   invocation["report_dir"])
 
 
 def _forget_engine_package() -> None:
@@ -107,11 +117,12 @@ def _forget_engine_package() -> None:
 class Recorder:
     """One per pytest session (a process can call `pytest.main` more than once)."""
 
-    def __init__(self, config) -> None:
+    def __init__(self, config, invocation: dict) -> None:
         self.config = config
+        self.invocation = invocation
         rootdir = getattr(config, "rootpath", None) or getattr(config, "rootdir", None) or os.getcwd()
         self.rootdir = os.path.realpath(str(rootdir))
-        self.repo_root = os.path.realpath(REPO_ROOT)
+        self.repo_root = os.path.realpath(invocation["repo_root"])
         self.ids: dict[str, str] = {}
         self.outcomes: dict[str, str] = {}
         self.collected: list[str] = []
@@ -173,30 +184,32 @@ class Recorder:
         record = {"cwd": os.getcwd(), "rootdir": self.rootdir, "exitstatus": int(status),
                   "cases": [{"id": k, "outcome": v} for k, v in self.outcomes.items()],
                   "collected": self.collected}
-        if _write(record):
-            UNFINISHED.pop(self.config.pluginmanager, None)
+        if _write(record, self.invocation["report_dir"]):
+            self.invocation["unfinished"] = False
         else:
             session.exitstatus = 3   # no record means no evidence: fail rather than pass unaccounted
 
 
 def pytest_addoption(parser, pluginmanager) -> None:
     """Called as the plugin is registered for an invocation, before pytest reads its options:
-    the invocation is unfinished until its session records itself, unless a test of a session
-    recording now runs it."""
-    if ACTIVE and not _running():
-        UNFINISHED.setdefault(pluginmanager, os.getcwd())
+    whether the invocation records is decided here, from the environment as it is now."""
+    if pluginmanager not in INVOCATIONS:
+        recording = _recording()
+        if recording is not None:
+            INVOCATIONS[pluginmanager] = {**recording, "cwd": os.getcwd(), "unfinished": not _running()}
 
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_load_initial_conftests(early_config) -> None:
-    if ACTIVE:
+    if early_config.pluginmanager in INVOCATIONS:
         _forget_engine_package()
 
 
 def pytest_configure(config) -> None:
-    if ACTIVE and not config.pluginmanager.has_plugin("implement-loop-recorder"):
-        config.pluginmanager.register(Recorder(config), "implement-loop-recorder")
+    invocation = INVOCATIONS.get(config.pluginmanager)
+    if invocation is not None and not config.pluginmanager.has_plugin("implement-loop-recorder"):
+        config.pluginmanager.register(Recorder(config, invocation), "implement-loop-recorder")
 
 
-if ACTIVE and _FIRST:
+if _FIRST:
     atexit.register(_at_exit)

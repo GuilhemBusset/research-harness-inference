@@ -429,6 +429,34 @@ class RunCheckTests(TempTree):
         self.assertTrue(ev.passed, ev.note + ev.output_tail)
         self.assertEqual(cases["passed"], ["strict/test_s.py::test_s", "tests/test_a.py::test_a"])
 
+    def test_a_run_that_lost_the_plugin_beside_a_recorded_one_fails_the_check(self):
+        """One command, two pytest runs: the first records a pass, the second resets PYTHONPATH
+        and cannot load the plugin, so its failing test goes unrecorded. The check fails on that
+        run although the command exits 0."""
+        self.write("tests/test_a.py", "def test_a():\n    pass\n")
+        self.write("tests/test_b.py", "def test_b():\n    assert False\n")
+        ev, cases = self.check(f"{PY} -m pytest -q tests/test_a.py && "
+                               f"PYTHONPATH={verify.ENGINE_DIR} {PY} -m pytest -q tests/test_b.py; true")
+        self.assertEqual(ev.exit_code, 0)
+        self.assertFalse(ev.passed)
+        self.assertEqual(cases["passed"], ["tests/test_a.py::test_a"])
+        self.assertIn("pytest could not load the verifier's result plugin", ev.note)
+
+    def test_a_pytest_main_a_test_runs_without_the_verifiers_variables_records_nothing(self):
+        """A test clears LOOP_REPORT_DIR and runs `pytest.main` on a fixture that fails on
+        purpose: that run records nothing, and the check passes on the outer test."""
+        self.write("fixtures/check_inner.py", "def test_inner():\n    assert False\n")
+        self.write("tests/test_runner.py", """
+            import pytest
+
+            def test_the_inner_run_fails(monkeypatch):
+                monkeypatch.delenv("LOOP_REPORT_DIR")
+                assert pytest.main(["-q", "fixtures/check_inner.py"]) == pytest.ExitCode.TESTS_FAILED
+        """)
+        ev, cases = self.check(f"{PY} -m pytest -q tests/test_runner.py")
+        self.assertTrue(ev.passed, ev.note + ev.output_tail)
+        self.assertEqual((cases["passed"], cases["processes"]), (["tests/test_runner.py::test_the_inner_run_fails"], 1))
+
     def test_a_check_inside_a_verified_pytest_drops_the_outer_plugin_option(self):
         """The engine's own tests verify in turn, inside a pytest an outer verification gave its
         `-p` (named in LOOP_PYTEST_PLUGIN): the check loads its own plugin, once."""

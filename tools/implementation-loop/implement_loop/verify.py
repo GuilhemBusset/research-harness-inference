@@ -261,13 +261,15 @@ def _pytest_said(output: str, status: int | None) -> str:
 def _notes(cases: dict | None, output: str, plugin: str) -> list[str]:
     """Why the pytest runs of a command do not prove anything, in words. `plugin` is the name the
     run gave the verifier's plugin in `-p`; the plugin's own name, which a command or a project's
-    configuration may ask for, stops pytest as well when it cannot be imported."""
+    configuration may ask for, stops pytest as well when it cannot be imported. A pytest that
+    stopped so leaves no record, so it fails the check beside the records of other runs too."""
+    lost = [("pytest could not load the verifier's result plugin; if the command sets PYTHONPATH, "
+             "extend it (PYTHONPATH=src:$PYTHONPATH) instead of replacing it")]
+    if not any(f'Error importing plugin "{name}"' in output for name in (plugin, PLUGIN)):
+        lost = []
     if cases is None:
-        if any(f'Error importing plugin "{name}"' in output for name in (plugin, PLUGIN)):
-            return [("pytest could not load the verifier's result plugin; if the command sets PYTHONPATH, "
-                     "extend it (PYTHONPATH=src:$PYTHONPATH) instead of replacing it")]
-        return []
-    notes = []
+        return lost
+    notes = list(lost)
     if cases.get("foreign"):
         notes.append(f"{cases['foreign']} pytest record(s) not written by the verifier's own plugin: a copy of it "
                      f"that the command or the project's pytest configuration loads ({PLUGIN}) is not the verifier's")
