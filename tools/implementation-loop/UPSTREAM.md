@@ -64,6 +64,19 @@ failing test. The engine's version stays 1.2.22: the next verification of any he
 | `tests/test_verify_accounting.py` | A file of the tree at `implement_loop/loop_pytest.py`, in the current directory of `python -m pytest` or first on the command's `PYTHONPATH`, that records a pass for a failing test, records nothing: the engine's plugin records the failure. A distinct copy in the tree, changed to record a failure as a pass and loaded by `pytest.ini`, records nothing, and the engine's plugin records the failure; the same copy asked for on the command line records, and its record is refused. A passing command that asks for the plugin by its own name, on its command line or in `pytest.ini`, passes with one record when that name finds the engine's file. Two `pytest.main` sessions in one process are both recorded, with and without the project's configuration loading the plugin too. A command that prints another run's plugin import error is not told it lost the plugin. Inside a pytest an outer verification gave its `-p`, a check passes with one record; only the last such option is taken out, and an earlier identical one stays. The plugin's own record tests start pytest without what an outer verification gave them (`own_env`), and a record names the engine's file. |
 | `tests/test_sandbox.py` | A check command sees the plugin's directory and the engine's, read-only. |
 
+## The supervisor's own pull runs none of git's background maintenance (2026-12-01)
+
+A local patch, not in upstream, that extends the next one to the supervisor. Before each run it
+launches, the supervisor fast-forwards the main checkout with `git pull --ff-only`, in its own
+process, which `engine_git_env` does not reach. A pull ends by starting `git maintenance run
+--auto`, which detaches; from git 2.56 it prunes worktrees, and the run launched right after the
+pull adds one after a fetch. The engine's version stays 1.2.22: nothing waits for this change.
+
+| File | What changed |
+| --- | --- |
+| `implement_loop/supervisor.py` | `_fast_forward` runs its git with the engine's own settings (`sandbox.ENGINE_GIT_CONFIG`: no file-system monitor, no `ext::` transport, no background maintenance), given on the command line (`git -c`), which outranks every file of the checkout. |
+| `tests/test_supervisor.py` | With the checkout asking for maintenance, the supervisor's pull starts none, read from git's own trace (`test_temp_repo.traced`), which shows one for the same pull made without the engine's settings. |
+
 ## The engine's own git runs none of git's background maintenance (2026-11-27)
 
 A local patch, not in upstream, that extends "The tests' repositories run none of git's background
@@ -73,8 +86,7 @@ the entry of a worktree that `git worktree add` is still creating, so the `add` 
 adds a worktree right after a fetch. The loop's host has an older git today; this holds once it is
 upgraded. The supervisor's own `git pull --ff-only` of the main checkout (`supervisor.py`, before
 it launches the engine) runs in its own process, without `engine_git_env`, so it is not covered:
-that stays a follow-up for the owner. The engine's version stays 1.2.22: nothing waits for this
-change.
+the patch above covers it. The engine's version stays 1.2.22: nothing waits for this change.
 
 | File | What changed |
 | --- | --- |
