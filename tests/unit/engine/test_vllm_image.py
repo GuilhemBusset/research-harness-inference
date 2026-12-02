@@ -102,10 +102,42 @@ def test_the_build_context_holds_four_files() -> None:
     assert sorted(path.name for path in IMAGE.iterdir()) == ["Dockerfile", "VERSION", "entrypoint.sh", "fetch_model.py"]
 
 
+def environment(dockerfile: str = DOCKERFILE) -> dict[str, str]:
+    pairs = [pair.partition("=") for rest in the("ENV", dockerfile) for pair in shlex.split(rest)]
+    return {name: value for name, _, value in pairs}
+
+
+@pytest.fixture
+def idle_timeout(monkeypatch: pytest.MonkeyPatch) -> int:
+    """The internal load balancer's idle timeout. The routing module imports the CDK, whose jsii
+    refuses a package cache below a directory another user owns; without the cache it needs none."""
+    monkeypatch.setenv("JSII_RUNTIME_PACKAGE_CACHE", "disabled")
+    from rhi.pools.routing import IDLE_TIMEOUT_SECONDS
+
+    return IDLE_TIMEOUT_SECONDS
+
+
+def keep_alive(dockerfile: str, idle_timeout: int) -> int:
+    """vLLM's idle keep-alive as the image sets it: whole seconds, longer than the internal load
+    balancer's idle timeout, so the load balancer never reuses a connection vLLM is closing."""
+    value = environment(dockerfile).get("VLLM_HTTP_TIMEOUT_KEEP_ALIVE")
+    assert value is not None and re.fullmatch(r"[0-9]+", value), f"the keep-alive is {value!r}, not whole seconds"
+    assert int(value) > idle_timeout, f"the keep-alive {value} s does not outlast the load balancer"
+    return int(value)
+
+
+def test_vllm_keeps_an_idle_connection_longer_than_the_load_balancer(idle_timeout: int) -> None:
+    keep_alive(DOCKERFILE, idle_timeout)
+
+    unset = re.sub(r"VLLM_HTTP_TIMEOUT_KEEP_ALIVE=\S+", "", DOCKERFILE)
+    with pytest.raises(AssertionError, match="not whole seconds"):
+        keep_alive(unset, idle_timeout)
+    with pytest.raises(AssertionError, match="does not outlast"):
+        keep_alive(f"{unset}\nENV VLLM_HTTP_TIMEOUT_KEEP_ALIVE={idle_timeout}\n", idle_timeout)
+
+
 def test_the_contract_environment() -> None:
-    pairs = [pair.partition("=") for rest in the("ENV") for pair in shlex.split(rest)]
-    environment = {name: value for name, _, value in pairs}
-    assert {name: environment.get(name) for name in SET} == dict.fromkeys(SET, "1")
+    assert {name: environment().get(name) for name in SET} == dict.fromkeys(SET, "1")
 
     # Neither of the two that open development and profiling routes, in the image's instructions
     # or in what the entry point runs.
