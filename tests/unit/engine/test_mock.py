@@ -388,6 +388,24 @@ def test_the_mock_serves_on_port_8000_with_the_secret_of_its_environment(monkeyp
     assert engine.post(CHAT, json=REQUESTS[CHAT], headers={"Authorization": "Bearer another"}).status_code == 401
 
 
+def test_the_mock_keeps_an_idle_connection_longer_than_the_load_balancer(monkeypatch: pytest.MonkeyPatch) -> None:
+    served: list[tuple[Any, dict[str, Any]]] = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: served.append((app, kwargs)))
+    monkeypatch.setenv("RHI_POOL_SECRET", SECRET)
+
+    mock.main()
+
+    [(app, kwargs)] = served
+    # The routing module imports the CDK, whose jsii refuses a package cache below a directory
+    # another user owns, as in the implement loop's sandbox; without the cache it needs none.
+    monkeypatch.setenv("JSII_RUNTIME_PACKAGE_CACHE", "disabled")
+    from rhi.pools.routing import IDLE_TIMEOUT_SECONDS
+
+    # Every keyword is one uvicorn knows, and the keep-alive outlasts the internal load balancer's
+    # idle timeout, so the load balancer never reuses a connection the mock is closing.
+    assert uvicorn.Config(app, **kwargs).timeout_keep_alive > IDLE_TIMEOUT_SECONDS
+
+
 def test_health_answers_200_from_the_start_whatever_the_environment_says() -> None:
     # The mock has no start delay: the variable that once set one is read into nothing.
     settings = Settings.from_env({"RHI_POOL_SECRET": SECRET, "RHI_MOCK_START_SECONDS": "30"})

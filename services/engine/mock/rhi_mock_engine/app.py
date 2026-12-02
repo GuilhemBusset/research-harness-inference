@@ -108,6 +108,9 @@ from rhi_mock_engine.cache import PrefixCache
 
 # Every engine listens here (system design, section 4.1).
 PORT = 8000
+# Longer than the internal load balancer's idle timeout (IDLE_TIMEOUT_SECONDS of the pools' routing
+# module), as the vLLM image's own keep-alive is.
+KEEP_ALIVE_SECONDS = 1260
 
 SECRET_VARIABLE = "RHI_POOL_SECRET"
 FIRST_BYTE_VARIABLE = "RHI_MOCK_FIRST_BYTE_SECONDS"
@@ -772,8 +775,13 @@ def serve(settings: Settings, **where: Any) -> None:
 
     On SIGTERM uvicorn stops accepting, waits for every request it has accepted to end, and exits.
     `timeout_graceful_shutdown=None` says so: no deadline cuts a stream in flight.
+
+    An idle connection stays open `KEEP_ALIVE_SECONDS`, longer than the internal load balancer's
+    idle timeout, so the load balancer never sends a request on a connection the mock is closing.
     """
-    uvicorn.run(create_app(settings), **where, timeout_graceful_shutdown=None)
+    uvicorn.run(
+        create_app(settings), **where, timeout_graceful_shutdown=None, timeout_keep_alive=KEEP_ALIVE_SECONDS
+    )
 
 
 def main() -> None:
