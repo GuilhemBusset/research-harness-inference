@@ -423,6 +423,23 @@ Observed in the owner's account between 2026-11-23 and 2026-11-25, in the region
 | Capacity Blocks exist for P and Trainium types and for no G type, and a group whose launch template targets one cannot have a warm pool | P | https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-capacity-blocks.html ; https://docs.aws.amazon.com/autoscaling/ec2/userguide/capacity-reservation-create-asg-procedure.html |
 | How often, and for how long, the type is without capacity on another day, or in another region | — | Gap: one day in one account. The design does not depend on the figure (section 5.4) |
 
+## E33. Affinity across a pool of 8 to 11 instances
+
+Observed in the load test of #960 on 2026-12-02: the coursework pool, its 4-bit build, `g7e.2xlarge`, stand-in classes only. Each instance's figures come from its engine's gauges, read from the workspace at a 5-second step. A run's "lowest to highest" is the mean number of running requests on its quietest instance and on its busiest.
+
+| Claim | Level | Source |
+| --- | --- | --- |
+| Dry-run class, several agents, minutes 1 to 25: 11 instances, 3 students an instance. Mean running requests per instance 2.3 to 5.2, 2.3 times; output 62 to 103 tokens/s per instance. The rebalance number was raised once in 25 minutes | L | #960's results; the engines' gauges |
+| On the busiest instance of that run, waiting requests were above zero 6% to 18% of the time, in bursts, so the rule's 60 seconds of waiting were seldom met, while the quietest instance ran about two requests | L | Same |
+| The same hour, minutes 31 to 55, after `session set --instances 8`: 8 instances, about 4 students an instance. Mean running requests per instance 2.6 to 7.4, 2.8 times; waiting requests present up to 53% of the time on the busiest. The rebalance number was raised 10 times in 12 minutes, and the spread stayed 2.6 to 7.4 | L | Same |
+| S5 `4bit-baseline-11`, several agents, 600 s: 11 instances, 4 students an instance. Mean running requests per instance 3.0 to 5.2, 1.7 times; output 74 to 96 tokens/s per instance. The rebalance number was raised once | L | Same |
+| What the dry-run hour's 33 stand-in students got, two agents each, later turns only. Minutes 0 to 25, 11 instances: 4260 requests; time to first token 1.39 s median, 9.6 s at the 95th percentile; stream 31.4 tokens/s median, 16.5 for the slowest tenth; 89.8% of input cached | L | Same, from the stand-in students' own records |
+| Minutes 25 to 37, while the session was lowered to 8: 1497 requests; time to first token 2.04 s and 22.6 s; stream 21.9 and 9.2 tokens/s; 85.0% cached | L | Same |
+| Minutes 37 to 60, 8 instances: 2903 requests; time to first token 2.19 s and 18.6 s; stream 21.1 and 10.1 tokens/s; 86.8% cached | L | Same |
+| In the first 25 minutes, each student's own 95th percentile of time to first token ranged from 3.4 s to 13.7 s: the same class and load, a fourfold difference by the instance the student was kept on | L | Same |
+| Each raise drops the cookie of about a tenth of the class, chosen by a hash of the student and the number whatever instance the student is on, and each moved student's next turn pays its whole transcript in prefill. The gateway cannot aim a move at the busiest instance, because the cookie is opaque | L | The design's mechanism (section 5.5), read against `services/gateway/rhi_gateway/affinity.py` and `services/scaler/rhi_scaler/decide.py` |
+| How a pool of more than four instances keeps its students even | — | Gap: the owner's decision (section 5.5) |
+
 ## Known gaps
 
 Stated once more, because they are where the design could be wrong:
@@ -441,3 +458,4 @@ Stated once more, because they are where the design could be wrong:
 12. Which build of the coursework model to serve is open: the publisher's 8-bit build has not been run on its GPU, and what 4 bits cost in tool-call accuracy is unmeasured (E28, S3, S5).
 13. Students per instance rests on assumed gaps between turns and an assumed share of students with an agent running (E29, S5).
 14. What Auto Scaling does with an instance still starting when desired capacity is lowered, and how often it repeats a launch that found no capacity, are not documented (E32, S7).
+15. How a pool of more than four instances keeps its students even is open. Stickiness and the rebalance number left the busiest of 8 to 11 instances with 2.3 to 2.8 times the requests of the quietest, and raising the number every minute did not narrow it (E33). The owner chooses the mechanism (section 5.5).

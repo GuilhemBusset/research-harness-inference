@@ -224,6 +224,13 @@ Do these the day before the class.
    the first ones did, which may take as long. A number above the pool's `max_instances` is
    refused, and the session stays as it was (Check, step 2, raises the maximum).
 
+   Do not lower a session while a class works. The students of a released instance move to the
+   others with their transcripts, and each pays the whole transcript again on the next turn; with
+   about four students an instance the pool stays lopsided, and the rebalance number then rises
+   every minute without evening it (section 5.5 of the design). In a measured class, lowering 11
+   instances to 8 raised the 95th percentile of the wait for a first token from 9.6 s to 22.6 s.
+   Lower between exercises, or after the class.
+
    A later end, or a sooner one, as a time or as a length counted from the later of the session's
    start and now:
 
