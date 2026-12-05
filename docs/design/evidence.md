@@ -440,6 +440,22 @@ Observed in the load test of #960 on 2026-12-02: the coursework pool, its 4-bit 
 | Each raise drops the cookie of about a tenth of the class, chosen by a hash of the student and the number whatever instance the student is on, and each moved student's next turn pays its whole transcript in prefill. The gateway cannot aim a move at the busiest instance, because the cookie is opaque | L | The design's mechanism (section 5.5), read against `services/gateway/rhi_gateway/affinity.py` and `services/scaler/rhi_scaler/decide.py` |
 | How a pool of more than four instances keeps its students even | — | Gap: the owner's decision (section 5.5) |
 
+## E34. Time to first token with several agents, on an even pool
+
+Observed in round 2 of the load test of #960 on 2026-12-02: the coursework pool, its 4-bit build, `g7e.2xlarge`, stand-in classes only. The dry-run class ran 6 stand-in students with several agents each on 3 instances, two students an instance, for an hour. The students' figures come from their own records; the engines' from their gauges, sampled each minute, and their histograms over the same hour.
+
+| Claim | Level | Source |
+| --- | --- | --- |
+| The work was spread evenly: the busiest instance produced 1.02 times the output tokens of the quietest | L | #960's round 2 results; the engines' counters |
+| 2235 requests, none failed. Later turns: time to first token 1.23 s median, 7.4 s at the 95th percentile; stream 39.5 tokens/s median, 25.6 for the slowest tenth; 90.0% of input cached | L | Same, from the stand-in students' own records |
+| First turns: time to first token 9.2 s median, 18.5 s at the 95th percentile | L | Same |
+| Each student's own 95th percentile of time to first token was between 5.5 s and 9.1 s: all six above 5 s | L | Same |
+| Each instance ran 3 to 4 requests, with none waiting, at every sample. The engines' histograms, first turns included: queue 0.17 s median and 4.1 s at the 95th percentile, prefill 1.05 s and 8.3 s. The gateway's CPU stayed under 23% | L | Same, from the engines' gauges and histograms |
+| From three students an instance on an uneven pool (E33) to two on an even one, the 95th percentile of later turns went from 9.6 s to 7.4 s | L | This entry and E33 |
+| The hour held 211 first turns; the median one computed 55,557 tokens the cache did not hold | L | Same, from the stand-in students' own records |
+| The likely cause of the slow tail: a later turn whose few thousand new tokens share an engine step with another student's first turn waits for that prefill | M | Inference from the rows above; not yet shown |
+| What a lever of section 4.7 changes in that tail | — | Gap: not measured (section 7.3) |
+
 ## Known gaps
 
 Stated once more, because they are where the design could be wrong:
@@ -459,3 +475,4 @@ Stated once more, because they are where the design could be wrong:
 13. Students per instance rests on assumed gaps between turns and an assumed share of students with an agent running (E29, S5).
 14. What Auto Scaling does with an instance still starting when desired capacity is lowered, and how often it repeats a launch that found no capacity, are not documented (E32, S7).
 15. How a pool of more than four instances keeps its students even is open. Stickiness and the rebalance number left the busiest of 8 to 11 instances with 2.3 to 2.8 times the requests of the quietest, and raising the number every minute did not narrow it (E33). The owner chooses the mechanism (section 5.5).
+16. No measured density of the several-agents shape has met the 5 s objective for the time to first token: three students an instance on an uneven pool gave 9.6 s at the 95th percentile, two on an even pool 7.4 s (E33, E34). The shape is held to an objective of its own, 10 s at the 95th percentile, and the levers of section 4.7 that act on its slow tail are not measured (section 7.3).
