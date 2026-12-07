@@ -10,8 +10,9 @@ For the system as built and deployed, with a picture and one page per subsystem,
 | [`system-design.md`](system-design.md) | The design: AWS services, how the system works, why it should work, what it should serve, cost, risks, rollout, and the decisions that need the owner. Start here. |
 | [`evidence.md`](evidence.md) | The source behind every `[E n]` reference in the design, and how far each claim was verified. |
 | [`agent-session-evaluation.md`](agent-session-evaluation.md) | Operator-run experiment for sizing a class session and comparing model, host and vLLM configurations on course tasks. |
+| [`agent-hosts.md`](agent-hosts.md) | Draft design of one more subsystem: machines a student launches to run coding agents, reached with SSH, ended after one to eight hours. Not accepted: nothing of it is built. |
 
-**Status:** accepted on 2026-11-14 ([ADR 0002](../adr/0002-accept-the-system-design.md)), amended on 2026-11-21 ([ADR 0003](../adr/0003-sessions-only-and-usage-logged.md)). Where section 15 recommends an answer, the recommendation stands until the owner decides otherwise; the values it asks for are given when the work needs them.
+**Status:** the system design was accepted on 2026-11-14 ([ADR 0002](../adr/0002-accept-the-system-design.md)) and amended on 2026-11-21 ([ADR 0003](../adr/0003-sessions-only-and-usage-logged.md)). Where section 15 recommends an answer, the recommendation stands until the owner decides otherwise; the values it asks for are given when the work needs them. The agent hosts design is a draft of 2026-12-07: it changes nothing in the system design until an ADR accepts it, and its section 15 lists what the owner has to decide first.
 
 Reading order for a decision: section 0 of the design (summary and decisions at a glance), then section 15 (decisions for the owner), then sections 4.2 and 4.7 (which model, and what it should serve), then section 12 (what is evidence and what is still an assumption).
 
