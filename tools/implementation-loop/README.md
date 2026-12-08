@@ -6,8 +6,9 @@ without waiting for a person and without parking, until each issue is done, deli
 typed obligations, or (rarely, and visibly) failed.
 
 This is a vendored copy: the engine was written in another repository and is kept here with
-local patches, all listed in [`UPSTREAM.md`](UPSTREAM.md). Why this repository uses it, and what
-it changes: [ADR 0001](../../docs/adr/0001-software-factory.md). The engine's own design and
+local patches. [`UPSTREAM.md`](UPSTREAM.md) says where it came from and how to see the patches;
+each patch's reasons are in its pull request. Why this repository uses it, and what it changes:
+[ADR 0001](../../docs/adr/0001-software-factory.md). The engine's own design and
 rationale are the upstream ADRs
 [0008](https://github.com/GuilhemBusset/coding-agent-cursus/blob/main/docs/adr/0008-implement-loop.md),
 [0011](https://github.com/GuilhemBusset/coding-agent-cursus/blob/main/docs/adr/0011-autonomous-implement-loop.md)
