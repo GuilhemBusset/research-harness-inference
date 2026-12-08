@@ -31,9 +31,10 @@ You are the builder. Build this issue in your working directory, following your 
     committed.
 - `tests`: the test files you wrote or changed.
 - Any file is yours to change, tests and commands included, except a protected path the issue
-  does not name (below). An item you leave out of `commands` keeps the commands it had; an item
-  you list runs exactly the commands you give it from then on. The examiner reviews every change
-  in the diff, tests first: never weaken a test so that a change passes.
+  does not name (listed in the rules for every role). An item you leave out of `commands` keeps
+  the commands it had; an item you list runs exactly the commands you give it from then on. The
+  examiner reviews every change in the diff, tests first: never weaken a test so that a change
+  passes.
 - A command, and the reproduction of an open finding, count where the verifier runs them: in a
   throwaway copy of your commit, in the verifier's own environment, not in your worktree. When
   one fails there, the feedback carries what that run printed. Read it first. "It passes here"
@@ -46,13 +47,9 @@ You are the builder. Build this issue in your working directory, following your 
   with a `dispute` request, with that output as your evidence.
 - `requests`, typed, each decided by the other vendor (or the arbiter):
   - `protected_change`: a protected path the issue does not name that you must change (`paths`, and
-    why). A protected path is anything under `tools/implementation-loop/`, `tools/hygiene/`,
-    `.github/`, `.githooks/`, `tests/policy/`, `.claude/`, `.agents/` or `.codex/`, the pipeline
-    stack under `src/rhi/pipeline/`, the bootstrap policies under `setup/bootstrap/`, the gate
-    scripts in `scripts/`, the ruleset;
+    why);
   - `reclassify`: an agent item that needs a capability this host lacks (`item`, `capability`, and
     in `detail` the part agents still deliver);
-  - `depends`: an item needs another open issue (`item`, `depends_on`, `depends_quote`);
   - `dispute`: an open finding the item as written does not require (`finding`, your evidence).
 - If main's merge is in progress (the feedback says so), resolve every conflict marker in the files
   it names, keeping both sides' intent; do not run `git merge`, `commit` or `abort`.

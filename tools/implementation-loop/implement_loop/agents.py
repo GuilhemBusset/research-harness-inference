@@ -72,25 +72,23 @@ class PlanResult:
 
 @dataclass
 class Objection:
-    kind: str                          # misreading | classification | dependency | scenario
+    kind: str                          # misreading | dependency | scenario
     text: str
     item: str | None = None
     quote: str | None = None
-    proof: str | None = None           # classification: the proof kind it argues for
-    capability: str | None = None
     depends_on: int | None = None
     depends_quote: str | None = None
 
 
 @dataclass
 class Request:
-    kind: str     # protected_change | reclassify | depends | dispute
+    kind: str     # protected_change | reclassify | dispute
     detail: str
     paths: list[str] = field(default_factory=list)
     item: str | None = None
     finding: str | None = None
     capability: str | None = None
-    depends_on: int | None = None
+    depends_on: int | None = None      # unused, as is depends_quote: the live adapter still passes both
     depends_quote: str | None = None
     command: dict | None = None        # unused: what an earlier engine's command_change gave
     id: str = ""

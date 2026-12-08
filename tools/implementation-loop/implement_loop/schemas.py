@@ -32,13 +32,12 @@ ITEM_PLAN = obj(id=STR, reading=STR, proof=PROOF, capability=NSTR, agent_part=NS
                 depends_on=NINT, depends_quote=NSTR)
 PLAN = obj(items=arr(ITEM_PLAN), decisions=arr(DECISION), notes=STR)
 TRIAGE = obj(objections=arr(obj(
-    kind={"type": "string", "enum": ["misreading", "classification", "dependency", "scenario"]},
-    text=STR, item=NSTR, quote=NSTR, proof={"type": ["string", "null"]}, capability=NSTR,
-    depends_on=NINT, depends_quote=NSTR,
+    kind={"type": "string", "enum": ["misreading", "dependency", "scenario"]},
+    text=STR, item=NSTR, quote=NSTR, depends_on=NINT, depends_quote=NSTR,
 )))
 COMMAND = obj(criterion=STR, command=STR, cwd=STR, timeout_s=NINT)
 REQUEST = obj(
-    kind={"type": "string", "enum": ["protected_change", "reclassify", "depends", "dispute"]},
+    kind={"type": "string", "enum": ["protected_change", "reclassify", "dispute"]},
     detail=STR, paths=arr(STR), item=NSTR, finding=NSTR, capability=NSTR, depends_on=NINT, depends_quote=NSTR,
 )
 BUILD = obj(

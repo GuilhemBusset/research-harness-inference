@@ -51,19 +51,6 @@ class RecordedParks(EngineCase):
         self.assertEqual(self.store.issue(2).obligations[0]["detail"], "credentials:ANTHROPIC_API_KEY")
         self.assertNotIn("- [x] A recording", self.gh.issues[2]["body"], "an owner item is never ticked by the loop")
 
-    def test_41_an_undeclared_dependency_becomes_a_deferred_item(self):
-        """#41 parked: its A2 needed widget #47, which no blocked-by link declared."""
-        self.gh.add_issue(47, "Widget: agent-loop replay", "Doubles as the fallback player for the live demos.\n")
-        self.add_work(2, "docs/a.txt", "alpha", items=["`docs/a.txt` contains `alpha`.",
-                                                        "Each fallback plays in the replay widget."])
-        self.epic(2)
-        agents = Builder(self.scripts, requests={2: [Request("depends", "the replay widget is #47", item="D2",
-                                                              depends_on=47, depends_quote="fallback player for the live demos")]})
-        self.run_engine(agents=agents)
-        self.assertEqual(self.phase(2), Phase.DELIVERED)
-        ob = self.store.issue(2).obligations
-        self.assertEqual((ob[0]["kind"], ob[0]["issue"]), ("deferred", 47))
-
     def test_42_78_a_replan_keeps_the_branchs_tests(self):
         """#24, #30, #40, #41, #42: a redesign deleted tests its commands still ran; #42 and #78:
         its file list dropped work the branch had kept. A replan does neither."""

@@ -151,8 +151,8 @@ class CodexEscalationTests(unittest.TestCase):
         self.assertTrue(self.records()[-1]["escalated"])
 
     def test_a_decision_is_escalated_only_when_a_protected_change_is_among_the_requests(self):
-        self.decide("reclassify", "depends")
-        self.decide("depends", "protected_change")
+        self.decide("reclassify")
+        self.decide("reclassify", "protected_change")
         self.assertEqual(self.models(), ["", "gpt-6.2-astra"])
         self.assertNotIn("escalated", self.records()[0])
 
