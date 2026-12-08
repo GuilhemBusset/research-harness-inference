@@ -1,6 +1,6 @@
 # Evidence for the system design
 
-Every `[E n]` in [`system-design.md`](system-design.md) points here. Sources were fetched between 2026-11-11 and 2026-11-13; a row gives its own date where the date matters.
+Every `[E n]` in [`system-design.md`](system-design.md) and in [`agent-hosts.md`](agent-hosts.md) points here. Sources were fetched between 2026-11-11 and 2026-11-13; a row gives its own date where the date matters. Entries E35 to E43 belong to the agent hosts design; their sources were read on 2026-12-07, and those of E43 on 2026-12-08.
 
 How far each claim was verified:
 
@@ -456,6 +456,148 @@ Observed in round 2 of the load test of #960 on 2026-12-02: the coursework pool,
 | The likely cause of the slow tail: a later turn whose few thousand new tokens share an engine step with another student's first turn waits for that prefill | M | Inference from the rows above; not yet shown |
 | What a lever of section 4.7 changes in that tail | — | Gap: not measured (section 7.3) |
 
+## E35. Agent hosts: launch time, and what slows it
+
+| Claim | Level | Source |
+| --- | --- | --- |
+| AWS publishes no figure for the time from a launch to a usable instance | — | Not found |
+| A benchmark of 2021 on a `c5.xlarge`: the `RunInstances` call took about 1.5 s and the instance was `running` after about 6.9 s, whatever the image; from `running` to an open SSH port took 12.0 s on Ubuntu 20.04, 11.1 s on Amazon Linux 2, 1.2 s on Clear Linux | T | https://www.daemonology.net/blog/2021-08-12-EC2-boot-time-benchmarking.html |
+| A CI vendor's write-up: about 40 s from a cold launch to a ready runner; the first boot spent about 5 s in the kernel and 5 s in systemd because the volume loads its blocks on first read; starting a stopped instance took under 5 s | T | https://depot.dev/blog/faster-ec2-boot-time |
+| A CI write-up on Spot instances: 27 s at the median from the request to a working runner, of which 8 s before EC2 starts the instance, 5 s to start it, 8 s of kernel and first boot, about 6 s of the runner's own work. A baked image took 28 s where installing at boot took 63 to 68 s | T | https://dev.to/monei/where-28-seconds-go-320 |
+| A volume created from a snapshot loads each block from the snapshot the first time it is read. A provisioned initialization rate of 100 to 300 MiB/s can be set for a volume at launch, in the launch template; it is billed per GiB of snapshot data, and a region has a ceiling of 5,000 MiB/s over all the volumes initializing at once | P | https://docs.aws.amazon.com/ebs/latest/userguide/initalize-volume.html |
+| Fast Snapshot Restore costs $0.75 per snapshot per zone per hour, about $540 for thirty days, and a snapshot of 102 GiB or less earns 10 fast volumes an hour | P | https://docs.aws.amazon.com/ebs/latest/userguide/ebs-fast-snapshot-restore.html ; https://docs.aws.amazon.com/ebs/latest/userguide/volume-creation-credits.html |
+| gp3 storage costs $0.08 per GB-month and snapshots $0.05 per GB-month, so a 30 GiB volume is $2.40 a month, a third of a cent an hour | P for the prices; M for the arithmetic | https://aws.amazon.com/ebs/pricing/ |
+| Hibernation can be enabled only at launch, and Ubuntu 24.04 is not on its list of supported images | P | https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/hibernating-prerequisites.html |
+| A warm pool keeps pre-initialized, interchangeable instances for one Auto Scaling group | P | https://docs.aws.amazon.com/autoscaling/ec2/userguide/ec2-auto-scaling-warm-pools.html |
+| EventBridge Scheduler can call `TerminateInstances` at a set time through its universal target; a one-time schedule that has run still counts against the quota unless it was created to delete itself | P | https://docs.aws.amazon.com/scheduler/latest/UserGuide/managing-targets-universal.html ; https://docs.aws.amazon.com/scheduler/latest/UserGuide/scheduler-quotas.html |
+| The launch-to-ready budget of section 5.2 of the agent hosts design, 30 to 50 s to a ready host | M | Arithmetic on the three measurements above, none of them on this image or this family, with an estimate of 3 to 8 s for the enrolment that no measurement supports. Spikes S12 and S14 |
+| How long the Session Manager agent takes to register after boot | — | Not found. Spike S12 |
+
+## E36. Agent hosts: EC2 Instance Connect
+
+| Claim | Level | Source |
+| --- | --- | --- |
+| `SendSSHPublicKey` "pushes an SSH public key to the specified EC2 instance for use by the specified user. The key remains for 60 seconds." | L | https://docs.aws.amazon.com/ec2-instance-connect/latest/APIReference/API_SendSSHPublicKey.html |
+| The key is delivered through the instance's metadata, and the method "works for instances with public and private IP addresses": the caller needs the service's API, not a network path to the instance. `sshd` reads the key through an `AuthorizedKeysCommand` | L | https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/connect-linux-inst-eic.html ; https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-connect-methods.html |
+| "After connecting to an instance using EC2 Instance Connect, the connection persists until the SSH session is terminated." | L | Same pages |
+| It is preinstalled on "Ubuntu 20.04 or later". Keys may be RSA or ED25519 | L | https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-connect-set-up.html ; https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-connect-methods.html |
+| An image whose `sshd` already sets `AuthorizedKeysCommand` cannot use it: the installation "will not update them" | L | https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-connect-set-up.html |
+| The permission is on the instance, and can be limited by the instance's tags and by the operating-system user (`ec2:osuser`) | L | https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonec2instanceconnect.html ; https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-connect-configure-IAM-role.html |
+| EC2 Instance Connect Endpoint needs IAM credentials (`ec2-instance-connect:OpenTunnel`), limits a connection to one hour and an endpoint to 20 concurrent connections, not adjustable | P | https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/eice-quotas.html |
+| Whether the baked image's `sshd` settings keep it working, and whether the key is refused after 60 seconds | — | Gap: spike S14 |
+
+## E37. Agent hosts: Session Manager, and the signed data channel
+
+| Claim | Level | Source |
+| --- | --- | --- |
+| `StartSession` takes a target, a document and its parameters, and returns a session ID, a stream address and a token: "Returns a URL and token that can be used to open a WebSocket connection for sending input and receiving outputs." The token is "valid only long enough to ensure the connection is successful. Never share your session's token." | L | https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_StartSession.html |
+| AWS's own SSH configuration runs `AWS-StartSSHSession` with `portNumber` as a proxy command; SSH and port sessions need agent 3.0.222.0 or later | L | https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-getting-started-enable-ssh-connections.html ; https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-prerequisites.html |
+| The document's default port | — | Not found on an AWS page. The design passes the port explicitly |
+| The plugin is started as `session-manager-plugin '<the StartSession response>' <region> StartSession`; the AWS CLI and a SageMaker guide call it so, on a machine that holds the credentials | L | https://docs.aws.amazon.com/sagemaker/latest/dg/remote-access-local-ide-setup.html ; https://github.com/aws/session-manager-plugin/blob/1.2.764.0/src/sessionmanagerplugin/session/session.go ; https://raw.githubusercontent.com/aws/aws-cli/v2/awscli/customizations/sessionmanager.py |
+| That one party may start the session and another, with no AWS credentials, run the plugin | — | Not documented. It works today on the reading of the plugin's source below. Spike S13 |
+| Plugin 1.2.764.0, of 2025-11-19: "Added support for signing OpenDataChannel request". "Update your Session Manager plugin to version 1.2.764.0 or later. Session Manager will soon stop supporting earlier versions, and your operations might not succeed." It is the minimum supported version | L | https://docs.aws.amazon.com/systems-manager/latest/userguide/plugin-version-history.html ; https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html |
+| What the plugin attempts, at release 1.2.764.0: unless the stream address is already signed, it looks for AWS credentials on the machine and signs the opening of the WebSocket with them; with none it logs an error and attempts the opening unsigned; an environment variable skips the lookup. This is what the client does, not what the service accepts | L, read from the source at that release's tag, not run | https://github.com/aws/session-manager-plugin/blob/1.2.764.0/src/sessionmanagerplugin/session/sessionhandler.go |
+| AWS's sample policies for users allow `ssmmessages:OpenDataChannel` only on sessions tagged with the caller's own user ID | L | https://docs.aws.amazon.com/systems-manager/latest/userguide/getting-started-restrict-access-quickstart.html ; https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonmessagegatewayservice.html |
+| The date from which an unsigned opening is refused, and whether the signer must be the principal that started the session | — | Not found in an AWS source. An issue on a third-party project gives 2027-05-28 and "the same credentials" (T). The owner reads the AWS Health notice in the account |
+| Whether the service accepts a stream address signed by the party that started the session, and whether credentials narrowed by a session policy can start and open one | — | Gap: spike S13 |
+| No IAM condition key constrains the value of a session document's parameter, such as the port; a Session document owned by the stack, with its port fixed, can stand in for AWS's SSH document | M | From memory; not read. Spike S13 |
+| `ssm:StartSession` can be limited to instances by tag and to a document, and `ssm:SessionDocumentAccessCheck` makes the document check apply | L | https://docs.aws.amazon.com/service-authorization/latest/reference/list_awssystemsmanager.html ; https://docs.aws.amazon.com/systems-manager/latest/userguide/getting-started-restrict-access-examples.html |
+| "Logging isn't available for Session Manager sessions that connect through port forwarding or SSH." | L | https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-logging.html |
+| "By default, sessions time out after 20 minutes of inactivity", settable from 1 to 60 minutes for the account; there is no maximum duration by default | L | https://docs.aws.amazon.com/systems-manager/latest/userguide/session-preferences-timeout.html ; https://docs.aws.amazon.com/systems-manager/latest/userguide/session-preferences-max-timeout.html |
+| Whether SSH keepalives count as activity for that limit, and whether a session ends when its instance is terminated | — | Not found. Spike S13 |
+| The least an instance's role needs: `ssm:UpdateInstanceInformation` and four `ssmmessages` actions that create and open the control and data channels | L | https://docs.aws.amazon.com/systems-manager/latest/userguide/getting-started-create-iam-instance-profile.html |
+| The agent is listed as already installed on Ubuntu Server 22.04 and 24.04 images, possibly not at its latest version | L | https://docs.aws.amazon.com/systems-manager/latest/userguide/ami-preinstalled-agent.html |
+| The plugin is Apache-2.0, with installers for Windows, macOS and Linux | L | https://github.com/aws/session-manager-plugin ; https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html |
+
+## E38. Agent hosts: launch templates, user data and security groups
+
+| Claim | Level | Source |
+| --- | --- | --- |
+| "By default, the response to `PUT` requests has a response hop limit (time to live) of `1`"; with it, a call from a container "might not receive a response at all" | L | https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html |
+| User data: "you should not store sensitive data, such as passwords or long-lived encryption keys, as user data"; it is limited to 16 KB and is not copied into an image made from the instance | L | https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-metadata.html |
+| A launch template can name its image as `resolve:ssm:<parameter>`, resolved at launch; whoever launches needs `ssm:GetParameters` | L | https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/create-launch-template.html ; https://docs.aws.amazon.com/autoscaling/ec2/userguide/using-systems-manager-parameters.html |
+| Quotas: 5 security groups per network interface, 60 inbound and 60 outbound rules per group, 2,500 groups per region | L | https://docs.aws.amazon.com/vpc/latest/userguide/amazon-vpc-limits.html |
+| A rule that names a security group as its source lets the instances of that group reach the instances of the rule's group, "using the private IP addresses of the instances, over the specified protocol and port"; "No rules from the referenced security group are added to the security group that references it." A new group has no inbound rule, so nothing reaches it until one is added | L | https://docs.aws.amazon.com/vpc/latest/userguide/security-group-rules.html |
+
+## E39. Agent hosts: EC2 Image Builder
+
+| Claim | Level | Source |
+| --- | --- | --- |
+| `AWS::ImageBuilder::Image` builds an image when the stack creates the resource: "Image Builder launches an instance, applies your components, and creates an AMI." Its attribute `ImageId` is the image's ID | L | https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-imagebuilder-image.html |
+| Tests run on an instance started from the new image, before distribution: "Image Builder distributes your image only if all of the configured tests have succeeded." Tests are on by default | L | https://docs.aws.amazon.com/imagebuilder/latest/userguide/what-is-image-builder.html ; https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-properties-imagebuilder-image-imagetestsconfiguration.html |
+| The recipe, the infrastructure configuration and the tests are create-only properties of the resource: changing one replaces the image, which is a new build | L | CloudFormation's published schema for the resource, file `aws-imagebuilder-image.json` of the schema archive |
+| That the stack waits for the build and its tests, and fails when the image fails | — | Not stated in the resource's documentation. Seen in the create handler of the resource provider, whose repository is archived and whose handler dates from 2022: it reports progress until the image is available and fails when the image fails or is cancelled. The schema gives the handler a timeout of 720 minutes. An AWS guide shows the resource in progress during a build of "about 1 hour". https://github.com/aws-cloudformation/aws-cloudformation-resource-providers-imagebuilder/blob/master/image/src/main/java/software/amazon/imagebuilder/image/CreateHandler.java ; https://docs.aws.amazon.com/parallelcluster/latest/ug/building-custom-ami-v3.html . Spike S15 |
+| `DeletionSettings`, with an execution role: "Enables deletion of underlying resources of an image when it is replaced or deleted, including its Amazon Machine Images (AMIs), snapshots, or containers." Without it, deleting the image leaves them | L | https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-properties-imagebuilder-image-deletionsettings.html ; https://docs.aws.amazon.com/imagebuilder/latest/APIReference/API_DeleteImage.html |
+| The service-linked role is created "when you create your first Image Builder image". The image's `ExecutionRole`: "If you don't provide a role, Image Builder uses the Image Builder service-linked role in your account, and creates it if it doesn't exist." An execution policy for such a role was published on 2026-06-04 | L | https://docs.aws.amazon.com/imagebuilder/latest/userguide/image-builder-service-linked-role.html ; https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-imagebuilder-image.html ; https://docs.aws.amazon.com/imagebuilder/latest/userguide/security-iam-awsmanpol.html |
+| That a stack whose deployment role may not create a service-linked role can create the image when it names an execution role | — | Gap: the resource's create handler lists that permission in the schema. Spike S15 |
+| AWS asks for two managed policies on the build instance's role, Image Builder's own and `AmazonSSMManagedInstanceCore`, and a third only for container builds; Image Builder drives the build and test instances through Systems Manager's `RunCommand` | L | https://docs.aws.amazon.com/imagebuilder/latest/userguide/set-up-ib-env.html ; https://docs.aws.amazon.com/aws-managed-policy/latest/reference/EC2InstanceProfileForImageBuilder.html |
+| Whether a build works with a role written out without the parameter and secret reads of the second policy | — | Gap: spike S15 |
+| A distribution can write the new image's ID to an SSM parameter | L | https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-properties-imagebuilder-distributionconfiguration-ssmparameterconfiguration.html |
+| Ubuntu 24.04 LTS is a supported base | L | https://docs.aws.amazon.com/imagebuilder/latest/userguide/what-is-image-builder.html |
+| How long a build of this image takes: 20 to 60 minutes | M | An estimate from the AWS guide above. Spike S15 |
+
+## E40. Agent hosts: the instance family, prices, quotas and throttling
+
+| Claim | Level | Source |
+| --- | --- | --- |
+| `m7i-flex` has seven sizes, `large` to `16xlarge`, with 2 to 64 vCPUs and 4 GiB of memory per vCPU, on Intel Sapphire Rapids | L | https://docs.aws.amazon.com/ec2/latest/instancetypes/gp.html ; https://aws.amazon.com/ec2/instance-types/m7i/ |
+| "Flex instances provide reliable CPU resources to deliver a baseline CPU performance of 40%", with "the ability to scale up to 100% CPU for 95% of the time over a 24-hour window". AWS points work with "high sustained CPU" to the plain family, and prices the flex family 5% lower. What an instance gets the rest of the time is not stated | L | https://aws.amazon.com/ec2/faqs/ ; https://aws.amazon.com/blogs/aws/new-seventh-generation-general-purpose-amazon-ec2-instances-m7i-flex-and-m7i/ |
+| On-Demand Linux prices an hour, US East: `m7i-flex` 0.0958, 0.1915, 0.3830 and 0.7661 for `large` to `4xlarge`; `m7i` 0.1008 to 0.8064; `m7g` 0.0816 to 0.6528; `t3.large` 0.0832 | P | AWS's price map for On-Demand Linux in US East (N. Virginia), published 2026-12-03, read through the pricing page's data |
+| The quota "Running On-Demand Standard (A, C, D, H, I, M, R, T, Z) instances" defaults to 5 vCPUs, is shared by those families and is adjustable | P | https://docs.aws.amazon.com/ec2/latest/instancetypes/ec2-instance-quotas.html |
+| `InstanceLimitExceeded` can come unexpectedly "if you are launching and terminating instances rapidly, as terminated instances count toward your instance limit for a while after they've been terminated" | L | https://docs.aws.amazon.com/ec2/latest/devguide/eventual-consistency.html |
+| Request throttling: `RunInstances` has a bucket of 5 requests refilled at 2 a second; `TerminateInstances` 100 and 5 a second | P | https://docs.aws.amazon.com/ec2/latest/devguide/ec2-api-throttling.html |
+| Burstable instances start in unlimited mode, where surplus CPU costs $0.05 per vCPU-hour: a T instance at full use costs about one and a half times the M instance of its size | P | https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/burstable-performance-instances-unlimited-mode-concepts.html |
+| Spot prices were 43 to 63% under On-Demand, with an interruption frequency under 5% for `m7i-flex.xlarge` and `.2xlarge` and over 20% for most sizes of the plain families | P | AWS's Spot Instance Advisor data, read on 2026-12-07 |
+| A NAT gateway costs $0.045 an hour and $0.045 per GB processed; a public IPv4 address costs $0.005 an hour, in use or idle | L for the address, which the page gives for every commercial region; T for the NAT gateway, which the page prices in an example for another US East region | https://aws.amazon.com/vpc/pricing/ |
+| Section 11 of the agent hosts design: a student at every maximum runs 22 vCPUs for $1.05 an hour, $1.07 with six disks; 96 vCPUs cost $4.60 an hour, and $4.76 with the disks of 48 small hosts | M | Arithmetic on the prices above |
+| How students will use hosts: hours, sizes, how many at once | — | Not known. The plausible course of section 11.1 is an assumption |
+
+## E41. Agent hosts: API behaviours the lifecycle rests on, and limits per address
+
+| Claim | Level | Source |
+| --- | --- | --- |
+| `RunInstances` with a client token: "If you retry a request that completed successfully using the same client token and the same parameters, the retry succeeds without performing any further actions." With a subnet or a zone in the request the token is zonal: "the same client token can be used to launch instances in other Availability Zones in the Region." How long a token is remembered is not stated | L | https://docs.aws.amazon.com/ec2/latest/devguide/ec2-api-idempotency.html |
+| The EC2 API is eventually consistent: a describe call that follows a launch may not show the instance, and "If you get an `InvalidInstanceID.NotFound` error after running `TerminateInstances`, this does not mean that the instance is or will be terminated." | L | https://docs.aws.amazon.com/ec2/latest/devguide/eventual-consistency.html |
+| `TerminateInstances` "is idempotent; if you terminate an instance more than once, each call succeeds." A terminated instance stays visible for about an hour | L | https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_TerminateInstances.html |
+| With the shutdown behaviour `terminate`, `shutdown` or `poweroff` from inside the instance terminates it; `halt` does not | L | https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/Using_ChangingInstanceInitiatedShutdownBehavior.html |
+| A root volume attached at launch is "deleted by default when the instance terminates" | L | https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_TerminateInstances.html and the pages it links |
+| DynamoDB's time to live deletes expired items "within a few days of their expiration time", and until then they still appear in reads | L | https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/howitworks-ttl.html ; https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/ttl-expired-items.html |
+| IAM conditions for launching: the instance type, the launch template and that its resources are not overridden, the tags of the request, tagging only at creation, the tags of an instance for stopping and terminating it. None counts the instances a principal runs | P for the keys; M for the absence | https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ExamplePolicies_EC2.html |
+| A WAF rate-based rule "can take a scope-down statement, to narrow the scope of the requests that the rule tracks and rate limits", and both the negation and the IP-set match can be nested in it. AWS shows a negation in a scope-down statement, not this exact pair | L | https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-rate-based.html ; https://docs.aws.amazon.com/waf/latest/APIReference/API_RateBasedStatement.html ; https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-not.html |
+| Docker Hub: unauthenticated users get "100 per IPv4 address or IPv6 /64 subnet" pulls per 6 hours, a personal account 200; past it, pulls are refused with a 429 | L | https://docs.docker.com/docker-hub/usage/ ; https://docs.docker.com/docker-hub/usage/pulls/ |
+| `github.com`, `api.github.com`, `codeload.github.com`, `ghcr.io` and `public.ecr.aws` publish no IPv6 address; the package registries, Docker Hub and the model vendors' APIs do | P | DNS queries for AAAA records on 2026-12-07, with the system resolver and one public resolver |
+
+## E42. Agent hosts: the alternatives rejected
+
+| Claim | Level | Source |
+| --- | --- | --- |
+| Fargate does not allow privileged containers, devices or `tmpfs`, so no Docker daemon runs in a task. A shell is ECS Exec, which needs the IAM permission `ecs:ExecuteCommand` and has a fixed idle limit of 20 minutes | P | https://docs.aws.amazon.com/AmazonECS/latest/developerguide/fargate-tasks-services.html ; https://docs.aws.amazon.com/AmazonECS/latest/developerguide/ecs-exec.html |
+| ECS Managed Instances run Bottlerocket only, with no custom image and no SSH | P | https://docs.aws.amazon.com/AmazonECS/latest/developerguide/ManagedInstances.html |
+| A Bedrock AgentCore Runtime session on a microVM has at most 8 hours of compute, then starts afresh; Lambda's microVMs keep state for at most 8 hours behind an HTTPS endpoint. Neither offers SSH | P | https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-lifecycle-settings.html ; https://docs.aws.amazon.com/lambda/latest/dg/lambda-microvms-guide.html |
+| Nested virtualization is offered on `m7i-flex`, off unless asked for at launch. Firecracker published three security advisories in 2026 | L for the first; P for the second | https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/amazon-ec2-nested-virtualization.html ; https://github.com/firecracker-microvm/firecracker/security/advisories |
+| Coder: prebuilt workspaces and an enforced stop are in the paid edition, and the server needs PostgreSQL. Ona's runner for AWS needs its Enterprise plan. Daytona's repository was archived on 2026-10-03. E2B's stack needs bare metal or nested virtualization | P | https://coder.com/docs/admin/templates/managing-templates/schedule ; https://github.com/gitpod-io/terraform-aws-ona-runner ; https://github.com/daytonaio/daytona ; https://github.com/e2b-dev/infra |
+| Cloud9 is "no longer available to new customers"; CodeCatalyst closed to new customers on 2025-11-07 | P | https://docs.aws.amazon.com/cloud9/latest/user-guide/ ; https://docs.aws.amazon.com/codecatalyst/latest/userguide/doc-history.html |
+| Hosted environments exist outside AWS and are billed to the user's plan: the two harness vendors' cloud environments, and GitHub Codespaces at $0.18 an hour for 2 cores | P | https://code.claude.com/docs/en/cloud-environments ; https://learn.chatgpt.com/docs/environments/cloud-environments ; https://docs.github.com/en/billing/concepts/product-billing/github-codespaces |
+| VS Code's tunnels allow 10 per account, through the same GitHub or Microsoft account at both ends. Tailscale's free plan is for non-commercial use, with 6 users | P | https://code.visualstudio.com/docs/remote/tunnels ; https://tailscale.com/pricing |
+| An instance's signed identity document says which instance presents it and when that instance was launched (E43); it does not show that a request is fresh, and verifying it needs AWS's public certificate for the region | M | From memory for the verification; not read. The design does not use it |
+
+## E43. Agent hosts: enrolment over Run Command, transactions and instance state
+
+| Claim | Level | Source |
+| --- | --- | --- |
+| Run Command can be limited to one document and to tagged instances, in two statements: one names the document, the other the instances under the condition `ssm:resourceTag/<key>`. A command sent to a node without the tag is answered `AccessDenied` | L | https://docs.aws.amazon.com/systems-manager/latest/userguide/run-command-setting-up.html |
+| `GetCommandInvocation` returns the result of one command on one instance. "The Run Command API follows an eventual consistency model"; the output field holds "The first 24,000 characters written by the plugin to `stdout`"; a result that is not there yet is `InvocationDoesNotExist` | L | https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_GetCommandInvocation.html |
+| From version 3.3.40.0 the agent uses the `ssmmessages` endpoints when its role allows them, and receives Command documents over them; it reports to the service every five minutes | L | https://docs.aws.amazon.com/systems-manager/latest/userguide/systems-manager-setting-up-messageAPIs.html |
+| This repository already sends a fixed Command document to instances by tag, and already grants one role the launch of instances from one launch template with a tag required in the request: the pools' contract check, the spikes' role and the image promotion job | L | `src/rhi/pools/contract_check.py`, `src/rhi/pipeline/spikes.py`, `src/rhi/pipeline/image_promotion.py` |
+| "`TransactWriteItems` is a synchronous and idempotent write operation that groups up to 100 write actions in a single all-or-nothing operation", on items "in one or more DynamoDB tables within the same AWS account and in the same Region". "You can't target the same item with multiple operations within the same transaction" | L | https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis.html |
+| The instance identity document carries `pendingTime`, "The date and time that the instance was launched", and is generated when the instance is launched, stopped and started, or restarted | L | https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instance-identity-documents.html |
+| An instance that is ending passes through `shutting-down` to `terminated`. "As soon as the status of an instance changes to `shutting-down` or `terminated`, you stop incurring charges for that instance." | L | https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-lifecycle.html |
+| What a command meets that is sent to an instance whose agent has not registered yet: a refusal by the service | M | From memory; not read. Spike S14 |
+| How long the enrolment takes, from the request for an attempt to the result read: 3 to 8 s | M | An estimate with no measurement behind it. Spikes S12 and S14 |
+| OpenSSH runs a proxy command to open the connection, and reads its known-hosts files when it checks the SSH host key that the server then presents, so a file the proxy command wrote is the one read. `KnownHostsCommand` came with OpenSSH 8.5, which is later than the OpenSSH that Windows 10 ships | M | From memory; not read. Spike S13 |
+| IAM's policy simulator evaluates the policies of a deployed role for an action, a resource and context keys that the caller supplies. It does not call the service, so it does not show which keys the service supplies | M | From memory; not read. Spike S18 |
+| A CloudWatch alarm on a standard metric costs about $0.10 a month and a custom metric about $0.30 | M | From memory; not read |
+
 ## Known gaps
 
 Stated once more, because they are where the design could be wrong:
@@ -476,3 +618,15 @@ Stated once more, because they are where the design could be wrong:
 14. What Auto Scaling does with an instance still starting when desired capacity is lowered, and how often it repeats a launch that found no capacity, are not documented (E32, S7).
 15. How a pool of more than four instances keeps its students even is open. Stickiness and the rebalance number left the busiest of 8 to 11 instances with 2.3 to 2.8 times the requests of the quietest, and raising the number every minute did not narrow it (E33). The owner chooses the mechanism (section 5.5).
 16. No measured density of the several-agents shape has met the 5 s objective for the time to first token: three students an instance on an uneven pool gave 9.6 s at the 95th percentile, two on an even pool 7.4 s (E33, E34). The shape is held to an objective of its own, 10 s at the 95th percentile, and the levers of section 4.7 that act on its slow tail are not measured (section 7.3).
+
+For the agent hosts design ([`agent-hosts.md`](agent-hosts.md)):
+
+17. The hand-off of a Session Manager session to a machine with no AWS credentials is not a documented use. What the plugin attempts without credentials is read from its source; what the service accepts, and until when, is not known. The design builds on neither: two signed forms replace it, each a different decision about trust, and neither has been tried (E37, S13).
+18. The time from a launch to a ready host is arithmetic on three third-party measurements of other images on other instance types, with an unmeasured estimate for the enrolment; the agent's registration time is unknown (E35, E43, S12).
+19. That a stack waits for an image build and fails with it is read from an archived provider's source, and that the build works under the bounded deployment role with no service-linked role is untried (E39, S15).
+20. Whether SSH keepalives hold a Session Manager session past its idle limit is not documented (E37, S13).
+21. The enrolment over Run Command is untried on the hosts' image: each part is documented or used in this repository, and what a command meets before the agent has registered is from memory (E43, S14).
+22. How students will use hosts is unknown: every cost in section 11 beyond the list prices and the worst cases is an assumption (E40).
+23. The NAT gateway's price is the one AWS prints for another region of US East; the hosts' share of its data is unknown until a class runs (E40).
+24. The roles' conditions are each documented, and untried together. The policy simulator checks their logic and not which condition keys EC2 supplies, so some denied cases stay untried (E41, E43, S18).
+25. Three statements are from memory with nothing read behind them: that no IAM condition fixes a session document's parameter and that a document of the stack can fix the port; the order in which OpenSSH runs a proxy command and reads its known-hosts files; the prices of an alarm and of a custom metric (E37, E43).
