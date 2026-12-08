@@ -234,7 +234,7 @@ def pytest_cmdline_main(config):
             {"cwd": invocation["cwd"], "rootdir": None, "exitstatus": 0, "cases": [], "collected": []},
             invocation["report_dir"]):
         invocation["unfinished"] = False
-        if invocation.get("claimed") and not any(other["unfinished"] for other in INVOCATIONS.values()):
+        if invocation.get("claimed") and not any(other["unfinished"] for other in list(INVOCATIONS.values())):
             os.environ.pop(OWNER, None)
 
 
