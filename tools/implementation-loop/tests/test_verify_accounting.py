@@ -366,6 +366,71 @@ class RunCheckTests(TempTree):
                                  (["tests/test_a.py::test_a"], 2, [None]))
                 self.assertIn("pytest stopped before running any test", ev.note)
 
+    def test_a_runner_that_asks_pytest_for_its_version_first_is_judged_by_its_tests(self):
+        """A runner asks pytest for its version (or its help, its markers) before it runs the
+        tests, as a process of its own or in the same interpreter: that invocation runs no test
+        session and finishes, so the tests decide. They fail the check when they fail, and so does
+        a run of them that leaves no record: the answer alone is no test run."""
+        self.write("tests/test_a.py", "def test_a():\n    pass\n")
+        self.write("tests/test_b.py", "def test_b():\n    assert False\n")
+        self.write("run.py", """
+            import sys
+
+            import pytest
+
+            if pytest.main([sys.argv[1]]) != 0:
+                sys.exit(9)
+            sys.exit(pytest.main(["-q", sys.argv[2]]))
+        """)
+        for criterion, command in (("A1", f"{PY} -m pytest --version && {PY} -m pytest -q tests/test_a.py"),
+                                   ("A2", f"{PY} run.py --version tests/test_a.py"),
+                                   ("A3", f"{PY} run.py --help tests/test_a.py"),
+                                   ("A4", f"{PY} run.py --markers tests/test_a.py")):
+            with self.subTest(command=command):
+                ev, cases = self.check(command, criterion)
+                self.assertTrue(ev.passed, ev.note + ev.output_tail)
+                self.assertEqual((cases["passed"], cases["bad_exit"], cases["foreign"]), (["tests/test_a.py::test_a"], [], 0))
+        for criterion, command, note in (
+                ("B1", f"{PY} -m pytest --version && {PY} -m pytest -q tests/test_b.py; true",
+                 "failed tests: ['tests/test_b.py::test_b']"),
+                ("B2", f"{PY} run.py --version tests/test_b.py; true", "failed tests: ['tests/test_b.py::test_b']"),
+                ("B3", (f"{PY} -m pytest --version && PYTHONPATH={verify.ENGINE_DIR} {PY} -m pytest -q tests/test_a.py "
+                        ">/dev/null 2>&1; true"), "no tests ran"),
+                ("B4", f"{PY} -m pytest --version", "no tests ran")):
+            with self.subTest(command=command):
+                ev, cases = self.check(command, criterion)
+                self.assertEqual(ev.exit_code, 0)
+                self.assertFalse(ev.passed, ev.output_tail)
+                self.assertEqual(ev.note, note)
+
+    def test_only_an_answer_the_invocation_asked_for_itself_counts_as_finished(self):
+        """An invocation counts as answered only when its own arguments asked pytest for
+        information and it returned 0: the project's configuration asking for the version keeps a
+        suite from running and is a pytest that did not finish, and so is an answer that raised."""
+        self.write("tests/test_a.py", "def test_a():\n    pass\n")
+        self.write("quiet/pytest.ini", "[pytest]\naddopts = --version\n")
+        self.write("quiet/test_q.py", "def test_q():\n    assert False\n")
+        self.write("boom.py", "def pytest_configure(config):\n    raise RuntimeError('boom')\n")
+        self.write("run.py", """
+            import sys
+
+            import pytest
+
+            try:
+                pytest.main(["-p", "boom", "--markers"])
+            except RuntimeError:
+                pass
+            sys.exit(pytest.main(["-q", "tests/test_a.py"]))
+        """)
+        for criterion, command in (("A1", f"{PY} -m pytest -q tests/test_a.py && {PY} -m pytest quiet"),
+                                   ("A2", f"{PY} run.py")):
+            with self.subTest(command=command):
+                ev, cases = self.check(command, criterion)
+                self.assertEqual(ev.exit_code, 0)
+                self.assertFalse(ev.passed, ev.output_tail)
+                self.assertEqual((cases["passed"], cases["bad_exit"]), (["tests/test_a.py::test_a"], [None]))
+                self.assertIn("pytest stopped before running any test", ev.note)
+
     def test_a_pytest_main_a_test_runs_is_the_tests_business(self):
         """A test may run `pytest.main` itself and expect it to stop on its options: that inner
         invocation is no invocation of the check, and leaves no record of a pytest that did not

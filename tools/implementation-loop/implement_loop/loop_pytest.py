@@ -17,7 +17,10 @@ Each pytest session writes `<LOOP_REPORT_DIR>/run-<pid>-<time_ns>.json`:
 collect), xfailed or xpassed. Ids are relative to LOOP_REPO_ROOT, whatever pytest's rootdir
 is: `services/api/tests/test_x.py::TestA::test_b[1]`. `collected` is what the
 session selected, after `-k`/`-m` deselection. `plugin` is the resolved path of the file that
-wrote the record: the verifier takes the records of the engine's own file alone.
+wrote the record: the verifier takes the records of the engine's own file alone. A pytest
+invocation that runs no session records itself too: one that answered with information its own
+arguments asked for (`--version`, `--help`, `--markers`) as a run that finished with no test
+(`exitstatus` 0, no cases), and one that did not finish at exit (`exitstatus` null).
 
 A pytest invocation started without both LOOP_REPORT_DIR and LOOP_REPO_ROOT records nothing;
 this is read for each invocation, as the plugin is registered for it, so a test that clears or
@@ -32,6 +35,7 @@ from __future__ import annotations
 import atexit
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -43,8 +47,9 @@ OWNER = "LOOP_PYTEST_PID"   # the recording pytest process; its child processes 
 # The pytest invocations of this interpreter that record (one plugin manager each: a command
 # line, a `pytest.main`), each with its directories, the directory it started in, and whether it
 # is unfinished: from the moment the plugin is registered for it until its session records
-# itself, unless a test of a session recording now in the same thread runs it (that is the
-# test's business, not an invocation of the check); and, per thread, the sessions recording now.
+# itself, or it records the information its own arguments asked for (`pytest_cmdline_main`),
+# unless a test of a session recording now in the same thread runs it (that is the test's
+# business, not an invocation of the check); and, per thread, the sessions recording now.
 # Every copy of this file the interpreter loads shares them, on `sys`; nothing outside the
 # interpreter (its environment, which a command can set and `exec` keeps) says an invocation
 # recorded.
@@ -197,6 +202,32 @@ def pytest_addoption(parser, pluginmanager) -> None:
         recording = _recording()
         if recording is not None:
             INVOCATIONS[pluginmanager] = {**recording, "cwd": os.getcwd(), "unfinished": not _running()}
+
+
+def _asks_for_information(args) -> bool:
+    """Whether an invocation's own arguments (its command line, the list given `pytest.main`, not
+    the project's configuration) ask pytest for information instead of tests: its version, its
+    help or the markers."""
+    args = list(args)
+    if "--" in args:
+        args = args[:args.index("--")]
+    return any(re.fullmatch(r"-V+|--version|-h|--help|--markers", str(arg)) for arg in args)
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_cmdline_main(config):
+    """An invocation that answers with information its own arguments asked for (`pytest
+    --version` before the tests) runs no session: when it returns 0, it records a pytest that
+    finished and ran no test, rather than one that did not finish. One that raised or returned
+    another status still leaves, at exit, the record of a pytest that did not finish."""
+    outcome = yield
+    invocation = INVOCATIONS.get(config.pluginmanager)
+    if invocation is None or not invocation["unfinished"] or outcome.excinfo is not None or outcome.get_result() != 0:
+        return
+    if _asks_for_information(getattr(getattr(config, "invocation_params", None), "args", ())) and _write(
+            {"cwd": invocation["cwd"], "rootdir": None, "exitstatus": 0, "cases": [], "collected": []},
+            invocation["report_dir"]):
+        invocation["unfinished"] = False
 
 
 @pytest.hookimpl(tryfirst=True)
