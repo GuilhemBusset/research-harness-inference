@@ -62,12 +62,14 @@ INVOCATIONS, _THREAD = getattr(sys, _KEY)
 
 def _recording() -> dict | None:
     """What an invocation that starts now records into: the verifier's directories, or None when
-    they are not both set or another process records this one (OWNER)."""
+    they are not both set or another process records this one (OWNER); and whether it claimed
+    this process (`claimed`: OWNER was not set yet)."""
     report_dir, repo_root = os.environ.get("LOOP_REPORT_DIR"), os.environ.get("LOOP_REPO_ROOT")
     if not (report_dir and repo_root) or os.environ.get(OWNER, str(os.getpid())) != str(os.getpid()):
         return None
+    claimed = OWNER not in os.environ
     os.environ[OWNER] = str(os.getpid())
-    return {"report_dir": report_dir, "repo_root": repo_root}
+    return {"report_dir": report_dir, "repo_root": repo_root, "claimed": claimed}
 
 
 def _running() -> list:
@@ -219,7 +221,11 @@ def pytest_cmdline_main(config):
     """An invocation that answers with information its own arguments asked for (`pytest
     --version` before the tests) runs no session: when it returns 0, it records a pytest that
     finished and ran no test, rather than one that did not finish. One that raised or returned
-    another status still leaves, at exit, the record of a pytest that did not finish."""
+    another status still leaves, at exit, the record of a pytest that did not finish.
+
+    Having run no test, it gives back the claim on this process it made (OWNER), unless another
+    invocation is unfinished: a pytest the process starts afterwards is one of the command's own
+    runs, recorded, not a fixture of a test."""
     outcome = yield
     invocation = INVOCATIONS.get(config.pluginmanager)
     if invocation is None or not invocation["unfinished"] or outcome.excinfo is not None or outcome.get_result() != 0:
@@ -228,6 +234,8 @@ def pytest_cmdline_main(config):
             {"cwd": invocation["cwd"], "rootdir": None, "exitstatus": 0, "cases": [], "collected": []},
             invocation["report_dir"]):
         invocation["unfinished"] = False
+        if invocation.get("claimed") and not any(other["unfinished"] for other in INVOCATIONS.values()):
+            os.environ.pop(OWNER, None)
 
 
 @pytest.hookimpl(tryfirst=True)

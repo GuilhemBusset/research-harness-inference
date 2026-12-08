@@ -368,9 +368,11 @@ class RunCheckTests(TempTree):
 
     def test_a_runner_that_asks_pytest_for_its_version_first_is_judged_by_its_tests(self):
         """A runner asks pytest for its version (or its help, its markers) before it runs the
-        tests, as a process of its own or in the same interpreter: that invocation runs no test
-        session and finishes, so the tests decide. They fail the check when they fail, and so does
-        a run of them that leaves no record: the answer alone is no test run."""
+        tests, as a process of its own, in the same interpreter, or in the same interpreter before
+        it starts pytest as another process: that invocation runs no test session and finishes, so
+        the tests decide. They fail the check when they fail, also when the runner ignores how its
+        pytest process exits, and so does a run of them that leaves no record: the answer alone is
+        no test run."""
         self.write("tests/test_a.py", "def test_a():\n    pass\n")
         self.write("tests/test_b.py", "def test_b():\n    assert False\n")
         self.write("run.py", """
@@ -382,10 +384,20 @@ class RunCheckTests(TempTree):
                 sys.exit(9)
             sys.exit(pytest.main(["-q", sys.argv[2]]))
         """)
+        self.write("spawn.py", """
+            import subprocess
+            import sys
+
+            import pytest
+
+            pytest.main(["--version"])
+            subprocess.call([sys.executable, "-m", "pytest", "-q", sys.argv[1]])
+        """)
         for criterion, command in (("A1", f"{PY} -m pytest --version && {PY} -m pytest -q tests/test_a.py"),
                                    ("A2", f"{PY} run.py --version tests/test_a.py"),
                                    ("A3", f"{PY} run.py --help tests/test_a.py"),
-                                   ("A4", f"{PY} run.py --markers tests/test_a.py")):
+                                   ("A4", f"{PY} run.py --markers tests/test_a.py"),
+                                   ("A5", f"{PY} spawn.py tests/test_a.py")):
             with self.subTest(command=command):
                 ev, cases = self.check(command, criterion)
                 self.assertTrue(ev.passed, ev.note + ev.output_tail)
@@ -394,9 +406,11 @@ class RunCheckTests(TempTree):
                 ("B1", f"{PY} -m pytest --version && {PY} -m pytest -q tests/test_b.py; true",
                  "failed tests: ['tests/test_b.py::test_b']"),
                 ("B2", f"{PY} run.py --version tests/test_b.py; true", "failed tests: ['tests/test_b.py::test_b']"),
-                ("B3", (f"{PY} -m pytest --version && PYTHONPATH={verify.ENGINE_DIR} {PY} -m pytest -q tests/test_a.py "
+                ("B3", f"{PY} spawn.py tests/test_b.py; {PY} -m pytest -q tests/test_a.py",
+                 "failed tests: ['tests/test_b.py::test_b']"),
+                ("B4", (f"{PY} -m pytest --version && PYTHONPATH={verify.ENGINE_DIR} {PY} -m pytest -q tests/test_a.py "
                         ">/dev/null 2>&1; true"), "no tests ran"),
-                ("B4", f"{PY} -m pytest --version", "no tests ran")):
+                ("B5", f"{PY} -m pytest --version", "no tests ran")):
             with self.subTest(command=command):
                 ev, cases = self.check(command, criterion)
                 self.assertEqual(ev.exit_code, 0)
