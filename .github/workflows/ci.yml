@@ -79,8 +79,8 @@ jobs:
         run: |
           "$RUNNER_TEMP/bin/gitleaks" git --no-banner --redact --verbose --log-opts=--all .
 
-  # Shell and JSON syntax, the lock, ruff, ty; the skill copies; the backlog drafts; the
-  # workflows themselves; and, on a pull request, the acceptance checks the implement loop locked.
+  # Shell and JSON syntax, the lock, ruff, ty; the skill copies; the backlog drafts; and the
+  # workflows themselves.
   checks:
     if: github.event_name != 'push'
     runs-on: ubuntu-24.04
@@ -127,14 +127,6 @@ jobs:
       - name: Workflow lint
         run: |
           "$RUNNER_TEMP/bin/actionlint" -shellcheck= -pyflakes= -color
-
-      # Acceptance checks the implement loop committed stay untouched on their branch.
-      - name: Loop-locked acceptance checks unchanged
-        if: github.event_name == 'pull_request'
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
-        run: bash scripts/check-loop-guard.sh "$BASE" "$HEAD"
 
   # The repository's own tests (pyproject.toml, testpaths): the tooling's today, the CDK
   # assertion and policy tests (tests/, tests/policy/) as the backlog adds them. Then the ship

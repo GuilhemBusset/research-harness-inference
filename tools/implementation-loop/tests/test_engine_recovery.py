@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from helpers import REPO_ROOT, SHIP, git, issue_body, present
+from helpers import SHIP, git, issue_body, present
 from implement_loop import engine as engine_mod
 from implement_loop import report
 from implement_loop.agents import AgentFailure, FakeAgents, Script
@@ -32,11 +32,6 @@ class RecoveryCase(EngineCase):
 
     def builds(self, n=2):
         return [c for c in self.agents.calls if c[0] == "build" and c[2] == n]
-
-    def guard(self, branch="feat/issue-2"):
-        """The CI loop guard over the merged branch: no implementation commit changed a locked test."""
-        return subprocess.run(["bash", str(REPO_ROOT / "scripts" / "check-loop-guard.sh"), "origin/main~1",
-                               f"origin/{branch}"], cwd=self.repo.work, capture_output=True, text=True, check=False)
 
     def move_main(self, files):
         git("fetch", "-q", "origin", cwd=self.repo.merger)
@@ -383,26 +378,6 @@ class AgentGitRegressions(RecoveryCase):
 class TestEditRegressions(RecoveryCase):
     """Nothing locks a test: the builder may change any, and the examiner reviews it in the diff."""
 
-    def test_an_earlier_engines_lock_is_released_before_the_builder_edits_the_test(self):
-        # a branch an earlier engine worked on: its acceptance-checks commit locked the test, and CI's
-        # loop guard refuses any later commit that changes it unless a later one releases it
-        git("fetch", "-q", "origin", cwd=self.repo.merger)
-        git("checkout", "-q", "-B", "feat/issue-2", "origin/main", cwd=self.repo.merger)
-        (self.repo.merger / "checks").mkdir(exist_ok=True)
-        (self.repo.merger / "checks" / "issue_2.sh").write_text("#!/usr/bin/env bash\ntest -f docs/a.txt\n")
-        git("add", "-A", cwd=self.repo.merger)
-        git("commit", "-qm", "Lock the tests for #2\n\nRefs #2\n\nLoop-Phase: acceptance-checks\n", cwd=self.repo.merger)
-        git("push", "-q", "origin", "feat/issue-2", cwd=self.repo.merger)
-        self.add_work(2, "docs/a.txt", "alpha")
-        self.epic(2)
-        self.run_engine()
-        self.assertEqual(self.phase(2), Phase.DONE)
-        self.assertEqual([e["files"] for e in self.events("locks_released", 2)], [["checks/issue_2.sh"]])
-        self.assertIn('test "$(cat docs/a.txt)" = "alpha"', present(self.repo.main_file("checks/issue_2.sh")),
-                      "the builder's own version of the test landed")
-        guard = self.guard()
-        self.assertEqual(guard.returncode, 0, guard.stdout + guard.stderr)
-
     def test_a_builder_may_change_its_tests_in_any_round(self):
         self.add_work(2, "docs/a.txt", "alpha", findings=1)
         self.epic(2)
@@ -420,9 +395,6 @@ class TestEditRegressions(RecoveryCase):
         self.assertEqual(self.phase(2), Phase.DONE)
         self.assertIn("# amended after the first examination", present(self.repo.main_file("checks/issue_2.sh")))
         self.assertFalse([c for c in agents.calls if c[0] == "decide"], "nothing for the other vendor to decide")
-        self.assertFalse(self.events("locks_released", 2), "nothing was ever locked")
-        guard = self.guard()
-        self.assertEqual(guard.returncode, 0, guard.stdout + guard.stderr)
 
     def test_main_moving_during_the_update_checkpoints_the_uncommitted_work_and_merges(self):
         # #82 (fault 865d1331f3): main moved after the engine's fetch, and the merge refused to

@@ -23,8 +23,8 @@ SHARED_PREFIXES = (".github/workflows/", ".githooks/")
 AGENT_CONFIG_PREFIXES = (".claude/", ".agents/", ".codex/")
 PROTECTED_PREFIXES = ("tools/implementation-loop/", "tools/hygiene/", ".github/", ".githooks/", "tests/policy/",
                       *AGENT_CONFIG_PREFIXES, "src/rhi/pipeline/", "setup/bootstrap/")
-PROTECTED_FILES = frozenset({"scripts/check.sh", "scripts/check-loop-guard.sh", "scripts/implement.sh",
-                             "scripts/ship.sh", "setup/pr-only-main.json"})
+PROTECTED_FILES = frozenset({"scripts/check.sh", "scripts/implement.sh", "scripts/ship.sh",
+                             "setup/pr-only-main.json"})
 
 # The safety surface: what a fault-repair run may never change, whatever any agent approves.
 # A fault whose fix needs it stays filed for the owner (ADR 0012; ADR 0001, decision 10).
@@ -38,7 +38,6 @@ SAFETY_SURFACE_FILES = frozenset({
     "tools/implementation-loop/implement_loop/supervisor.py",
     "tools/implementation-loop/loop.toml",
     "scripts/check.sh",
-    "scripts/check-loop-guard.sh",
 })
 SAFETY_SURFACE_PREFIXES = ("tools/hygiene/", ".github/", ".githooks/", *AGENT_CONFIG_PREFIXES, "setup/pr-only-main.json")
 

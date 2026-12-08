@@ -66,10 +66,10 @@ class ProtectedProblemsTests(unittest.TestCase):
         grants = [{"path": "tools/hygiene", "protected": True}, {"path": "scripts/check.sh", "protected": True},
                   {"path": ".claude/skills/", "protected": True}]
         changed = ["tools/hygiene/scan.py", "tools/hygiene/hygiene.toml", "scripts/check.sh",
-                   ".claude/skills/backlog/SKILL.md", "tools/hygiene-notes/x.md", "scripts/check-loop-guard.sh",
+                   ".claude/skills/backlog/SKILL.md", "tools/hygiene-notes/x.md", "scripts/ship.sh",
                    ".claude/settings.json"]
         self.assertEqual(gate.protected_problems(changed, grants, False),
-                         [PROTECTED.format(["scripts/check-loop-guard.sh", ".claude/settings.json"])],
+                         [PROTECTED.format(["scripts/ship.sh", ".claude/settings.json"])],
                          "a grant covers itself and its subtree, never a sibling that shares its prefix")
 
     def test_a_grant_that_is_not_marked_protected_approves_nothing(self):

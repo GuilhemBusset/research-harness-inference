@@ -35,7 +35,7 @@ class CommittedProbeTests(unittest.TestCase):
         self.assertTrue(self.engine._drop_probes(8, wt))
         st = self.engine.store.issue(8)
         self.assertFalse((wt / probe).exists())
-        self.assertEqual(commits, [{"unlocks": [probe]}], "released in CI's loop guard as it leaves")
+        self.assertEqual(commits, [{"unlocks": [probe]}], "released by name as it leaves")
         self.assertEqual((st.probes, st.commands), ([], [builder]))
         self.assertEqual((st.findings[0]["reproduction"], st.findings[0][engine_module.PROBE_TEXT]),
                          (f"bash {probe}", "#!/usr/bin/env bash\ntest -f edge_8.txt\n"), "its finding still runs it")

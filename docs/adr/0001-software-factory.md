@@ -355,9 +355,10 @@ are recorded here as proposed and are part of what the owner approves.
    `protected_change` request, the examiner's certificate, `required` on the merged head (CI runs
    every test on each pull request and on each push to `main`), and the deployment verdict of
    point 5 with its fix-forward and revert. In the gate table of point 4, the verifier's row now
-   reads "Issue commands and adopted probes; protected paths; skip accounting". An acceptance-checks
-   commit an earlier engine made on a branch still binds CI's loop guard, so before the builder
-   works on such a branch the engine releases what it locked, once.
+   reads "Issue commands and adopted probes; protected paths; skip accounting". CI's loop guard
+   (`scripts/check-loop-guard.sh`), which held what an earlier engine's acceptance-checks commits
+   locked, was removed on 2026-12-08, once no open branch carried one; CI's row in that table no
+   longer lists it.
 11. **No supervision deadline, no fault issue for a stall, no re-run of CI (2026-11-21).** A
     supervision is bounded by its 10 engine runs and the per-issue ceilings, which keep it
     finite; it has no deadline of its own, and what sequences supervisions over time runs
