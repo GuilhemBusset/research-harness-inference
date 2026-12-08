@@ -25,6 +25,12 @@ ENV VLLM_NO_USAGE_STATS=1 \
     DO_NOT_TRACK=1 \
     HF_HUB_OFFLINE=1
 
+# How long vLLM's server keeps an idle connection open, in whole seconds (read as an int by
+# vllm/envs.py at the tag; 5 by default). It outlasts the internal load balancer's idle timeout,
+# IDLE_TIMEOUT_SECONDS in src/rhi/pools/routing.py, so the load balancer is always the side that
+# closes an idle connection and never sends a request on one the engine is closing.
+ENV VLLM_HTTP_TIMEOUT_KEEP_ALIVE=1260
+
 COPY entrypoint.sh /usr/local/bin/rhi-entrypoint.sh
 # Beside the entry point, which runs it from its own folder for a pool on the fallback loader.
 COPY fetch_model.py /usr/local/bin/fetch_model.py

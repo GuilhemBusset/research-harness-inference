@@ -27,7 +27,20 @@ recording machine's home directory becomes `NEUTRAL_HOME` and its user name beco
 wherever any of them appears in a request or an answer, percent-encoded as in a URL or escaped as
 in a JSON text as well; what the wire format itself writes (its field names, block types, media
 types, roles, a pool's name, the `claude-` of a model's name, a stream's `[DONE]`) keeps a user name
-that happens to be one of its words. A string that holds JSON (a tool call's `arguments`) is
+that happens to be one of its words. A harness writes public URLs of its vendor in its own text:
+Claude Code writes its product page in the first user block of every request, and its system
+prompt and tools can name its documentation and its issue tracker. The scrubber's rule `host`
+refuses any host outside `example.com`, so each name of `HARNESS_URLS` (`claude.com` and
+`anthropic.com` with the names below them, `github.com/anthropics/`) becomes `HARNESS_HOST`, in the
+same spellings and in ASCII's letter case only, where it stands as a whole name: no letter, digit or
+hyphen, however written, stands just before it or just after its host part, nor one beyond the
+underscores Markdown writes around a name (`_claude.com_`), so a host that only ends with one of them
+(`not_claude.com`), or only looks like one, is kept, and refused. A name below `claude.com` or
+`anthropic.com` becomes `HARNESS_HOST` whole, however its labels are written and in any alphabet; a
+name with an empty label is another name, and is refused. The `/` that closes
+`github.com/anthropics/`, and a `/`, `?` or `#` percent-encoded or escaped just after a host, are
+written plainly, so that the URL's host is `HARNESS_HOST`. Any other public URL a harness writes is
+still refused; its name joins the list by a reviewed change. A string that holds JSON (a tool call's `arguments`) is
 rewritten as JSON, its literals kept. The headers that carry the key are dropped. A body whose JSON
 writes a name twice is rewritten as text. An image's or a document's base64 bytes are kept as they
 are, and a capture is not written whose decoded bytes hold the home directory, the endpoint's host or a key, or whose
@@ -285,6 +298,11 @@ EXAMPLE_HOST = "gateway.example.com"
 NEUTRAL_HOME = "/home/user"
 NEUTRAL_USER = "user"
 KEY_PLACEHOLDER = "the-student-key"  # Not in the shape of a key: the scrubber passes it.
+# The public names a harness writes in its own text (its product page, its documentation, its issue
+# tracker), each replaced by `HARNESS_HOST`. A name alone stands for itself and every name below it; a
+# name with a path stands for that host alone, under that path. A name joins only by a reviewed change.
+HARNESS_URLS = ("claude.com", "anthropic.com", "github.com/anthropics/")
+HARNESS_HOST = "harness.example.com"
 # Headers left out of a capture's request: those that carry the key, the connection's own, and the
 # cookie, which may hold the load balancer's stickiness. The host is written as `EXAMPLE_HOST`.
 _UNRECORDED = frozenset(
@@ -343,6 +361,33 @@ _MODEL_TEXTS = frozenset(
 )
 # The fields of a stream's event that say which block, call or output item a piece belongs to.
 _PLACES = ("index", "output_index", "content_index", "summary_index", "item_id")
+# One character as a text writes it: escaped as in a JSON text (a pair of surrogates as one), as UTF-8
+# percent-encoded, or as itself. `_NEXT_CHAR` reads what starts at a place, a leading byte with its
+# continuation bytes; `_LAST_CHAR` what ends at one, the leftmost reading that reaches the end, so that
+# its last character is whole (`_char_read`).
+_ESCAPED_CHAR = r"\\u[Dd][89ABab][0-9A-Fa-f]{2}\\u[Dd][C-Fc-f][0-9A-Fa-f]{2}|\\u[0-9A-Fa-f]{4}|\\[^u]"
+_NEXT_CHAR = re.compile(rf"{_ESCAPED_CHAR}|%[0-9A-Fa-f]{{2}}(?:%[89ABab][0-9A-Fa-f])*|.", re.DOTALL)
+_LAST_CHAR = re.compile(rf"(?:{_ESCAPED_CHAR}|(?:%[0-9A-Fa-f]{{2}}){{1,4}}|.)\Z", re.DOTALL)
+# A dot as a text writes it: as itself, percent-encoded, or escaped as in a JSON text.
+_DOT = r"\.|%2[Ee]|\\u002[Ee]"
+# A character of a name's label as a text writes it (`_DOT`): a letter or a digit of any alphabet, a hyphen
+# or an underscore, as itself, percent-encoded (a letter outside ASCII as its UTF-8 bytes) or escaped as
+# in a JSON text. What an encoded one outside ASCII reads as is `_stands_whole`'s to check.
+_LABEL_HEX = "2[Dd]|3[0-9]|4[1-9A-Fa-f]|5[0-9AaFf]|6[1-9A-Fa-f]|7[0-9Aa]"
+_LABEL_CHAR = (
+    rf"[\w-]|%(?:{_LABEL_HEX})|%[C-Fc-f][0-9A-Fa-f](?:%[89ABab][0-9A-Fa-f])+"
+    rf"|\\u00(?:{_LABEL_HEX})|\\u(?!00[0-7])[0-9A-Fa-f]{{4}}"
+)
+_UNDERSCORE = r"_|%5[Ff]|\\u005[Ff]"
+# The labels of a name below one of `HARNESS_URLS`, each with its dot: they go with that name. Each label
+# holds a character at least: a name with an empty label is another name, and is refused. They are only
+# looked for where nothing that writes one stands just before them, so that a long run of letters is read
+# once, not once from each of its characters, and not from an underscore that opens them, which is
+# kept: Markdown writes one around a name (`_docs.claude.com_`).
+_HARNESS_BELOW = rf"(?<![\w.%\\-])(?!{_UNDERSCORE})(?P<harness_below>(?:(?:{_LABEL_CHAR})++(?:{_DOT}))+)"
+# A path's, a query's or a fragment's first character percent-encoded, or escaped as in a JSON text, just
+# after a name of `HARNESS_URLS`: it is written plainly, so that the URL's host ends there.
+_HARNESS_AFTER = r"(?P<harness_after>%2[Ff]|%3[Ff]|%23|\\/|\\u00(?:2[Ff]|3[Ff]|23))?"
 _JSON_ESCAPE = re.compile(r"\\(u[0-9A-Fa-f]{4}|.)", re.DOTALL)
 _JSON_ESCAPED = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f"}
 # A schema's keywords whose subschemas describe the same instance as it does: they name its properties.
@@ -648,6 +693,80 @@ def _spelled(value: str) -> str:
     return "".join(spellings(char) for char in value)
 
 
+def _harness_names() -> str:
+    """A pattern of each value of `HARNESS_URLS`, spelled as `_spelled` spells it, in ASCII's letter case only:
+    a name that only looks like one (a dotless `ı` for an `i`) is another name, and is refused.
+
+    The value of index `n` is the group `harness_n`, its host part the group `harness_host_n`. A name
+    alone takes the names below it (`harness_below`), however their labels and dots are written, and
+    a path's first character escaped just after it (`harness_after`). Whether it stands as a whole
+    name is `_stands_whole`'s to say.
+    """
+    alone, with_path = [], []
+    for index, value in enumerate(HARNESS_URLS):
+        host, slash, path = value.partition("/")
+        under = f"(?ai:{_spelled(slash + path)})" if slash else ""
+        written = f"(?P<harness_{index}>(?P<harness_host_{index}>(?ai:{_spelled(host)})){under})"
+        (with_path if slash else alone).append(written)
+    return "|".join([f"(?:{_HARNESS_BELOW})?(?:{'|'.join(alone)}){_HARNESS_AFTER}", *with_path])
+
+
+def _char_read(written: str, *, last: bool = False) -> str:
+    """The first character, or the `last`, of what a text writes as `written` (`_NEXT_CHAR`, `_LAST_CHAR`);
+    an unreadable one is U+FFFD."""
+    if written.startswith("%"):
+        read = unquote_to_bytes(written).decode("utf-8", "replace")
+    elif written.startswith("\\"):
+        read = _json_unescaped(written).encode("utf-16-be", "surrogatepass").decode("utf-16-be", "replace")
+    else:
+        read = written
+    return read[-1:] if last else read[:1]
+
+
+def _continues_name(char: str, *, dot: bool) -> bool:
+    """Whether a character continues a name: a letter, a digit, a hyphen or an underscore of any alphabet;
+    a dot if `dot`. The scrubber reads an underscore as a letter of a name below `example.com`."""
+    return char.isalnum() or char in "-_" or (dot and char == ".")
+
+
+def _harness_index(found: re.Match[str]) -> int:
+    """The index in `HARNESS_URLS` of the value a match of `_harness_names` found."""
+    return next(index for index in range(len(HARNESS_URLS)) if found.group(f"harness_{index}") is not None)
+
+
+def _stands_whole(found: re.Match[str]) -> bool:
+    """Whether a value of `HARNESS_URLS` found in a text stands there as a whole name (`_harness_names`).
+
+    The characters just before it and just after its host part are read however they are written,
+    percent-encoded or escaped: none continues the name. A name alone, with the names below it it
+    took, may follow a dot; a name with a path may not, since it stands for that host alone. Each
+    character of the names below it is one of a name's. Underscores that open or close the name
+    (Markdown's emphasis, `_claude.com_`) are passed over, and what stands beyond them is read
+    instead, a dot included: `not_claude.com` and `docs._claude.com` are other names.
+    """
+    text = found.string
+    index = _harness_index(found)
+    has_path = "/" in HARNESS_URLS[index]
+    for char in _NEXT_CHAR.findall(found.group("harness_below") or ""):
+        if not _continues_name(_char_read(char), dot=True):
+            return False
+    at, underscores = found.start(), False
+    while (before := _LAST_CHAR.search(text[max(0, at - 24) : at])) is not None:
+        char = _char_read(before.group(), last=True)
+        if char != "_":
+            if _continues_name(char, dot=has_path or underscores):
+                return False
+            break
+        at, underscores = at - len(before.group()), True
+    at = found.end(f"harness_host_{index}")
+    while (after := _NEXT_CHAR.match(text, at)) is not None:
+        char = _char_read(after.group())
+        if char != "_":
+            return not _continues_name(char, dot=False)
+        at = after.end()
+    return True
+
+
 def _same_instance(schema: Mapping[str, Any]) -> Iterator[Any]:
     """The subschemas of a schema that describe the same instance as it does (`_SAME_INSTANCE_LISTS`,
     `_SAME_INSTANCE`, the dependent schemas)."""
@@ -719,7 +838,8 @@ def _distinct(fields: Sequence[tuple[str, str, Any]]) -> dict[str, Any]:
 
 
 class Neutral:
-    """What a recorded text has in place of the endpoint's host, the key, the home directory and the user name.
+    """What a recorded text has in place of the endpoint's host, the key, the home directory, the user name
+    and the public names of a harness's vendor (`HARNESS_URLS`, each where it stands as a whole name).
 
     Each value is replaced wherever it appears, inside a longer word as well, and with any of its
     characters percent-encoded as in a URL or escaped as in a JSON text that a string holds (a tool
@@ -756,8 +876,12 @@ class Neutral:
         homes = [home] if home.strip("/") else []
         keys = [key for key in keys if key]
         common = f"(?P<host>(?i:{literal(hosts)}))|(?P<key>{literal(keys)}|{_ANY_KEY})|(?P<home>{literal(homes)})"
-        self._pattern = re.compile(f"{common}|(?P<user>(?i:{literal([user])}))")
-        self._field_pattern = re.compile(common)
+        harness_names = f"|(?P<harness>{_harness_names()})"
+        users = f"|(?P<user>(?i:{literal([user])}))"
+        self._pattern = re.compile(common + harness_names + users)
+        self._field_pattern = re.compile(common + harness_names)
+        # The same, a value of `HARNESS_URLS` left out: what else is looked for where one is no whole name.
+        self._others = {self._pattern: re.compile(common + users), self._field_pattern: re.compile(common)}
         self._home_bytes = in_bytes(homes)
         self._key_bytes = in_bytes(keys)
         self._user_bytes = in_bytes([user] if user else [], re.IGNORECASE)
@@ -772,14 +896,16 @@ class Neutral:
         self._hosts_left = _occurrences([host for host in hosts if host], re.IGNORECASE)
         self._users_left = _occurrences([user] if user else [], re.IGNORECASE)
         self._neutral_values = re.compile(
-            "|".join(re.escape(value) for value in (NEUTRAL_HOME, EXAMPLE_HOST, KEY_PLACEHOLDER, NEUTRAL_USER))
+            "|".join(
+                re.escape(value) for value in (NEUTRAL_HOME, EXAMPLE_HOST, HARNESS_HOST, KEY_PLACEHOLDER, NEUTRAL_USER)
+            )
         )
         # The names of the pools a request may name as its model: the format's, whatever the user name.
         self._pools = frozenset({*(pool.name for pool in harness.POOLS), *pools})
 
     def format(self, text: str) -> str:
         """A text the wire format writes: only a host, a key or the home directory is replaced in it."""
-        return self._field_pattern.sub(self._replacement, text)
+        return self._replaced(self._field_pattern, text)
 
     def text(self, text: str) -> str:
         found = _DATA_URL.match(text)
@@ -788,7 +914,26 @@ class Neutral:
             media, *parameters = text[len("data:") : found.end() - len(";base64,")].split(";")
             written = ";".join([self.format(media), *(self.text(parameter) for parameter in parameters)])
             return f"data:{written}{text[found.end() - len(';base64,') :]}"
-        return self._pattern.sub(self._replacement, text)
+        return self._replaced(self._pattern, text)
+
+    def _replaced(self, pattern: re.Pattern[str], text: str) -> str:
+        """A text, each value `pattern` finds replaced, in one pass.
+
+        A value of `HARNESS_URLS` that does not stand as a whole name (`_stands_whole`) is not found:
+        the other values are looked for at its place, as they would be had the pattern not matched there.
+        """
+        pieces: list[str] = []
+        kept = at = 0
+        while (found := pattern.search(text, at)) is not None:
+            start = found.start()
+            if found.lastgroup == "harness" and not _stands_whole(found):
+                found = self._others[pattern].match(text, start)
+                if found is None:
+                    at = start + 1
+                    continue
+            pieces += [text[kept:start], self._replacement(found)]
+            kept = at = found.end()
+        return "".join([*pieces, text[kept:]])
 
     def model(self, model: str) -> str:
         """A request's model.
@@ -891,6 +1036,12 @@ class Neutral:
 
     @staticmethod
     def _replacement(found: re.Match[str]) -> str:
+        if found.lastgroup == "harness":
+            # The names below one become `HARNESS_HOST` with it. The `/` that closes a name with a path, and
+            # an encoded or escaped character that ends a host, are written plainly: an encoded one would
+            # stand in the URL's host.
+            after = unquote(_json_unescaped(found.group("harness_after") or ""))
+            return f"{HARNESS_HOST}{'/' if '/' in HARNESS_URLS[_harness_index(found)] else after}"
         return {"host": EXAMPLE_HOST, "key": KEY_PLACEHOLDER, "home": NEUTRAL_HOME, "user": NEUTRAL_USER}[
             str(found.lastgroup)
         ]

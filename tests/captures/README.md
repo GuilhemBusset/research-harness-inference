@@ -118,7 +118,10 @@ holds a file, and never writes over one.
 Before it writes a capture, the recorder replaces each of these wherever it appears in a request
 or an answer: the endpoint's host and its own address become `gateway.example.com`, the student
 key becomes `the-student-key`, the recording machine's home directory becomes `/home/user`, and its
-user name becomes `user`, inside longer words too, and percent-encoded as in a URL as well. A
+user name becomes `user`, inside longer words too, and percent-encoded as in a URL as well. The
+public names a harness writes in its own text (`claude.com` and `anthropic.com` with the names below
+them, `github.com/anthropics/`) become `harness.example.com` where each stands as a whole name; any
+other public host is still refused, until a reviewed change adds it to the list. A
 name of a JSON object that is an identifier, such as `max_tokens`, is a field of the format: a
 short user name such as `max` is not replaced in it. It drops the headers that carry the key and the
 cookie. While a cold pool held a stream, the gateway wrote keep-alives that the engine never sent,
