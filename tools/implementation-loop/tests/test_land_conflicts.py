@@ -237,9 +237,9 @@ class LandConflictTests(unittest.TestCase):
 
     def assert_exact_gates(self, engine):
         """No merge without a certificate for the exact head: after the last conflict or update from
-        main that carried no certificate, the head was verified, then examined and certified, then
-        verified again as it lands. A head the land step merged main into without a conflict carries
-        the certificate of the head it merged (ADR 0001, amendment 14), once verified itself."""
+        main that carried no certificate, the head was verified, then examined and certified, and
+        lands. A head the land step merged main into without a conflict carries the certificate of
+        the head it merged (ADR 0001, amendment 14), once verified itself."""
         events = engine.store.events()
         merged = [e for e in events if e["kind"] == "merged"]
         self.assertTrue(merged, events)
@@ -267,8 +267,7 @@ class LandConflictTests(unittest.TestCase):
             verified = [e for e in mine if e["kind"] == "verified" and e["ok"] is True and e["seq"] > barrier]
             self.assertTrue([e for e in verified if e["head"] == examined and e["seq"] < exam["seq"]],
                             f"{examined} was examined before it was verified: {events}")
-            self.assertTrue([e for e in verified if e["head"] == head and e["seq"] > exam["seq"]],
-                            f"{head} was not verified again before it landed: {events}")
+            self.assertTrue([e for e in verified if e["head"] == head], f"{head} landed unverified: {events}")
             earlier = [e["head"] for e in mine if e["kind"] == "examined" and e["seq"] < barrier]
             self.assertNotIn(examined, earlier)
             st = engine.store.issue(n)
