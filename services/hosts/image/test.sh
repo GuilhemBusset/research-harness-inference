@@ -16,7 +16,9 @@
 #
 # sshd's settings must hold for every connection. They are read from sshd once, as it gives them
 # to no connection in particular, and a `Match` block is what would make one differ for some
-# users or addresses: a check of its own fails when any file sshd reads holds one.
+# users or addresses: a check of its own fails when any file sshd reads holds one. A file of
+# authorized keys is looked for wherever a file sshd reads names one, in a `Match` block or not:
+# a key in it is one sshd reads for some connection.
 #
 # Nothing of the instance is waited for without end. A program that has not ended in its time is
 # ended, whatever it has printed by then, and a file is read by a program held to the same time.
@@ -277,14 +279,16 @@ sshd_arguments() {   # the arguments systemd starts sshd with, in `arguments`: t
   arguments=("${arguments[@]#=}")
 }
 
-# What looks for a `Match` block in the files sshd reads: its configuration, the one the last
-# `-f` of its command line names or else /etc/ssh/sshd_config, and every file an `Include` in one
-# of them names, as sshd finds them: a name that is not a path from the root is one under
-# /etc/ssh, a name may be a pattern, and one that no file answers to is no error. A keyword is
-# read as sshd reads one: in either case, after blanks or a `=`, and through quotes. It fails
-# when a file holds a `Match` block, when a file cannot be read, and when an `Include` is
-# written in a way this script does not follow, with a quote, a backslash or a `~`.
-IFS= read -r -d '' match_blocks <<'PY'
+# What reads the files sshd reads: its configuration, the one the last `-f` of its command line
+# names or else /etc/ssh/sshd_config, and every file an `Include` in one of them names, as sshd
+# finds them: a name that is not a path from the root is one under /etc/ssh, a name may be a
+# pattern, and one that no file answers to is no error. A keyword is read as sshd reads one: in
+# either case, after blanks or a `=`, and through quotes. It prints `read`, then `match` for each
+# `Match` block, and `keys` with each name an `AuthorizedKeysFile` gives, in a `Match` block or
+# not. It fails when a file cannot be read, and when an `Include` or an `AuthorizedKeysFile` is
+# written in a way this script does not follow, with a quote, a backslash or, for a file to
+# include, a `~`.
+IFS= read -r -d '' sshd_files <<'PY'
 import glob
 import re
 import sys
@@ -304,7 +308,7 @@ while at < len(arguments) and arguments[at].startswith("-") and arguments[at] no
             break
 if not config.startswith("/"):
     sys.exit(1)
-pending, read = [root + config], set()
+pending, read, found = [root + config], set(), ["read"]
 while pending:
     path = pending.pop()
     if path in read:
@@ -313,21 +317,34 @@ while pending:
     with open(path, encoding="latin-1") as file:
         lines = file.read().split("\n")
     for line in lines:
-        plain = line.replace('"', "")
-        if re.match(r"[\s=]*match(?:[\s=]|$)", plain, re.IGNORECASE):
-            sys.exit(1)
-        included = re.match(r"[\s=]*include(?:[\s=]+|$)(.*)", plain, re.IGNORECASE)
-        if included is None:
+        said = re.match(r"[\s=]*([a-z]+)(?:[\s=]+|$)(.*)", line.replace('"', ""), re.IGNORECASE)
+        keyword = said[1].lower() if said else ""
+        if keyword == "match":
+            found.append("match")
+        if keyword not in ("include", "authorizedkeysfile"):
             continue
         if re.search(r"""["'\\]""", line):
             sys.exit(1)
-        for name in included[1].split():
+        for name in said[2].split():
             if name.startswith("#"):
                 break
-            if name.startswith("~"):
+            if keyword == "authorizedkeysfile":
+                found.append("keys " + name)
+            elif name.startswith("~"):
                 sys.exit(1)
-            pending += glob.glob(glob.escape(root) + (name if name.startswith("/") else "/etc/ssh/" + name))
+            else:
+                pending += glob.glob(glob.escape(root) + (name if name.startswith("/") else "/etc/ssh/" + name))
+sys.stdout.write("\n".join(found) + "\n")
 PY
+
+sshd_read() {   # what the files sshd reads hold, as the program above prints it, in `files`
+  # Without sshd's command line, its configuration is not known. Held to a time: it reads files
+  # of the instance.
+  files=""
+  [ "${#arguments[@]}" -gt 0 ] || return 1
+  answer 30 python3 -c "$sshd_files" "$root" "${arguments[@]:1}" || return 1
+  files="$answered"
+}
 
 sshd_settings() {   # the settings of the sshd that runs, as `sshd -T` prints them, in `settings`
   # As sshd gives them to no connection in particular: what a `Match` block sets is not among
@@ -350,10 +367,9 @@ sshd_setting() {   # sshd_setting <keyword> <value>: exactly that value
 }
 
 sshd_no_match_block() {   # no file sshd reads holds a `Match` block
-  # Without sshd's command line, its configuration is not known. Held to a time: it reads files
-  # of the instance.
-  [ "${#arguments[@]}" -gt 0 ] || return 1
-  bounded 30 python3 -c "$match_blocks" "$root" "${arguments[@]:1}"
+  # With nothing read of them, this check cannot say.
+  grep --quiet --line-regexp --fixed-strings read <<<"$files" || return 1
+  ! grep --quiet --line-regexp --fixed-strings match <<<"$files"
 }
 
 # --- What the image must not hold: an SSH host key, an authorized key, an inference key.
@@ -410,20 +426,27 @@ keys_file() {   # keys_file <user> <name>: the file a name of sshd's AuthorizedK
 
 no_authorized_key() {   # a file of authorized keys may be there, as cloud-init leaves one: it holds no key
   local user name file
-  local -a names files
+  local -a names held
   # The files sshd reads a user's keys from. With none named, sshd's settings could not be read,
   # and this check cannot say.
   read -r -a names <<<"$(setting authorizedkeysfile)"
   [ "${#names[@]}" -gt 0 ] || return 1
+  # And the files it reads them from for some connections only: every name a file sshd reads
+  # gives, which a `Match` block may give for some users or addresses. With nothing read of
+  # those files, this check cannot say either.
+  grep --quiet --line-regexp --fixed-strings read <<<"$files" || return 1
+  while IFS= read -r name; do
+    names+=("$name")
+  done < <(sed -n 's/^keys //p' <<<"$files")
   for user in "${users[@]}"; do
     # The usual files, whatever sshd reads, and the files sshd reads that user's keys from.
-    files=("$root${home[$user]}"/.ssh/authorized_keys*)
+    held=("$root${home[$user]}"/.ssh/authorized_keys*)
     for name in "${names[@]}"; do
       [ "$name" != none ] || continue
       file="$(keys_file "$user" "$name")" || return 1
-      files+=("$root$file")
+      held+=("$root$file")
     done
-    for file in "${files[@]}"; do
+    for file in "${held[@]}"; do
       [ -e "$file" ] || [ -L "$file" ] || continue
       # grep ends with 1 when every line is empty or a comment, and not when the file cannot be
       # read or gives nothing to read in grep's time.
@@ -465,12 +488,14 @@ harness() {   # harness <command> <its name in versions.toml>: as a student star
 
 failed=0
 
-# sshd's command line and its settings, each read once. When one cannot be read, it is kept
-# empty, and each check that needs it fails.
+# sshd's command line, its settings and what the files it reads hold, each read once. When one
+# cannot be read, it is kept empty, and each check that needs it fails.
 arguments=()
 settings=""
+files=""
 sshd_arguments || arguments=()
 sshd_settings || settings=""
+sshd_read || files=""
 
 check() {   # check <name> <command>...: the check's line. Nothing the command prints is printed.
   local name="$1"

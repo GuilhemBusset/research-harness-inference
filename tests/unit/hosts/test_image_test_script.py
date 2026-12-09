@@ -473,7 +473,6 @@ FAULTS: dict[str, tuple[str, Callable[[Instance], None]]] = {
         every(
             file(LAST, "Include more/*.conf\n"),
             file("etc/ssh/more/keys.conf", "Match User ubuntu\n    AuthorizedKeysFile .ssh/more\n"),
-            file("home/ubuntu/.ssh/more", A_KEY),
         ),
     ),
     "a Match block in the configuration sshd's command line names": (
@@ -583,6 +582,41 @@ def test_sshd_is_asked_with_its_options_as_systemd_gives_them(tmp_path: Path, un
 
     assert ended.checks() == dict.fromkeys(CHECKS, "passed")
     assert ended.status == 0
+
+
+@pytest.mark.parametrize(
+    ("block", "keys"),
+    [
+        ("Match User ubuntu Address {other}\n    AuthorizedKeysFile .ssh/sibling\n", "home/ubuntu/.ssh/sibling"),
+        ("match address {other}\n\tauthorizedkeysfile=none /etc/ssh/keys/%u # theirs\n", "etc/ssh/keys/root"),
+    ],
+)
+def test_an_authorized_key_that_a_match_block_names_the_file_of_fails_its_check_too(
+    tmp_path: Path, block: str, keys: str
+) -> None:
+    # Two faults: the block, and a key sshd reads for the connections the block is for, here those
+    # from another address than the instance's. sshd names that file for no other connection.
+    instance = Instance(tmp_path)
+    other = ".".join(str(255 - int(part)) for part in instance.identity["address"].split("."))
+    instance.write(LAST, block.format(other=other))
+    instance.write(keys, A_KEY.format(**instance.identity))
+
+    ended = instance.run()
+
+    assert ended.failed() == {MATCH, "no-authorized-key"}
+    assert ended.status != 0
+    assert ended.errors == ""
+    assert ended.identity["key"] not in ended.output
+
+
+def test_a_file_of_keys_named_in_a_way_the_script_does_not_follow_passes_neither_check(tmp_path: Path) -> None:
+    instance = Instance(tmp_path)
+    instance.write(LAST, 'Match User ubuntu\n    AuthorizedKeysFile ".ssh/their keys"\n')
+
+    ended = instance.run()
+
+    assert ended.failed() == {MATCH, "no-authorized-key"}
+    assert ended.status != 0
 
 
 # What sshd's settings decide: with none read, each of these checks fails. Its command line is
