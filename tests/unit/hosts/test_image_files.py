@@ -1,0 +1,132 @@
+"""The files a build of the agent hosts' image runs (services/hosts/image/; docs/design/agent-hosts.md,
+section 4.2): the pins are full versions and follow the repository's own, the script names none,
+and sshd admits a public key only.
+
+The files are read here and nothing is installed: tests/container/test_hosts_image_install.py runs
+the script.
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import tomllib
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import harnesses
+
+REPO = Path(__file__).resolve().parents[3]
+FOLDER = REPO / "services" / "hosts" / "image"
+VERSIONS: dict[str, Any] = tomllib.loads((FOLDER / "versions.toml").read_text(encoding="utf-8"))
+SCRIPT = (FOLDER / "install.sh").read_text(encoding="utf-8")
+
+# A moment of Ubuntu's archive, as its snapshot service writes one.
+MOMENT = re.compile(r"[0-9]{8}T[0-9]{6}Z")
+# One version as a package manager compares it: an optional epoch, then a number and what follows it.
+PACKAGE_VERSION = re.compile(r"(?:[0-9]+:)?[0-9][0-9A-Za-z.+~-]*")
+
+
+def is_full(version: str) -> bool:
+    """Whether `version` is one whole version: not a range, a wildcard, a tag or a bare major number."""
+    if PACKAGE_VERSION.fullmatch(version) is None or version.isdigit():
+        return False
+    return not {"x", "X"} & set(version.split("."))
+
+
+def leaves(table: dict[str, Any], path: tuple[str, ...] = ()) -> dict[tuple[str, ...], Any]:
+    """Every value of the file, by the names that lead to it."""
+    found: dict[tuple[str, ...], Any] = {}
+    for key, value in table.items():
+        found |= leaves(value, (*path, key)) if isinstance(value, dict) else {(*path, key): value}
+    return found
+
+
+@pytest.mark.parametrize("version", ["", "24", "1.x", "1.*", ">=1.2.3", "^1.2.3", "~1.2.3", "1.2 || 2", "latest", "stable"])
+def test_a_range_a_wildcard_and_a_tag_are_not_full_versions(version: str) -> None:
+    assert not is_full(version)
+
+
+def test_the_pins_name_a_moment_of_ubuntus_archive_and_full_versions_only() -> None:
+    values = leaves(VERSIONS)
+    moment = values.pop(("ubuntu", "snapshot"))
+    assert MOMENT.fullmatch(moment), moment
+    # A moment that had passed on the day it was read: the archive of a later one was not there.
+    taken = datetime.strptime(moment, "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+    assert taken.date() <= date.fromisoformat(VERSIONS["ubuntu"]["read"]) <= datetime.now(UTC).date()
+
+    days = {path: value for path, value in values.items() if path[-1] == "read"}
+    versions = {path: value for path, value in values.items() if path not in days}
+    for path, version in versions.items():
+        assert is_full(version), path
+    for tool in ("gh", "uv", "node"):
+        assert harnesses.is_exact(VERSIONS[tool]["version"]), tool
+    # Each with the day it was read; Node.js and the harnesses have theirs in spikes/harnesses.py.
+    assert {path[0] for path in days} == set(VERSIONS) - {"node", "harnesses"}
+    for path, day in days.items():
+        assert date.fromisoformat(day) <= datetime.now(UTC).date(), path
+
+
+def test_the_pins_name_everything_a_host_is_given() -> None:
+    # Python, git, tmux, the compiler toolchain and the SSH server are Ubuntu's packages.
+    assert {"python3", "git", "tmux", "build-essential", "openssh-server"} <= set(VERSIONS["ubuntu"]["packages"])
+    assert {"docker-ce", "docker-ce-cli", "docker-compose-plugin"} <= set(VERSIONS["docker"]["packages"])
+    assert {"gh", "uv", "amazon-ssm-agent", "node", "harnesses"} <= set(VERSIONS)
+
+
+def test_the_harnesses_and_node_are_the_ones_the_endpoint_was_tried_with() -> None:
+    assert VERSIONS["harnesses"] == {harness.name: harness.version for harness in harnesses.HARNESSES}
+    assert VERSIONS["node"] == {"version": harnesses.NODE_VERSION}
+    # versions.toml names a harness; the script names the npm package it is installed from.
+    for harness in harnesses.HARNESSES:
+        assert f'[{harness.name}]="{harness.package}"' in SCRIPT, harness.name
+
+
+def test_the_pins_are_written_in_the_one_form_the_script_reads() -> None:
+    # install.sh reads the file with awk, before the machine has a TOML parser: a table's name on
+    # its line, or `key = "value"`. Anything else TOML allows would be read here and not there.
+    table, entry = re.compile(r"\[[a-z0-9.-]+\]"), re.compile(r'("?)[A-Za-z0-9_.-]+\1 = "[^"\s]+"')
+    lines = (FOLDER / "versions.toml").read_text(encoding="utf-8").splitlines()
+    for line in lines:
+        assert not line or line.startswith("#") or table.fullmatch(line) or entry.fullmatch(line), line
+
+
+def test_the_requirements_are_uvs_export_of_the_group_cli() -> None:
+    committed = (FOLDER / "requirements.txt").read_text(encoding="utf-8")
+    export = ("uv", "export", "--quiet", "--project", str(REPO), "--locked", "--only-group", "cli")
+    exported = subprocess.run(
+        [*export, "--format", "requirements-txt", "--no-header", "--no-annotate"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert committed == exported
+    listed = re.split(r"\n(?=\S)", committed.strip())
+    for requirement in listed:
+        assert "--hash=sha256:" in requirement, requirement
+    # What the CLI's package asks for is among them, at its pin.
+    client = tomllib.loads((REPO / "client" / "pyproject.toml").read_text(encoding="utf-8"))
+    for dependency in client["project"]["dependencies"]:
+        assert [requirement for requirement in listed if requirement.split()[0] == dependency], dependency
+
+
+def test_the_script_parses_and_names_no_version() -> None:
+    parsed = subprocess.run(["bash", "-n", str(FOLDER / "install.sh")], capture_output=True, text=True, check=False)
+    assert parsed.returncode == 0, parsed.stderr
+    # Not in a command and not in a comment: every version and the moment are read from versions.toml.
+    assert re.findall(r"[0-9]+\.[0-9]+", SCRIPT) == []
+    assert MOMENT.search(SCRIPT) is None
+
+
+def test_sshd_admits_a_public_key_only_and_sets_no_command_for_authorized_keys() -> None:
+    lines = (FOLDER / "sshd_config").read_text(encoding="utf-8").splitlines()
+    settings = dict(line.split(maxsplit=1) for line in lines if line.strip() and not line.startswith("#"))
+    held = {keyword.lower(): value for keyword, value in settings.items()}
+    assert held["authenticationmethods"] == "publickey"
+    assert held["passwordauthentication"] == "no"
+    assert held["kbdinteractiveauthentication"] == "no"
+    # EC2 Instance Connect sets its own, and leaves alone an sshd that already sets one.
+    assert not [keyword for keyword in held if keyword.startswith("authorizedkeyscommand")]

@@ -1,0 +1,153 @@
+"""install.sh installs what the agent hosts' image holds, each thing at its pin (agent hosts, 4.2).
+
+A build of the image runs `services/hosts/image/install.sh` only in a deployment, so a script that
+stops half-way, or a pin that no longer installs, would first show as a failed deployment. This
+test runs the script as a build does, as root from a copy of the archive's layout (the files of
+`services/hosts/image/` with the CLI's `client/` beside them), in a container of the official
+image of Ubuntu 24.04, and then asks each thing it installed for its version.
+
+A container runs no systemd and no snapd, and has no cloud-init and no EC2 Instance Connect. So a
+stand-in is on the PATH for `snap`, the one program of snapd the script runs: it answers as on
+Ubuntu's image for EC2, where the agent is a snap, and records what it is asked. The agent that
+runs, the Docker daemon and the sshd that runs are checked on the image's test instance.
+
+The script runs once, for every check: it downloads for some minutes. It needs a container
+runtime and the network, so CI's job `container-tests` runs it and the local gate does not
+(tests/container/README.md). Nothing here skips: without a runtime the fixture fails.
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import tomllib
+from collections.abc import Iterator
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+import harnesses
+
+REPO = Path(__file__).resolve().parents[2]
+FOLDER = REPO / "services" / "hosts" / "image"
+VERSIONS = tomllib.loads((FOLDER / "versions.toml").read_text(encoding="utf-8"))
+
+# Docker Hub's official image, pinned by the digest of its multi-architecture index, as the
+# repository's Dockerfiles pin their bases. The hosts are x86-64, and so is what the script
+# downloads, whatever the runner is.
+BASE = "ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391"
+PLATFORM = "linux/amd64"
+
+ARCHIVE = "/opt/archive"
+STAND_INS = "/opt/stand-ins"
+PATH = f"{STAND_INS}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# `snap`, as the script meets it on Ubuntu's image: the agent is an installed snap until it is
+# removed. Any other request fails, and the script with it.
+SNAP = f"""#!/bin/sh
+echo "$*" >>{STAND_INS}/snap.calls
+case "$*" in
+  "list amazon-ssm-agent") [ ! -e {STAND_INS}/agent-removed ] ;;
+  "remove --purge amazon-ssm-agent") touch {STAND_INS}/agent-removed ;;
+  *) exit 64 ;;
+esac
+"""
+
+START_SECONDS = 300
+INSTALL_SECONDS = 900
+
+
+def docker(*arguments: str, timeout: float = 60) -> subprocess.CompletedProcess[str]:
+    """Run one docker command to its end, whatever its result."""
+    return subprocess.run(["docker", *arguments], capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def run(host: str, *command: str, user: str = "root", timeout: float = 60) -> subprocess.CompletedProcess[str]:
+    """Run one command in the container, as `user`, with the stand-ins first on its PATH."""
+    return docker("exec", f"--user={user}", "--env", f"PATH={PATH}", host, *command, timeout=timeout)
+
+
+@pytest.fixture(scope="module")
+def host(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
+    """A container in which install.sh has run once, to its end; the container is removed here."""
+    archive = tmp_path_factory.mktemp("archive")
+    shutil.copytree(FOLDER, archive, dirs_exist_ok=True)
+    shutil.copytree(REPO / "client", archive / "client", ignore=shutil.ignore_patterns("__pycache__"))
+    stand_ins = tmp_path_factory.mktemp("stand-ins")
+    (stand_ins / "snap").write_text(SNAP, encoding="utf-8")
+    (stand_ins / "snap").chmod(0o755)
+
+    # Named before it exists, so that it is removed even when `docker run` does not return.
+    name = f"rhi-hosts-image-{uuid4().hex}"
+    try:
+        started = docker(
+            "run", "--detach", f"--name={name}", f"--platform={PLATFORM}", BASE, "sleep", "infinity", timeout=START_SECONDS
+        )
+        assert started.returncode == 0, f"the container did not start:\n{started.stderr}"
+        for folder, target in ((archive, ARCHIVE), (stand_ins, STAND_INS)):
+            copied = docker("cp", f"{folder}/.", f"{name}:{target}")
+            assert copied.returncode == 0, copied.stderr
+        installed = run(name, "bash", f"{ARCHIVE}/install.sh", timeout=INSTALL_SECONDS)
+        assert installed.returncode == 0, f"install.sh failed:\n{installed.stdout[-4000:]}\n{installed.stderr[-4000:]}"
+        yield name
+    finally:
+        docker("rm", "--force", "--volumes", name)
+
+
+def test_each_package_is_installed_at_its_pin(host: str) -> None:
+    # What apt installed, Ubuntu's packages and the projects' own package files, as dpkg holds it.
+    packages = VERSIONS["ubuntu"]["packages"] | VERSIONS["docker"]["packages"] | {"gh": VERSIONS["gh"]["version"]}
+    for package, version in packages.items():
+        held = run(host, "dpkg-query", "--show", "--showformat=${Version}", package)
+        assert held.stdout == version, package
+    # The rest, as each command prints it for the hosts' user.
+    commands = {"uv": VERSIONS["uv"]["version"], "node": VERSIONS["node"]["version"]}
+    commands |= {harness.command: VERSIONS["harnesses"][harness.name] for harness in harnesses.HARNESSES}
+    for command, version in commands.items():
+        printed = run(host, command, "--version", user="ubuntu")
+        assert printed.returncode == 0, f"{command}: {printed.stderr}"
+        assert harnesses.printed_version(printed.stdout) == version, command
+
+
+def test_the_agents_snap_gives_way_to_the_package_of_the_pinned_version(host: str) -> None:
+    asked = run(host, "cat", f"{STAND_INS}/snap.calls").stdout.splitlines()
+    assert "remove --purge amazon-ssm-agent" in asked
+    # The package's version is the agent's, with the package's revision after it.
+    held = run(host, "dpkg-query", "--show", "--showformat=${Version}", "amazon-ssm-agent").stdout
+    assert held.rpartition("-")[0] == VERSIONS["amazon-ssm-agent"]["version"]
+
+
+def test_rhi_runs_for_the_hosts_user_and_finds_no_key(host: str) -> None:
+    found = run(host, "sh", "-c", "command -v rhi", user="ubuntu")
+    assert found.stdout.strip() == "/usr/local/bin/rhi"
+    asked = run(host, "rhi", "token", user="ubuntu")
+    assert asked.returncode == 1, asked.stdout + asked.stderr
+    assert asked.stdout == ""
+    assert "no key is stored" in asked.stderr
+
+
+def test_sshd_keeps_the_images_settings_whatever_cloud_init_writes(host: str) -> None:
+    # cloud-init's file, as a host's first boot may write it, and a key to read the settings with:
+    # the image holds none.
+    printed = run(
+        host,
+        "sh",
+        "-ec",
+        "mkdir -p /run/sshd /tmp/sshd-check; "
+        "echo 'PasswordAuthentication yes' >/etc/ssh/sshd_config.d/50-cloud-init.conf; "
+        "rm -f /tmp/sshd-check/key*; ssh-keygen -q -t ed25519 -N '' -f /tmp/sshd-check/key; "
+        "/usr/sbin/sshd -T -h /tmp/sshd-check/key",
+    )
+    assert printed.returncode == 0, printed.stderr
+    settings = dict(line.split(maxsplit=1) for line in printed.stdout.splitlines() if " " in line)
+    assert settings["authenticationmethods"] == "publickey"
+    assert settings["passwordauthentication"] == "no"
+    assert settings["kbdinteractiveauthentication"] == "no"
+
+
+def test_no_host_key_and_no_authorized_key_is_left(host: str) -> None:
+    # On the whole file system of the container, and no other.
+    names = ("(", "-name", "ssh_host_*", "-o", "-name", "authorized_keys*", ")")
+    found = run(host, "find", "/", "-xdev", *names, "-not", "-path", "/usr/share/*")
+    assert found.returncode == 0, found.stderr
+    assert found.stdout == ""
