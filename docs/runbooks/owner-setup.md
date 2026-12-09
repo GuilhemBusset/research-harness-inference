@@ -672,11 +672,11 @@ owner item. It is one outcome of this list, written by hand, and nothing else:
 
 | Outcome | What it records |
 | --- | --- |
-| `done` | The quota of hosts step 1 shows the value asked for |
-| A zone by its position | A zone of hosts step 2: the first, the second or the third of the private subnets' zones, never its name |
+| `done` | The quota of hosts step 1 shows the value asked for; the date of hosts step 3 is recorded where it belongs |
+| A zone by its position | A zone of hosts step 2: the first, the second and so on in the order of the private subnets' zones, as many as there are, never its name |
 | A date | The date the notice of hosts step 3 gives |
 | A number of minutes | The idle limit of hosts step 4 |
-| `present` or `absent` | An instance type in a zone (hosts step 2), the notice (hosts step 3), a maximum session duration (hosts step 4), the role (hosts step 5) |
+| `present` or `absent` | An instance type in a zone (hosts step 2), a maximum session duration (hosts step 4), the role (hosts step 5). Also `absent` for a notice not found yet (hosts step 3), which leaves that step open |
 
 Never the text AWS printed: no account, no ARN, no ID, no zone name, no region. Read the output on
 your terminal, then write the outcome yourself.
@@ -695,9 +695,10 @@ The hosts' family runs under another quota than the GPU pools of step 1: "Runnin
 - 16 for what else runs under the same quota: the mock pool's instances, and an image's build and
   test instances.
 
-The 16 is a round number: set it from what the account shows in use. This prints the most vCPUs
-the account ran under this quota on any of the last fourteen days, or `None` when it ran nothing.
-Read it after a session on the mock pool, so that the pool's instances are in the number:
+The 16 is a round number, and neither a floor nor a ceiling: set that part from what the account
+shows in use. This prints the most vCPUs the account ran under this quota on any of the last
+fourteen days, or `None` when it ran nothing. Read it after a session on the mock pool, so that
+the pool's instances are in the number:
 
 ```sh
 aws cloudwatch get-metric-statistics --namespace AWS/Usage --metric-name ResourceCount \
@@ -707,13 +708,15 @@ aws cloudwatch get-metric-statistics --namespace AWS/Usage --metric-name Resourc
   --period 86400 --statistics Maximum --query 'max(Datapoints[].Maximum)' --output text
 ```
 
-No image is built yet, so its build and test instances are not in that number: the 16 leaves room
-for them. When the account shows more in use than the 16 leaves room for, ask for 96 plus what it
-needs; otherwise ask for 112. Either way, ask no higher than needed. The quota is the bound on
-number of the trust boundary (agent hosts design, section 8.4): it holds whatever the hosts'
-functions do, a hosts API that was taken over included.
+An image's build and test instances are in that number only once an image has been built. Before
+that, add the vCPUs of one build instance and of one test instance, of the type the hosts stack
+builds its image on (E10-12). The request is 96 plus that sum, whatever it comes to: 112 when the
+sum is 16, less when it is less, more when it is more. Do not round it up, and ask no higher than
+needed. The quota is the bound on number of the trust boundary (agent hosts design, section 8.4):
+it holds whatever the hosts' functions do, a hosts API that was taken over included.
 
-**Command.** Look the quota's code up by its name, then ask, as step 1 does for the G family:
+**Command.** Look the quota's code up by its name, then ask, as step 1 does for the G family. The
+value shown is the request at the defaults; give the one worked out above:
 
 ```sh
 aws service-quotas list-service-quotas --service-code ec2 \
@@ -724,7 +727,7 @@ aws service-quotas request-service-quota-increase --service-code ec2 \
 
 **Check.** While the request is open, its status, with the first check of step 1 and this quota's
 code. Done when the first command above, `aws service-quotas list-service-quotas --service-code
-ec2` filtered on the quota's name, shows the new value.
+ec2` filtered on the quota's name, shows the value asked for.
 
 **Record.** `done`, on the issue that asks for these steps (E10-03). Not the value, and not the
 request's ID.
@@ -735,8 +738,9 @@ quota request follow the class's size.
 ### Hosts step 2. See the four instance types in each zone
 
 **Needs.** Read access to EC2, and the zones the private subnets use, in their order: the key
-`zones` of the configuration of step 4 or, when the file leaves the key out, the region's first
-three zones by name. Step 4 shows the command that lists the region's zones.
+`zones` of the configuration of step 4, which names three zones or more, or, when the file leaves
+the key out, the region's first three zones by name. Step 4 shows the command that lists the
+region's zones.
 
 **Command.** The command of step 4 for a pool's type, here for the hosts' four types,
 `m7i-flex.large`, `m7i-flex.xlarge`, `m7i-flex.2xlarge` and `m7i-flex.4xlarge`. It prints one line
@@ -748,15 +752,19 @@ aws ec2 describe-instance-type-offerings --location-type availability-zone \
   --query 'sort_by(InstanceTypeOfferings, &Location)[].[Location,InstanceType]' --output text
 ```
 
-**Check.** Each zone of the private subnets has four lines, one for each type: twelve lines for
-three zones, among those of the region's other zones.
+**Check.** Done when every zone of the private subnets has four lines, one for each type. That is
+four lines for each zone, however many the private subnets use: twelve for three zones, sixteen
+for four. The lines of the region's other zones do not count.
 
-**Record.** On the issue that asks for these steps (E10-03), for each zone of the private subnets
-by its position, whether it offers each of the four types: `present` or `absent`, twelve outcomes
-for three zones. For example, for the second zone: `large` present, `xlarge` present, `2xlarge`
-present, `4xlarge` absent. A type that a zone does not offer is recorded as `absent`, and the step
-is done all the same: a launch tries the zones in turn (agent hosts design, section 5.4). Never a
-zone's name: its position says which one to whoever holds the configuration, and to nobody else.
+**Record.** On the issue that asks for these steps (E10-03), for every zone of the private subnets
+by its position, the first to the last, whether it offers each of the four types: `present` or
+`absent`, four outcomes for each zone. For example, for the second zone: `large` present, `xlarge`
+present, `2xlarge` present, `4xlarge` absent. Never a zone's name: its position says which one to
+whoever holds the configuration, and to nobody else.
+
+A type that a zone does not offer is recorded as `absent`, and the step is then not done. The
+comment says so and discharges nothing: the step stays open until the hosts' design says what a
+launch does about a zone that lacks a size (its section 5.4), or the list shows the type there.
 
 **Decision.** None of its own. Whether the family has capacity in those zones on a class day is
 not something an offering shows (agent hosts design, section 5.4).
@@ -772,13 +780,17 @@ earlier versions. No public page of AWS gives the date from which an unsigned op
 own health, look for that notice among the scheduled changes, the other notifications and the
 event log.
 
-**Check.** The notice is read, and the date it gives is known: the date from which Session Manager
-refuses a data channel that is opened unsigned. An account that shows no such notice is an outcome
-too: `absent`.
+**Check.** Done when the notice is read and the date it gives is known: the date from which
+Session Manager refuses a data channel that is opened unsigned. Without that date the step is not
+done.
 
-**Record.** The date, or `absent`, with decision 14 of the agent hosts design (the access path,
-its section 15), on the issue that closes spike S13 (E10-22), which asks for it. On the issue that
-asks for these steps (E10-03), `done`. Nowhere the notice's text, its title or its identifier.
+**Record.** The date, with decision 14 of the agent hosts design (the access path, its section
+15), on the issue that closes spike S13 (E10-22), which asks for it. Then, on the issue that asks
+for these steps (E10-03), `done`. Nowhere the notice's text, its title or its identifier.
+
+An account that shows no such notice has no date to record. Write `absent` on the issue that asks
+for these steps, which says that the notice was looked for and not found, and discharges nothing:
+the step stays open, and the dashboard is read again before decision 14 is given.
 
 **Decision.** 14 of the agent hosts design: the hand-off of a session rests on what the service
 accepts, and until when (its section 6.2).
@@ -788,26 +800,54 @@ accepts, and until when (its section 6.2).
 **Needs.** Read access to Systems Manager, and `jq`. The step reads, and changes nothing.
 
 **Command.** Session Manager keeps an account's preferences, for one region, in the document
-`SSM-SessionManagerRunShell`. Two of its fields matter to a host's connection, each a number of
-minutes written as text:
+`SSM-SessionManagerRunShell`. The document exists once preferences were saved. First, whether the
+account has it: this prints `1` when it does and `0` when it does not.
 
 ```sh
-aws ssm get-document --name SSM-SessionManagerRunShell --document-format JSON \
-  --query Content --output text | jq '.inputs | {idleSessionTimeout, maxSessionDuration}'
+aws ssm list-documents --filters Key=Name,Values=SSM-SessionManagerRunShell \
+  --query "length(DocumentIdentifiers[?Name=='SSM-SessionManagerRunShell'])" --output json
 ```
 
-- `idleSessionTimeout` is the idle limit: Session Manager ends a session with no activity after
-  that time. It is 20 minutes by default and 60 at most (evidence E37). An empty field is the
-  default, 20.
-- `maxSessionDuration` is the longest a session may last. There is none by default, and an empty
-  field is none. One that is set would cut a long connection, busy or not.
+On `0` there is nothing more to read, and both defaults hold: an idle limit of 20 minutes, and no
+maximum session duration (evidence E37). On `1`, read the two settings that matter to a host's
+connection:
 
-An account whose preferences were never saved has no such document. The command then fails for
-want of the document, and both defaults hold: 20 minutes, and no maximum. The Preferences tab of
-Session Manager in the console shows the same two settings.
+```sh
+content="$(aws ssm get-document --name SSM-SessionManagerRunShell --document-format JSON \
+  --query Content --output text)" && printf '%s\n' "$content" | jq -r '
+  (.parameters // {}) as $parameters
+  | def minutes:
+      (. // "" | tostring)
+      | gsub("\\{\\{ *(?<name>[^ {}]+) *\\}\\}";
+          $parameters[.name].default // error("a parameter has no default") | tostring)
+      | if test("^[0-9]*$") then . else error("not a number of minutes") end;
+    (.inputs.idleSessionTimeout | minutes) as $idle
+  | (.inputs.maxSessionDuration | minutes) as $maximum
+  | "idle limit: \(if $idle == "" then "20, the default" else $idle end)",
+    "maximum session duration: \(if $maximum == "" then "absent" else "present, \($maximum)" end)"
+' || { echo "not read" >&2; false; }
+```
 
-**Check.** Both are read: the idle limit as a number from 1 to 60, and whether a maximum session
-duration is set.
+It prints two lines, each a number of minutes or what stands for none:
+
+- `idle limit` is the document's `idleSessionTimeout`: Session Manager ends a session with no
+  activity after that time. It is 20 minutes by default and 60 at most (evidence E37), and an
+  empty field is the default.
+- `maximum session duration` is the document's `maxSessionDuration`, the longest a session may
+  last. There is none by default, and an empty field is none. One that is set would cut a long
+  connection, busy or not.
+
+A document may give a setting as a reference to one of its parameters, `{{name}}`: the command
+prints the parameter's default, which is what a session gets.
+
+When the document was not read, or holds a setting the command does not understand, the command
+prints `not read` and neither line, and fails. That is not a result: no default is to be assumed
+from it. Read the two settings in the console instead, in the Preferences tab of Session Manager:
+the idle session timeout, in minutes, and whether a maximum session duration is enabled. The tab
+shows what is in effect in every case, the defaults of an account with no document included.
+
+**Check.** Both are read, from the two lines or from the tab: the idle limit as a number from 1 to
+60, and whether a maximum session duration is set.
 
 **Record.** On the issue that asks for these steps (E10-03), two outcomes: the idle limit as a
 number of minutes, and the maximum session duration as `present` or `absent`. Then give the idle
