@@ -7,7 +7,9 @@ repository: nothing here opens a connection, and no number is a measurement.
 from __future__ import annotations
 
 import ast
+import getpass
 import hashlib
+import io
 import json
 import logging
 import os
@@ -24,6 +26,7 @@ import botocore.session
 import pytest
 from botocore import xform_name
 from botocore.exceptions import ClientError
+from botocore.httpsession import URLLib3Session
 from botocore.parsers import ResponseParserError
 from botocore.validate import validate_parameters
 
@@ -373,6 +376,14 @@ def take(checkout: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.Capture
     return take
 
 
+def _ends_without_properties(left: Left) -> Left:
+    """The same events, of which those that end a creation or an update carry no properties."""
+    for entry in left.events:
+        if entry["ResourceStatus"].endswith("_COMPLETE"):
+            entry.pop("ResourceProperties", None)
+    return left
+
+
 ABSENT = ("first-build", "--role-before-first-build", "absent")
 COMMON = {"images": 1, "snapshots": 1, "launch_template_image_available": True, "service_linked_role": False}
 
@@ -410,12 +421,29 @@ COMMON = {"images": 1, "snapshots": 1, "launch_template_image_available": True, 
             },
         ),
         (
+            # Nor do the events that end a creation or an update carry the resource's properties:
+            # the recipe of the first image is the one its creation started with.
+            lambda: _ends_without_properties(failed_test(new_id=False)),
+            ("failed-test",),
+            {
+                "stack_update_rolled_back": True,
+                "image_creation_failed": True,
+                "image_creation_seconds": FAILED_AFTER_SECONDS,
+            },
+        ),
+        (
             replacement,
             ("replacement",),
             {"image_creation_failed": False, "image_creation_seconds": BUILD_SECONDS, "image_replaced": True},
         ),
     ],
-    ids=["first-build", "failed-test", "failed-test-with-no-new-id", "replacement"],
+    ids=[
+        "first-build",
+        "failed-test",
+        "failed-test-with-no-new-id",
+        "failed-test-with-no-new-id-and-ends-without-properties",
+        "replacement",
+    ],
 )
 def test_a_run_passes_with_the_rows_its_column_gives(
     take: Callable[..., Taken], left: Callable[[], Left], arguments: tuple[str, ...], rows: dict[str, Any]
@@ -437,6 +465,14 @@ def _two_images() -> Left:
 def _snapshot_left_behind() -> Left:
     left = replacement()
     left.snapshots = [snapshot(1), snapshot(3)]
+    return left
+
+
+def _deregistered_image_still_listed() -> Left:
+    """The first image was deregistered and its snapshot stayed. EC2 still lists the AMI, as it
+    does for a while, in the state of one that is gone."""
+    left = _snapshot_left_behind()
+    left.images = [{**ami(1), "State": "deregistered"}, ami(3)]
     return left
 
 
@@ -463,6 +499,7 @@ def _launches_a_deleted_image() -> Left:
     [
         (_two_images, ("replacement",), {"images": 2, "snapshots": 2}),
         (_snapshot_left_behind, ("replacement",), {"snapshots": 2}),
+        (_deregistered_image_still_listed, ("replacement",), {"snapshots": 2}),
         (lambda: failed_test(image_failed=False), ("failed-test",), {"image_creation_failed": False}),
         (_role_appeared, ABSENT, {"service_linked_role": True}),
         (_managed_policy, ABSENT, {"build_role_managed_policies": 1}),
@@ -471,6 +508,7 @@ def _launches_a_deleted_image() -> Left:
     ids=[
         "two-images",
         "snapshot-of-a-deleted-image",
+        "snapshot-of-a-deregistered-image-still-listed",
         "image-creation-did-not-fail",
         "role-appeared",
         "managed-policy",
@@ -683,6 +721,66 @@ def test_nothing_identifying_is_printed(
     assert [text for texts in IDENTIFYING.values() for text in texts if text in written] == []
     # Nor a part of one: no ID's or ARN's own text, whatever surrounds it.
     assert not any(mark in written for mark in ("ami-", "snap-", "arn:", "123456789012", "Resource handler"))
+
+
+class Offline(Exception):
+    """The test sends nothing."""
+
+
+def test_the_code_of_an_mfa_device_is_asked_without_naming_the_device(
+    checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The SDK itself, as it is pinned, with a profile that assumes a role with an MFA device: it
+    asks for the code before its first request, which is never sent."""
+    device = arn("iam", "mfa/owner", region="")
+    configuration = tmp_path / "config"
+    configuration.write_text(
+        "[profile owner]\n"
+        "region = eu-west-1\n"
+        f"role_arn = {arn('iam', 'role/owner', region='')}\n"
+        f"mfa_serial = {device}\n"
+        "source_profile = keys\n"
+        "[profile keys]\n"
+        "aws_access_key_id = example\n"
+        "aws_secret_access_key = example\n",
+        encoding="utf-8",
+    )
+    for name in [name for name in os.environ if name.startswith("AWS_")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(configuration))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", os.devnull)
+    monkeypatch.setenv("AWS_PROFILE", "owner")
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    monkeypatch.setenv("BOTO_CONFIG", os.devnull)
+
+    def send(*_: object, **__: object) -> None:
+        raise Offline
+
+    monkeypatch.setattr(URLLib3Session, "send", send)
+
+    # With no terminal to ask on, the prompt goes to the standard error and the code is read from
+    # the standard input, with a warning that the code is echoed.
+    opened = os.open
+
+    def no_terminal(path: Any, *arguments: Any, **options: Any) -> int:
+        if path == "/dev/tty":
+            raise OSError
+        return opened(path, *arguments, **options)
+
+    monkeypatch.setattr(os, "open", no_terminal)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("123456\n"))
+
+    with pytest.warns(getpass.GetPassWarning):
+        status = s15.main(["failed-test"], checkout=checkout)
+    printed = capsys.readouterr()
+    written = printed.out + printed.err + (checkout / RECORD).read_text(encoding="utf-8")
+
+    # It asked, in the script's words, and the SDK went on to its first request.
+    assert status == 1
+    assert s15.MFA_PROMPT in printed.err
+    assert "a call to AWS failed: Offline\n" in printed.out
+    assert device not in written
+    assert not any(mark in written for mark in ("arn:", "123456789012", "mfa/"))
 
 
 def test_the_names_it_reads_by_are_the_stack_s() -> None:

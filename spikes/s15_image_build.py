@@ -37,19 +37,22 @@ It does not start while a file under `spikes/` holds an uncommitted change
   that ends it, when the resource is created, when a physical ID that no earlier event carried
   appears, or when it failed and its events' properties name another recipe than the one the
   resource holds: the recipe is fixed at creation, so another recipe is another image, and one
-  that is refused may never have had an ID. An update in place and a rollback's return to the
-  previous image are no creation: neither is anything of the image's that begins while the stack
-  rolls back. An update that failed with no new ID and no other recipe in its events is not told
-  apart from a creation: when it is the last thing the events show of the image, the reading is
-  not measured. The seconds are from the first of those events to the last: the build, or the
-  wait until it failed. The image was replaced when the most recent creation completed while the
+  that is refused may never have had an ID. An event need not carry properties: the recipe the
+  resource holds is the last one that the events of the attempt that left its image named. An
+  update in place and a rollback's return to the previous image are no creation: neither is
+  anything of the image's that begins while the stack rolls back. An update that failed with no
+  new ID and no other recipe in its events is not told apart from a creation: when it is the last
+  thing the events show of the image, the reading is not measured. The seconds are from the first
+  of those events to the last: the build, or the wait until it failed. The image was replaced when the most recent creation completed while the
   resource held an earlier image, and that image was deleted in the same update: in the cleanup
   the stack's own events open with `CLEANUP`, before any other event of the stack's. A rollback,
   the update's end or a later update is such an event, so what a later update deletes replaces
   nothing. The shape of these events is from memory, as the tag is: the owner's runs are its
   first test.
 - `images`: the AMIs the account owns whose tag `TAG` names an image of the hosts' recipe, by the
-  start of the recipe's name (`RECIPE`). The tag is the one Image Builder gives the AMIs it makes;
+  start of the recipe's name (`RECIPE`). EC2 goes on listing an AMI for a while after it is
+  deregistered, in the state `DEREGISTERED`: such an entry is an AMI that no longer exists, in
+  this row and in the two after it. The tag is the one Image Builder gives the AMIs it makes;
   its key is from memory, so a reading in which the launch template's AMI is available and is not
   among the counted ones is not measured.
 - `snapshots`: the snapshots the account owns that are behind those AMIs, and those whose
@@ -81,12 +84,15 @@ run of its label. A reading that is not whole, the first case, is written with n
 ARN, name or status reason, and no other text of AWS's, reaches the terminal, a log or the record:
 whatever the reading raises is printed as the name of its class, with no message and no traceback,
 and the record holds one of `REASONS`. The SDK writes what it sends, receives and fails on to
-Python's logging, so logging is off while the script reads (`_no_log`).
+Python's logging, so logging is off while the script reads (`_no_log`). The SDK also asks for the
+code of an MFA device, when the owner's profile assumes a role with one, in a sentence that names
+the device by its ARN: the script asks in its own words instead (`_ask_in_its_own_words`).
 """
 
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import logging
 import re
@@ -96,6 +102,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import boto3
+from boto3.session import Session as SdkSession
 from botocore.exceptions import ClientError
 
 import hosts_record
@@ -131,11 +138,15 @@ TAG = "Ec2ImageBuilderArn"
 OF_THE_RECIPE = re.compile(rf"arn:[^:]+:imagebuilder:[^:]*:[^:]*:image/{RECIPE}-[0-9a-f]{{64}}/.+")
 # The description EC2 gives the snapshot it makes for an image: it names the image.
 SNAPSHOT_OF = re.compile(r"Created by CreateImage\(i-[0-9a-f]+\) for (ami-[0-9a-f]+)\b.*")
+# The state in which EC2 still lists, for a while, an AMI that was deregistered.
+DEREGISTERED = "deregistered"
 SERVICE_LINKED_ROLE = "AWSServiceRoleForImageBuilder"
 # The code of IAM's error for a role it does not hold.
 NO_SUCH_ROLE = "NoSuchEntity"
 # The codes of EC2's error for an AMI that is not there, or no longer.
 NO_SUCH_IMAGE = ("InvalidAMIID.NotFound", "InvalidAMIID.Unavailable")
+# What the script asks in place of the SDK's own prompt for the code of an MFA device.
+MFA_PROMPT = "MFA code: "
 
 # What each run's pass needs of each row it reads. `None` is a row that is recorded, whatever it is.
 EXPECTED: Mapping[str, Mapping[str, bool | int | None]] = {
@@ -248,6 +259,7 @@ def creations(events: Sequence[Mapping[str, Any]]) -> list[Creation | None]:
     recipe: str | None = None  # the recipe of that image, when the events gave it
     start: datetime | None = None
     fresh: set[str] = set()  # the physical IDs that the attempt was the first to show
+    attempted: str | None = None  # the recipe that the attempt's events named last
     other_recipe = False  # the attempt's events named another recipe than the image's
     rolling_back = undoing = False  # the stack is undoing an update, and was when the attempt began
     for index, event in enumerate(events):
@@ -261,9 +273,10 @@ def creations(events: Sequence[Mapping[str, Any]]) -> list[Creation | None]:
         action, _, outcome = status.partition("_")
         if action in ("CREATE", "UPDATE"):
             if outcome == "IN_PROGRESS" and start is None:
-                start, fresh, other_recipe, undoing = at, set(), False, rolling_back
+                start, fresh, attempted, other_recipe, undoing = at, set(), None, False, rolling_back
             if physical and physical not in known:
                 fresh.add(physical)
+            attempted = named or attempted
             other_recipe = other_recipe or (named is not None and recipe is not None and named != recipe)
             if outcome in ("COMPLETE", "FAILED") and start is not None:
                 failed = outcome == "FAILED"
@@ -277,7 +290,13 @@ def creations(events: Sequence[Mapping[str, Any]]) -> list[Creation | None]:
                     found.append(None)
                 start = None
             if outcome == "COMPLETE":
-                current, recipe = physical, named
+                # The event that ends an attempt need not carry properties: the image's recipe is
+                # the one the attempt named. An attempt that named none left the recipe as it was
+                # if the image is the same, and left an image whose recipe the events do not give
+                # otherwise.
+                if attempted is not None or physical != current:
+                    recipe = attempted
+                current, attempted = physical, None
         elif status == "DELETE_COMPLETE" and physical == current:
             current, recipe = "", None
         if physical:
@@ -329,6 +348,8 @@ def _available(ec2: Any, image: str | None, owned: Sequence[Mapping[str, Any]]) 
     held = [entry for entry in owned if entry.get("ImageId") == image]
     if not held:
         try:
+            # An AMI of the account's that was deregistered is still answered for a while, in that
+            # state, which is not `available`.
             held = ec2.describe_images(ImageIds=[image])["Images"]
         except ClientError as error:
             if error.response.get("Error", {}).get("Code") in NO_SUCH_IMAGE:
@@ -341,6 +362,7 @@ def read(run: str, session: Any, role_before: bool | None) -> tuple[dict[str, bo
     """The rows of a run, by their names, and whether the reading is measured: false when the
     launch template's AMI is available and is not among the counted ones."""
     wanted = EXPECTED[run]
+    _ask_in_its_own_words(session)
     cloudformation, ec2, iam = (session.client(service) for service in ("cloudformation", "ec2", "iam"))
     rows: dict[str, bool | float] = {}
 
@@ -354,9 +376,14 @@ def read(run: str, session: Any, role_before: bool | None) -> tuple[dict[str, bo
     if "image_replaced" in wanted:
         rows["image_replaced"] = creation.replaced
 
-    owned = list(
-        _pages(ec2, "describe_images", "Images", Owners=["self"], IncludeDeprecated=True, IncludeDisabled=True)
-    )
+    # The AMIs the account holds: EC2 still lists one that was deregistered, which no longer exists.
+    owned = [
+        image
+        for image in _pages(
+            ec2, "describe_images", "Images", Owners=["self"], IncludeDeprecated=True, IncludeDisabled=True
+        )
+        if image.get("State") != DEREGISTERED
+    ]
     counted = [
         image
         for image in owned
@@ -410,6 +437,23 @@ def _shown(value: bool | float) -> str:
     if isinstance(value, bool):
         return str(value).lower()
     return str(value) if isinstance(value, int) else f"{value:.1f}"
+
+
+def _mfa_code(_: str) -> str:
+    """Asks for the code of an MFA device in this file's words, whatever sentence the SDK gives."""
+    return getpass.getpass(MFA_PROMPT)
+
+
+def _ask_in_its_own_words(session: Any) -> None:
+    """Replaces the SDK's prompt for the code of an MFA device, in a session of the SDK's, before
+    the session resolves its credentials. A profile that assumes a role with `mfa_serial` makes
+    the SDK ask for the code on the terminal, in a sentence that names the device: by its ARN, for
+    a virtual one. The SDK gives its provider the prompt when it builds it and offers no setting
+    for it, so the provider's own attribute is set. `tests/unit/spikes/test_s15.py` holds this
+    against the SDK that is pinned. A session that is not the SDK's, a test's, has no prompt."""
+    if isinstance(session, SdkSession):
+        resolver = session._session.get_component("credential_provider")
+        resolver.get_provider("assume-role")._prompter = _mfa_code
 
 
 @contextmanager
