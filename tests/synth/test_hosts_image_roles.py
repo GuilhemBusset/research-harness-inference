@@ -1,8 +1,13 @@
 """The two roles of the hosts' image build and the build's log group (agent hosts design, sections
 4.2 and 8.4): the execution role, trusted by Image Builder alone, that may pass the build
-instance's role alone and starts an instance with no launch template, subnet or security group;
-the build instance's role, trusted by EC2 alone, with its channels, the tooling and its log; one
-profile; the log group of a fixed name, which a parked stage keeps without the roles (section 8.5).
+instance's role alone and whose own policy starts an instance with no launch template, subnet or
+security group; the build instance's role, trusted by EC2 alone, with its channels, the tooling
+and its log; one profile; the log group of a fixed name, which a parked stage keeps without the
+roles (section 8.5).
+
+Each role is named by two policies: the one `rhi.hosts.image_roles` gives it, read here, and the
+grant of the image's construct on its own resources, the build's subnet and security group among
+them, which `test_hosts_image.py` reads.
 
 The CDK is imported inside the tests, after `app_module` has started jsii (see conftest.py).
 """
@@ -106,12 +111,20 @@ def log_group(hosts: dict[str, Any]) -> str:
     return name
 
 
+# What tells the policy `rhi.hosts.image_roles` gives a role from the grant of the image's
+# construct: the image's is a child of that construct, whose ID starts its logical ID.
+IMAGE_S_GRANT = "HostImage"
+
+
 def statements_of(hosts: dict[str, Any], role: str) -> list[dict[str, Any]]:
-    """The statements of the one policy that names a role, which holds no policy of its own."""
+    """The statements of the policy `rhi.hosts.image_roles` gives a role, which holds no policy of
+    its own: the one policy that names it beside the grant of the image's construct."""
     properties = of_type(hosts, ROLE)[role]
     assert "ManagedPolicyArns" not in properties
     assert "Policies" not in properties
-    (policy,) = [p for p in of_type(hosts, POLICY).values() if {"Ref": role} in p["Roles"]]
+    naming = {name: p for name, p in of_type(hosts, POLICY).items() if {"Ref": role} in p["Roles"]}
+    assert len(naming) == 2
+    (policy,) = [p for name, p in naming.items() if not name.startswith(IMAGE_S_GRANT)]
     assert policy["Roles"] == [{"Ref": role}]
     return policy["PolicyDocument"]["Statement"]
 
@@ -180,6 +193,7 @@ def test_the_execution_role_is_image_builder_s_alone_and_passes_the_build_instan
 def test_the_start_of_an_instance_names_no_launch_template_subnet_or_security_group(
     hosts: dict[str, Any], execution_role: str
 ) -> None:
+    # The role's own policy: the subnet and the group are the grant of the image's construct.
     statements = statements_of(hosts, execution_role)
     # What a start reads and creates, by pattern: the instance and its volumes only in a call that
     # tags them as Image Builder's.

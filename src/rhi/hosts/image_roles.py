@@ -38,14 +38,14 @@ build, the whole of one and nothing else:
   for `ec2:DeleteSnapshot` of whoever removes an image with its snapshots, and the image's
   deletion settings name this role.
 
-**What is granted later.** Each grant is made by the construct that creates its resource, once
-both exist (`rhi.pools.role`). The execution role's start of an instance names no subnet and no
-security group here, so no build can run yet: the construct that creates the image's
-infrastructure configuration grants its subnet and its security group, each by its ARN, and, to
-the build instance's role, the read of the components and of the archive they download, which
-`rhi.hosts.image` creates and grants to nobody. No statement
-names a launch template, and none may: the execution role starts no instance from the hosts'
-template, and none in a seat (`tests/policy/test_pipeline.py`).
+**What is granted with the image.** Each grant is made by the construct that creates its resource,
+once both exist (`rhi.pools.role`). The execution role's start of an instance names no subnet and
+no security group here: `rhi.hosts.image`, which creates the image's infrastructure configuration,
+grants its subnet and its security group, each by its ARN, and, to the build instance's role, the
+read of the components and of the archive they download. The image waits for the policies of both
+modules, which this one gives as `build_policy` and `execution_policy`. No statement names a
+launch template, and none may: the execution role starts no instance from the hosts' template,
+and none in a seat (`tests/policy/test_pipeline.py`).
 
 **The build's log group** is created here with the fixed name `LOG_GROUP_NAME`, so that both
 roles write to it and to no other, and the image names it: without one Image Builder writes to a
@@ -199,8 +199,9 @@ def execution_statements(stack: cdk.Stack, build_role: iam.Role, log_group: logs
 
 class ImageRoles(Construct):
     """The build's log group, as `log_group`, and, unless `parked`, the image's execution role, as
-    `execution_role`, the build instance's role, as `build_role`, and its instance profile, as
-    `instance_profile`. Parked, the three are None and the log group is the same."""
+    `execution_role`, with its policy, as `execution_policy`, the build instance's role, as
+    `build_role`, with its policy, as `build_policy`, and its instance profile, as
+    `instance_profile`. Parked, the five are None and the log group is the same."""
 
     def __init__(self, scope: Construct, construct_id: str, *, parked: bool = False) -> None:
         super().__init__(scope, construct_id)
@@ -214,8 +215,10 @@ class ImageRoles(Construct):
             removal_policy=cdk.RemovalPolicy.DESTROY,
         )
         self.build_role: iam.Role | None = None
+        self.build_policy: iam.Policy | None = None
         self.instance_profile: iam.InstanceProfile | None = None
         self.execution_role: iam.Role | None = None
+        self.execution_policy: iam.Policy | None = None
         if parked:
             return
 
@@ -229,7 +232,7 @@ class ImageRoles(Construct):
             description="The build and test instances of the hosts' image.",
         )
         cdk.Tags.of(self.build_role).add(INSTANCE_ROLE_TAG, IMAGE_BUILD_ROLE)
-        iam.Policy(
+        self.build_policy = iam.Policy(
             self,
             "BuildPolicy",
             statements=build_statements(stack, self.log_group),
@@ -248,7 +251,7 @@ class ImageRoles(Construct):
             assumed_by=image_builder,  # ty: ignore[invalid-argument-type] - as above
             description="EC2 Image Builder, for one build of the hosts' image.",
         )
-        iam.Policy(
+        self.execution_policy = iam.Policy(
             self,
             "ExecutionPolicy",
             statements=execution_statements(stack, self.build_role, self.log_group),

@@ -4,18 +4,28 @@
 two roles of the image's build with the build's log group (`rhi.hosts.image_roles`), what
 spike S13 runs against, a connect role and an SSH document with its port fixed
 (`rhi.hosts.connect`), the enrolment document, the one command that makes a host ready
-(`rhi.hosts.enrolment`), and what the image is built from, its archive, its two Image Builder
-components and its recipe, which start no build (`rhi.hosts.image`). Each later construct of the
-fixture is added beside them.
+(`rhi.hosts.enrolment`), and the image with what it is built from: its archive, its two Image
+Builder components and its recipe, and the infrastructure configuration its build runs in
+(`rhi.hosts.image`). Each later construct of the fixture is added beside them.
 
-**It reads the VPC, and nothing reads it.** The stack takes the network stack's VPC, by its ID
-alone, and reads nothing else of another stack. It declares no output and exports nothing, so no
-stack reads from it, and the stage deploys it last (`rhi.stage`).
+**The image is built in the stack's deployment.** The deployment that creates the image, or
+replaces it because a file of `services/hosts/image/` or of the CLI changed, starts a build and
+waits for it and its tests, an estimated 20 to 60 minutes, and fails with them (agent hosts
+design, section 4.2). The stack deploys last, so nothing of the endpoint waits for an image; a
+build that fails, fails the execution after the endpoint's stacks have changed. So a pull request
+that changes a file of `services/hosts/image/` changes nothing else.
+
+**It reads the VPC, and nothing reads it.** The stack takes the network stack's VPC, by its ID,
+and, for the image's builds, the ID of the first zone's private subnet, and reads nothing else of
+another stack. It declares no output and exports nothing, so no stack reads from it, and the stage
+deploys it last (`rhi.stage`).
 
 **Parked** (the configuration's `parked`; agent hosts design, section 8.5), the seats stay: the
 stack builds the same seats both ways, under the same logical IDs. Parking keeps the VPC under its
-logical ID and its export, so the stack's one import holds both ways and the stage's parked order
-has no entry for it. The instance role and its profile go: the profile is for the launch template,
+logical ID and its export, so that import holds both ways. The subnet's is dropped: the network
+stack keeps every private subnet under its logical ID and, for the pools stack, under its export
+(`rhi.pools.stack`), so its update, which comes before this stack's, deletes no export in use.
+The stage's parked order therefore has no entry for this stack. The instance role and its profile go: the profile is for the launch template,
 which parking removes, and nothing uses the role while parked. The two roles of the image's build
 and the build instance's profile go with them, for the same reason: parking removes the image. A
 parked stage holds no instance profile (`tests/synth/test_parked.py`). The build's log group
@@ -23,7 +33,8 @@ stays, under the same logical ID: it has a fixed name, and what a build wrote th
 would unparked. The connect role and the SSH document go too: no host runs in a parked stage, so
 nothing would use them, and a parked stage may keep roles and not documents. The enrolment
 document goes for the same reason: a parked stage has no host to enrol. Nothing of `rhi.hosts.image`
-is built: a parked stage holds no archive, no component and no recipe, as it holds no image.
+is built: a parked stage holds no archive, no component and no recipe, and no infrastructure
+configuration, build's security group or image. Unparking builds the image again.
 """
 
 from __future__ import annotations
@@ -34,7 +45,7 @@ import aws_cdk as cdk
 
 from rhi.hosts.connect import Connect
 from rhi.hosts.enrolment import HostEnrolment
-from rhi.hosts.image import ImageRecipe
+from rhi.hosts.image import Image, ImageRecipe
 from rhi.hosts.image_roles import ImageRoles
 from rhi.hosts.role import HostRole
 from rhi.hosts.seats import Seats
@@ -54,11 +65,11 @@ class HostsStack(cdk.Stack):
     """Holds the seats, as `seats` (`seats.groups`), in the VPC of `network`, the hosts' instance
     role with its instance profile, as `host_role`, the roles and the log group of the image's
     build, as `image_roles`, the connect role with the SSH document, as `connect`, the enrolment
-    document, as `enrolment`, and the image's recipe with its two components and its archive, as
-    `image_recipe`, for the construct that creates the image. Of `config`, `parked` and `domain`
-    are read, the domain for the address the enrolment document carries: parked, the seats and the
-    build's log group are the same, `host_role`, `connect`, `enrolment` and `image_recipe` are None
-    and `image_roles` holds no role."""
+    document, as `enrolment`, the image's recipe with its two components and its archive, as
+    `image_recipe`, and the image with where its build runs, as `image`. Of `config`, `parked` and
+    `domain` are read, the domain for the address the enrolment document carries: parked, the seats
+    and the build's log group are the same, `host_role`, `connect`, `enrolment`, `image_recipe` and
+    `image` are None and `image_roles` holds no role."""
 
     def __init__(self, scope: Construct, construct_id: str, *, config: Config, network: NetworkStack) -> None:
         super().__init__(scope, construct_id)
@@ -77,3 +88,9 @@ class HostsStack(cdk.Stack):
         self.enrolment = None if config.parked else HostEnrolment(self, "Enrolment", domain=config.domain)
         # Nothing the image is built from while parked: no archive is made, so no asset is published.
         self.image_recipe = None if config.parked else ImageRecipe(self, "ImageRecipe")
+        # The image, whose creation is a build, in the first zone's private subnet. None while parked.
+        self.image = (
+            None
+            if self.image_recipe is None
+            else Image(self, "HostImage", vpc=network.vpc, recipe=self.image_recipe, roles=self.image_roles)
+        )

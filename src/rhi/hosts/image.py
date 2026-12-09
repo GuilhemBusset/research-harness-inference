@@ -1,10 +1,13 @@
-"""What the hosts' image is built from: the archive of its files, the two EC2 Image Builder
-components that install and test them, and the recipe (agent hosts design, section 4.2).
+"""The hosts' image: the archive of its files, the two EC2 Image Builder components that install
+and test them, the recipe, where a build runs, and the image itself (agent hosts design, sections
+4.2 and 8.4).
 
 A host is ready fast only if nothing is installed at its boot, so everything it needs is baked into
-one image, which Image Builder builds and tests as a resource of the hosts stack. This module makes
-what a build reads and starts none: a component and a recipe are documents, and no instance starts
-until an image names the recipe, which is for the construct that creates the image.
+one image, which Image Builder builds and tests as a resource of the hosts stack. `ImageRecipe`
+makes what a build reads and starts none: a component and a recipe are documents. `Image` makes
+where a build runs and the image, whose creation is a build: the deployment that creates or
+replaces it waits for the build and its tests and fails with them, which only a deployment shows
+(evidence E39; spike S15).
 
 **The archive.** One tar archive, built at synthesis as the pools' release archive is
 (`rhi.pools.release`): the files of `services/hosts/image/` at its root and the CLI's package
@@ -43,9 +46,54 @@ other change leaves the three as they are. Nothing that deployment resolves is h
 document's text is hashed with `ADDRESS` where the object's address goes, and the bucket's name
 never enters a name. Each resource carries no create-only property beyond what its name covers.
 
-**No grant.** The module grants nothing. Who may read the archive's object is for the construct
-that creates the image, with the rest of the build's grants (`rhi.hosts.image_roles`): until then
-nothing reads it.
+**Where a build runs.** One infrastructure configuration, of the fixed name `NAME`: the build
+instance and the test instance are each one `INSTANCE_TYPE`, the hosts' `small` size (section
+4.1), in the first zone's private subnet, the one subnet a configuration takes, with the build
+instance's profile (`rhi.hosts.image_roles`). IMDSv2 is required, as on every instance of the
+system (system design, section 4.3), and an instance that fails is terminated, so a failed build
+leaves no instance. Its security group is this module's: no inbound rule, and open egress, which a
+build needs for the packages' registries through the NAT gateway. It is not a seat and carries no
+tag `rhi-seat`: `tests/policy/test_no_public_ingress.py` refuses a configuration that names one.
+
+**The image.** One `AWS::ImageBuilder::Image` from the recipe and that configuration, so one image
+exists, and two during a replacement. The recipe is a create-only property of the image: a change
+to a file of the archive replaces the recipe and so builds a new image, and any other change
+leaves the image alone. With no distribution configuration, Image Builder names the AMI after the
+recipe, with the time of the build appended: the hosts' AMI is the account's one whose name starts
+with `NAME`.
+
+- Its test stage is on, for `TEST_TIMEOUT_MINUTES`, the least the resource takes.
+- It names the execution role of `rhi.hosts.image_roles`, so Image Builder needs no service-linked
+  role, which the deployment may not create (`setup/bootstrap/policies.yaml`; evidence E39).
+- Its deletion settings name the same role, so the replaced image and its snapshot are removed
+  once the new one is in place.
+- Its build's log goes to the build's log group, which keeps the stage's retention, where Image
+  Builder would otherwise create a log group of its own with none.
+- It collects no enhanced image metadata: Image Builder gathers it through Systems Manager's
+  inventory on the build instance, an association neither role is given.
+- It names no distribution configuration, so the image stays in the deploying account and region,
+  and no workflow of its own. The module makes no lifecycle policy, no pipeline of images and no
+  parameter (section 4.2).
+
+**The grants.** The roles of `rhi.hosts.image_roles` hold what exists when they do. What names a
+resource of this module is granted here, by the resource's ARN, in one policy for each role, as
+`rhi.pools.release` grants the read of its own archive:
+
+- the build instance's role reads the one object of the archive (`s3:GetObject`) and the two
+  components (`imagebuilder:GetComponent`), and nothing else of either service;
+- the execution role starts an instance (`ec2:RunInstances`) in that one subnet with that one
+  security group, which completes the start `rhi.hosts.image_roles` grants without either.
+
+AWS's published execution policy holds no action on a recipe, a component, an infrastructure
+configuration or an image of Image Builder: its only actions of Image Builder start a pipeline of
+images, which the stage does not have. So the execution role is granted nothing else here
+(`tests/policy/acknowledged/hosts_image.toml` holds the inventory). The image waits for the four
+policies of the two roles: a build that started before a role held its statements would fail, and
+a deletion removes the image, under the execution role, before the policies.
+
+**Parked** (section 8.5), the hosts stack builds nothing of this module: no archive, component or
+recipe, and no infrastructure configuration, security group or image. Unparking builds the image
+again, an estimated 20 to 60 minutes.
 """
 
 from __future__ import annotations
@@ -61,13 +109,18 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import aws_cdk as cdk
+from aws_cdk import aws_ec2 as ec2
+from aws_cdk import aws_iam as iam
 from aws_cdk import aws_imagebuilder as imagebuilder
 from constructs import Construct
 
 from rhi import packaging
+from rhi.network.vpc import private_subnets
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
+
+    from rhi.hosts.image_roles import ImageRoles
 
 # What the archive holds, under the repository: the files of the first at its root, and the second
 # as a folder beside them.
@@ -119,6 +172,13 @@ FAILED = 1
 REBOOT = 194
 # What stands for the address of the archive's object in the text a component's name is made from.
 ADDRESS = "s3://archive"
+
+# The type of the build instance and of the test instance: the hosts' `small` size (section 4.1).
+INSTANCE_TYPE = "m7i-flex.large"
+# The private subnet a build runs in, by the position of its zone among the VPC's: the first.
+BUILD_ZONE = 0
+# How long the test stage may take, in minutes: the least `AWS::ImageBuilder::Image` takes.
+TEST_TIMEOUT_MINUTES = 60
 
 
 def _members(repo: Path) -> Iterator[tuple[str, Path]]:
@@ -267,3 +327,99 @@ class ImageRecipe(Construct):
                 )
             ],
         )
+
+
+class Image(Construct):
+    """The hosts' image, as `image`, built from `recipe` under `roles`, which hold both roles: the
+    infrastructure configuration its build runs in, as `infrastructure`, in the first zone's
+    private subnet of `vpc`, as `subnet`, with the build's security group, as `security_group`;
+    and what the two roles are granted on these, as `build_policy` and `execution_policy`."""
+
+    def __init__(
+        self, scope: Construct, construct_id: str, *, vpc: ec2.Vpc, recipe: ImageRecipe, roles: ImageRoles
+    ) -> None:
+        super().__init__(scope, construct_id)
+        stack = cdk.Stack.of(self)
+        build_role, execution_role, profile = roles.build_role, roles.execution_role, roles.instance_profile
+        if build_role is None or execution_role is None or profile is None:
+            raise ValueError("the image needs the two roles of its build, which a parked stage does not hold")
+
+        (self.subnet,) = private_subnets(vpc, [BUILD_ZONE])
+        # Not a seat, so no tag `rhi-seat`. A group's description admits no apostrophe.
+        self.security_group = ec2.SecurityGroup(
+            self,
+            "Group",
+            vpc=vpc,
+            description="The build and test instances of the hosts image: no inbound rule",
+            allow_all_outbound=True,
+        )
+        self.infrastructure = imagebuilder.CfnInfrastructureConfiguration(
+            self,
+            "Infrastructure",
+            name=NAME,
+            description="Where the hosts image is built and tested.",
+            instance_types=[INSTANCE_TYPE],
+            subnet_id=self.subnet.subnet_id,
+            security_group_ids=[self.security_group.security_group_id],
+            instance_profile_name=profile.instance_profile_name,
+            instance_metadata_options=imagebuilder.CfnInfrastructureConfiguration.InstanceMetadataOptionsProperty(
+                http_tokens="required"
+            ),
+            terminate_instance_on_failure=True,
+        )
+
+        def ec2_arn(resource: str) -> str:
+            return f"arn:{stack.partition}:ec2:{stack.region}:{stack.account}:{resource}"
+
+        # ty reads the CDK's generated classes as unlike the protocols they implement where a method
+        # names a parameter otherwise (`grantee` for `identity`): jsii passes it by position.
+        self.build_policy = iam.Policy(
+            self,
+            "BuildPolicy",
+            statements=[
+                iam.PolicyStatement(
+                    actions=["s3:GetObject"],
+                    resources=[f"arn:{stack.partition}:s3:::{recipe.bucket_name}/{recipe.object_key}"],
+                ),
+                iam.PolicyStatement(
+                    actions=["imagebuilder:GetComponent"],
+                    resources=[recipe.build_component.attr_arn, recipe.test_component.attr_arn],
+                ),
+            ],
+            roles=[build_role],  # ty: ignore[invalid-argument-type]
+        )
+        self.execution_policy = iam.Policy(
+            self,
+            "ExecutionPolicy",
+            statements=[
+                # What the start of `rhi.hosts.image_roles` lacks: this subnet and this group.
+                iam.PolicyStatement(
+                    actions=["ec2:RunInstances"],
+                    resources=[
+                        ec2_arn(f"subnet/{self.subnet.subnet_id}"),
+                        ec2_arn(f"security-group/{self.security_group.security_group_id}"),
+                    ],
+                ),
+            ],
+            roles=[execution_role],  # ty: ignore[invalid-argument-type] - as above
+        )
+
+        self.image = imagebuilder.CfnImage(
+            self,
+            "Image",
+            image_recipe_arn=recipe.recipe.attr_arn,
+            infrastructure_configuration_arn=self.infrastructure.attr_arn,
+            image_tests_configuration=imagebuilder.CfnImage.ImageTestsConfigurationProperty(
+                image_tests_enabled=True, timeout_minutes=TEST_TIMEOUT_MINUTES
+            ),
+            execution_role=execution_role.role_arn,
+            deletion_settings=imagebuilder.CfnImage.DeletionSettingsProperty(execution_role=execution_role.role_arn),
+            logging_configuration=imagebuilder.CfnImage.ImageLoggingConfigurationProperty(
+                log_group_name=roles.log_group.log_group_name
+            ),
+            enhanced_image_metadata_enabled=False,
+        )
+        # No build before both roles hold every statement, and no policy removed before the image.
+        for policy in (roles.build_policy, roles.execution_policy, self.build_policy, self.execution_policy):
+            assert policy is not None, "the roles' policies exist with the roles"
+            self.image.node.add_dependency(policy)
