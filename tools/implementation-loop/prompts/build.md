@@ -40,11 +40,15 @@ You are the builder. Build this issue in your working directory, following your 
   one fails there, the feedback carries what that run printed. Read it first. "It passes here"
   is not an answer, and `done` with nothing changed gets the same failure back: find what
   differs. One difference is known: the verifier puts its own engine's directory first on
-  `PYTHONPATH`, and the type checker reads it, so `scripts/check.sh types` and `fast` report
-  unresolved imports in the engine's files there on any commit; as a command of yours, write
-  `env -u PYTHONPATH scripts/check.sh types`. If what a finding's reproduction prints is not this
-  change's doing and is not yours to repair (it fails the same way on `main`), say so in this round
-  with a `dispute` request, with that output as your evidence.
+  `PYTHONPATH` and asks for its pytest recorder through `PYTEST_ADDOPTS`. Write `scripts/check.sh`
+  steps as they are, with the environment they inherit (`scripts/check.sh types` already runs ty
+  without `PYTHONPATH`). Only a type check run directly needs it removed:
+  `env -u PYTHONPATH uv run --locked ty check <paths>`. A command that runs pytest keeps
+  `PYTEST_ADDOPTS` and what `PYTHONPATH` holds; to add a path, extend it
+  (`PYTHONPATH=src:$PYTHONPATH`). Removing the engine's directory from `PYTHONPATH` can make pytest
+  fail to import the recorder before any tests run. If what a finding's reproduction prints is not
+  this change's doing and is not yours to repair (it fails the same way on `main`), say so in this
+  round with a `dispute` request, with that output as your evidence.
 - `requests`, typed, each decided by the other vendor (or the arbiter):
   - `protected_change`: a protected path the issue does not name that you must change (`paths`, and
     why);
