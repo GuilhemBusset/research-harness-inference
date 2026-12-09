@@ -209,49 +209,70 @@ def head_of(checkout: Path = REPO) -> str:
     return commit
 
 
-def _is(pattern: re.Pattern[str], value: object) -> bool:
-    return isinstance(value, str) and pattern.fullmatch(value) is not None
+# What a script gives is checked and written as the plain value it holds, taken once with the
+# method of `str`, `int` or `float` itself: a class of the script's own (an enumeration of texts or
+# of numbers, say) is written as its value, not by its name, and no method it defines stands between
+# the check of a value and the value written.
 
 
-def _is_number(value: object) -> bool:
-    """Whether a value is a number TOML holds: a finite `float`, or an `int` of 64 bits."""
-    if isinstance(value, int):
-        return -(2**63) <= value < 2**63
-    return isinstance(value, float) and math.isfinite(value)
+def _plain(value: object) -> str | None:
+    """A text as the plain text it holds, or None for what is no text."""
+    try:
+        return str.__str__(value) if isinstance(value, str) else None
+    except TypeError:
+        return None
+
+
+def _number(value: object) -> float | None:
+    """A number as the plain number it holds, if TOML holds it: a finite `float` or an `int` of
+    64 bits. None for anything else, true and false too."""
+    try:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            whole = int.__int__(value)
+            return whole if -(2**63) <= whole < 2**63 else None
+        if isinstance(value, float):
+            number = float.__float__(value)
+            return number if math.isfinite(number) else None
+    except TypeError:
+        pass
+    return None
 
 
 def _text(value: object) -> str | None:
-    """A text that is not blank, as the text itself (a member of an enumeration of texts is
-    written as its text, not by its name), or None."""
-    return str.__str__(value) if isinstance(value, str) and value.strip() else None
+    """A text that is not blank, as the plain text, or None."""
+    text = _plain(value)
+    return text if text is not None and text.strip() else None
 
 
 def admitted(spike: Spike, label: str, value: object) -> bool:
     """Whether a label of the spike may hold a value: a member of the label's enumeration, or a
     whole match of the label's pattern that has the shape of a version."""
-    value = _text(value)
-    if value is None:
+    name, text = _plain(label), _text(value)
+    if name is None or text is None:
         return False
-    members = spike.enumerations.get(label, ())
-    if not isinstance(members, str) and value in members:
+    members = spike.enumerations.get(name, ())
+    if not isinstance(members, str) and any(_plain(member) == text for member in members):
         return True
-    pattern = spike.patterns.get(label)
-    return pattern is not None and _is(VERSION, value) and re.fullmatch(pattern, value) is not None
+    pattern = spike.patterns.get(name)
+    return pattern is not None and VERSION.fullmatch(text) is not None and re.fullmatch(pattern, text) is not None
 
 
 def _run_table(spike: Spike, run: str, verdict: str, reason: str | None) -> dict[str, Any]:
     """A run's table but for its day and its commit, or the refusal of what a run does not hold."""
-    if not _is(RUN_LABEL, run):
+    label, outcome = _plain(run), _plain(verdict)
+    if label is None or not RUN_LABEL.fullmatch(label):
         raise Refused("the run's label is not lower-case letters, digits and hyphens")
-    if not isinstance(verdict, str) or verdict not in RUN_VERDICTS:
+    if outcome not in RUN_VERDICTS:
         raise Refused("the run's verdict is not pass, fail or pending")
-    table = {"run": str.__str__(run), "verdict": str.__str__(verdict)}
-    if verdict != "pending":
+    table = {"run": label, "verdict": outcome}
+    if outcome != "pending":
         if reason is not None:
             raise Refused("only a pending run gives a reason")
         return table
-    text = _text(reason)
-    if text is None or isinstance(spike.reasons, str) or text not in spike.reasons:
+    text, reasons = _text(reason), spike.reasons
+    if text is None or isinstance(reasons, str) or not any(_plain(declared) == text for declared in reasons):
         raise Refused("a pending run gives one of the reasons its spike declares")
     return table | {"reason": text}
 
@@ -262,29 +283,29 @@ def _row_tables(spike: Spike, run: str, rows: Iterable[Row]) -> list[dict[str, A
     tables: list[dict[str, Any]] = []
     seen: set[tuple[str, frozenset[tuple[str, str]]]] = set()
     for row in rows:
-        if not _is(NAME, row.name):
+        name, value, given_unit = _plain(row.name), row.value, row.unit
+        if name is None or not NAME.fullmatch(name):
             raise Refused("a row's name is not lower-case letters, digits and underscores after a letter")
-        name, unit = str.__str__(row.name), _text(row.unit)
         table: dict[str, Any] = {"name": name}
-        if isinstance(row.value, bool):
-            if row.unit is not None:
+        number, unit = _number(value), _text(given_unit)
+        if value is True or value is False:
+            if given_unit is not None:
                 raise Refused("true or false has no unit")
-            table["value"] = row.value
-        elif _is_number(row.value):
+            table["value"] = value
+        elif number is not None:
             if unit is None:
                 raise Refused("a number has no unit")
-            # The number itself: a member of an enumeration of numbers is not written by its name.
-            number = int(row.value) if isinstance(row.value, int) else float(row.value)
             table |= {"value": number, "unit": unit}
         else:
             raise Refused("a row's value is not a finite number or true or false")
         labels = {"run": run}
-        for label, value in row.labels.items():
-            if label == "run" or not _is(NAME, label):
+        for given_label, given in row.labels.items():
+            label, text = _plain(given_label), _plain(given)
+            if label is None or label == "run" or not NAME.fullmatch(label):
                 raise Refused("a label's name is not one a row may give")
-            if not admitted(spike, label, value):
+            if text is None or not admitted(spike, label, text):
                 raise Refused("a label's value is neither in the enumeration nor a version its spike declares")
-            labels[str.__str__(label)] = str.__str__(value)
+            labels[label] = text
         identity = (name, frozenset(labels.items()))
         if identity in seen:
             raise Refused("two rows of the run have one name and the same labels")
@@ -299,18 +320,15 @@ def _replaced(tables: list[dict[str, Any]], new: list[dict[str, Any]], old: list
     return [*tables[:place], *new, *(table for table, gone in zip(tables[place:], old[place:], strict=True) if not gone)]
 
 
-def _held(spike: Spike, path: Path) -> tuple[dict[str, Any], str]:
+def _held(identity: str, condition: str, path: Path) -> tuple[dict[str, Any], str]:
     """The record a file holds and the prose after it, each byte of it, or a new record of the
-    spike and no prose."""
+    spike, with its pass condition and no prose."""
     if path.exists():
         held, prose = _FORMAT.read(path.read_bytes().decode("utf-8"))
-        if held.get("id") != spike.id:
+        if held.get("id") != identity:
             raise Refused("an existing file is the record of another measurement")
         return held, prose
-    condition = _text(spike.pass_condition)
-    if condition is None:
-        raise Refused("a new record has no pass condition")
-    return {"id": str.__str__(spike.id), "pass_condition": condition, "runs": [], "rows": []}, ""
+    return {"id": identity, "pass_condition": condition, "runs": [], "rows": []}, ""
 
 
 @contextmanager
@@ -354,20 +372,23 @@ def record_run(
     """Writes one run of a spike into its record, `docs/measurements/<id in lower case>.md` of the
     checkout unless another file is given, and returns the file. `Refused`, with nothing written,
     for uncommitted spikes and for what the module's text lists."""
-    if not _is(RECORD_ID, spike.id):
+    identity, condition = _plain(spike.id), _text(spike.pass_condition)
+    if identity is None or not RECORD_ID.fullmatch(identity):
         raise Refused("the spike's id is not letters, digits and hyphens after a letter")
+    if condition is None:
+        raise Refused("the spike has no pass condition")
     table = _run_table(spike, run, verdict, reason)
     label = table["run"]
     new_rows = _row_tables(spike, label, list(rows))
     # Everything the script gives is held by now: none of its code runs between this check and the write.
     require_committed(checkout)
 
-    path = record if record is not None else checkout / FOLDER / f"{spike.id.lower()}.md"
+    path = record if record is not None else checkout / FOLDER / f"{identity.lower()}.md"
     target = path.resolve()  # a record that is a link stays one
     target.parent.mkdir(parents=True, exist_ok=True)
     with _alone(target.parent):
         try:
-            held, prose = _held(spike, target)
+            held, prose = _held(identity, condition, target)
             require_committed(checkout)  # again: the wait for another writer may have been long
             entry = table | {"date": datetime.now(UTC).date(), "commit": head_of(checkout)}
             runs, held_rows = held["runs"], held["rows"]

@@ -43,6 +43,13 @@ class Wait(IntEnum):
     HOUR = 60
 
 
+class Unbounded(float):
+    """A number of a script's own class, whose conversion gives another number than it holds."""
+
+    def __float__(self) -> float:
+        return float("inf")
+
+
 def measurement_format() -> Any:
     """The format's own test, `tests/unit/test_measurements.py`."""
     spec = importlib.util.spec_from_file_location("measurement_format", REPO / "tests/unit/test_measurements.py")
@@ -170,6 +177,11 @@ def test_what_a_record_refuses(checkout: Path) -> None:
     record_run(SPIKE, "linux", "pass", [Row("copy_speed", 80, "MiB/s", versions)], checkout=checkout)
     assert measurement_format().file_problems(path.read_text(encoding="utf-8"), path.name) == []
     assert rows_of(record_of(path), "linux")[0]["labels"] == {"run": "linux", **versions}
+
+    # The number checked is the number written: no conversion of the script's stands between them.
+    record_run(SPIKE, "linux", "pass", [Row("copy_speed", Unbounded(80.5), "MiB/s")], checkout=checkout)
+    assert measurement_format().file_problems(path.read_text(encoding="utf-8"), path.name) == []
+    assert rows_of(record_of(path), "linux")[0]["value"] == 80.5
 
 
 def test_a_run_is_replaced(checkout: Path) -> None:
