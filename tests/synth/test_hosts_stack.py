@@ -1,5 +1,6 @@
 """The hosts stack (agent hosts design, sections 6.5, 8.2 and 12): two seats in the network stack's
-VPC, each a security group that admits only itself, and the stack the stage deploys last.
+VPC, each a security group that admits only itself, and the stack the stage deploys last. Its one
+other security group is the group of the image's builds, which `test_hosts_image.py` reads.
 
 The CDK is imported inside the tests, after `app_module` has started jsii (see conftest.py).
 """
@@ -27,6 +28,7 @@ NETWORK = "Rhi-Network"
 OTHERS = {NETWORK, "Rhi-Access", "Rhi-Observability", "Rhi-Pools", "Rhi-Gateway", "Rhi-Guardrails"}
 GROUP = "AWS::EC2::SecurityGroup"
 RULE = "AWS::EC2::SecurityGroupIngress"
+SEAT_TAG = "rhi-seat"
 
 
 def of_type(template: Mapping[str, Any], kind: str) -> dict[str, dict[str, Any]]:
@@ -65,9 +67,18 @@ def functions(node: Any, name: str) -> Iterator[Any]:
             yield from functions(item, name)
 
 
+def seats(template: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """The seats of a template: its security groups that carry the tag `rhi-seat`."""
+    return {
+        name: group
+        for name, group in of_type(template, GROUP).items()
+        if any(tag["Key"] == SEAT_TAG for tag in group.get("Tags", []))
+    }
+
+
 def test_two_seats_each_admit_only_themselves(hosts: dict[str, Any]) -> None:
-    groups, rules = of_type(hosts, GROUP), of_type(hosts, RULE)
-    assert sorted(tag["Value"] for g in groups.values() for tag in g["Tags"] if tag["Key"] == "rhi-seat") == ["1", "2"]
+    groups, rules = seats(hosts), of_type(hosts, RULE)
+    assert sorted(tag["Value"] for g in groups.values() for tag in g["Tags"] if tag["Key"] == SEAT_TAG) == ["1", "2"]
     assert len(groups) == 2
     assert len(rules) == 2
     for name, group in groups.items():
@@ -81,15 +92,22 @@ def test_two_seats_each_admit_only_themselves(hosts: dict[str, Any]) -> None:
         }, name
         (egress,) = group["SecurityGroupEgress"]
         assert {k: v for k, v in egress.items() if k != "Description"} == {"CidrIp": "0.0.0.0/0", "IpProtocol": "-1"}
-    # The seats bring no other resource of EC2: no rule beside each seat's own.
+    # No other resource of EC2 but the one group of the image's builds: no rule beside each
+    # seat's own, so no inbound rule on that group.
     of_ec2 = {name for name, resource in hosts["Resources"].items() if resource["Type"].startswith("AWS::EC2::")}
-    assert of_ec2 == groups.keys() | rules.keys()
+    (build_group,) = of_type(hosts, GROUP).keys() - groups.keys()
+    assert of_ec2 == groups.keys() | rules.keys() | {build_group}
 
 
-def test_the_stack_imports_the_vpc_id_and_nothing_else(hosts: dict[str, Any], vpc_export: str) -> None:
+def test_the_stack_imports_the_vpc_id_and_the_builds_subnet_and_nothing_else(
+    hosts: dict[str, Any], vpc_export: str
+) -> None:
     for name, group in of_type(hosts, GROUP).items():
         assert group["VpcId"] == {"Fn::ImportValue": vpc_export}, name
-    assert list(functions(hosts, "Fn::ImportValue")) == [vpc_export, vpc_export]
+    # Beside the VPC's ID, the one subnet the image's infrastructure configuration names.
+    (configuration,) = of_type(hosts, "AWS::ImageBuilder::InfrastructureConfiguration").values()
+    subnet_export = configuration["SubnetId"]["Fn::ImportValue"]
+    assert set(functions(hosts, "Fn::ImportValue")) == {vpc_export, subnet_export}
     assert list(functions(hosts, "Fn::GetStackOutput")) == []
     # The one parameter is the CDK's, the version of the bootstrap: no value is passed in.
     assert set(hosts.get("Parameters", {})) == {"BootstrapVersion"}
@@ -125,7 +143,8 @@ def test_the_stack_depends_on_every_other_stack_with_the_same_seats(
     (artifact,) = [stack for stack in stacks if stack.stack_name == HOSTS]
     assert {names[d.id] for d in artifact.dependencies if d.id in names} == OTHERS
     built = artifact.template
-    assert {kind: of_type(built, kind) for kind in (GROUP, RULE)} == {kind: of_type(hosts, kind) for kind in (GROUP, RULE)}
+    assert (seats(built), of_type(built, RULE)) == (seats(hosts), of_type(hosts, RULE))
+    assert len(seats(built)) == 2
 
 
 def test_a_third_seat_leaves_the_first_two_under_their_logical_ids(app_module: ModuleType) -> None:

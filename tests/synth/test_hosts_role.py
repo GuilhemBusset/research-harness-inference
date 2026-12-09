@@ -72,12 +72,14 @@ def test_one_policy_allows_the_five_actions_on_every_resource(
     name, _ = role
     # Beside the seats, which are of EC2, the stack holds roles, policies, profiles, the log group of
     # the image's build (`rhi.hosts.image_roles`), the SSH document of spike S13
-    # (`rhi.hosts.connect`), the enrolment document (`rhi.hosts.enrolment`) and the image's two
-    # components and its recipe, which carry no policy (`rhi.hosts.image`): no resource of another
-    # kind grants the role more, and each policy names one role by reference, the hosts' role in
-    # one of them only.
+    # (`rhi.hosts.connect`), the enrolment document (`rhi.hosts.enrolment`) and the image with its
+    # two components, its recipe and its infrastructure configuration, which carry no policy
+    # (`rhi.hosts.image`): no resource of another kind grants the role more, and each policy names
+    # one role by reference, the hosts' role in one of them only.
     others = {r["Type"] for r in hosts["Resources"].values() if not r["Type"].startswith("AWS::EC2::")}
-    image = {"AWS::ImageBuilder::Component", "AWS::ImageBuilder::ImageRecipe"}
+    image = {
+        f"AWS::ImageBuilder::{kind}" for kind in ("Component", "ImageRecipe", "InfrastructureConfiguration", "Image")
+    }
     assert others == {PROFILE, POLICY, ROLE, "AWS::Logs::LogGroup", "AWS::SSM::Document"} | image
     policies = of_type(hosts, POLICY).values()
     assert all(len(p["Roles"]) == 1 and list(p["Roles"][0]) == ["Ref"] for p in policies)
