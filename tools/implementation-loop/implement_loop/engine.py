@@ -2341,6 +2341,9 @@ class Engine:
             # run is a failed check like any other: a round for the builder, under the progress
             # rule, so it cannot go round between here and the verifier for ever.
             unpushed = self.ws.head(wt)
+            if unpushed != st.certified_sha:   # a commit made since (a stopped run's branch, edited) is verified first
+                self.store.event("head_changed_after_certificate", issue=n, certified=st.certified_sha, head=unpushed)
+                return self._set_phase(n, Phase.VERIFY)
             main = self.ws.git("rev-parse", self.ws.base_ref(), cwd=wt)
             local = None
             if record is None or record.get("head") != unpushed:   # a head the owner was given was scanned then
@@ -2364,9 +2367,6 @@ class Engine:
             # branch is the owner's to push, and stays so once it was handed over.
             workflows = self._workflow_paths(wt, main, unpushed)
             if record is not None or workflows:
-                if unpushed != st.certified_sha:
-                    self.store.event("head_changed_after_certificate", issue=n, certified=st.certified_sha, head=unpushed)
-                    return self._set_phase(n, Phase.VERIFY)
                 return self._owner_lands(n, unpushed, workflows)
             try:
                 pushed = self._push(wt, unpushed if local is not None else None)
