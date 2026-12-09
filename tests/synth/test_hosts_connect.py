@@ -108,7 +108,8 @@ def test_a_session_starts_on_a_tagged_host_and_only_with_a_named_document(statem
     assert starts == {
         frozenset({f"arn:${{AWS::Partition}}:ec2:{HERE}:instance/*"}): {
             "Null": {"ssm:resourceTag/rhi-host": "false"},
-            "BoolIfExists": {"ssm:SessionDocumentAccessCheck": "true"},
+            # `Bool`, which an absent key does not meet: `BoolIfExists` would let it through.
+            "Bool": {"ssm:SessionDocumentAccessCheck": "true"},
         },
         # AWS's document, whose ARN holds no account, and the stack's: no condition on a document.
         frozenset(

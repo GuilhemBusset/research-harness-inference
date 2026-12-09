@@ -14,7 +14,8 @@ with the document until the owner runs S13.
 - `ssm:StartSession` on the instances of the deploying account and region, under two conditions:
   the instance carries the tag `rhi-host`, whatever its value, and
   `ssm:SessionDocumentAccessCheck` is true, so that a session that names no document, and so the
-  default shell, is refused. The second is written under `BoolIfExists`, as AWS's guide gave it;
+  default shell, is refused. The second is written under `Bool`, which a request that carries no
+  such key does not meet: under `BoolIfExists` the statement would hold without the check;
 - `ssm:StartSession` on two documents and no other: AWS's `AWS-StartSSHSession` of the region,
   whose ARN holds no account, and the stack's `rhi-host-ssh` below. IAM reads a condition on each
   resource a call names, and a document carries no host's tag, so the instances and the documents
@@ -100,8 +101,9 @@ def statements(stack: cdk.Stack) -> list[iam.PolicyStatement]:
             conditions={
                 # The tag exists, whatever its value: only a host carries it.
                 "Null": {f"ssm:resourceTag/{HOST_TAG}": "false"},
-                # The call names a document, and the statement below must allow it.
-                "BoolIfExists": {"ssm:SessionDocumentAccessCheck": "true"},
+                # The call names a document, and the statement below must allow it. `Bool` and
+                # not `BoolIfExists`: a request with no such key is refused, not let through.
+                "Bool": {"ssm:SessionDocumentAccessCheck": "true"},
             },
         ),
         iam.PolicyStatement(actions=[START_SESSION], resources=documents),

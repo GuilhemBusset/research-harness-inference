@@ -7,8 +7,9 @@
 # duration of one hour and no AWS managed policy. In its one policy, three statements:
 # - ssm:StartSession on instance/* of the deploying account and region, under two conditions: the
 #   instance carries the tag rhi-host, whatever its value (Null on ssm:resourceTag/rhi-host is
-#   false), and ssm:SessionDocumentAccessCheck is true, under BoolIfExists as AWS's guide gave it,
-#   so that a session that names no document, and so the default shell, is refused (evidence E37).
+#   false), and ssm:SessionDocumentAccessCheck is true, under Bool, which a request that carries
+#   no such key does not meet, so that a session that names no document, and so the default shell,
+#   is refused (evidence E37).
 # - ssm:StartSession on two documents, each by its ARN, and no other: AWS's AWS-StartSSHSession of
 #   the deploying region, whose ARN holds no account, and the stack's rhi-host-ssh, whose port is
 #   fixed. IAM reads a condition on each resource a call names, and a document carries no host's
