@@ -137,11 +137,11 @@ The agent hosts design is accepted as the basis of the subsystem.
     policy tests and the verification, with launches `closed`, then `canary`. It ends when
     `scripts/check.sh all` passes, the verification launches a host, connects, reaches the mock
     pool with the host's inference key and sees the host end, and S17 and S18 pass.
-  - **H2** delivers what opening needs: each of the four harnesses configured on a host,
-    `rhi harness on` and `off`, the WAF's fifth rule, the Hosts dashboard, the runbooks, the
-    student guide's chapter and the privacy notice. It ends when the owner has connected from
-    macOS and from Windows, the emergency drain has been run once, and decisions 18 and 21 to 23
-    are given.
+  - **H2** delivers what opening needs: each of the four harnesses configured on a host and
+    completing one request against the mock pool from it, `rhi harness on` and `off`, the WAF's
+    fifth rule, the Hosts dashboard, the runbooks of section 9, each tested once, the student
+    guide's chapter and the privacy notice. It ends when the owner has connected from macOS and
+    from Windows, the emergency drain has been run once, and decisions 18 and 21 to 23 are given.
   - **H3** is the first class with hosts, with launches `open`. Its exit is a session in which
     students launch hosts, with launch-to-ready, refusals and failed starts read from the
     dashboard and `rhi_admin host check` printing no difference.
