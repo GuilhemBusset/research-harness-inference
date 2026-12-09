@@ -70,11 +70,12 @@ def test_one_policy_allows_the_five_actions_on_every_resource(
     hosts: dict[str, Any], role: tuple[str, dict[str, Any]]
 ) -> None:
     name, _ = role
-    # Beside the seats, which are of EC2, the stack holds roles, policies, profiles and the log group
-    # of the image's build (`rhi.hosts.image_roles`): no resource of another kind grants the role
-    # more, and each policy names one role by reference, the hosts' role in one of them only.
+    # Beside the seats, which are of EC2, the stack holds roles, policies, profiles, the log group of
+    # the image's build (`rhi.hosts.image_roles`) and the SSH document of spike S13
+    # (`rhi.hosts.connect`): no resource of another kind grants the role more, and each policy
+    # names one role by reference, the hosts' role in one of them only.
     others = {r["Type"] for r in hosts["Resources"].values() if not r["Type"].startswith("AWS::EC2::")}
-    assert others == {PROFILE, POLICY, ROLE, "AWS::Logs::LogGroup"}
+    assert others == {PROFILE, POLICY, ROLE, "AWS::Logs::LogGroup", "AWS::SSM::Document"}
     policies = of_type(hosts, POLICY).values()
     assert all(len(p["Roles"]) == 1 and list(p["Roles"][0]) == ["Ref"] for p in policies)
     (policy,) = [p for p in policies if p["Roles"] == [{"Ref": name}]]

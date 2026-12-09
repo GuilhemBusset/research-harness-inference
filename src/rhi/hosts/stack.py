@@ -1,8 +1,9 @@
 """The hosts stack: what the agent hosts subsystem adds to the stage (agent hosts design, sections
 8.1 and 8.2). In phase H0 it holds the fixture of section 12: here its two seats
-(`rhi.hosts.seats`), the hosts' instance role with its instance profile (`rhi.hosts.role`), and
-the two roles of the image's build with the build's log group (`rhi.hosts.image_roles`), and each
-later construct of the fixture is added beside them.
+(`rhi.hosts.seats`), the hosts' instance role with its instance profile (`rhi.hosts.role`), the
+two roles of the image's build with the build's log group (`rhi.hosts.image_roles`), and what
+spike S13 runs against, a connect role and an SSH document with its port fixed
+(`rhi.hosts.connect`), and each later construct of the fixture is added beside them.
 
 **It reads the VPC, and nothing reads it.** The stack takes the network stack's VPC, by its ID
 alone, and reads nothing else of another stack. It declares no output and exports nothing, so no
@@ -16,7 +17,8 @@ which parking removes, and nothing uses the role while parked. The two roles of 
 and the build instance's profile go with them, for the same reason: parking removes the image. A
 parked stage holds no instance profile (`tests/synth/test_parked.py`). The build's log group
 stays, under the same logical ID: it has a fixed name, and what a build wrote there expires as it
-would unparked.
+would unparked. The connect role and the SSH document go too: no host runs in a parked stage, so
+nothing would use them, and a parked stage may keep roles and not documents.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from typing import TYPE_CHECKING
 
 import aws_cdk as cdk
 
+from rhi.hosts.connect import Connect
 from rhi.hosts.image_roles import ImageRoles
 from rhi.hosts.role import HostRole
 from rhi.hosts.seats import Seats
@@ -42,9 +45,10 @@ SEATS = 2
 
 class HostsStack(cdk.Stack):
     """Holds the seats, as `seats` (`seats.groups`), in the VPC of `network`, the hosts' instance
-    role with its instance profile, as `host_role`, and the roles and the log group of the image's
-    build, as `image_roles`. Of `config` only `parked` is read: parked, the seats and the build's
-    log group are the same, `host_role` is None and `image_roles` holds no role."""
+    role with its instance profile, as `host_role`, the roles and the log group of the image's
+    build, as `image_roles`, and the connect role with the SSH document, as `connect`. Of `config`
+    only `parked` is read: parked, the seats and the build's log group are the same, `host_role`
+    and `connect` are None and `image_roles` holds no role."""
 
     def __init__(self, scope: Construct, construct_id: str, *, config: Config, network: NetworkStack) -> None:
         super().__init__(scope, construct_id)
@@ -57,3 +61,5 @@ class HostsStack(cdk.Stack):
         self.host_role = None if config.parked else HostRole(self, "InstanceRole")
         # The build's log group both ways, at one path; its two roles and its profile unless parked.
         self.image_roles = ImageRoles(self, "Image", parked=config.parked)
+        # Neither the connect role nor the SSH document while parked: no host is there to reach.
+        self.connect = None if config.parked else Connect(self, "Connect")
