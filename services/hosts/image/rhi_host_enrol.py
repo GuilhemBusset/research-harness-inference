@@ -16,20 +16,25 @@ host. The script:
   which names the host.
 
 Run again with the same address, it writes nothing and prints the same two lines. Everything is
-checked before anything is written, and the two lines are printed once the files hold the key and
-the address. A run that cannot do all of it prints nothing on standard output, says why in one
-fixed sentence on standard error and exits 1; a key file that is there is left as it is. The CLI
-writes each file whole or not at all (`rhi_cli.store`, `rhi_cli.harness`), so a write that cannot
-finish, on a full disk say, leaves the file as it was and the next run does what this one could
-not. The key is never printed, and no sentence quotes the address or a file's content, a failure
+checked before anything is written, the key is written last, and the two lines are printed once
+every write has succeeded. A run that cannot do all of it prints nothing on standard output, says
+why in one fixed sentence on standard error and exits 1; a key file that is there is left as it
+is. The key is never printed, and no sentence quotes the address or a file's content, a failure
 nobody foresaw included: what Run Command records is a hash and a public key.
+
+Every file is written by the CLI's own writers, as `rhi login` writes it: the key file and the
+configuration by `rhi_cli.store`, Claude Code's settings by `configure_claude_code`, which writes
+in place so that a link or a mode a student keeps stays so. A write that fails refuses the run,
+and nothing here undoes a write: what a write that the system cuts short leaves (a full disk, a
+file-size limit), and what a path that is a link does, is the CLI's behaviour, the same as for
+`rhi login`.
 
 One run at a time: the host issuer sends the command again when the one it sent timed out, and
 that one may still be running. From before it reads or writes any of those files until it ends,
 with the two lines printed or the refusal said, a run holds an exclusive lock on a file of its own
 in the CLI's folder, so a second run waits for the first, then finds its key and prints the same
-hash. The lock is the whole answer to runs that
-overlap: nothing else here guards a file against another process that writes it meanwhile.
+hash. The lock is the whole answer to runs that overlap: nothing else here guards a file against
+another process that writes it meanwhile.
 
 A host holds the standard library and the CLI's package, not `rhi_common`. So the form of a key and
 its hash, which `services/common/rhi_common/keys.py` decides for the issuer and the gateway, are
@@ -185,24 +190,26 @@ def enrol(address: str) -> tuple[str, str]:
     key = _stored_key()
     config = _stored_config()
 
-    # Claude Code's settings first: the one file whose content can still refuse the run.
+    # Each file by the CLI's own writer. Claude Code's settings first, the one file whose content
+    # can still refuse the run; the key last, so that a run refused before it leaves no key file.
     try:
         harness.configure_claude_code(address)
-    except harness.HarnessError as error:
-        raise Refusal("Claude Code's settings cannot be read or written: they are left as they are.") from error
+    except (harness.HarnessError, OSError) as error:
+        raise Refusal("Claude Code's settings cannot be read or written.") from error
     try:
-        if key is None:
-            # The folder may be older than this run, with another mode: the key goes into one
-            # that only its owner can open.
-            store.config_dir().chmod(0o700)
-            key = make_key()
-            store.save_key_file(key)
         if config.endpoint != address:
             store.save_config(store.Config(endpoint=address, installation=config.installation))
     except OSError as error:
-        raise Refusal(
-            "the key or the rhi CLI's configuration cannot be written: the file is left as it was."
-        ) from error
+        raise Refusal("the rhi CLI's configuration cannot be written.") from error
+    if key is None:
+        key = make_key()
+        try:
+            # The folder may be older than this run, with another mode: the key goes into one
+            # that only its owner can open.
+            store.config_dir().chmod(0o700)
+            store.save_key_file(key)
+        except OSError as error:
+            raise Refusal("the key file cannot be written.") from error
     return hash_of(key), host_key
 
 

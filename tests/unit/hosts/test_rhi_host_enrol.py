@@ -10,22 +10,21 @@ from __future__ import annotations
 
 import ast
 import base64
-import contextlib
 import importlib.util
 import json
 import re
-import resource
 import secrets
 import stat
 import subprocess
 import sys
 import time
-from collections.abc import Generator, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import keyring
 import keyring.backend
+import keyring.backends.fail
 import pytest
 
 from rhi_cli import harness, store
@@ -208,6 +207,110 @@ def test_claude_code_is_pointed_at_the_endpoint_and_codex_is_given_no_profile(ho
     assert not harness.codex_profile().parent.exists()
 
 
+def test_it_leaves_the_files_that_the_clis_own_writers_leave(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def files(folder: Path) -> dict[str, tuple[bytes | None, int]]:
+        return {name: (content, kind_and_mode) for name, (content, kind_and_mode, *_) in held(folder).items()}
+
+    assert enrol.main([ADDRESS]) == 0
+    left = files(home)
+    key, _ = left[".config/rhi/key"]
+    assert key is not None
+    assert left.pop(f".config/rhi/{enrol.LOCK_FILE}") == (b"", stat.S_IFREG | 0o600)
+
+    # What `rhi login` writes with the same address and key, on a machine with no keychain.
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.setenv("HOME", str(other))
+    keyring.set_keyring(keyring.backends.fail.Keyring())
+    harness.configure_claude_code(ADDRESS)
+    store.save_config(store.Config(endpoint=ADDRESS))
+    store.save_key(key.decode())
+    assert files(other) == left
+
+
+def test_settings_of_claude_code_kept_as_a_link_with_a_mode_of_their_own_stay_so(home: Path) -> None:
+    kept = home / "dotfiles" / "claude.json"
+    kept.parent.mkdir()
+    kept.write_text('{"theme": "dark"}', encoding="utf-8")
+    kept.chmod(0o640)
+    file = kept.stat().st_ino
+    settings = harness.claude_code_settings()
+    settings.parent.mkdir()
+    settings.symlink_to(kept)
+
+    assert enrol.main([ADDRESS]) == 0
+    assert settings.is_symlink()
+    assert (kept.stat().st_ino, mode(kept)) == (file, 0o640)
+    written = json.loads(kept.read_text(encoding="utf-8"))
+    assert (written["theme"], written["env"]["ANTHROPIC_BASE_URL"]) == ("dark", ADDRESS)
+
+
+@pytest.mark.parametrize("name", ["key", "config.json"])
+def test_the_clis_writers_still_refuse_a_key_file_or_a_configuration_that_is_a_link(name: str, home: Path) -> None:
+    # The store's writers are the ones `rhi login` has: none follows a link or puts a file in its place.
+    keyring.set_keyring(keyring.backends.fail.Keyring())
+    folder = home / ".config" / "rhi"
+    folder.mkdir(parents=True, mode=0o700)
+    kept = home / f"kept-{name}"
+    kept.write_text("{}", encoding="utf-8")
+    kept.chmod(0o600)
+    (folder / name).symlink_to(kept)
+    before = held(home)
+
+    key = generate_key()
+    writes = {
+        "key": (lambda: store.save_key_file(key), lambda: store.save_key(key)),
+        "config.json": (lambda: store.save_config(store.Config(endpoint=ADDRESS)),),
+    }
+    for write in writes[name]:
+        with pytest.raises(OSError):
+            write()
+    assert held(home) == before
+    # And a run finds a file it cannot read as this user's own: it is refused, and the link stays.
+    assert enrol.main([ADDRESS]) != 0
+    assert held(home)[f".config/rhi/{name}"] == before[f".config/rhi/{name}"]
+    assert kept.read_text(encoding="utf-8") == "{}"
+
+
+# A run of the script as a process, in which another writer makes Claude Code's settings, with what
+# the run is about to write, just before the run opens them to write them.
+OVERTAKEN = """
+import os, runpy, sys
+from pathlib import Path
+main = runpy.run_path(sys.argv[1])["main"]
+main.__globals__["HOST_KEY_FILE"] = Path(sys.argv[2])
+settings, wanted, appeared = Path(sys.argv[3]), Path(sys.argv[4]).read_bytes(), []
+def appear(event, arguments):
+    if event == "open" and not appeared and arguments[0] == str(settings):
+        if arguments[2] & (os.O_WRONLY | os.O_RDWR):
+            appeared.append(True)
+            settings.write_bytes(wanted)
+sys.addaudithook(appear)
+status = main(sys.argv[5:])
+sys.exit(status if appeared else 70)
+"""
+
+
+def test_the_lock_is_the_only_guard_settings_another_process_writes_meanwhile_do_not_refuse_the_run(
+    home: Path, host_key: str, tmp_path: Path
+) -> None:
+    settings, wanted = harness.claude_code_settings(), tmp_path / "wanted.json"
+    harness.configure_claude_code(ADDRESS)
+    settings.rename(wanted)
+
+    command = [sys.executable, "-c", OVERTAKEN, str(PROGRAM), str(enrol.HOST_KEY_FILE), str(settings), str(wanted)]
+    environment = {"HOME": str(home), "PYTHONPATH": str(REPO / "client"), "PYTHONDONTWRITEBYTECODE": "1"}
+    ended = subprocess.run(
+        [*command, ADDRESS], env=environment, capture_output=True, text=True, timeout=60, check=False
+    )
+    assert ended.returncode == 0, ended.stderr
+    key = (home / ".config" / "rhi" / "key").read_text(encoding="utf-8")
+    assert ended.stdout == f"{key_hash(key)}\n{host_key}\n"
+    assert settings.read_bytes() == wanted.read_bytes()
+
+
 def test_a_second_run_writes_no_file_and_prints_the_same(home: Path, capfd: pytest.CaptureFixture[str]) -> None:
     assert enrol.main([ADDRESS]) == 0
     first, files = capfd.readouterr(), held(home)
@@ -323,62 +426,6 @@ def test_a_refused_run_holds_the_lock_until_it_has_said_why(home: Path, host_key
     assert (first_out, second_out) == ("", f"{key_hash(key)}\n{host_key}\n")
 
 
-@contextlib.contextmanager
-def no_file_past(size: int) -> Generator[None]:
-    """While it lasts, no file grows past `size` bytes here: a write that would is cut there, and what is left of it fails."""
-    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
-    resource.setrlimit(resource.RLIMIT_FSIZE, (size, hard))
-    try:
-        yield
-    finally:
-        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
-
-
-@pytest.mark.parametrize("unfinished", ["the key", "the address", "the settings", "new settings"])
-def test_a_write_that_cannot_finish_refuses_the_run_and_leaves_the_file_as_it_was(
-    unfinished: str, home: Path, host_key: str, capsys: pytest.CaptureFixture[str]
-) -> None:
-    def files() -> dict[str, bytes | None]:
-        return {name: content for name, (content, *_) in held(home).items() if content is not None}
-
-    # What a run left, but for the one file that this run has to write.
-    assert enrol.main([ADDRESS]) == 0
-    key_file, settings = home / ".config" / "rhi" / "key", harness.claude_code_settings()
-    installation = secrets.token_urlsafe(32)
-    store.save_config(store.Config(endpoint=ADDRESS, installation=installation))
-    if unfinished == "the key":
-        key_file.unlink()
-    elif unfinished == "the address":
-        store.save_config(store.Config(endpoint="https://other.example.com", installation=installation))
-    elif unfinished == "the settings":
-        settings.write_text('{"theme": "dark"}', encoding="utf-8")
-    else:
-        settings.unlink()
-    key = None if unfinished == "the key" else key_file.read_text(encoding="utf-8")
-    before = files()
-    capsys.readouterr()
-
-    with no_file_past(16):
-        status = enrol.main([ADDRESS])
-    printed = capsys.readouterr()
-    assert status != 0
-    assert printed.out == ""
-    assert key is None or key not in printed.err
-    # No file holds a part of what the run could not write: each is as it was, or not there.
-    assert files() == before
-
-    # So the next run does what that one could not, and prints the hash of the key the file holds.
-    assert enrol.main([ADDRESS]) == 0
-    stored = key_file.read_text(encoding="utf-8")
-    assert is_valid_key(stored)
-    assert key in (None, stored)
-    assert capsys.readouterr().out == f"{key_hash(stored)}\n{host_key}\n"
-    assert store.load_config() == store.Config(endpoint=ADDRESS, installation=installation)
-    written = json.loads(settings.read_text(encoding="utf-8"))
-    assert written["env"]["ANTHROPIC_BASE_URL"] == ADDRESS
-    assert written.get("theme") == ("dark" if unfinished == "the settings" else None)
-
-
 # The host key file's content, for a refused run: a good key unless the case is about it.
 GOOD = "good"
 
@@ -404,9 +451,6 @@ GOOD = "good"
         pytest.param((ADDRESS,), GOOD, "{key}\n", None, id="a key file that holds a key and a line end"),
         pytest.param((ADDRESS,), GOOD, "{key}", "{", id="settings of Claude Code that are not JSON"),
         pytest.param((ADDRESS,), GOOD, None, "{", id="settings of Claude Code that are not JSON, and no key yet"),
-        pytest.param(
-            (ADDRESS,), GOOD, None, '{"name": "\\ud83d"}', id="settings of Claude Code that hold half a character"
-        ),
     ],
 )
 def test_a_refused_run_prints_nothing_and_leaves_the_key_file_as_it_was(
