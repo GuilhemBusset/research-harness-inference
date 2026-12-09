@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import json
 import secrets
+import stat
 import tomllib
 from collections.abc import Iterator
 from pathlib import Path
@@ -287,6 +288,23 @@ def test_a_file_the_login_cannot_change_is_left_as_it_is_and_named(home: Path) -
     # The key is stored all the same, and the other harness is configured.
     assert store.load_key() == endpoint.keys[-1]
     assert claude_code(home)["apiKeyHelper"] == "rhi token"
+
+
+def test_a_settings_file_kept_as_a_link_with_a_mode_of_its_own_stays_so(home: Path) -> None:
+    kept = home / "dotfiles" / "claude.json"
+    kept.parent.mkdir()
+    path = home / ".claude" / "settings.json"
+    path.rename(kept)
+    path.symlink_to(kept)
+    kept.chmod(0o640)
+    file = kept.stat().st_ino
+
+    log_in(Endpoint())
+    assert path.is_symlink()
+    assert (kept.stat().st_ino, stat.S_IMODE(kept.stat().st_mode)) == (file, 0o640)
+    assert claude_code(home) == json.loads(kept.read_text(encoding="utf-8"))
+    assert claude_code(home)["apiKeyHelper"] == "rhi token"
+    assert claude_code(home)["model"] == CLAUDE_CODE_BEFORE["model"]
 
 
 def test_token_prints_the_stored_key_and_nothing_else(capsys: pytest.CaptureFixture[str]) -> None:

@@ -10,15 +10,17 @@ from __future__ import annotations
 
 import ast
 import base64
+import contextlib
 import importlib.util
 import json
 import re
+import resource
 import secrets
 import stat
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -216,22 +218,32 @@ def test_a_second_run_writes_no_file_and_prints_the_same(home: Path, capfd: pyte
     assert held(home) == files
 
 
-# A run of the script as a process, with the SSH host key of the test. Before it stores the address,
-# which it does after it wrote Claude Code's settings, it makes the file `reached` and waits for
-# the file `go`.
+# A run of the script as a process, with the SSH host key of the test. It makes the file `reached`
+# and waits for the file `go` at two places, both under the lock: before it stores the address,
+# which it does after it wrote Claude Code's settings, and before it says on standard error why it
+# is refused.
 PROCESS = """
 import runpy, sys, time
 from pathlib import Path
 from rhi_cli import store
 main = runpy.run_path(sys.argv[1])["main"]
 main.__globals__["HOST_KEY_FILE"] = Path(sys.argv[2])
-reached, go, save_config = Path(sys.argv[3]), Path(sys.argv[4]), store.save_config
-def save_when_told(config):
+reached, go, save_config, stderr = Path(sys.argv[3]), Path(sys.argv[4]), store.save_config, sys.stderr
+def told():
     reached.touch()
     while not go.exists():
         time.sleep(0.01)
+def save_when_told(config):
+    told()
     save_config(config)
+class SaysWhenTold:
+    def write(self, text):
+        told()
+        return stderr.write(text)
+    def flush(self):
+        stderr.flush()
 store.save_config = save_when_told
+sys.stderr = SaysWhenTold()
 sys.exit(main(sys.argv[5:]))
 """
 
@@ -278,6 +290,95 @@ def test_a_run_started_while_another_holds_the_lock_waits_until_that_one_exits(
     assert store.load_config().endpoint == claude_code_address() == other_address
 
 
+def test_a_refused_run_holds_the_lock_until_it_has_said_why(home: Path, host_key: str, tmp_path: Path) -> None:
+    command = [sys.executable, "-c", PROCESS, str(PROGRAM), str(enrol.HOST_KEY_FILE)]
+    environment = {"HOME": str(home), "PYTHONPATH": str(REPO / "client"), "PYTHONDONTWRITEBYTECODE": "1"}
+    options: dict[str, Any] = {"env": environment, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True}
+    reached, go = tmp_path / "reached", tmp_path / "go"
+    host_key_file = enrol.HOST_KEY_FILE.read_bytes()
+    enrol.HOST_KEY_FILE.unlink()
+
+    runs = [subprocess.Popen([*command, str(reached), str(go), ADDRESS], **options)]
+    try:
+        # The first run found no SSH host key and is about to say so.
+        deadline = time.monotonic() + 60
+        while not reached.exists():
+            assert runs[0].poll() is None
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        # A second run, which nothing but the first holds back now that the host key is there.
+        enrol.HOST_KEY_FILE.write_bytes(host_key_file)
+        runs.append(subprocess.Popen([*command, str(tmp_path / "unused"), str(PROGRAM), ADDRESS], **options))
+        with pytest.raises(subprocess.TimeoutExpired):
+            runs[1].wait(timeout=2)
+        assert not (home / ".config" / "rhi" / "key").exists()
+        go.touch()
+        (first_out, first_err), (second_out, second_err) = (run.communicate(timeout=60) for run in runs)
+    finally:
+        for run in runs:
+            run.kill()
+            run.wait()
+    assert [run.returncode for run in runs] == [1, 0], first_err + second_err
+    key = (home / ".config" / "rhi" / "key").read_text(encoding="utf-8")
+    assert (first_out, second_out) == ("", f"{key_hash(key)}\n{host_key}\n")
+
+
+@contextlib.contextmanager
+def no_file_past(size: int) -> Generator[None]:
+    """While it lasts, no file grows past `size` bytes here: a write that would is cut there, and what is left of it fails."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (size, hard))
+    try:
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+
+
+@pytest.mark.parametrize("unfinished", ["the key", "the address", "the settings", "new settings"])
+def test_a_write_that_cannot_finish_refuses_the_run_and_leaves_the_file_as_it_was(
+    unfinished: str, home: Path, host_key: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def files() -> dict[str, bytes | None]:
+        return {name: content for name, (content, *_) in held(home).items() if content is not None}
+
+    # What a run left, but for the one file that this run has to write.
+    assert enrol.main([ADDRESS]) == 0
+    key_file, settings = home / ".config" / "rhi" / "key", harness.claude_code_settings()
+    installation = secrets.token_urlsafe(32)
+    store.save_config(store.Config(endpoint=ADDRESS, installation=installation))
+    if unfinished == "the key":
+        key_file.unlink()
+    elif unfinished == "the address":
+        store.save_config(store.Config(endpoint="https://other.example.com", installation=installation))
+    elif unfinished == "the settings":
+        settings.write_text('{"theme": "dark"}', encoding="utf-8")
+    else:
+        settings.unlink()
+    key = None if unfinished == "the key" else key_file.read_text(encoding="utf-8")
+    before = files()
+    capsys.readouterr()
+
+    with no_file_past(16):
+        status = enrol.main([ADDRESS])
+    printed = capsys.readouterr()
+    assert status != 0
+    assert printed.out == ""
+    assert key is None or key not in printed.err
+    # No file holds a part of what the run could not write: each is as it was, or not there.
+    assert files() == before
+
+    # So the next run does what that one could not, and prints the hash of the key the file holds.
+    assert enrol.main([ADDRESS]) == 0
+    stored = key_file.read_text(encoding="utf-8")
+    assert is_valid_key(stored)
+    assert key in (None, stored)
+    assert capsys.readouterr().out == f"{key_hash(stored)}\n{host_key}\n"
+    assert store.load_config() == store.Config(endpoint=ADDRESS, installation=installation)
+    written = json.loads(settings.read_text(encoding="utf-8"))
+    assert written["env"]["ANTHROPIC_BASE_URL"] == ADDRESS
+    assert written.get("theme") == ("dark" if unfinished == "the settings" else None)
+
+
 # The host key file's content, for a refused run: a good key unless the case is about it.
 GOOD = "good"
 
@@ -303,6 +404,9 @@ GOOD = "good"
         pytest.param((ADDRESS,), GOOD, "{key}\n", None, id="a key file that holds a key and a line end"),
         pytest.param((ADDRESS,), GOOD, "{key}", "{", id="settings of Claude Code that are not JSON"),
         pytest.param((ADDRESS,), GOOD, None, "{", id="settings of Claude Code that are not JSON, and no key yet"),
+        pytest.param(
+            (ADDRESS,), GOOD, None, '{"name": "\\ud83d"}', id="settings of Claude Code that hold half a character"
+        ),
     ],
 )
 def test_a_refused_run_prints_nothing_and_leaves_the_key_file_as_it_was(

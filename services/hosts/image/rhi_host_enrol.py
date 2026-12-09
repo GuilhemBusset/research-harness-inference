@@ -18,14 +18,17 @@ host. The script:
 Run again with the same address, it writes nothing and prints the same two lines. Everything is
 checked before anything is written, and the two lines are printed once the files hold the key and
 the address. A run that cannot do all of it prints nothing on standard output, says why in one
-fixed sentence on standard error and exits 1; a key file that is there is left as it is. The key
-is never printed, and no sentence quotes the address or a file's content, a failure nobody foresaw
-included: what Run Command records is a hash and a public key.
+fixed sentence on standard error and exits 1; a key file that is there is left as it is. The CLI
+writes each file whole or not at all (`rhi_cli.store`, `rhi_cli.harness`), so a write that cannot
+finish, on a full disk say, leaves the file as it was and the next run does what this one could
+not. The key is never printed, and no sentence quotes the address or a file's content, a failure
+nobody foresaw included: what Run Command records is a hash and a public key.
 
 One run at a time: the host issuer sends the command again when the one it sent timed out, and
 that one may still be running. From before it reads or writes any of those files until it ends,
-a run holds an exclusive lock on a file of its own in the CLI's folder, so a second run waits for
-the first, then finds its key and prints the same hash. The lock is the whole answer to runs that
+with the two lines printed or the refusal said, a run holds an exclusive lock on a file of its own
+in the CLI's folder, so a second run waits for the first, then finds its key and prints the same
+hash. The lock is the whole answer to runs that
 overlap: nothing else here guards a file against another process that writes it meanwhile.
 
 A host holds the standard library and the CLI's package, not `rhi_common`. So the form of a key and
@@ -197,25 +200,29 @@ def enrol(address: str) -> tuple[str, str]:
         if config.endpoint != address:
             store.save_config(store.Config(endpoint=address, installation=config.installation))
     except OSError as error:
-        raise Refusal("the key or the rhi CLI's configuration cannot be written.") from error
+        raise Refusal(
+            "the key or the rhi CLI's configuration cannot be written: the file is left as it was."
+        ) from error
     return hash_of(key), host_key
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run with the process's arguments by default; the exit status."""
-    try:
-        address = _address(sys.argv[1:] if argv is None else argv)  # which reads no file
-        with _one_run_at_a_time():
+    # The lock is given up last, once a run that is refused has said so too.
+    with contextlib.ExitStack() as held:
+        try:
+            address = _address(sys.argv[1:] if argv is None else argv)  # which reads no file
+            held.enter_context(_one_run_at_a_time())
             digest, host_key = enrol(address)
             sys.stdout.write(f"{digest}\n{host_key}\n")
             sys.stdout.flush()
-    except Refusal as refusal:
-        print(f"rhi-host-enrol: {refusal}", file=sys.stderr)
-        return 1
-    except Exception as error:  # noqa: BLE001 - a traceback quotes what failed, which may be the address or a file's content
-        print(f"rhi-host-enrol: the run failed ({type(error).__name__}).", file=sys.stderr)
-        return 1
-    return 0
+        except Refusal as refusal:
+            print(f"rhi-host-enrol: {refusal}", file=sys.stderr)
+            return 1
+        except Exception as error:  # noqa: BLE001 - a traceback quotes what failed, which may be the address or a file's content
+            print(f"rhi-host-enrol: the run failed ({type(error).__name__}).", file=sys.stderr)
+            return 1
+        return 0
 
 
 if __name__ == "__main__":

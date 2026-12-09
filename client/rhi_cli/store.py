@@ -10,9 +10,11 @@ Two things, in the folder `config_dir()` names:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import stat
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -45,13 +47,24 @@ def _private_folder() -> Path:
 
 
 def _write_private(path: Path, text: str) -> None:
-    """Write a file that only its owner can read or write, whatever the umask or an older mode."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    """Write a file that only its owner can read or write, whatever the umask or an older mode.
+
+    All of the text or none of it: it is written to a new file beside `path`, which then takes its
+    place. A write that cannot finish, on a full disk say, leaves the file as it was, and no file
+    where there was none.
+    """
+    fd, new = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
-        os.fchmod(fd, 0o600)
-        os.write(fd, text.encode("utf-8"))
-    finally:
-        os.close(fd)
+        with os.fdopen(fd, "wb") as file:
+            os.fchmod(fd, 0o600)
+            file.write(text.encode("utf-8"))
+            file.flush()
+            os.fsync(fd)
+        os.replace(new, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(new)
+        raise
 
 
 def _read_private(path: Path) -> str | None:

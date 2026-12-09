@@ -37,7 +37,8 @@ other value, which is the student's own.
 Those settings are the ones a login owns. Every other one in the two files keeps its value, and a
 file whose owned settings are already right is not written: each function returns the file's path when it wrote it
 and None when it did not. A file that cannot be read as what it must be, or changed without
-touching another setting, is left as it is and `HarnessError` says so.
+touching another setting, is left as it is and `HarnessError` says so. So is a file whose new
+content cannot all be written, on a full disk say: a file is written whole or not at all.
 
 Codex's profile is edited as text, a line per owned setting, so the comments and the layout of what
 a student added to it stay. The result is then read back: it is written only if the owned settings
@@ -46,6 +47,7 @@ are right, the withdrawn one is gone and every other setting is what it was.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import os
@@ -104,11 +106,38 @@ def _read(path: Path) -> str:
         raise HarnessError(f"{path} cannot be read: it is left as it is.") from error
 
 
+def _put(fd: int, data: bytes) -> None:
+    """Make `data` the whole content of an open file: over what it holds, which is cut to the new length last."""
+    written = 0
+    while written < len(data):
+        written += os.pwrite(fd, data[written:], written)
+    os.ftruncate(fd, len(data))
+
+
 def _write(path: Path, text: str) -> None:
     # In place, so that a file a student keeps as a link, or with a mode of their own, stays so.
+    # All of the text or none of it: a write that cannot finish, on a full disk say, puts back
+    # what it wrote over, and removes the file it made where there was none.
+    try:
+        data = text.encode("utf-8")  # JSON can hold half of a character's escape, which UTF-8 does not write
+    except UnicodeEncodeError as error:
+        raise HarnessError(f"{path} holds text that cannot be written again: it is left as it is.") from error
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        file = Path(os.path.realpath(path))  # the file a link leads to
+        made = not file.exists()
+        with file.open("x+b" if made else "r+b", buffering=0) as opened:
+            before = opened.readall()
+            try:
+                _put(opened.fileno(), data)
+            except OSError:
+                # Whatever stopped the write part of the way cannot stop the way back sooner.
+                with contextlib.suppress(OSError):
+                    if made:
+                        file.unlink()
+                    else:
+                        _put(opened.fileno(), before)
+                raise
     except OSError as error:
         raise HarnessError(f"{path} cannot be written.") from error
 
