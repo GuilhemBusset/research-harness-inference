@@ -88,7 +88,7 @@ class Gateway(ThreadingHTTPServer):
 
 def serving(answer: Callable[[str], tuple[int, list[bytes], float]]) -> Iterator[Gateway]:
     gateway = Gateway(answer)
-    threading.Thread(target=gateway.serve_forever, daemon=True).start()
+    threading.Thread(target=gateway.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
     try:
         yield gateway
     finally:
@@ -261,7 +261,7 @@ def test_only_a_request_the_client_ended_is_recorded_as_the_client_s_doing(route
     NOW[0] = 0.0
     handler = type("Handler", (RawGateway,), {"ends": ends})
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as gateway:
-        threading.Thread(target=gateway.serve_forever, daemon=True).start()
+        threading.Thread(target=gateway.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         try:
             address = f"http://127.0.0.1:{gateway.server_port}"
             with forwarder.Forwarder(address, "mock", clock=lambda: NOW[0]) as through:
@@ -318,7 +318,7 @@ def test_an_answer_the_gateway_cut_short_is_not_completed(
 ) -> None:
     handler = type("Handler", (CutShort,), {"media": media, "payload": payload, "missing": missing})
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as gateway:
-        threading.Thread(target=gateway.serve_forever, daemon=True).start()
+        threading.Thread(target=gateway.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         try:
             address = f"http://127.0.0.1:{gateway.server_port}"
             with forwarder.Forwarder(address, "mock", clock=lambda: 0.0) as through:

@@ -851,7 +851,7 @@ def boot(release: Release, folder: Path) -> tuple[subprocess.CompletedProcess[st
     (state / "cloud.json").write_text(json.dumps(cloud), encoding="utf-8")
 
     metadata = Metadata({"tags/instance/rhi-release-parameter": parameter, "placement/region": REGION})
-    threading.Thread(target=metadata.serve_forever, daemon=True).start()
+    threading.Thread(target=metadata.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
     try:
         ran = subprocess.run(
             ["bash", str(BOOT)],
