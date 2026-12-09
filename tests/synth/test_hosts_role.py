@@ -50,8 +50,8 @@ def hosts(app: cdk.App, cloud_assembly: Path, templates: dict[str, dict[str, Any
 
 @pytest.fixture(scope="module")
 def role(hosts: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    """The hosts' role, the stack's one role, by its logical ID."""
-    ((name, properties),) = of_type(hosts, ROLE).items()
+    """The hosts' role, the stack's one role that carries its tag, by its logical ID."""
+    ((name, properties),) = [(n, p) for n, p in of_type(hosts, ROLE).items() if TAG in p.get("Tags", [])]
     return name, properties
 
 
@@ -70,12 +70,14 @@ def test_one_policy_allows_the_five_actions_on_every_resource(
     hosts: dict[str, Any], role: tuple[str, dict[str, Any]]
 ) -> None:
     name, _ = role
-    # Beside the seats, which are of EC2, the stack holds the role, one policy and one profile: no
-    # resource of another kind, a policy written on the role's name among them, grants the role more.
-    others = sorted(r["Type"] for r in hosts["Resources"].values() if not r["Type"].startswith("AWS::EC2::"))
-    assert others == [PROFILE, POLICY, ROLE]
-    (policy,) = of_type(hosts, POLICY).values()
-    assert policy["Roles"] == [{"Ref": name}]
+    # Beside the seats, which are of EC2, the stack holds roles, policies, profiles and the log group
+    # of the image's build (`rhi.hosts.image_roles`): no resource of another kind grants the role
+    # more, and each policy names one role by reference, the hosts' role in one of them only.
+    others = {r["Type"] for r in hosts["Resources"].values() if not r["Type"].startswith("AWS::EC2::")}
+    assert others == {PROFILE, POLICY, ROLE, "AWS::Logs::LogGroup"}
+    policies = of_type(hosts, POLICY).values()
+    assert all(len(p["Roles"]) == 1 and list(p["Roles"][0]) == ["Ref"] for p in policies)
+    (policy,) = [p for p in policies if p["Roles"] == [{"Ref": name}]]
     (statement,) = policy["PolicyDocument"]["Statement"]
     assert sorted(statement["Action"]) == sorted(AGENT_ACTIONS)
     # No condition, and no key beside the three: the session shares the template, so it is not changed.
@@ -84,7 +86,7 @@ def test_one_policy_allows_the_five_actions_on_every_resource(
 
 def test_one_instance_profile_names_the_role(hosts: dict[str, Any], role: tuple[str, dict[str, Any]]) -> None:
     name, _ = role
-    (profile,) = of_type(hosts, PROFILE).values()
+    (profile,) = [p for p in of_type(hosts, PROFILE).values() if {"Ref": name} in p["Roles"]]
     assert profile["Roles"] == [{"Ref": name}]
 
 

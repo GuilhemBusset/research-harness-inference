@@ -1,0 +1,108 @@
+# What the two roles of `src/rhi/hosts/image_roles.py` may do, each action on each resource, with
+# its reason. The file's tables hold only what cdk-nag and the wildcard check read, so the
+# inventory is written here as comments. Both roles are written out from the policies AWS
+# publishes (evidence E39), read on 2026-12-09: EC2InstanceProfileForImageBuilder, version 12, and
+# EC2ImageBuilderExecutionPolicy, version 3. Neither role holds an AWS managed policy.
+#
+# The build instance's role, trusted by EC2, tagged rhi-instance-role with the value image-build
+# (tests/policy/test_instance_role.py holds it to no action of DynamoDB and no action of EC2):
+# - the five actions of the Systems Manager agent on every resource, which is the only way AWS
+#   grants them: ssm:UpdateInstanceInformation, ssmmessages:CreateControlChannel,
+#   ssmmessages:CreateDataChannel, ssmmessages:OpenControlChannel and
+#   ssmmessages:OpenDataChannel. Image Builder's commands reach a build or test instance over these
+#   channels (evidence E43).
+# - s3:GetObject on arn:<partition>:s3:::ec2imagebuilder*, as AWS's policy names it: Image
+#   Builder's own tooling, which a build downloads from Image Builder's buckets.
+# - logs:CreateLogGroup, logs:CreateLogStream and logs:PutLogEvents, the three log actions of AWS's
+#   policy, on the build's log group, /rhi/hosts/image, and no other.
+# Left out of AWS's policy: its actions of EC2 (describing and creating snapshots and their tags,
+# for the import of a disk image), the read of ISO files in S3, imagebuilder:GetComponent and
+# imagebuilder:GetMarketplaceResource on every resource, and kms:Decrypt. The construct that
+# creates the recipe's components grants their read, by their ARNs.
+#
+# The image's execution role, trusted by imagebuilder.amazonaws.com
+# (tests/policy/test_pipeline.py admits its start of an instance only for a build):
+# - ec2:RunInstances on image/* and snapshot/* of the deploying region, whose ARNs hold no account,
+#   and on network-interface/* of the deploying account and region: what the start of a build or
+#   test instance reads and creates beside the instance. It names no launch template, no subnet
+#   and no security group: the construct that creates the image's infrastructure configuration
+#   grants its subnet and its security group, each by its ARN, and until then no build can run.
+# - ec2:RunInstances on instance/* and volume/* of the deploying account and region, under the
+#   condition that the call tags them CreatedBy = EC2 Image Builder (aws:RequestTag).
+# - iam:PassRole on the build instance's role, by its ARN, passed to ec2.amazonaws.com only.
+# - ec2:StartInstances, ec2:StopInstances and ec2:TerminateInstances on instance/*, under the
+#   condition that the instance carries the tag CreatedBy = EC2 Image Builder (aws:ResourceTag):
+#   the end of a build or test instance, and of no other.
+# - ec2:DescribeInstanceAttribute on instance/*: AWS's policy grants it on every resource, and EC2
+#   lets a statement name instances for it.
+# - ec2:DescribeImages, ec2:DescribeInstances, ec2:DescribeInstanceStatus,
+#   ec2:DescribeInstanceTypes, ec2:DescribeInstanceTypeOfferings, ec2:DescribeSnapshots,
+#   ec2:DescribeSubnets and ec2:DescribeTags on every resource, listed below.
+# - ec2:CreateImage on image/* and snapshot/*, under the condition that the call tags them
+#   CreatedBy = EC2 Image Builder, and on instance/*, under the condition that the instance carries
+#   that tag: the image is made from a build instance, and from no other.
+# - ec2:DeregisterImage on image/*, under the condition that the image carries the tag: the image a
+#   new one replaces, which the image's deletion settings remove.
+# - ec2:CreateTags on instance/*, volume/*, network-interface/*, image/* and snapshot/*, under the
+#   conditions that the tags are applied by RunInstances or CreateImage itself (ec2:CreateAction)
+#   and that CreatedBy = EC2 Image Builder is among them; on image/* under no condition, as AWS's
+#   policy grants it, for the tags the image resource gives its image; and on snapshot/*, under
+#   the condition that CreatedBy = EC2 Image Builder is among the tags.
+# - ssm:SendCommand on the document AWS-RunShellScript, AWS's own, by its ARN in the deploying
+#   region, and on instance/*, under the condition that the instance carries the tag: Run Command
+#   in two statements (evidence E43), through which a build's and a test's steps run.
+# - ssm:DescribeInstanceInformation, ssm:GetCommandInvocation and ssm:ListCommandInvocations on
+#   every resource, listed below.
+# - logs:CreateLogGroup, logs:CreateLogStream and logs:PutLogEvents on the build's log group,
+#   /rhi/hosts/image, and no other.
+# Left out of AWS's policy, each for what a build here does not use:
+# - distribution to another region or account, and export: ec2:CopyImage,
+#   ec2:ModifyImageAttribute, ec2:ModifySnapshotAttribute, sts:AssumeRole, ec2:ExportImage,
+#   ec2:CancelExportTask, ec2:DescribeExportImageTasks, the launch template actions, and the
+#   parameters under /imagebuilder/;
+# - the import of a disk image: ec2:RegisterImage and ec2:DescribeImportImageTasks;
+# - enhanced image metadata: the associations of Systems Manager, ssm:ListInventoryEntries,
+#   ssm:DescribeAssociationExecutions and ssm:DescribeInstanceAssociationsStatus;
+# - image scanning: the actions of Amazon Inspector, of ECR and of EventBridge;
+# - Fast Launch, and with it every value EC2 Fast Launch of a condition on the tag CreatedBy;
+# - a license configuration, a notification, a pipeline of images, a watermark, a key pair and a
+#   dedicated host: the actions of License Manager, sns:Publish,
+#   imagebuilder:StartImagePipelineExecution and imagebuilder:TagResource,
+#   ec2:AttachImageWatermark, the key pairs of a start, and ec2:DescribeHosts;
+# - Windows: the documents AWS-RunPowerShellScript and AWSEC2-RunSysprep;
+# - a base image named by a public parameter: ssm:GetParameter under /aws/service/. The recipe
+#   names its base by Image Builder's own ARN (agent hosts design, section 4.2);
+# - volumes under a customer managed key: the statements of KMS. The stage holds no such key;
+# - a service-linked role of another service: iam:CreateServiceLinkedRole, which the bootstrap
+#   policies deny in any case;
+# - in iam:PassRole, every role but the build instance's, and every service but EC2.
+# AWS's execution policy holds no ec2:DeleteSnapshot, and neither does this role. That one build
+# runs under these two roles, and that the deletion settings remove what they should, is seen only
+# in an account: spike S15 records it.
+
+[nag]
+"AwsSolutions-IAM5[Resource::*]" = "AWS grants the five actions of the Systems Manager agent, the describing of EC2's resources and the reading of a command's result only on every resource, each action listed with its reason in the wildcard_actions table of this module."
+"AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:s3:::ec2imagebuilder*]" = "A build instance downloads Image Builder's own tooling from Image Builder's buckets, whose names AWS chooses for each region, so the statement names their objects by the pattern AWS's instance profile policy gives."
+"AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ec2:<AWS::Region>:<AWS::AccountId>:instance/*]" = "A build starts its build and test instances, whose IDs EC2 chooses when they start, so the statements name instances by pattern, and all but the describing of an instance's attributes hold only for an instance tagged as Image Builder's, in the request or on the instance."
+"AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ec2:<AWS::Region>:<AWS::AccountId>:volume/*]" = "An instance's volumes are created by its start, with IDs EC2 chooses, and only in a call that tags them as Image Builder's."
+"AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ec2:<AWS::Region>:<AWS::AccountId>:network-interface/*]" = "An instance's network interface is created by its start, with an ID EC2 chooses, so the statement names network interfaces by pattern in the deploying account and region."
+"AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ec2:<AWS::Region>::image/*]" = "A build starts its instances from the base image and from the image it made, creates that image and removes the one it replaces, and an image's ID is chosen by EC2 when it is created; creating one holds only in a call that tags it as Image Builder's, and removing one only for an image that carries that tag."
+"AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ec2:<AWS::Region>::snapshot/*]" = "An image's snapshots are created with it, with IDs EC2 chooses, and only in a call that tags them as Image Builder's; a start reads the snapshots of the image it starts from."
+
+[wildcard_actions]
+"ssm:UpdateInstanceInformation" = "AWS grants this action only on every resource, and the Systems Manager agent of a build or test instance registers and reports its status with it."
+"ssmmessages:CreateControlChannel" = "AWS grants this action only on every resource, and the Systems Manager agent of a build or test instance opens with it the channel that receives Image Builder's commands."
+"ssmmessages:CreateDataChannel" = "AWS grants this action only on every resource, and the Systems Manager agent of a build or test instance opens with it the channel that carries a session."
+"ssmmessages:OpenControlChannel" = "AWS grants this action only on every resource, and the Systems Manager agent of a build or test instance connects with it to its control channel."
+"ssmmessages:OpenDataChannel" = "AWS grants this action only on every resource, and the Systems Manager agent of a build or test instance connects with it to a data channel."
+"ec2:DescribeImages" = "EC2 grants describing images only on every resource, and a build reads with it its base image and waits for the image it creates."
+"ec2:DescribeInstances" = "EC2 grants describing instances only on every resource, and a build reads with it the state of its build and test instances."
+"ec2:DescribeInstanceStatus" = "EC2 grants describing the status of instances only on every resource, and a build waits with it for its instances to pass their checks."
+"ec2:DescribeInstanceTypes" = "EC2 grants describing instance types only on every resource, and a build reads with it the type its instances start on."
+"ec2:DescribeInstanceTypeOfferings" = "EC2 grants describing where instance types are offered only on every resource, and a build finds with it a zone that offers its instances' type."
+"ec2:DescribeSnapshots" = "EC2 grants describing snapshots only on every resource, and a build waits with it for the snapshots of the image it creates."
+"ec2:DescribeSubnets" = "EC2 grants describing subnets only on every resource, and a build reads with it the subnet its instances start in."
+"ec2:DescribeTags" = "EC2 grants describing tags only on every resource, and a build reads with it the tags of what it created."
+"ssm:DescribeInstanceInformation" = "Systems Manager grants this action only on every resource, and a build waits with it for the agent of an instance to register."
+"ssm:GetCommandInvocation" = "Run Command grants reading a command's result only on every resource, and a build reads with it the result of each step it sent to its instances."
+"ssm:ListCommandInvocations" = "Run Command grants listing a command's invocations only on every resource, and a build reads with it the status of each command it sent to its instances."

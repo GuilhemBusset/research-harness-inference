@@ -1,0 +1,265 @@
+"""The two roles of the hosts' image build and the build's log group (agent hosts design, sections
+4.2 and 8.4): the execution role, trusted by Image Builder alone, that may pass the build
+instance's role alone and starts an instance with no launch template, subnet or security group;
+the build instance's role, trusted by EC2 alone, with its channels, the tooling and its log; one
+profile; the log group of a fixed name, which a parked stage keeps without the roles (section 8.5).
+
+The CDK is imported inside the tests, after `app_module` has started jsii (see conftest.py).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import tomllib
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+from rhi import config
+
+if TYPE_CHECKING:
+    from types import ModuleType
+
+    import aws_cdk as cdk
+
+REPO = Path(__file__).resolve().parents[2]
+ACKNOWLEDGED = REPO / "tests" / "policy" / "acknowledged" / "hosts_image_roles.toml"
+TAG = {"Key": "rhi-instance-role", "Value": "image-build"}
+AGENT_ACTIONS = {
+    "ssm:UpdateInstanceInformation",
+    "ssmmessages:CreateControlChannel",
+    "ssmmessages:CreateDataChannel",
+    "ssmmessages:OpenControlChannel",
+    "ssmmessages:OpenDataChannel",
+}
+LOG_ACTIONS = {"logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"}
+LOG_GROUP_NAME = "/rhi/hosts/image"
+ROLE = "AWS::IAM::Role"
+POLICY = "AWS::IAM::Policy"
+PROFILE = "AWS::IAM::InstanceProfile"
+LOG_GROUP = "AWS::Logs::LogGroup"
+# In the deploying account and region, and in the deploying region: an image and a snapshot have
+# an ARN with no account.
+OWNED = "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:"
+OF_THE_REGION = "arn:${AWS::Partition}:ec2:${AWS::Region}::"
+TAGGED_IN_THE_REQUEST = {"StringEquals": {"aws:RequestTag/CreatedBy": "EC2 Image Builder"}}
+
+
+def of_type(template: dict[str, Any], kind: str) -> dict[str, dict[str, Any]]:
+    return {name: r.get("Properties", {}) for name, r in template.get("Resources", {}).items() if r["Type"] == kind}
+
+
+def trusted_by(properties: dict[str, Any]) -> Any:
+    """The one principal of a role's trust, which allows it to assume the role and nothing else."""
+    (trust,) = properties["AssumeRolePolicyDocument"]["Statement"]
+    assert {key: value for key, value in trust.items() if key != "Principal"} == {
+        "Effect": "Allow",
+        "Action": "sts:AssumeRole",
+    }
+    return trust["Principal"]
+
+
+def text(value: Any) -> str:
+    """A resource of a statement as `Fn::Sub` would write it."""
+    if isinstance(value, str):
+        return value
+    ((function, argument),) = value.items()
+    if function == "Fn::Join":
+        return argument[0].join(text(part) for part in argument[1])
+    return "${" + (argument if function == "Ref" else ".".join(argument)) + "}"
+
+
+def as_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else [value]
+
+
+@pytest.fixture(scope="module")
+def hosts(app: cdk.App, cloud_assembly: Path, templates: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    stage = app.node.find_child("Rhi")
+    stack = stage.hosts  # ty: ignore[missing-attribute] - the app's stage, typed as a construct
+    return templates[(Path(stage.outdir) / stack.template_file).relative_to(cloud_assembly).as_posix()]  # ty: ignore[missing-attribute] - as above
+
+
+@pytest.fixture(scope="module")
+def build_role(hosts: dict[str, Any]) -> str:
+    """The build instance's role, the stack's one role that carries its tag, by its logical ID."""
+    (name,) = [name for name, properties in of_type(hosts, ROLE).items() if TAG in properties.get("Tags", [])]
+    return name
+
+
+@pytest.fixture(scope="module")
+def execution_role(hosts: dict[str, Any]) -> str:
+    """The execution role, the one role of the stage that Image Builder may assume, by its logical ID."""
+    (name,) = [
+        n for n, p in of_type(hosts, ROLE).items() if "imagebuilder" in json.dumps(p["AssumeRolePolicyDocument"])
+    ]
+    return name
+
+
+@pytest.fixture(scope="module")
+def log_group(hosts: dict[str, Any]) -> str:
+    (name,) = [name for name, p in of_type(hosts, LOG_GROUP).items() if p.get("LogGroupName") == LOG_GROUP_NAME]
+    return name
+
+
+def statements_of(hosts: dict[str, Any], role: str) -> list[dict[str, Any]]:
+    """The statements of the one policy that names a role, which holds no policy of its own."""
+    properties = of_type(hosts, ROLE)[role]
+    assert "ManagedPolicyArns" not in properties
+    assert "Policies" not in properties
+    (policy,) = [p for p in of_type(hosts, POLICY).values() if {"Ref": role} in p["Roles"]]
+    assert policy["Roles"] == [{"Ref": role}]
+    return policy["PolicyDocument"]["Statement"]
+
+
+def named_by(statements: list[dict[str, Any]], action: str) -> set[tuple[frozenset[str], str]]:
+    """What the statements that allow an action name, each with its condition, written as JSON."""
+    return {
+        (
+            frozenset(text(resource) for resource in as_list(statement["Resource"])),
+            condition(statement.get("Condition")),
+        )
+        for statement in statements
+        if action in as_list(statement["Action"])
+    }
+
+
+def condition(value: Any) -> str:
+    return json.dumps(value, sort_keys=True)
+
+
+def on(*resources: str, under: Any = None) -> tuple[frozenset[str], str]:
+    return frozenset(resources), condition(under)
+
+
+def test_the_build_instance_role_holds_its_channels_the_tooling_and_its_log_and_nothing_else(
+    hosts: dict[str, Any], build_role: str, log_group: str
+) -> None:
+    properties = of_type(hosts, ROLE)[build_role]
+    assert trusted_by(properties) == {"Service": "ec2.amazonaws.com"}
+    statements = statements_of(hosts, build_role)
+    # Three statements, and no action beside theirs: the session shares the template, so it is read
+    # and not changed.
+    assert len(statements) == 3
+    assert all(
+        statement["Effect"] == "Allow" and set(statement) <= {"Effect", "Action", "Resource"}
+        for statement in statements
+    )
+    for action in AGENT_ACTIONS:
+        assert named_by(statements, action) == {on("*")}, action
+    assert named_by(statements, "s3:GetObject") == {on("arn:${AWS::Partition}:s3:::ec2imagebuilder*")}
+    for action in LOG_ACTIONS:
+        assert named_by(statements, action) == {on("${" + log_group + ".Arn}")}, action
+    allowed = {action for statement in statements for action in as_list(statement["Action"])}
+    assert allowed == AGENT_ACTIONS | LOG_ACTIONS | {"s3:GetObject"}
+
+
+def test_one_instance_profile_names_the_build_instance_role(hosts: dict[str, Any], build_role: str) -> None:
+    (profile,) = [p for p in of_type(hosts, PROFILE).values() if {"Ref": build_role} in p["Roles"]]
+    assert profile["Roles"] == [{"Ref": build_role}]
+
+
+def test_the_execution_role_is_image_builder_s_alone_and_passes_the_build_instance_role_alone_to_ec2(
+    hosts: dict[str, Any], execution_role: str, build_role: str
+) -> None:
+    assert trusted_by(of_type(hosts, ROLE)[execution_role]) == {"Service": "imagebuilder.amazonaws.com"}
+    statements = statements_of(hosts, execution_role)
+    (passes,) = [statement for statement in statements if "iam:" in json.dumps(statement["Action"])]
+    assert passes == {
+        "Effect": "Allow",
+        "Action": "iam:PassRole",
+        "Resource": {"Fn::GetAtt": [build_role, "Arn"]},
+        "Condition": {"StringEquals": {"iam:PassedToService": "ec2.amazonaws.com"}},
+    }
+
+
+def test_the_start_of_an_instance_names_no_launch_template_subnet_or_security_group(
+    hosts: dict[str, Any], execution_role: str
+) -> None:
+    statements = statements_of(hosts, execution_role)
+    # What a start reads and creates, by pattern: the instance and its volumes only in a call that
+    # tags them as Image Builder's.
+    assert named_by(statements, "ec2:RunInstances") == {
+        on(OF_THE_REGION + "image/*", OF_THE_REGION + "snapshot/*", OWNED + "network-interface/*"),
+        on(OWNED + "instance/*", OWNED + "volume/*", under=TAGGED_IN_THE_REQUEST),
+    }
+    # And no statement of the role names one, for any action.
+    named = {text(resource) for statement in statements for resource in as_list(statement["Resource"])}
+    assert not [name for name in named if any(kind in name for kind in ("launch-template", "subnet", "security-group"))]
+
+
+def test_what_a_build_creates_is_named_by_pattern_here_and_acted_on_by_its_tag(
+    hosts: dict[str, Any], execution_role: str, log_group: str
+) -> None:
+    statements = statements_of(hosts, execution_role)
+    instances = on(OWNED + "instance/*", under={"StringEquals": {"aws:ResourceTag/CreatedBy": "EC2 Image Builder"}})
+    images = OF_THE_REGION + "image/*"
+    for action in ("ec2:StartInstances", "ec2:StopInstances", "ec2:TerminateInstances"):
+        assert named_by(statements, action) == {instances}, action
+    assert named_by(statements, "ec2:CreateImage") == {
+        on(images, OF_THE_REGION + "snapshot/*", under=TAGGED_IN_THE_REQUEST),
+        instances,
+    }
+    assert named_by(statements, "ec2:DeregisterImage") == {
+        on(images, under={"StringEquals": {"aws:ResourceTag/CreatedBy": "EC2 Image Builder"}})
+    }
+    # Run Command in two statements: AWS's document by its ARN, and the instances by their tag.
+    assert named_by(statements, "ssm:SendCommand") == {
+        on("arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWS-RunShellScript"),
+        instances,
+    }
+    assert named_by(statements, "logs:PutLogEvents") == {on("${" + log_group + ".Arn}")}
+    # Every resource the role names is `*`, the log group or the role by reference, or an ARN of
+    # the deploying region, with the deploying account where an ARN of its kind holds one.
+    for statement in statements:
+        for resource in as_list(statement["Resource"]):
+            name = text(resource)
+            assert name == "*" or name.endswith(".Arn}") or "${AWS::Region}" in name, name
+            assert ":*:" not in name, name
+
+
+def test_the_modules_file_lists_exactly_the_actions_the_two_roles_hold_on_every_resource(
+    hosts: dict[str, Any], execution_role: str, build_role: str
+) -> None:
+    on_every_resource = {
+        action
+        for role in (execution_role, build_role)
+        for statement in statements_of(hosts, role)
+        if "*" in as_list(statement["Resource"])
+        for action in as_list(statement["Action"])
+    }
+    tables = tomllib.loads(ACKNOWLEDGED.read_text(encoding="utf-8"))
+    assert set(tables["wildcard_actions"]) == on_every_resource
+    assert AGENT_ACTIONS < on_every_resource
+    assert not [action for action in on_every_resource if "*" in action]
+
+
+def test_the_build_s_log_group_has_its_fixed_name_and_the_stage_s_retention(
+    hosts: dict[str, Any], log_group: str
+) -> None:
+    assert of_type(hosts, LOG_GROUP)[log_group] == {"LogGroupName": LOG_GROUP_NAME, "RetentionInDays": 90}
+
+
+def test_parked_keeps_the_log_group_under_its_logical_id_and_neither_role_nor_the_profile(
+    app_module: ModuleType, tmp_path: Path, hosts: dict[str, Any], log_group: str
+) -> None:
+    import aws_cdk as cdk
+
+    from rhi.stage import EndpointStage
+
+    context = json.loads((REPO / "cdk.json").read_text(encoding="utf-8"))["context"] | {"aws:cdk:bundling-stacks": []}
+    app = cdk.App(outdir=str(tmp_path), context=context, analytics_reporting=False)
+    parked = dataclasses.replace(config.load({"RHI_CONFIG": "example"}), parked=True)
+    stage = EndpointStage(app, "Rhi", config=parked)
+    roles = stage.hosts.image_roles
+    assert (roles.execution_role, roles.build_role, roles.instance_profile) == (None, None, None)
+    stacks = {stack.stack_name: stack.template for stack in app.synth().get_nested_assembly(stage.artifact_id).stacks}
+    built = stacks["Rhi-Hosts"]
+    assert of_type(built, LOG_GROUP) == {log_group: of_type(hosts, LOG_GROUP)[log_group]}
+    assert of_type(built, ROLE) == {}
+    assert of_type(built, POLICY) == {}
+    for name, template in stacks.items():
+        assert of_type(template, PROFILE) == {}, name
+        assert "imagebuilder" not in json.dumps(of_type(template, ROLE)), name
