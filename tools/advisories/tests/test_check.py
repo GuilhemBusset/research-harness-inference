@@ -77,7 +77,7 @@ def github(monkeypatch: pytest.MonkeyPatch) -> Iterator[StubGitHub]:
     for name in ("no_proxy", "NO_PROXY"):
         monkeypatch.setenv(name, "127.0.0.1")
     stub = StubGitHub(RECORDED)
-    thread = threading.Thread(target=stub.server.serve_forever, daemon=True)
+    thread = threading.Thread(target=stub.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     thread.start()
     yield stub
     stub.server.shutdown()

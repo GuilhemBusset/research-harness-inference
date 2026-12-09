@@ -181,7 +181,7 @@ def stub(key: rsa.RSAPrivateKey, caplog: pytest.LogCaptureFixture) -> Iterator[S
     caplog.set_level(logging.DEBUG)
     stub = Stub(key)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), type("Handler", (Handler,), {"stub": stub}))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
     stub.url = f"http://127.0.0.1:{server.server_port}"
     yield stub
     server.shutdown()
