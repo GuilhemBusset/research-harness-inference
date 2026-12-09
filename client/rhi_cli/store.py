@@ -127,8 +127,25 @@ def save_key(key: str) -> str:
             keyring.delete_password(SERVICE, USERNAME)
         except keyring.errors.KeyringError:
             pass
-    _write_private(_private_folder() / KEY_FILE, key)
-    return str(path)
+    return str(save_key_file(key))
+
+
+def save_key_file(key: str) -> Path:
+    """Store the key in the file, whatever keychain there is, and give the file's path.
+
+    For a machine whose key must be in the file: an agent host, where `rhi-host-enrol` makes it.
+    """
+    path = _private_folder() / KEY_FILE
+    _write_private(path, key)
+    return path
+
+
+def load_key_file() -> str | None:
+    """What the key file holds, None when there is no file; the keychain is not read.
+
+    A key file that other users can read raises `StoreError`.
+    """
+    return _read_private(config_dir() / KEY_FILE)
 
 
 def load_key() -> str | None:
@@ -138,7 +155,7 @@ def load_key() -> str | None:
     whenever the keychain takes the key), so a key in the file is the latest and comes first; the
     keychain is read otherwise. A key file that other users can read raises `StoreError`.
     """
-    key = _read_private(config_dir() / KEY_FILE)
+    key = load_key_file()
     if key is not None:
         return key
     if has_keychain():

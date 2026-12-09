@@ -252,3 +252,31 @@ def test_sshd_admits_a_public_key_only_and_sets_no_command_for_authorized_keys()
     assert held["kbdinteractiveauthentication"] == ["no"]
     # EC2 Instance Connect sets its own, and leaves alone an sshd that already sets one.
     assert not [keyword for keyword in held if keyword.startswith("authorizedkeyscommand")]
+
+
+def test_the_enrolment_script_is_installed_as_a_command_on_the_clis_interpreter(tmp_path: Path) -> None:
+    # The script's step, with an `install` that says what it was asked and keeps the file it was given.
+    step = SCRIPT.split("# --- rhi-host-enrol", 1)[1].split("\n# --- ", 1)[0].partition("\n")[2]
+    before = f"""set -euo pipefail; shopt -s inherit_errexit; here='{FOLDER}' work='{tmp_path}'
+install() {{ echo "${{*:1:$#-2}} ${{*: -1}}"; cp "${{@: -2:1}}" "$work/$(basename "${{*: -1}}").installed"; }}
+"""
+    ended = subprocess.run(["bash", "-c", before + step], capture_output=True, text=True, check=False)
+    assert ended.returncode == 0, ended.stderr
+    # The interpreter of the environment the step before makes for the CLI.
+    environment = re.search(r"^uv venv --python \S+ (\S+)$", SCRIPT, re.MULTILINE)
+    assert environment is not None
+    copy = f"{environment[1]}/rhi_host_enrol.py"
+    # Root's, the script for every user to read and the command for every user to run.
+    assert ended.stdout.splitlines() == [
+        f"--owner root --group root --mode 0644 {copy}",
+        "--owner root --group root --mode 0755 /usr/local/bin/rhi-host-enrol",
+    ]
+    assert (tmp_path / "rhi_host_enrol.py.installed").read_bytes() == (FOLDER / "rhi_host_enrol.py").read_bytes()
+    command = (tmp_path / "rhi-host-enrol.installed").read_text(encoding="utf-8").splitlines()
+    assert command == ["#!/bin/sh", f'exec {environment[1]}/bin/python {copy} "$@"']
+
+
+def test_ty_checks_the_enrolment_script() -> None:
+    # Its folder is no package root, so ty reads it only where ty.toml names it.
+    checked = tomllib.loads((REPO / "ty.toml").read_text(encoding="utf-8"))["src"]["include"]
+    assert "services/hosts/image/rhi_host_enrol.py" in checked

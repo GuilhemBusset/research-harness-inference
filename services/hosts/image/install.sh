@@ -16,7 +16,9 @@
 #   comes from the snapshot;
 # - the four harnesses, from npm at their versions, on that Node.js;
 # - the rhi CLI, from client/ of the archive, with the libraries of requirements.txt, each
-#   checked against its hashes. Nothing of this project comes from the network.
+#   checked against its hashes. Nothing of this project comes from the network;
+# - rhi-host-enrol, the script rhi_host_enrol.py beside this one, as a command that runs it on
+#   the CLI's interpreter. The enrolment command runs it on a host; a build does not.
 #
 # The agent: Ubuntu's image carries it as a snap, which snapd replaces by itself whenever its
 # publisher releases another. The script removes that snap and installs AWS's package of the
@@ -236,6 +238,14 @@ uv pip install --python /opt/rhi/bin/python --require-hashes --no-deps --require
 uv pip install --python /opt/rhi/bin/python --no-deps "$here/client"
 ln --symbolic --force /opt/rhi/bin/rhi /usr/local/bin/rhi
 step "installed the rhi CLI"
+
+# --- rhi-host-enrol: the script, beside the CLI's environment, and the command that runs it.
+
+# The script imports the CLI's package, so the command runs it on that environment's interpreter.
+# Every user can run the command; the enrolment command runs it as the hosts' user.
+install --owner root --group root --mode 0644 "$here/rhi_host_enrol.py" /opt/rhi/rhi_host_enrol.py
+printf '%s\n' '#!/bin/sh' 'exec /opt/rhi/bin/python /opt/rhi/rhi_host_enrol.py "$@"' >"$work/rhi-host-enrol"
+install --owner root --group root --mode 0755 "$work/rhi-host-enrol" /usr/local/bin/rhi-host-enrol
 
 # --- sshd: the image's settings, read before Ubuntu's own and before cloud-init's.
 
