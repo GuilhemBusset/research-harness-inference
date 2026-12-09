@@ -300,25 +300,32 @@ def test_a_run_admitted_in_the_operator_s_session_never_measures_in_another_afte
     assert fake.events.count("book") == 0
 
 
+def slow_handover(monkeypatch: pytest.MonkeyPatch) -> threading.Event:
+    """Makes the thread a `close` left the root to slow to give it up, and tells when it begins."""
+    begun, close = threading.Event(), os.close
+
+    def slow(descriptor: int) -> None:
+        if threading.current_thread().name == "evaluate-driver-handover":
+            begun.set()
+            time.sleep(0.5)
+        close(descriptor)
+
+    monkeypatch.setattr(served.os, "close", slow)
+    return begun
+
+
 @pytest.mark.parametrize("wait", [0, 0.1], ids=["no-wait", "a-wait-the-run-outlasts"])
 def test_a_driver_closed_while_its_run_measures_keeps_the_runs_until_it_ends_and_its_result_stands(
     host: Host, monkeypatch: pytest.MonkeyPatch, wait: float
 ) -> None:
-    reached, release, handing_over = threading.Event(), threading.Event(), threading.Event()
-    close = os.close
+    reached, release = threading.Event(), threading.Event()
 
     def pause(_cell: int) -> None:
         if not reached.is_set():
             reached.set()
             release.wait(10)
 
-    def slow_handover(descriptor: int) -> None:
-        if threading.current_thread().name == "evaluate-driver-handover":
-            handing_over.set()
-            time.sleep(0.5)
-        close(descriptor)
-
-    monkeypatch.setattr(served.os, "close", slow_handover)
+    handing_over = slow_handover(monkeypatch)
     host.services.fake.script.before_cell = pause
     old = host.start()
     sid = submission()
@@ -367,6 +374,33 @@ def test_a_connection_that_begins_after_close_listed_the_busy_ones_has_ended_and
     old.close()
 
     assert [one.is_alive() for one in late] == [False]
+    host.start()
+
+
+class Passing(Connection):
+    """A connection that ends as soon as the thread that made it has listed it as open: `then` runs
+    once it has ended, before that thread goes on."""
+
+    def is_alive(self) -> bool:
+        alive = super().is_alive()
+        if threading.current_thread() is self.maker and not self.awaited.is_set():
+            self.awaited.set()
+            super().join()
+            self.then()
+        return alive
+
+
+def test_a_close_kept_from_running_past_its_wait_gives_the_root_up_when_its_last_connection_ended_within_it(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock, behind = time.monotonic, [0.0]
+    monkeypatch.setattr(served.time, "monotonic", lambda: clock() + behind[0])
+    slow_handover(monkeypatch)
+    old = host.start()
+    # The connection ends within the wait, and the closing thread next reads the time after it.
+    Passing(old, then=lambda: behind.__setitem__(0, 120.0))
+    old.close(wait=60)
+
     host.start()
 
 

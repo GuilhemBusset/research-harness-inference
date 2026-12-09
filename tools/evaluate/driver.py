@@ -568,8 +568,14 @@ class Driver:
             os.close(held)
         deadline = None if wait is None else time.monotonic() + wait
         # Listed again after each join: one may have begun, or outlived the join, since the last list.
-        while busy := self._busy():
+        # The clock is read before the list: only one listed after the wait passed is left to the
+        # handover, never one that ended within it while this thread was kept from running.
+        while True:
             left = None if deadline is None else deadline - time.monotonic()
+            busy = self._busy()
+            if not busy:
+                self._release_root()
+                return
             if left is not None and left <= 0:
                 handover = threading.Thread(
                     target=self._release_root_when_idle, name="evaluate-driver-handover", daemon=True
@@ -577,7 +583,6 @@ class Driver:
                 handover.start()
                 return
             busy[0].join(left)
-        self._release_root()
 
     def _busy(self) -> list[threading.Thread]:
         """This driver's runs and connections still going, but the calling thread."""
