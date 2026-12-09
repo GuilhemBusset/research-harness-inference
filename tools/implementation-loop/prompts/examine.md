@@ -72,10 +72,12 @@ Return, in **one** pass:
   that shows the defect, or a probe. A repository-wide gate (`scripts/check.sh ...`, a whole
   linter, type checker or test suite) is a poor reproduction: it also fails for files the builder
   did not write and may not change, your own probes among them, and where the verifier runs it it
-  may fail on any commit, which leaves the builder a finding it cannot close
-  (`scripts/check.sh types` does: the verifier's `PYTHONPATH` starts with its own engine's
-  directory, which the type checker reads; `env -u PYTHONPATH` in front of it runs it as CI does).
-  The verifier loads its own pytest plugin through that `PYTHONPATH`: a reproduction or probe
+  may fail on any commit, which leaves the builder a finding it cannot close. The verifier's
+  `PYTHONPATH` starts with its own engine's directory: `scripts/check.sh types` already runs ty
+  without it, a type check run directly is written
+  `env -u PYTHONPATH uv run --locked ty check <paths>`, and a reproduction that runs pytest keeps
+  `PYTEST_ADDOPTS` and what `PYTHONPATH` holds. The verifier loads its own pytest plugin through
+  that `PYTHONPATH`: a reproduction or probe
   command that runs pytest extends it (`PYTHONPATH=src:$PYTHONPATH`), never replaces or unsets
   it, or pytest fails on every commit. When pytest could not load the plugin, the engine runs the
   command once more with a plain `PYTHONPATH=<paths>` that opens it extended; it extends nothing
