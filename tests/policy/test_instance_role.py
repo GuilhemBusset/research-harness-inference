@@ -25,7 +25,9 @@ Manager agent register and open its channels, and nothing else. The hosts' role 
 
 - a statement that allows names only the five actions, each by its name: a wildcard, `NotAction`
   and an action that is not written out may each be another action;
-- each of the five is allowed by a statement;
+- each of the five is allowed by a statement, and no statement that denies may name it: a denial
+  is read on any resource and under any condition, and its wildcard, its `NotAction` that leaves
+  the action out and its action that is not written out may each deny it;
 - the app holds one such role, and no more: without the tag a role is not bound, so an app with no
   role so tagged is refused.
 """
@@ -395,6 +397,19 @@ def allows(statement: Mapping[str, Any], action: str) -> bool:
     )
 
 
+def denies(statement: Mapping[str, Any], action: str) -> bool:
+    """Whether a statement that denies may deny the action, on any resource and under any condition."""
+    if "Action" in statement:
+        return any(
+            not isinstance(named, str) or fnmatchcase(action.lower(), named.lower())
+            for named in as_list(statement["Action"])
+        )
+    return not any(
+        isinstance(named, str) and fnmatchcase(action.lower(), named.lower())
+        for named in as_list(statement.get("NotAction", []))
+    )
+
+
 def hosts_roles(templates: Templates) -> list[tuple[str, str]]:
     """Every role tagged as the hosts' role, as `(template path, logical ID)`."""
     return [
@@ -417,21 +432,25 @@ def hosts_violations(templates: Templates) -> list[Finding]:
         documents, wrong = held(role, templates, exports)
         if len(roles) > 1:
             wrong.append(SEVERAL_HOSTS_ROLES)
-        allowing = []
+        allowing, denying = [], []
         for document, _ in documents:
             for statement in statements_of(document):
                 if not isinstance(statement, dict) or "Effect" not in statement:
                     wrong.append(NOT_READ)
-                elif statement["Effect"] != "Deny":
-                    allowing.append(statement)
+                else:
+                    (denying if statement["Effect"] == "Deny" else allowing).append(statement)
         if any(
             not isinstance(named, str) or named.lower() not in five
             for statement in allowing
             for named in as_list(statement.get("Action", [None]))
         ):
             wrong.append(OTHER_ACTION)
+        # A denial overrides: an action a statement may deny is not allowed, whatever allows it.
         wrong.extend(
-            lacks(action) for action in HOSTS_ACTIONS if not any(allows(statement, action) for statement in allowing)
+            lacks(action)
+            for action in HOSTS_ACTIONS
+            if not any(allows(statement, action) for statement in allowing)
+            or any(denies(statement, action) for statement in denying)
         )
         found.extend(Finding(*role, problem) for problem in wrong)
     return list(dict.fromkeys(found))
@@ -624,6 +643,10 @@ def allow(*actions: str) -> dict[str, Any]:
     return {"Effect": "Allow", "Action": list(actions), "Resource": "*"}
 
 
+def deny(**named: Any) -> dict[str, Any]:
+    return {"Effect": "Deny", "Resource": "*"} | named
+
+
 def five(*also: str, without: str = "") -> dict[str, Any]:
     """A statement that allows the five actions, `without` one of them, and `also` others."""
     return allow(*(action for action in HOSTS_ACTIONS if action != without), *also)
@@ -650,6 +673,22 @@ def five(*also: str, without: str = "") -> dict[str, Any]:
             [OTHER_ACTION],
             id="NotAction",
         ),
+        pytest.param(
+            hosts_template([five(), deny(Action="ssmmessages:OpenDataChannel")]),
+            [lacks("ssmmessages:OpenDataChannel")],
+            id="ssmmessages:OpenDataChannel denied",
+        ),
+        pytest.param(
+            hosts_template([five(), deny(Action=["ssmmessages:Open*"])]),
+            [lacks("ssmmessages:OpenControlChannel"), lacks("ssmmessages:OpenDataChannel")],
+            id="a wildcard denied",
+        ),
+        pytest.param(
+            hosts_template([five(), deny(NotAction="ssmmessages:*")]),
+            [lacks("ssm:UpdateInstanceInformation")],
+            id="every action but some denied",
+        ),
+        pytest.param(hosts_template([five(), deny(Action="s3:*")]), [], id="another action denied"),
         # A role marked under the same key with another value is not the hosts' role.
         pytest.param(hosts_template([five()], tag="build"), [NO_HOSTS_ROLE], id="no hosts' role"),
         pytest.param(

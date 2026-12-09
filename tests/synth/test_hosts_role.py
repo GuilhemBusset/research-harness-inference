@@ -33,6 +33,7 @@ AGENT_ACTIONS = {
     "ssmmessages:OpenDataChannel",
 }
 ROLE = "AWS::IAM::Role"
+POLICY = "AWS::IAM::Policy"
 PROFILE = "AWS::IAM::InstanceProfile"
 
 
@@ -69,8 +70,11 @@ def test_one_policy_allows_the_five_actions_on_every_resource(
     hosts: dict[str, Any], role: tuple[str, dict[str, Any]]
 ) -> None:
     name, _ = role
-    assert of_type(hosts, "AWS::IAM::ManagedPolicy") == {}
-    (policy,) = of_type(hosts, "AWS::IAM::Policy").values()
+    # Beside the seats, which are of EC2, the stack holds the role, one policy and one profile: no
+    # resource of another kind, a policy written on the role's name among them, grants the role more.
+    others = sorted(r["Type"] for r in hosts["Resources"].values() if not r["Type"].startswith("AWS::EC2::"))
+    assert others == [PROFILE, POLICY, ROLE]
+    (policy,) = of_type(hosts, POLICY).values()
     assert policy["Roles"] == [{"Ref": name}]
     (statement,) = policy["PolicyDocument"]["Statement"]
     assert sorted(statement["Action"]) == sorted(AGENT_ACTIONS)
