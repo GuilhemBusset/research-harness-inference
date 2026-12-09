@@ -39,12 +39,13 @@ has no IPv6 block.
 **How a condition is read.** The test does not know how a condition holds, so it reads the tags of
 a group and each rule once for each way the conditions they depend on may hold, those of another
 template that an import leads to included. Within one such way a condition holds the same wherever
-it is read, so two properties that read one value name one group. `Fn::If` is followed where it
-chooses a list of tags, a tag or its key, a list of rules, a rule, the group a rule names, and the
-name of an import; what `AWS::NoValue` leaves there is not there. A group is a seat when it
-carries the tag in any of these ways, and the edge when it carries its tag in all of them. A list
-of rules, a rule or a list of tags that is written in any other way than as one is refused: it may
-hold anything.
+it is read, so two properties that read one value name one group, and a rule written as a
+resource is on one group: what else it names is read as on that group. `Fn::If` is followed where
+it chooses a list of tags, a tag or its key, a list of rules, a rule, the group a rule names, its
+protocol and its ports, the name of an import or of an export, and the parts that `Fn::Join` joins
+into one; what `AWS::NoValue` leaves there is not there. A group is a seat when it carries the tag
+in any of these ways, and the edge when it carries its tag in all of them. A list of rules, a rule
+or a list of tags that is written in any other way than as one is refused: it may hold anything.
 
 **How an import is followed.** To the export that writes the same name: the same text, or the
 same text around the pseudo parameters that hold one value in every stack of an environment (the
@@ -231,14 +232,6 @@ def number(value: Any) -> int | None:
     return int(value) if isinstance(value, str) and re.fullmatch(r"[0-9]+", value, re.ASCII) else None
 
 
-def only_https(rule: Mapping[str, Any]) -> bool:
-    return (
-        rule.get("IpProtocol") in ("tcp", "6")
-        and number(rule.get("FromPort")) == HTTPS
-        and number(rule.get("ToPort")) == HTTPS
-    )
-
-
 def properties_of(resource: Mapping[str, Any]) -> Mapping[str, Any]:
     properties = resource.get("Properties")
     return properties if isinstance(properties, dict) else {}
@@ -263,6 +256,12 @@ def chosen(value: Any, path: str, holds: Holds) -> Any:
     while choice := chosen_by(value):
         value = choice[1] if holding(choice[0], path, holds) else choice[2]
     return value
+
+
+def only_https(rule: Mapping[str, Any], path: str, holds: Holds) -> bool:
+    """Whether a rule of the template at `path` admits TCP 443 alone, as the conditions leave it."""
+    protocol, first, last = (chosen(rule.get(key), path, holds) for key in ("IpProtocol", "FromPort", "ToPort"))
+    return protocol in ("tcp", "6") and number(first) == HTTPS and number(last) == HTTPS
 
 
 def tags_of(group: Mapping[str, Any], path: str, holds: Holds) -> list[tuple[str, Any]] | None:
@@ -332,7 +331,7 @@ def spelled(name: Any, path: str, holds: Holds) -> list[str]:
                     pieces.append(variable(piece))
             return pieces
     if function == "Fn::Join" and isinstance(argument, list) and len(argument) == 2:
-        separator, parts = argument
+        separator, parts = argument[0], chosen(argument[1], path, holds)
         if isinstance(separator, str) and isinstance(parts, list):
             return [
                 piece
@@ -441,7 +440,7 @@ def problems(kind: str, group: Group, body: Mapping[str, Any], path: str, contex
     ]
     if group in context.seats and (sources != ["SourceSecurityGroupId"] or peers != [group]):
         found.append(SEAT_ADMITS_ANOTHER)
-    edge_on_https = group in context.edges and only_https(body)
+    edge_on_https = group in context.edges and only_https(body, path, holds)
     if is_open(body):
         if group not in context.edges:
             found.append(NOT_THE_EDGE)
@@ -516,14 +515,19 @@ def without(value: Any, keys: tuple[str, ...]) -> Any:
     return value
 
 
-def named(value: Any, path: str, context: Context, followed: frozenset[int] = frozenset()) -> Iterator[Group]:
-    """Every resource that a value, written in the template at `path`, names at any depth,
-    whichever value a condition chooses: by `Ref`, by `Fn::GetAtt` of any attribute, by a name in
-    the text of `Fn::Sub` that the function does not bind itself, and through an import, read as
-    every export it may read, of a value that names it."""
+def named(
+    value: Any, path: str, context: Context, holds: Holds | None = None, followed: frozenset[int] = frozenset()
+) -> Iterator[Group]:
+    """Every resource that a value, written in the template at `path`, names at any depth: by
+    `Ref`, by `Fn::GetAtt` of any attribute, by a name in the text of `Fn::Sub` that the function
+    does not bind itself, and through an import, read as every export it may read, of a value
+    that names it. In whichever value a condition chooses, or, told how the conditions hold, in
+    the one they choose."""
+    if holds is not None:
+        value = chosen(value, path, holds)
     if isinstance(value, list):
         for item in value:
-            yield from named(item, path, context, followed)
+            yield from named(item, path, context, holds, followed)
     if not isinstance(value, dict):
         return
     for function, argument in value.items():
@@ -538,18 +542,29 @@ def named(value: Any, path: str, context: Context, followed: frozenset[int] = fr
             if isinstance(text, str):
                 names = [name.split(".")[0] for name in SUBSTITUTED.findall(text) if name not in bound]
         elif function == "Fn::ImportValue":
-            for asked in each_way(functools.partial(spelled, argument, path)):
+            read = functools.partial(spelled, argument, path)
+            for asked in each_way(read) if holds is None else [read(holds)]:
                 for n, export in read_by(asked, context, followed, surely=False):
-                    yield from named(export.value, export.path, context, followed | {n})
+                    yield from named(export.value, export.path, context, holds, followed | {n})
         yield from ((path, name) for name in names if isinstance(name, str))
-        yield from named(argument, path, context, followed)
+        yield from named(argument, path, context, holds, followed)
+
+
+def beside_its_group(properties: Mapping[str, Any], kind: str, path: str, context: Context, holds: Holds) -> bool:
+    """Whether a rule written as a resource names a seat that it is not on, anywhere but as its
+    source or its destination, which are left to `problems`."""
+    own = group_of(properties.get("GroupId"), path, context, holds)
+    rest = {key: value for key, value in properties.items() if key not in PEERS[kind]}
+    return any(group in context.seats and group != own for group in named(rest, path, context, holds))
 
 
 def seats_elsewhere(context: Context) -> Iterator[Finding]:
     """Every resource with a property that names a seat where none may be named.
 
     A rule's source and destination are left to `problems`. A seat's own rules may name it in
-    their other properties too, a description for one; nothing else of the seat may."""
+    their other properties too, a description for one; nothing else of the seat may. A rule
+    written as a resource is the seat's own only as far as it is on the seat: it is read once for
+    each way its conditions may hold, as on the one group it is then on."""
     seats = set(context.seats)
     for path, logical_id, resource in resources(context.templates):
         kind = resource.get("Type")
@@ -563,14 +578,13 @@ def seats_elsewhere(context: Context) -> Iterator[Finding]:
                 for peer in PEERS[rule_kind]:
                     inline = without(inline, (key, peer))
             parts = [(rest, set()), (inline, {(path, logical_id)})]
-        elif kind in INLINE:
-            # Each group the rule may be on, whichever way its conditions hold.
-            on = each_way(functools.partial(group_of, properties.get("GroupId"), path, context))
-            rest = {key: value for key, value in properties.items() if key not in PEERS[kind]}
-            parts = [(rest, {group for group in on if group})]
         elif kind in ENVIRONMENT:
             parts = [(without(properties, ENVIRONMENT[kind]), set())]
-        if any(seats & (set(named(part, path, context)) - own) for part, own in parts):
+        if kind in INLINE:
+            refused = any(each_way(functools.partial(beside_its_group, properties, kind, path, context)))
+        else:
+            refused = any(seats & (set(named(part, path, context)) - own) for part, own in parts)
+        if refused:
             yield path, logical_id, SEAT_ELSEWHERE
 
 
@@ -679,6 +693,24 @@ def test_knows_the_edge_only_when_it_carries_its_tag_whatever_a_condition_choose
 
 def on_port(port: int, **source: Any) -> dict[str, Any]:
     return {"IpProtocol": "tcp", "FromPort": port, "ToPort": port} | source
+
+
+@pytest.mark.parametrize(
+    ("chosen_between", "expected"),
+    [
+        pytest.param({"IpProtocol": when("6", "tcp")}, [], id="TCP by its name or its number"),
+        pytest.param({"IpProtocol": when("tcp", "udp")}, [EDGE_PORT], id="TCP or another protocol"),
+        pytest.param({"ToPort": when(HTTPS, 8443)}, [EDGE_PORT], id="443 or more ports"),
+    ],
+)
+def test_reads_the_protocol_and_the_ports_of_a_rule_as_a_condition_may_choose_them(
+    chosen_between: dict[str, Any], expected: list[str]
+) -> None:
+    properties = {
+        "Tags": [{"Key": EDGE_TAG, "Value": EDGE_VALUE}],
+        "SecurityGroupIngress": [on_port(HTTPS, CidrIp="0.0.0.0/0") | chosen_between],
+    }
+    assert found(by_hand(("Edge", {"Type": GROUP, "Properties": properties}))) == [("Edge", what) for what in expected]
 
 
 @pytest.mark.parametrize(
@@ -974,6 +1006,20 @@ def test_lets_a_seat_be_named_by_any_property_of_its_own_rules_alone() -> None:
     assert violations(templates) == [(FIRST, "Seat", SEAT_ELSEWHERE)]
 
 
+def test_reads_a_rule_that_a_condition_puts_on_a_seat_as_its_own_only_when_it_is_on_it() -> None:
+    either = when(att("Seat"), att("Other"))
+    templates = with_rule("standalone", INGRESS, "Other", {"SourceSecurityGroupId": either})
+    rule = templates[FIRST]["Resources"]["Rule"]["Properties"]
+    rule |= {"GroupId": either, "IpProtocol": "-1"}
+    # On the seat from the seat, or on the other group from the other group.
+    assert violations(templates) == []
+    rule["Description"] = when({"Fn::Sub": "From ${Seat}"}, "From the other group")
+    assert violations(templates) == []
+    # The other way, the rule is the other group's.
+    rule["Description"] = att("Seat")
+    assert violations(templates) == [(FIRST, "Rule", SEAT_ELSEWHERE)]
+
+
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
@@ -1014,6 +1060,13 @@ BOUND = {"Fn::Sub": ["${Label}-${!Seat}", {"Label": "Class"}]}
             REGIONAL, {"Fn::Join": ["-", [{"Ref": "AWS::Region"}, "Seat"]]}, [], [SEAT_ELSEWHERE], id="the same text"
         ),
         pytest.param(BOUND, "Class-${Seat}", [], [SEAT_ELSEWHERE], id="a variable bound to a literal"),
+        pytest.param(
+            {"Fn::Join": ["-", when(["Class", "Seat"], ["Class-Seat"])]},
+            "Class-Seat",
+            [],
+            [SEAT_ELSEWHERE],
+            id="one name, whichever parts a condition chooses",
+        ),
         pytest.param(
             when("First:Other", EXPORT),
             EXPORT,
