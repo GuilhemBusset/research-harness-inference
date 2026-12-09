@@ -737,34 +737,65 @@ quota request follow the class's size.
 
 ### Hosts step 2. See the four instance types in each zone
 
-**Needs.** Read access to EC2, and the zones the private subnets use, in their order: the key
-`zones` of the configuration of step 4, which names three zones or more, or, when the file leaves
-the key out, the region's first three zones by name. Step 4 shows the command that lists the
-region's zones.
+**Needs.** Read access to EC2, and the network stack deployed by the pipeline, as step 9 needs the
+access stack: the zones are read from the private subnets themselves, which that stack holds, and
+the hosts launch in those subnets.
 
-**Command.** The command of step 4 for a pool's type, here for the hosts' four types,
-`m7i-flex.large`, `m7i-flex.xlarge`, `m7i-flex.2xlarge` and `m7i-flex.4xlarge`. It prints one line
-for each zone that offers each type, on your terminal only:
+Do not take the zones from the configuration of step 4. Its key `zones` names them, but the first
+three subnets are in the first three zones CloudFormation listed for the account when it created
+them, which are not always the region's first three by name: what counts is where the subnets are.
+The CDK names each private subnet after its position, `PrivateSubnet1` for the first zone,
+`PrivateSubnet2` for the second and so on, and that number is the position a result is recorded
+under.
+
+**Command.** It reads the zone of each private subnet of the endpoint's VPC, then the offerings
+with the command of step 4 for a pool's type, here for the hosts' four types, `m7i-flex.large`,
+`m7i-flex.xlarge`, `m7i-flex.2xlarge` and `m7i-flex.4xlarge`. It prints four lines for each private
+subnet, in the order of the positions, and no zone's name:
 
 ```sh
-aws ec2 describe-instance-type-offerings --location-type availability-zone \
+subnets="$(aws ec2 describe-subnets \
+  --filters 'Name=tag:Name,Values=Rhi/Network/Network/Vpc/PrivateSubnet*' \
+  --query "Subnets[].[Tags[?Key=='Name'].Value|[0],AvailabilityZone]" --output text)" &&
+offered="$(aws ec2 describe-instance-type-offerings --location-type availability-zone \
   --filters Name=instance-type,Values=m7i-flex.large,m7i-flex.xlarge,m7i-flex.2xlarge,m7i-flex.4xlarge \
-  --query 'sort_by(InstanceTypeOfferings, &Location)[].[Location,InstanceType]' --output text
+  --query 'InstanceTypeOfferings[].[Location,InstanceType]' --output text)" &&
+[ -n "$subnets" ] &&
+printf '%s\n' "$subnets" | sed 's/^.*PrivateSubnet//' | sort -n | while read -r position zone; do
+  for type in m7i-flex.large m7i-flex.xlarge m7i-flex.2xlarge m7i-flex.4xlarge; do
+    if printf '%s\n' "$offered" | grep -q "^$zone[[:space:]]$type\$"; then
+      echo "zone $position: $type present"
+    else
+      echo "zone $position: $type absent"
+    fi
+  done
+done || { echo "not read" >&2; false; }
 ```
 
-**Check.** Done when every zone of the private subnets has four lines, one for each type. That is
-four lines for each zone, however many the private subnets use: twelve for three zones, sixteen
-for four. The lines of the region's other zones do not count.
+A line is `zone 3: m7i-flex.4xlarge absent`: the zone of the third private subnet does not offer
+that type. A zone that holds no private subnet has no line, whatever it offers.
+
+When a read failed, or the account holds no such subnet, the command prints `not read` and no
+line, and fails. That is not a result. Until the pipeline has deployed the network stack there is
+no private subnet to read, and the step waits for it.
+
+**Check.** Done when every line says `present`, and the lines cover every private subnet: four
+for each, so twelve for three zones and sixteen for four. The positions run from 1 to the number
+of zones the VPC spans, which is the number the key `zones` of step 4 lists, and three without the
+key.
 
 **Record.** On the issue that asks for these steps (E10-03), for every zone of the private subnets
 by its position, the first to the last, whether it offers each of the four types: `present` or
 `absent`, four outcomes for each zone. For example, for the second zone: `large` present, `xlarge`
 present, `2xlarge` present, `4xlarge` absent. Never a zone's name: its position says which one to
-whoever holds the configuration, and to nobody else.
+whoever can read the account's subnets, and to nobody else.
 
 A type that a zone does not offer is recorded as `absent`, and the step is then not done. The
 comment says so and discharges nothing: the step stays open until the hosts' design says what a
-launch does about a zone that lacks a size (its section 5.4), or the list shows the type there.
+launch does about a zone that lacks a size (its section 5.4), or the command shows the type there.
+
+A zone appended later to the key `zones` adds a private subnet: run the command again then, and
+record the new position.
 
 **Decision.** None of its own. Whether the family has capacity in those zones on a class day is
 not something an offering shows (agent hosts design, section 5.4).
