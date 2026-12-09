@@ -122,12 +122,13 @@ Rules hold those two, and every action:
   writes one when one of its actions matches `ssm:PutParameter` and one of its resources may name
   a parameter under /rhi/images/, in any partition, region and account, read as above. The job
   writes it only after a canary start on the image passed, so no other path changes the driver
-  under a pinned engine;
+  under a pinned engine. A role's statements are read across the app for this rule, as for the
+  next;
 - no role of any template but the promotion job's may start an instance: a statement starts one
   when one of its actions matches `ec2:RunInstances` or `ec2:StartInstances` and one of its
   resources may name an instance, read as above. Auto Scaling starts a pool's instances with its
   own service-linked role, which no template holds, at the size the scaler alone sets
-  (section 5.1). For this rule a role's statements are read across the app: its own, those of
+  (section 5.1). For these two rules a role's statements are read across the app: its own, those of
   the app's managed policies it names, and those of every policy of any template
   (`AWS::IAM::Policy`, `AWS::IAM::ManagedPolicy`, `AWS::IAM::RolePolicy`) that names the role, by
   a reference, by an import or by the name the role is given; a name that deployment chooses may
@@ -141,10 +142,11 @@ Rules hold those two, and every action:
   from an import of one, is read as that resource, in the template that writes the statement: a
   group's ID alone, or the ARN of a security group written around it by `Fn::Join` or `Fn::Sub`.
   A resource the test cannot read, one that deployment chooses, `*`, a pattern of every group or
-  of every launch template, `NotAction`, `NotResource` and a managed policy no template holds
-  count as naming every one; a group whose tags are not written out, or whose tag's key
-  deployment chooses, is a seat's; and a role that Image Builder shares with another principal
-  is a role like any other;
+  of every launch template, `NotAction`, `NotResource` and a managed policy no template holds,
+  any of AWS's own included, count as naming every one; a group whose tags are not written out,
+  or whose tag's key deployment chooses, is a seat's, and a key written out is read as EC2 reads
+  it, case and all; and a role that Image Builder shares with another principal is a role like
+  any other;
 - a spike job, a CodeBuild project whose build specification runs a script under `spikes/`
   (sections 8.4 and 12), is started by the owner and by nothing else, as the promotion job is: it
   has no webhook, no action of any pipeline runs it, and no EventBridge rule or schedule of any
@@ -1401,20 +1403,22 @@ def may_name_the_role(name: Any, where: str, templates: Templates, role: tuple[s
     return not isinstance(given, str) or DYNAMIC in given or given.lower() == name.lower()
 
 
-def held_by(templates: Templates, path: str, role: str) -> list[tuple[Mapping[str, Any], str]] | None:
+def held_by(
+    templates: Templates, path: str, role: str, *, known: re.Pattern[str] | None = WRITES_LOGS_ONLY
+) -> list[tuple[Mapping[str, Any], str]] | None:
     """Every statement a role holds that does not deny, across the app, each with the path of the
     template that writes it, where its references are read: those of the role's own policies, of
     the managed policies of the app that the role names, and of every policy of any template, of
     one of `ROLE_POLICIES`, that may name the role. None when one cannot be read: a managed policy
-    that no template of the app holds, other than the one that only writes a function's logs, or
-    a document or a statement that is not written out."""
+    that no template of the app holds, other than those whose ARN `known` matches, whose
+    statements the caller knows, or a document or a statement that is not written out."""
     properties = templates[path]["Resources"][role].get("Properties", {})
     inline, managed = properties.get("Policies", []), properties.get("ManagedPolicyArns", [])
     if not isinstance(inline, list) or not isinstance(managed, list):
         return None
     documents = [(policy.get("PolicyDocument") if isinstance(policy, dict) else None, path) for policy in inline]
     for arn in managed:
-        if WRITES_LOGS_ONLY.fullmatch(written(arn) or ""):
+        if known is not None and known.fullmatch(written(arn) or ""):
             continue
         found = referred_to(arn, path, templates)
         policy = templates[found[0]]["Resources"][found[1]] if found is not None else {}
@@ -1466,6 +1470,13 @@ def may_start_an_instance(statement: Mapping[str, Any]) -> bool:
         if overlaps(INSTANCE_ARN, re.sub(r"\$\{[^}]*\}", "*", PSEUDO_FIELD.sub(FIELD, text))):
             return True
     return False
+
+
+def writes_an_image_parameter(templates: Templates, path: str, role: str) -> bool:
+    """Whether a role may write a pool's image parameter: by a statement it holds anywhere in the
+    app, or by a policy the test cannot read."""
+    held = held_by(templates, path, role)
+    return held is None or any(reaches(statement, PARAMETER_WRITES, IMAGE_PARAMETER_ARN) for statement, _ in held)
 
 
 def starts_an_instance(templates: Templates, path: str, role: str) -> bool:
@@ -1548,7 +1559,8 @@ def is_a_seat(templates: Templates, group: tuple[str, str]) -> bool:
         not isinstance(tag, dict)
         or not isinstance(tag.get("Key"), str)
         or DYNAMIC in tag["Key"]
-        or tag["Key"].lower() == SEAT_TAG
+        # EC2 reads the key of a tag case and all: another spelling is another tag.
+        or tag["Key"] == SEAT_TAG
         for tag in tags
     )
 
@@ -1573,10 +1585,11 @@ def starts_only_for_a_build(templates: Templates, path: str, role: str) -> bool:
     """Whether a role is an image's execution role whose every start of an instance is for a build:
     Image Builder alone may assume it, and each statement it holds across the app that may start
     an instance names no launch template, and names a security group only by a reference to a
-    group of the app that is no seat, read in the template that writes the statement."""
+    group of the app that is no seat, read in the template that writes the statement. Every
+    managed policy that no template of the app holds counts as naming every one: none is known."""
     if not image_builder_alone(templates[path]["Resources"][role].get("Properties", {})):
         return False
-    held = held_by(templates, path, role)
+    held = held_by(templates, path, role, known=None)
     if held is None:
         return False
     for statement, where in held:
@@ -1636,7 +1649,7 @@ def promotion_breaches(templates: Templates) -> list[tuple[str, str, str]]:
         for _, role, _, _ in resources({"": template}, "AWS::IAM::Role"):
             if role in promoters:
                 continue
-            if may(template, role, PARAMETER_WRITES, IMAGE_PARAMETER_ARN):
+            if writes_an_image_parameter(templates, path, role):
                 found.append((path, role, WRITES_IMAGES))
             if starts_an_instance(templates, path, role) and not starts_only_for_a_build(templates, path, role):
                 found.append((path, role, STARTS_INSTANCES))
@@ -3631,6 +3644,11 @@ A_GROUP_BY_ITS_OWN_NAME = "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::Accou
             id="a managed policy the template does not hold",
         ),
         pytest.param(
+            a_build(BUILD_ID, ManagedPolicyArns=["arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"]),
+            False,
+            id="the managed policy that writes a function's logs, which no template holds",
+        ),
+        pytest.param(
             a_build(BUILD_ID, service=[IMAGE_BUILDER_SERVICE, "ec2.amazonaws.com"]),
             False,
             id="a role Image Builder and another service may assume",
@@ -3656,6 +3674,7 @@ def a_group_tagged(key: Any) -> dict[str, dict[str, Any]]:
     ("key", "admitted"),
     [
         pytest.param("Name", True, id="another tag"),
+        pytest.param(SEAT_TAG.upper(), True, id="another tag, which EC2 tells from a seat's by its case"),
         pytest.param(SEAT_TAG, False, id="the tag of a seat"),
         pytest.param({"Ref": "Chosen"}, False, id="a key chosen at deployment"),
         pytest.param("{{resolve:ssm:/example/key}}", False, id="a key read from the account"),
@@ -3696,24 +3715,35 @@ def attached_as(form: str, group: Any) -> dict[str, dict[str, Any]]:
     return given
 
 
-@pytest.mark.parametrize(
-    "form",
-    [
-        "a role policy",
-        "the role's name, imported by another stack",
-        "the role's name, written out in another stack",
-        "a name chosen at deployment",
-        "a managed policy of another stack, which the role names",
-    ],
-)
+FORMS = [
+    "a role policy",
+    "the role's name, imported by another stack",
+    "the role's name, written out in another stack",
+    "a name chosen at deployment",
+    "a managed policy of another stack, which the role names",
+]
+
+
+@pytest.mark.parametrize("form", FORMS)
+def test_reads_a_write_of_an_image_parameter_in_every_policy_that_names_the_role_across_the_app(form: str) -> None:
+    given = attached_as(form, BUILD_ID)
+    policy = next(held["Policy"] for held in (t["Resources"] for t in given.values()) if "Policy" in held)
+    image = "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/rhi/images/mock"
+    policy["Properties"]["PolicyDocument"]["Statement"][0] |= {
+        "Action": "ssm:PutParameter",
+        "Resource": {"Fn::Sub": image},
+    }
+    assert promotion_breaches(given) == [("build.template.json", "Role", WRITES_IMAGES)], form
+
+
+@pytest.mark.parametrize("form", FORMS)
 def test_reads_a_start_in_every_policy_that_names_the_role_across_the_app(form: str) -> None:
     # The same grant in each form: a seat's group is refused and a build's admitted, read in the
     # template that writes the policy, and another service's role is refused either way. The rule
-    # on the image parameters reads a role in its own template, and may refuse one for a policy
-    # held elsewhere.
+    # on the image parameters reads the same statements, and finds no write in them.
     refused_for_its_start = ("build.template.json", "Role", STARTS_INSTANCES)
     assert refused_for_its_start in promotion_breaches(attached_as(form, SEAT_ID)), form
-    assert refused_for_its_start not in promotion_breaches(attached_as(form, BUILD_ID)), form
+    assert promotion_breaches(attached_as(form, BUILD_ID)) == [], form
     codebuild = attached_as(form, BUILD_ID)
     trust = codebuild["build.template.json"]["Resources"]["Role"]["Properties"]["AssumeRolePolicyDocument"]
     trust["Statement"][0]["Principal"] = {"Service": "codebuild.amazonaws.com"}
