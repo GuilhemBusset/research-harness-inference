@@ -128,23 +128,54 @@ def test_the_script_ends_by_removing_the_host_keys_and_writes_no_authorized_key(
     assert "authorized_keys" not in SCRIPT
 
 
-# A line of sshd's settings: a keyword, then spaces, tabs or one "=" among them, then its value.
-SSHD_LINE = re.compile(r"([^\s=]+)(?:\s*=\s*|\s+)(.*)")
+# A line of sshd's settings: a keyword, then spaces, tabs or one "=" among them, then its arguments.
+SSHD_LINE = re.compile(r'([^\s="]+)(?:\s*=\s*|\s+)(.*)')
 
 
-def sshd_settings(text: str) -> dict[str, str]:
-    """What sshd holds after reading `text`: for a keyword, whatever its case, the first value it reads.
+def sshd_arguments(text: str) -> list[str]:
+    """What follows a keyword, parted as OpenSSH parts it (argv_split in its misc.c).
 
-    As sshd parts a line: at spaces or tabs, or at one "=", a value without its quotes and without
-    the comment that follows it.
+    Spaces and tabs part the arguments, a quote of either kind holds them together and is taken
+    off, a "#" where an argument would start ends the line, and one inside an argument belongs to
+    it. A quote left open is an error, as it is for sshd.
     """
-    held: dict[str, str] = {}
+    arguments: list[str] = []
+    at = 0
+    while at < len(text):
+        if text[at] in " \t":
+            at += 1
+            continue
+        if text[at] == "#":
+            break
+        argument, quote = "", ""
+        while at < len(text):
+            character, following = text[at], text[at + 1 : at + 2]
+            if character == "\\" and following and (following in "'\"\\" or (not quote and following == " ")):
+                argument += following
+                at += 1
+            elif not quote and character in " \t":
+                break
+            elif not quote and character in "'\"":
+                quote = character
+            elif character == quote:
+                quote = ""
+            else:
+                argument += character
+            at += 1
+        if quote:
+            raise ValueError(f"a quote is left open: {text}")
+        arguments.append(argument)
+    return arguments
+
+
+def sshd_settings(text: str) -> dict[str, list[str]]:
+    """What sshd holds after reading `text`: for a keyword, whatever its case, the first arguments it reads."""
+    held: dict[str, list[str]] = {}
     for line in text.splitlines():
         if line.strip() and not line.lstrip().startswith("#"):
             parted = SSHD_LINE.fullmatch(line.strip())
             assert parted is not None, line
-            value = re.sub(r"\s+#.*", "", parted[2]).strip()
-            held.setdefault(parted[1].lower(), value.strip('"'))
+            held.setdefault(parted[1].lower(), sshd_arguments(parted[2]))
     return held
 
 
@@ -200,13 +231,24 @@ def test_the_agents_snap_is_removed_before_its_package_is_installed(listed: str,
     ],
 )
 def test_sshd_keeps_the_first_value_of_a_keyword_however_the_line_parts_them(line: str) -> None:
-    assert sshd_settings(f"# First\n{line}\nPasswordAuthentication no\n") == {"passwordauthentication": "yes"}
+    assert sshd_settings(f"# First\n{line}\nPasswordAuthentication no\n") == {"passwordauthentication": ["yes"]}
+
+
+def test_a_quote_holds_a_comment_sign_in_the_value_and_one_left_open_is_refused() -> None:
+    # sshd takes neither for "no": the first is another value, the second a line it cannot read.
+    assert sshd_settings('PasswordAuthentication "no # comment"') == {"passwordauthentication": ["no # comment"]}
+    assert sshd_settings("PasswordAuthentication no#comment") == {"passwordauthentication": ["no#comment"]}
+    assert sshd_settings("PasswordAuthentication no yes") == {"passwordauthentication": ["no", "yes"]}
+    for line in ('PasswordAuthentication "no', "PasswordAuthentication 'no # comment"):
+        with pytest.raises(ValueError, match="quote"):
+            sshd_settings(line)
 
 
 def test_sshd_admits_a_public_key_only_and_sets_no_command_for_authorized_keys() -> None:
     held = sshd_settings((FOLDER / "sshd_config").read_text(encoding="utf-8"))
-    assert held["authenticationmethods"] == "publickey"
-    assert held["passwordauthentication"] == "no"
-    assert held["kbdinteractiveauthentication"] == "no"
+    # One argument each: sshd refuses a second one after "no", and a list of methods would admit more.
+    assert held["authenticationmethods"] == ["publickey"]
+    assert held["passwordauthentication"] == ["no"]
+    assert held["kbdinteractiveauthentication"] == ["no"]
     # EC2 Instance Connect sets its own, and leaves alone an sshd that already sets one.
     assert not [keyword for keyword in held if keyword.startswith("authorizedkeyscommand")]
