@@ -37,14 +37,15 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 versions="$here/versions.toml"
 root="${RHI_IMAGE_TEST_ROOT:-}"
 
-# The two users of a host, root and the one a student logs in as, with their homes.
+# The two users of a host, root and the one a student logs in as. The home of each is the one the
+# instance holds for the account, read below: it is where sshd and the rhi CLI look for its keys.
 users=(root ubuntu)
-declare -A home=([root]=/root [ubuntu]=/home/ubuntu)
+declare -A home=([root]="" [ubuntu]="")
 
 # What Ubuntu's package of EC2 Instance Connect gives sshd as its command for a user's keys: the
 # package's own program, asked for the keys of the user who logs in (%u) and for the fingerprint
 # of the key they offer (%f).
-eic_command="/usr/share/ec2-instance-connect/eic_run_authorized_keys %u %f"
+eic_command=(/usr/share/ec2-instance-connect/eic_run_authorized_keys %u %f)
 
 bounded() {   # bounded <seconds> <command>...: the command, ended when it has not ended by itself in that time
   # Ended for good a little later if it does not heed the first signal. Its status is then not 0.
@@ -83,6 +84,17 @@ pin() {   # pin <table> <key>: one value of a table of versions.toml; fails when
   ' "$versions" || return 1
   value="$(sed -n "s/^$2=//p" <<<"$answered")"
   [ -n "$value" ] && printf '%s\n' "$value"
+}
+
+user_homes() {   # the home of each of the two users, in `home`: empty when the instance does not say
+  local user
+  local -a account
+  for user in "${users[@]}"; do
+    home[$user]=""
+    answer 30 getent passwd -- "$user" || continue
+    IFS=: read -r -a account <<<"$answered"
+    [[ "${account[5]-}" == /* ]] && home[$user]="${account[5]}"
+  done
 }
 
 # --- The Systems Manager agent and the Docker daemon.
@@ -445,7 +457,10 @@ def for_user(name, user):
 
 
 # A pattern as OpenSSH's own glob keeps it (openbsd-compat/glob.c, which Ubuntu's sshd is built
-# with): a number for each character, and these for what stands for more than itself.
+# with): a number for each character, these for what stands for more than itself, and 0 at its end.
+# A class of characters is kept as its place in the list below, and the first one's is 0: that glob
+# takes it for the end of the pattern when it looks for the files, so a pattern with `[:alnum:]`
+# names only what answers to it up to the set that holds the class, and nothing longer.
 ALL, ONE, SET, NOT, RANGE, CLASS, END = range(0x8000, 0x8007)
 PROTECTED = 0x4000
 CLASSES = {
@@ -517,19 +532,20 @@ def pattern_of(text):
                 if c == ord("]"):
                     break
             made.append(END)
-    return made
+    return [*made, 0]
 
 
-def answers_to(name, pattern):
-    """Whether a name of a folder answers to the part of a pattern that is for it."""
+def answers_to(name, pattern, at, end):
+    """Whether a name of a folder answers to the part of a pattern that is for it, from `at` up to
+    `end`. A set is read to its own end, wherever the part ends."""
     name = [*map(ord, name), 0]
-    at = of = 0
+    of = 0
     again = None
     while True:
-        while at < len(pattern):
+        while at < end:
             c, at = pattern[at], at + 1
             if c == ALL:
-                if at == len(pattern):
+                if at == end:
                     return True
                 if not name[of]:
                     return False
@@ -565,12 +581,14 @@ def answers_to(name, pattern):
         at, of = again
 
 
-def named(path, pattern):
-    """The files a pattern names from a path, as that glob finds them: a name that begins with a
-    `.` answers only to a pattern that begins with one."""
-    while pattern:
-        part = pattern[: pattern.index(ord("/"))] if ord("/") in pattern else pattern
-        if any(c >= ALL for c in part):
+def named(path, pattern, at=0):
+    """The files a pattern names from a path, as that glob finds them, from `at` in the pattern: a
+    name that begins with a `.` answers only to a pattern that begins with one."""
+    while pattern[at]:
+        end = at
+        while pattern[end] not in (0, ord("/")):
+            end += 1
+        if any(c >= ALL for c in pattern[at:end]):
             try:
                 names = [".", "..", *(name.decode("latin-1") for name in os.listdir((path or ".").encode("latin-1")))]
             except OSError:
@@ -578,12 +596,12 @@ def named(path, pattern):
             return [
                 found
                 for name in names
-                if (not name.startswith(".") or part[0] == ord(".")) and answers_to(name, part)
-                for found in named(path + name, pattern[len(part) :])
+                if (not name.startswith(".") or pattern[at] == ord(".")) and answers_to(name, pattern, at, end)
+                for found in named(path + name, pattern, end)
             ]
-        path, pattern = path + "".join(map(chr, part)), pattern[len(part) :]
-        while pattern[:1] == [ord("/")]:
-            path, pattern = path + "/", pattern[1:]
+        path, at = path + "".join(map(chr, pattern[at:end])), end
+        while pattern[at] == ord("/"):
+            path, at = path + "/", at + 1
     return [path] if os.path.lexists(path.encode("latin-1")) else []
 
 
@@ -631,7 +649,12 @@ def read(path, outer, depth):
             # A name that is not a path is one under sshd's folder; one that begins with `~` is
             # read as it is written, from the folder sshd starts in.
             pattern = name if name[0] in "/~" else "/etc/ssh/" + name
-            pattern = pattern_of(from_root(pattern))
+            try:
+                pattern = pattern_of(from_root(pattern))
+            except IndexError:
+                # A set whose only `]` is a class's: that glob reads on past the end of the
+                # pattern, and what sshd then reads is not known.
+                sys.exit(1)
             for included in sorted(named(root, pattern)) if pattern else []:
                 read(included, block, depth + 1)
 
@@ -713,6 +736,53 @@ sshd_setting() {   # sshd_setting <keyword> <value>: exactly that value
   [ "${words[*]}" = "$2" ]
 }
 
+sshd_authorized_keys_command() {   # sshd runs Instance Connect's program, with its two arguments
+  # sshd keeps the command as it is written, and `sshd -T` prints it so. When a user logs in, sshd
+  # cuts it into arguments (argv_split of OpenSSH's misc.c): at blanks, through quotes of both
+  # kinds, which it removes, and with a backslash before a quote, a backslash or, outside quotes,
+  # a space. The arguments it makes are what is compared, so quotes around one change nothing.
+  local text c next word quote
+  local -i at=0
+  local -a made=()
+  text="$(setting authorizedkeyscommand)"
+  while [ "$at" -lt "${#text}" ]; do
+    c="${text:at:1}"
+    if [ "$c" = " " ] || [ "$c" = $'\t' ]; then
+      at+=1
+      continue
+    fi
+    word="" quote=""
+    while [ "$at" -lt "${#text}" ]; do
+      c="${text:at:1}" next="${text:at+1:1}"
+      if [ "$c" = "\\" ]; then
+        if [ "$next" = "'" ] || [ "$next" = '"' ] || [ "$next" = "\\" ] ||
+          { [ -z "$quote" ] && [ "$next" = " " ]; }; then
+          at+=1
+          word+="$next"
+        else
+          word+="$c"
+        fi
+      elif [ -z "$quote" ] && { [ "$c" = " " ] || [ "$c" = $'\t' ]; }; then
+        break
+      elif [ -z "$quote" ] && { [ "$c" = "'" ] || [ "$c" = '"' ]; }; then
+        quote="$c"
+      elif [ "$c" = "$quote" ]; then
+        quote=""
+      else
+        word+="$c"
+      fi
+      at+=1
+    done
+    # sshd runs nothing for a quote that does not end.
+    [ -z "$quote" ] || return 1
+    made+=("$word")
+  done
+  [ "${#made[@]}" -eq "${#eic_command[@]}" ] || return 1
+  for at in "${!made[@]}"; do
+    [ "${made[at]}" = "${eic_command[at]}" ] || return 1
+  done
+}
+
 sshd_no_match_block() {   # no file sshd reads holds a `Match` block
   # With nothing read of them, this check cannot say.
   grep --quiet --line-regexp --fixed-strings read <<<"$files" || return 1
@@ -763,6 +833,8 @@ no_authorized_key() {   # a file of authorized keys may be there, as cloud-init 
   # those files, this check cannot say.
   grep --quiet --line-regexp --fixed-strings read <<<"$files" || return 1
   for user in "${users[@]}"; do
+    # Without the user's home, this check cannot say.
+    [ -n "${home[$user]}" ] || return 1
     # The usual files, whatever sshd reads, and the files sshd reads that user's keys from.
     held=("$root${home[$user]}"/.ssh/authorized_keys*)
     while IFS= read -r name; do
@@ -782,6 +854,7 @@ no_authorized_key() {   # a file of authorized keys may be there, as cloud-init 
 no_inference_key() {   # the key file of the rhi CLI, where rhi_cli.store keeps it
   local user file
   for user in "${users[@]}"; do
+    [ -n "${home[$user]}" ] || return 1
     file="$root${home[$user]}/.config/rhi/key"
     [ ! -e "$file" ] && [ ! -L "$file" ] || return 1
   done
@@ -816,6 +889,7 @@ failed=0
 arguments=()
 settings=""
 files=""
+user_homes
 sshd_arguments || arguments=()
 sshd_settings || settings=""
 sshd_read || files=""
@@ -836,7 +910,7 @@ check agent-active agent_active
 check agent-version agent_version
 check docker-daemon docker_daemon
 check instance-connect-installed instance_connect_installed
-check sshd-authorized-keys-command sshd_setting authorizedkeyscommand "$eic_command"
+check sshd-authorized-keys-command sshd_authorized_keys_command
 check sshd-authentication-methods sshd_setting authenticationmethods publickey
 check sshd-password-authentication sshd_setting passwordauthentication no
 check sshd-kbd-interactive-authentication sshd_setting kbdinteractiveauthentication no

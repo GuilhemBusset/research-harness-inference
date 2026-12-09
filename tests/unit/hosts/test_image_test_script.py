@@ -90,7 +90,17 @@ OPTIONS = "etc/default/ssh"
 ED25519 = "etc/ssh/ssh_host_ed25519_key"
 
 # The programs of an instance that every run of the script calls, each a stand-in here.
-PROGRAMS = ["systemctl", "busctl", "sshd", "dpkg-query", "docker", "amazon-ssm-agent", "runuser", *HARNESSES]
+PROGRAMS = [
+    "systemctl",
+    "busctl",
+    "sshd",
+    "dpkg-query",
+    "docker",
+    "amazon-ssm-agent",
+    "getent",
+    "runuser",
+    *HARNESSES,
+]
 
 # The tools the script may call beside the stand-ins.
 TOOLS = ["bash", "python3", "awk", "sed", "grep", "cat", "dirname", "stat", "timeout", "env", "ssh-keygen"]
@@ -135,8 +145,12 @@ def read(lines):
     for line in lines:
         found = re.fullmatch(r"\\s*([A-Za-z]+)(?:\\s*=\\s*|\\s+)(.*?)\\s*", line)
         if found:
-            # A value as sshd prints it: without its quotes, and without a comment after it.
-            kept.setdefault(found[1].lower(), []).append(" ".join(shlex.split(found[2], comments=True)))
+            # A value as sshd prints it: a command as it is written, quotes and all, and any other
+            # without its quotes and without a comment after it.
+            keyword, value = found[1].lower(), found[2]
+            if keyword != "authorizedkeyscommand":
+                value = " ".join(shlex.split(value, comments=True))
+            kept.setdefault(keyword, []).append(value)
     return kept
 
 
@@ -175,7 +189,8 @@ elif name == "sshd":
         refuse(255)
 
     def named(pattern):
-        """The files a pattern names, as the shell finds them."""
+        """The files a pattern names, as the shell finds them: more than sshd finds for a pattern
+        with `[:alnum:]`, which changes no setting here, where such a file holds only a block."""
         listed = 'IFS=; shopt -s nullglob; for found in $1; do echo "$found"; done'
         found = subprocess.run(["bash", "-c", listed, "bash", pattern], capture_output=True, text=True, check=True)
         return found.stdout.splitlines()
@@ -306,7 +321,7 @@ class Instance:
         stand_in = self.state / "stand-in"
         stand_in.write_text(STAND_IN.replace("@python@", sys.executable), encoding="utf-8")
         stand_in.chmod(0o755)
-        for name in (*PROGRAMS, "id", "getent"):
+        for name in (*PROGRAMS, "id"):
             (self.bin / name).symlink_to(stand_in)
 
         address = ".".join(str(secrets.randbelow(250) + 1) for _ in range(4))
@@ -406,6 +421,11 @@ def file(path: str, text: str) -> Callable[[Instance], None]:
     return lambda instance: instance.write(path, text.format(**instance.identity))
 
 
+def home(user: str, folder: str) -> Callable[[Instance], None]:
+    """Another home than the usual one, in what the instance knows of a user."""
+    return lambda instance: instance.answers["users"][user].update(home=folder)
+
+
 def written(host_key: str, seconds_after_boot: int) -> Callable[[Instance], None]:
     return lambda instance: instance.written(host_key, instance.boot + seconds_after_boot)
 
@@ -467,6 +487,11 @@ FAULTS: dict[str, tuple[str, Callable[[Instance], None]]] = {
         "sshd-authorized-keys-command",
         answers(unit=[*SSHD, "-o", EIC[1].replace("%u", "root"), *EIC_USER, "$SSHD_OPTS"]),
     ),
+    # sshd makes one argument of what one pair of quotes holds: the program is given no fingerprint.
+    "Instance Connect given the user and the fingerprint as one argument": (
+        "sshd-authorized-keys-command",
+        answers(unit=[*SSHD, "-o", EIC[1].replace("%u %f", '"%u %f"'), *EIC_USER, "$SSHD_OPTS"]),
+    ),
     "a password login admitted by a settings file": (
         "sshd-password-authentication",
         file(FIRST, "PasswordAuthentication yes\n"),
@@ -524,6 +549,11 @@ FAULTS: dict[str, tuple[str, Callable[[Instance], None]]] = {
     "a Match block in a file included by a pattern with a set that holds a ^": (
         MATCH,
         every(file(LAST, "Include extras/[^a]*.conf\n"), file("etc/ssh/extras/a.conf", BLOCK)),
+    ),
+    # And sshd's own end of a pattern, after the set that holds `[:alnum:]`: this one names `a`.
+    "a Match block in the file that a pattern with the class alnum names for sshd": (
+        MATCH,
+        every(file(LAST, "Include extras/[[:alnum:]].conf\n"), file("etc/ssh/extras/a", BLOCK)),
     ),
     "a Match block in a file included by a name in quotes": (
         MATCH,
@@ -613,6 +643,18 @@ FAULTS: dict[str, tuple[str, Callable[[Instance], None]]] = {
         "no-authorized-key",
         every(file(FIRST, "AuthorizedKeysFile /etc/ssh/keys/%u\n"), file("etc/ssh/keys/root", A_KEY)),
     ),
+    "an authorized key of ubuntu in the home the instance holds for the account": (
+        "no-authorized-key",
+        every(home("ubuntu", "/srv/student"), file("srv/student/.ssh/authorized_keys", A_KEY)),
+    ),
+    "a key file of the CLI in the home the instance holds for ubuntu": (
+        "no-inference-key",
+        every(home("ubuntu", "/srv/student"), file("srv/student/.config/rhi/key", "{key}\n")),
+    ),
+    "a key file of the CLI in the home the instance holds for root": (
+        "no-inference-key",
+        every(home("root", "/var/root"), file("var/root/.config/rhi/key", "{key}\n")),
+    ),
     "a key file of the CLI for ubuntu": ("no-inference-key", file("home/ubuntu/.config/rhi/key", "{key}\n")),
     "a key file of the CLI for root": ("no-inference-key", file("root/.config/rhi/key", "{key}\n")),
 }
@@ -690,8 +732,19 @@ def test_sshd_is_asked_with_its_options_as_systemd_gives_them(tmp_path: Path, un
             file(FIRST, "AuthorizedKeysFile = '.ssh/their keys' none # no other\n"),
             file("home/ubuntu/.ssh/their keys", "# none yet\n"),
         ),
+        # sshd removes the quotes when it makes the command's arguments: the same two.
+        answers(unit=[*SSHD, "-o", EIC[1].replace("%u %f", "\"%u\"  '%f'"), *EIC_USER, "$SSHD_OPTS"]),
+        # sshd's own reading of a pattern ends after the set that holds `[:alnum:]`: it names a
+        # file `a` and not this one, which sshd never reads.
+        every(file(LAST, "Include extras/[[:alnum:]].conf\n"), file("etc/ssh/extras/a.conf", BLOCK)),
     ],
-    ids=["a file included by a name in quotes", "a configuration named from sshd's folder", "an empty file of keys"],
+    ids=[
+        "a file included by a name in quotes",
+        "a configuration named from sshd's folder",
+        "an empty file of keys",
+        "Instance Connect's arguments in quotes",
+        "a Match block in a file sshd's reading of an Include does not name",
+    ],
 )
 def test_settings_written_in_another_way_that_sshd_reads_pass_every_check(
     tmp_path: Path, change: Callable[[Instance], None]
@@ -781,6 +834,7 @@ def test_one_run_names_every_failure(outcome: Callable[..., Outcome]) -> None:
         ("systemctl", {"agent-active"} | FILES_CHECKS | SSHD_CHECKS),
         ("busctl", FILES_CHECKS | SSHD_CHECKS),
         ("sshd", SSHD_CHECKS),
+        ("getent", {"no-authorized-key", "no-inference-key"}),
         ("codex", {"harness-codex"}),
     ],
 )
