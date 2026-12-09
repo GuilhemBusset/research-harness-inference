@@ -314,9 +314,9 @@ import sys
 BLANK = " \t\r\n"
 # A file's bytes are kept as they are, one character for each, and a name goes to the system as
 # the same bytes.
-root = os.fsencode(sys.argv[1]).decode("latin-1")
-homes = dict(user.split("=", 1) for user in sys.argv[2:4])
-arguments = [os.fsencode(argument).decode("latin-1") for argument in sys.argv[4:]]
+root, *given = (os.fsencode(argument).decode("latin-1") for argument in sys.argv[1:])
+homes = dict(user.split("=", 1) for user in given[:2])
+arguments = given[2:]
 
 
 def word(text):
@@ -406,6 +406,7 @@ def listed(name, patterns):
 
 def asked(*command):
     """What a program of the instance prints."""
+    command = [argument.encode("latin-1") for argument in command]
     return subprocess.run(command, stdout=subprocess.PIPE, check=True, timeout=20).stdout.decode("latin-1")
 
 
@@ -736,6 +737,28 @@ sshd_setting() {   # sshd_setting <keyword> <value>: exactly that value
   [ "${words[*]}" = "$2" ]
 }
 
+sshd_runs_as_an_account() {   # the account sshd runs the command as, for each of the two users, is one of the instance
+  # sshd looks the account up by its name when a user logs in, and runs nothing when there is
+  # none: the user is then asked for no key of Instance Connect's. In the name, `%u` is the user
+  # who logs in and `%%` a `%`, and sshd refuses any other `%` (percent_expand of its misc.c).
+  local user text account
+  for user in "${users[@]}"; do
+    text="$(setting authorizedkeyscommanduser)" account=""
+    while [ -n "$text" ]; do
+      case "$text" in
+        %%*) account+="%" text="${text:2}" ;;
+        %u*) account+="$user" text="${text:2}" ;;
+        %*) return 1 ;;
+        *) account+="${text:0:1}" text="${text:1}" ;;
+      esac
+    done
+    [ -n "$account" ] || return 1
+    answer 30 getent passwd -- "$account" || return 1
+    # The account of that name: getent also answers to an account's number, and sshd does not.
+    [ "${answered%%:*}" = "$account" ] || return 1
+  done
+}
+
 sshd_authorized_keys_command() {   # sshd runs Instance Connect's program, with its two arguments
   # sshd keeps the command as it is written, and `sshd -T` prints it so. When a user logs in, sshd
   # cuts it into arguments (argv_split of OpenSSH's misc.c): at blanks, through quotes of both
@@ -781,6 +804,8 @@ sshd_authorized_keys_command() {   # sshd runs Instance Connect's program, with 
   for at in "${!made[@]}"; do
     [ "${made[at]}" = "${eic_command[at]}" ] || return 1
   done
+  # And sshd can run it: a command it has no account to run as is one it does not ask.
+  sshd_runs_as_an_account
 }
 
 sshd_no_match_block() {   # no file sshd reads holds a `Match` block

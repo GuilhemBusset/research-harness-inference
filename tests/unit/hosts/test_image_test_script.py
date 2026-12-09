@@ -213,6 +213,7 @@ elif name == "sshd":
 
     defaults = {
         "authorizedkeyscommand": ["none"],
+        "authorizedkeyscommanduser": ["none"],
         "authenticationmethods": ["any"],
         "passwordauthentication": ["yes"],
         "kbdinteractiveauthentication": ["yes"],
@@ -242,9 +243,13 @@ elif name == "id" and arguments[:-1] == ["--groups", "--name", "--zero", "--"] a
     print(*instance["users"][arguments[-1]]["groups"], sep="\\0", end="\\0")
 elif name == "id" and arguments[:-1] == ["--user", "--"] and arguments[-1] in instance["users"]:
     print(instance["users"][arguments[-1]]["number"])
-elif name == "getent" and arguments[:-1] == ["passwd", "--"] and arguments[-1] in instance["users"]:
-    user = instance["users"][arguments[-1]]
-    print(arguments[-1], "x", user["number"], user["number"], "", user["home"], "/usr/sbin/nologin", sep=":")
+elif name == "getent" and arguments[:-1] == ["passwd", "--"]:
+    # An account by its name or, as getent also answers, by its number.
+    accounts = [(who, user) for who, user in instance["users"].items() if arguments[-1] in (who, str(user["number"]))]
+    if not accounts:
+        refuse(2)
+    (who, user), *_ = accounts
+    print(who, "x", user["number"], user["number"], "", user["home"], "/usr/sbin/nologin", sep=":")
 elif name == "runuser" and arguments[:1] == ["--login"] and arguments[2:] == ["ubuntu"]:
     # As runuser does with `--command`: the user's shell runs in a session of its own, and when
     # runuser is told to end it ends that shell, and nothing the shell started.
@@ -338,10 +343,12 @@ class Instance:
             "instance_connect": True,
             "unit": UNIT,
             "environment": [],
-            # What the instance knows of a user: the two of a host, and one that holds others' keys.
+            # What the instance knows of a user: the two of a host, the account Instance Connect's
+            # package makes for its command, and one that holds others' keys.
             "users": {
                 "root": {"number": 0, "home": "/root", "groups": ["root"]},
                 "ubuntu": {"number": 1000, "home": "/home/ubuntu", "groups": ["ubuntu", "adm", "sudo"]},
+                "ec2-instance-connect": {"number": 110, "home": "/nonexistent", "groups": ["nogroup"]},
                 "keys": {"number": 990, "home": "/var/lib/keys", "groups": ["keys"]},
             },
             "silent": [],
@@ -491,6 +498,15 @@ FAULTS: dict[str, tuple[str, Callable[[Instance], None]]] = {
     "Instance Connect given the user and the fingerprint as one argument": (
         "sshd-authorized-keys-command",
         answers(unit=[*SSHD, "-o", EIC[1].replace("%u %f", '"%u %f"'), *EIC_USER, "$SSHD_OPTS"]),
+    ),
+    # sshd looks the account up when a user logs in, and without one runs no command for their keys.
+    "Instance Connect's command run as an account the instance does not have": (
+        "sshd-authorized-keys-command",
+        answers(unit=[*SSHD, *EIC, "-o", "AuthorizedKeysCommandUser instance-connect", "$SSHD_OPTS"]),
+    ),
+    "Instance Connect's command run as an account named by its number, which sshd does not look up": (
+        "sshd-authorized-keys-command",
+        answers(unit=[*SSHD, *EIC, "-o", "AuthorizedKeysCommandUser 110", "$SSHD_OPTS"]),
     ),
     "a password login admitted by a settings file": (
         "sshd-password-authentication",
@@ -647,6 +663,14 @@ FAULTS: dict[str, tuple[str, Callable[[Instance], None]]] = {
         "no-authorized-key",
         every(home("ubuntu", "/srv/student"), file("srv/student/.ssh/authorized_keys", A_KEY)),
     ),
+    "an authorized key of ubuntu in a file sshd is told, under a home whose name is not ASCII": (
+        "no-authorized-key",
+        every(
+            home("ubuntu", "/srv/étudiant"),
+            file(FIRST, "AuthorizedKeysFile .ssh/student_keys\n"),
+            file("srv/étudiant/.ssh/student_keys", A_KEY),
+        ),
+    ),
     "a key file of the CLI in the home the instance holds for ubuntu": (
         "no-inference-key",
         every(home("ubuntu", "/srv/student"), file("srv/student/.config/rhi/key", "{key}\n")),
@@ -734,6 +758,8 @@ def test_sshd_is_asked_with_its_options_as_systemd_gives_them(tmp_path: Path, un
         ),
         # sshd removes the quotes when it makes the command's arguments: the same two.
         answers(unit=[*SSHD, "-o", EIC[1].replace("%u %f", "\"%u\"  '%f'"), *EIC_USER, "$SSHD_OPTS"]),
+        # The user who logs in is an account of the instance.
+        answers(unit=[*SSHD, *EIC, "-o", "AuthorizedKeysCommandUser %u", "$SSHD_OPTS"]),
         # sshd's own reading of a pattern ends after the set that holds `[:alnum:]`: it names a
         # file `a` and not this one, which sshd never reads.
         every(file(LAST, "Include extras/[[:alnum:]].conf\n"), file("etc/ssh/extras/a.conf", BLOCK)),
@@ -743,6 +769,7 @@ def test_sshd_is_asked_with_its_options_as_systemd_gives_them(tmp_path: Path, un
         "a configuration named from sshd's folder",
         "an empty file of keys",
         "Instance Connect's arguments in quotes",
+        "Instance Connect's command run as the user who logs in",
         "a Match block in a file sshd's reading of an Include does not name",
     ],
 )
@@ -834,7 +861,7 @@ def test_one_run_names_every_failure(outcome: Callable[..., Outcome]) -> None:
         ("systemctl", {"agent-active"} | FILES_CHECKS | SSHD_CHECKS),
         ("busctl", FILES_CHECKS | SSHD_CHECKS),
         ("sshd", SSHD_CHECKS),
-        ("getent", {"no-authorized-key", "no-inference-key"}),
+        ("getent", {"sshd-authorized-keys-command", "no-authorized-key", "no-inference-key"}),
         ("codex", {"harness-codex"}),
     ],
 )
