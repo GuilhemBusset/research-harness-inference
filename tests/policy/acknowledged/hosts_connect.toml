@@ -1,0 +1,30 @@
+# What the role of `src/rhi/hosts/connect.py` may do, each action on each resource, with its
+# reason. The file's tables hold only what cdk-nag and the wildcard check read, so the inventory
+# is written here as comments.
+#
+# The connect role of spike S13, trusted by the deploying account and no other
+# (tests/policy/test_trust.py), under the IAM path /rhi/hosts-connect/, with a maximum session
+# duration of one hour and no AWS managed policy. In its one policy, three statements:
+# - ssm:StartSession on instance/* of the deploying account and region, under two conditions: the
+#   instance carries the tag rhi-host, whatever its value (Null on ssm:resourceTag/rhi-host is
+#   false), and ssm:SessionDocumentAccessCheck is true, under Bool, which a request that carries
+#   no such key does not meet, so that a session that names no document, and so the default shell,
+#   is refused (evidence E37).
+# - ssm:StartSession on two documents, each by its ARN, and no other: AWS's AWS-StartSSHSession of
+#   the deploying region, whose ARN holds no account, and the stack's rhi-host-ssh, whose port is
+#   fixed. IAM reads a condition on each resource a call names, and a document carries no host's
+#   tag, so the instances and the documents are two statements.
+# - ssmmessages:OpenDataChannel on session/* of the deploying account and region, under the
+#   condition AWS's sample policies give for a caller's own sessions: the session's tag
+#   aws:ssmmessages:session-id equals ${aws:userid}, the caller's user ID (evidence E37).
+# Nothing else: no action of EC2, of EC2 Instance Connect or of Run Command, and neither
+# ssm:ResumeSession nor ssm:TerminateSession, which the design does not name; spike S13 records
+# whether the plugin needs them. No action is granted on every resource, so the wildcard_actions
+# table has no entry.
+# The role's policy reaches every host; the session policy the S13 script writes narrows one set
+# of credentials to one host and one document. That those credentials start and open a session,
+# and are refused everything else, is seen only in an account: spike S13 records it.
+
+[nag]
+"AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ec2:<AWS::Region>:<AWS::AccountId>:instance/*]" = "A host's instance ID is chosen by EC2 when a student launches it, so the statement names the instances of the deploying account and region by pattern, and holds only for an instance that carries the tag rhi-host and only for a session that names a document the role may use."
+"AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ssm:<AWS::Region>:<AWS::AccountId>:session/*]" = "A session's ID is chosen by Session Manager when the session starts, so the statement names the sessions of the deploying account and region by pattern, and holds only for a session the caller itself started, by the tag AWS's sample policies give."
