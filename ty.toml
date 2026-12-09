@@ -63,6 +63,8 @@ include = [
     "services/engine/contract/rhi_contract_outcomes.py",
     # The agent hosts' enrolment script, which the image runs on the CLI's interpreter: the same.
     "services/hosts/image/rhi_host_enrol.py",
+    # The agent hosts' power-off program, which its unit runs on Ubuntu's Python: the same.
+    "services/hosts/image/rhi_host_expiry.py",
     "client",
     "admin",
     "dashboards",

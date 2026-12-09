@@ -1,0 +1,25 @@
+# The host's own power-off (docs/design/agent-hosts.md, sections 4.3 and 5.1): what ends a host
+# when the sweeper does not. The program waits until eight hours and five minutes after the host's
+# launch, then powers the host off, which terminates the instance.
+#
+# systemd runs it as root at every boot, with no condition, once the network is online: the launch
+# time comes from the instance metadata. It starts the program again whenever it exits, however it
+# exits and however often: a start that could not read the metadata is tried again, and so is a
+# power-off that left the host running.
+#
+# install.sh installs this file and the program at the path below, and enables the unit without
+# starting it: started in a build, it would count from the launch of the build's instance.
+
+[Unit]
+Description=Power the host off eight hours and five minutes after its launch
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/rhi/rhi_host_expiry.py
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target
