@@ -128,8 +128,9 @@ def test_the_data_channel_opens_on_the_callers_own_sessions(statements: list[dic
 
 
 def test_the_document_is_a_port_session_to_port_22_with_no_parameter(hosts: dict[str, Any]) -> None:
-    (document,) = of_type(hosts, DOCUMENT).values()
-    assert (document["Name"], document["DocumentType"]) == ("rhi-host-ssh", "Session")
+    # The stack's one Session document: the enrolment document beside it is of type Command.
+    (document,) = [p for p in of_type(hosts, DOCUMENT).values() if p["DocumentType"] == "Session"]
+    assert document["Name"] == "rhi-host-ssh"
     assert document["UpdateMethod"] == "NewVersion"
     assert document.get("DocumentFormat", "JSON") == "JSON"
     content = document["Content"]
