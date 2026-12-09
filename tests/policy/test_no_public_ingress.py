@@ -31,41 +31,52 @@ destination so is refused.
 
 **How a range is read.** A range is open when its prefix length is 0, and also when the template
 does not write it as a literal: a range built from a parameter or another resource could be
-anything at deployment. A prefix list may hold anything too, and counts as sharing an address
-with a VPC, as does any IPv4 range beside a VPC whose `CidrBlock` is not a literal. An IPv6 range
-shares none: the VPC has no IPv6 block.
+anything at deployment, and one that `Fn::If` chooses is not a literal either, whatever it chooses
+between. A prefix list may hold anything too, and counts as sharing an address with a VPC, as does
+any IPv4 range beside a VPC whose `CidrBlock` is not a literal. An IPv6 range shares none: the VPC
+has no IPv6 block.
 
-**How a condition is read.** A value that `Fn::If` chooses is read as each value it may choose,
-once for each way the conditions of a rule or of a list of tags may hold, and what `AWS::NoValue`
-removes is not there. A group is a seat when it carries the tag under any of them, and the edge
-when it carries its tag under all of them. A list of rules, a rule or a list of tags that is
-written in any other way than as one is refused: it may hold anything.
+**How a condition is read.** The test does not know how a condition holds, so it reads the tags of
+a group and each rule once for each way the conditions they depend on may hold, those of another
+template that an import leads to included. Within one such way a condition holds the same wherever
+it is read, so two properties that read one value name one group. `Fn::If` is followed where it
+chooses a list of tags, a tag or its key, a list of rules, a rule, the group a rule names, and the
+name of an import; what `AWS::NoValue` leaves there is not there. A group is a seat when it
+carries the tag in any of these ways, and the edge when it carries its tag in all of them. A list
+of rules, a rule or a list of tags that is written in any other way than as one is refused: it may
+hold anything.
 
 **How an import is followed.** To the export that writes the same name: the same text, or the
 same text around the pseudo parameters that hold one value in every stack of an environment (the
-region, the account, the partition, the URL suffix), in `Fn::Sub` or `Fn::Join`. A rule follows
-no other import. A property of another resource is read as naming what any export names whose
-name the import's may be once deployed, since a name built from anything else may be any text.
+region, the account, the partition, the URL suffix), in `Fn::Sub`, with the variables it binds
+itself read as what they are bound to, or in `Fn::Join`. The export must write that name however
+its conditions hold: one whose name a condition chooses, or that a condition leaves out, may not
+be there for the import. A rule follows no other import. A property of another resource that
+imports such a name is read as naming what that export names, and any other import as naming what
+any export names whose name the import's may be once deployed, since a name built from anything
+else may be any text.
 """
 
 from __future__ import annotations
 
 import functools
 import ipaddress
-import itertools
 import re
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import pytest
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Callable, Iterator, Mapping
     from types import ModuleType
 
     Template = Mapping[str, Any]
     Templates = Mapping[str, Template]
     # A group, or any resource, as `(template path, logical ID)`.
     Group = tuple[str, str]
+    # Whether each condition holds, by `(template path, name)`: those a reading has asked about.
+    Holds = Mapping[tuple[str, str], bool]
+    Finding = tuple[str, str, str]
 
 EDGE_TAG = "rhi-edge"
 EDGE_VALUE = "public-load-balancer"
@@ -114,17 +125,11 @@ UNKNOWN = "${}"
 
 
 class Export(NamedTuple):
-    name: list[str]  # As `spelled`.
+    # Each name it may write, as `spelled`, and None if it may write none: one for each way its
+    # conditions may hold.
+    names: list[list[str] | None]
     value: Any
     path: str  # The template that declares it.
-
-
-class Rule(NamedTuple):
-    path: str  # The template that writes the rule.
-    written_in: str  # The logical ID of the resource that writes it.
-    kind: str  # INGRESS or EGRESS.
-    group: Group | None  # The group the rule is on, when it is resolved.
-    body: Mapping[str, Any] | None  # None when the rule is not written as one.
 
 
 class Context(NamedTuple):
@@ -135,6 +140,38 @@ class Context(NamedTuple):
     edges: list[Group]
     seats: list[Group]
     vpcs: list[Any]
+
+
+class Undecided(Exception):
+    """A reading asks whether a condition holds, and has not been told."""
+
+    def __init__(self, condition: tuple[str, str]) -> None:
+        super().__init__(condition)
+        self.condition = condition
+
+
+def each_way[T](read: Callable[[Holds], T]) -> list[T]:
+    """What a reading gives, once for each way the conditions it asks about may hold, since the
+    test does not know which do; what it gives twice is given once."""
+    found: list[T] = []
+    pending: list[Holds] = [{}]
+    while pending:
+        holds = pending.pop()
+        try:
+            given = read(holds)
+        except Undecided as asked:
+            pending += [{**holds, asked.condition: False}, {**holds, asked.condition: True}]
+            continue
+        if given not in found:
+            found.append(given)
+    return found
+
+
+def holding(condition: str, path: str, holds: Holds) -> bool:
+    """Whether a condition of the template at `path` holds."""
+    if (path, condition) not in holds:
+        raise Undecided((path, condition))
+    return holds[path, condition]
 
 
 def is_open(rule: Mapping[str, Any]) -> bool:
@@ -167,20 +204,24 @@ def covers(rule: Mapping[str, Any], vpcs: list[Any]) -> bool:
     return any(admitted.overlaps(vpc) for vpc in vpcs)
 
 
+def resources(templates: Templates) -> Iterator[tuple[str, str, Mapping[str, Any]]]:
+    """Every resource of the templates, as `(template path, logical ID, resource)`."""
+    for path, template in templates.items():
+        for logical_id, resource in template.get("Resources", {}).items():
+            yield path, logical_id, resource
+
+
 def vpc_ranges(templates: Templates) -> list[Any]:
     """The range of every VPC of the templates. One not written as a literal may be any range."""
     found = []
-    for template in templates.values():
-        for resource in template.get("Resources", {}).values():
-            if resource.get("Type") != VPC:
-                continue
-            block = properties_of(resource).get("CidrBlock")
-            try:
-                found.append(
-                    ipaddress.ip_network(block, strict=False) if isinstance(block, str) else EVERY_IPV4_ADDRESS
-                )
-            except ValueError:
-                found.append(EVERY_IPV4_ADDRESS)
+    for _, _, resource in resources(templates):
+        if resource.get("Type") != VPC:
+            continue
+        block = properties_of(resource).get("CidrBlock")
+        try:
+            found.append(ipaddress.ip_network(block, strict=False) if isinstance(block, str) else EVERY_IPV4_ADDRESS)
+        except ValueError:
+            found.append(EVERY_IPV4_ADDRESS)
     return found
 
 
@@ -216,96 +257,98 @@ def chosen_by(value: Any) -> tuple[str, Any, Any] | None:
     return None
 
 
-def conditions(value: Any) -> set[str]:
-    """The conditions that the `Fn::If`s of a value read, at any depth."""
-    choice = chosen_by(value)
-    found = {choice[0]} if choice else set()
-    for item in value.values() if isinstance(value, dict) else value if isinstance(value, list) else []:
-        found |= conditions(item)
-    return found
-
-
-def under(value: Any, holds: Mapping[str, bool]) -> Any:
-    """A value as it is when each condition holds or not: an `Fn::If` is the value it chooses, and
-    what `AWS::NoValue` removes from a list or from a mapping is left out."""
-    choice = chosen_by(value)
-    if choice:
-        return under(choice[1] if holds[choice[0]] else choice[2], holds)
-    if isinstance(value, list):
-        return [item for item in (under(item, holds) for item in value) if item != NO_VALUE]
-    if isinstance(value, dict):
-        items = ((key, under(item, holds)) for key, item in value.items())
-        return {key: item for key, item in items if item != NO_VALUE}
+def chosen(value: Any, path: str, holds: Holds) -> Any:
+    """A value of the template at `path` as the conditions leave it: what an `Fn::If` chooses,
+    and what that one chooses in turn."""
+    while choice := chosen_by(value):
+        value = choice[1] if holding(choice[0], path, holds) else choice[2]
     return value
 
 
-def alternatives(value: Any) -> list[Any]:
-    """Every value that a value may be once deployed: one for each way the conditions it reads may
-    hold, since the test does not know which do. None is a value that is not there."""
-    names = sorted(conditions(value))
+def tags_of(group: Mapping[str, Any], path: str, holds: Holds) -> list[tuple[str, Any]] | None:
+    """The tags a group carries, as `(key, value)`. None when they are not written as a list of
+    tags with literal keys: such a group may carry any tag."""
+    tags = chosen(properties_of(group).get("Tags"), path, holds)
+    if tags is None or tags == NO_VALUE:
+        return []
+    if not isinstance(tags, list):
+        return None
     found = []
-    for choice in itertools.product((True, False), repeat=len(names)):
-        chosen = under(value, dict(zip(names, choice, strict=True)))
-        chosen = None if chosen == NO_VALUE else chosen
-        if chosen not in found:
-            found.append(chosen)
-    return found
-
-
-def tag_lists(group: Mapping[str, Any]) -> list[list[Mapping[str, Any]]] | None:
-    """Each list of tags a group may carry. None when one is not written as a list of tags with
-    literal keys: such a group may carry any tag."""
-    lists = [[] if tags is None else tags for tags in alternatives(properties_of(group).get("Tags"))]
-    for tags in lists:
-        if not isinstance(tags, list) or not all(isinstance(t, dict) and isinstance(t.get("Key"), str) for t in tags):
+    for written in tags:
+        tag = chosen(written, path, holds)
+        if tag == NO_VALUE:
+            continue
+        key = chosen(tag.get("Key"), path, holds) if isinstance(tag, dict) else None
+        if not isinstance(key, str):
             return None
-    return lists
+        found.append((key, chosen(tag.get("Value"), path, holds)))
+    return found
 
 
 def tagged(templates: Templates, key: str, value: str | None = None, *, always: bool = False) -> list[Group]:
     """Every group of the templates that carries the tag, with the value when one is given: in
-    some list of tags it may carry, or `always`, in each of them."""
+    some way its conditions may hold, or `always`, in each of them."""
     found = []
-    for path, template in templates.items():
-        for logical_id, resource in template.get("Resources", {}).items():
-            if resource.get("Type") != GROUP:
-                continue
-            carried = [
-                any(tag["Key"] == key and (value is None or tag.get("Value") == value) for tag in tags)
-                for tags in tag_lists(resource) or []
-            ]
-            if carried and (all(carried) if always else any(carried)):
-                found.append((path, logical_id))
+    for path, logical_id, resource in resources(templates):
+        if resource.get("Type") != GROUP:
+            continue
+        carried = [
+            tags is not None and any(k == key and (value is None or v == value) for k, v in tags)
+            for tags in each_way(functools.partial(tags_of, resource, path))
+        ]
+        if all(carried) if always else any(carried):
+            found.append((path, logical_id))
     return found
 
 
-def spelled(name: Any) -> list[str]:
+def variable(name: Any) -> str:
+    """In the spelling of a name, what a reference to a parameter or a resource gives."""
+    return "${" + name + "}" if name in SAME_IN_EVERY_STACK else UNKNOWN
+
+
+def spelled(name: Any, path: str, holds: Holds) -> list[str]:
     """The name of an export, or the name an import asks for, piece by piece: a character, a
     pseudo parameter that holds one value in every stack as `${AWS::...}`, and UNKNOWN for what
     deployment decides in any other way."""
+    name = chosen(name, path, holds)
     if isinstance(name, str):
         return list(name)
-
-    def variable(written: Any) -> str:
-        return "${" + written + "}" if written in SAME_IN_EVERY_STACK else UNKNOWN
-
     function, argument = function_of(name)
     if function == "Ref":
         return [variable(argument)]
-    if function == "Fn::Sub" and isinstance(argument, str):
-        # The split alternates the text and the names of what is substituted.
-        pieces = VARIABLE.split(argument)
-        return [piece for n, text in enumerate(pieces) for piece in ([variable(text)] if n % 2 else text)]
+    if function == "Fn::Sub":
+        text, bound = argument if isinstance(argument, list) and len(argument) == 2 else (argument, {})
+        if isinstance(text, str) and isinstance(bound, dict):
+            pieces: list[str] = []
+            # The split alternates the text and the names of what is substituted.
+            for n, piece in enumerate(VARIABLE.split(text)):
+                if n % 2 == 0:
+                    pieces += piece
+                elif piece.startswith("!"):
+                    pieces += "${" + piece[1:] + "}"
+                elif piece in bound:
+                    pieces += spelled(bound[piece], path, holds)
+                else:
+                    pieces.append(variable(piece))
+            return pieces
     if function == "Fn::Join" and isinstance(argument, list) and len(argument) == 2:
         separator, parts = argument
         if isinstance(separator, str) and isinstance(parts, list):
-            return [piece for n, part in enumerate(parts) for piece in [*(separator if n else ""), *spelled(part)]]
+            return [
+                piece
+                for n, part in enumerate(parts)
+                for piece in [*(separator if n else ""), *spelled(part, path, holds)]
+            ]
     return [UNKNOWN]
 
 
 def may_be(one: list[str], other: list[str]) -> bool:
-    """Whether two names, as `spelled`, may be the same text once deployed. A piece that is not a
-    character may be any text."""
+    """Whether two names, as `spelled`, may be the same text once deployed."""
+    # What both names start with, or end with, is the same text in both, a pseudo parameter
+    # too: the rest decides. There, a piece that is not a character may be any text.
+    for end in (0, -1):
+        while one and other and one[end] == other[end] != UNKNOWN:
+            one, other = (one[1:], other[1:]) if end == 0 else (one[:-1], other[:-1])
 
     @functools.cache
     def from_here(i: int, j: int) -> bool:
@@ -320,87 +363,142 @@ def may_be(one: list[str], other: list[str]) -> bool:
     return from_here(0, 0)
 
 
-def exported(name: Any, context: Context, followed: frozenset[int], *, surely: bool) -> list[tuple[Export, int]]:
-    """The exports that an import of a name reads, each with its place among the exports:
-    `surely`, those that write the same name with nothing unknown in it; otherwise every export
-    whose name the import's may be. Not those already `followed` on the way to this import."""
-    asked = spelled(name)
-    return [
-        (export, n)
-        for n, export in enumerate(context.exports)
-        if n not in followed
-        and (export.name == asked and UNKNOWN not in asked if surely else may_be(asked, export.name))
-    ]
+def exported_as(output: Mapping[str, Any], path: str, holds: Holds) -> list[str] | None:
+    """The name an output of the template at `path` exports its value under, as `spelled`; None
+    when it exports none."""
+    condition = output.get("Condition")
+    if isinstance(condition, str) and not holding(condition, path, holds):
+        return None
+    export = chosen(output.get("Export"), path, holds)
+    if export is None or export == NO_VALUE:
+        return None
+    return spelled(export.get("Name") if isinstance(export, dict) else None, path, holds)
 
 
-def groups_of(value: Any, path: str, context: Context, followed: frozenset[int] = frozenset()) -> list[Group | None]:
-    """Each group that a value, written in the template at `path`, may name: by `Ref`, by
-    `Fn::GetAtt` of `GroupId`, or through an import of either. None stands for a value that names
-    a group in any other way, or that is not there."""
-    found: list[Group | None] = []
-    for chosen in alternatives(value):
-        function, argument = function_of(chosen)
-        if function == "Fn::ImportValue":
-            exports = exported(argument, context, followed, surely=True)
-            for export, n in exports:
-                found.extend(groups_of(export.value, export.path, context, followed | {n}))
-            found.extend([] if exports else [None])
-            continue
-        if function == "Fn::GetAtt" and isinstance(argument, str):
-            argument = argument.split(".", 1)
-        name = None
-        if function == "Ref":
-            name = argument
-        elif function == "Fn::GetAtt" and isinstance(argument, list) and argument[1:] == ["GroupId"]:
-            name = argument[0]
-        if isinstance(name, str) and context.templates[path].get("Resources", {}).get(name, {}).get("Type") == GROUP:
-            found.append((path, name))
-        else:
-            found.append(None)
+def exports_of(templates: Templates) -> list[Export]:
+    found = []
+    for path, template in templates.items():
+        for output in template.get("Outputs", {}).values():
+            names = each_way(functools.partial(exported_as, output, path))
+            if names != [None]:
+                found.append(Export(names, output.get("Value"), path))
     return found
 
 
-def rules(context: Context) -> Iterator[Rule]:
-    """Every rule the templates may hold, ingress and egress, inline and as a resource: once for
-    each value its conditions may choose, and for each group it may be on."""
-    for path, template in context.templates.items():
-        for logical_id, resource in template.get("Resources", {}).items():
-            kind = resource.get("Type")
-            if kind == GROUP:
-                for inline, key in INLINE.items():
-                    for listing in alternatives(properties_of(resource).get(key)):
-                        # A list of rules not written as one may hold any rule.
-                        bodies = [] if listing is None else listing if isinstance(listing, list) else [None]
-                        for body in bodies:
-                            # Nor is a rule that a function gives written as one.
-                            written = isinstance(body, dict) and not any(map(FUNCTION.match, body))
-                            yield Rule(path, logical_id, inline, (path, logical_id), body if written else None)
-            elif kind in INLINE:
-                for body in alternatives(properties_of(resource)):
-                    for group in groups_of(body.get("GroupId"), path, context):
-                        yield Rule(path, logical_id, kind, group, body)
+def read_by(asked: list[str], context: Context, followed: frozenset[int], *, surely: bool) -> list[tuple[int, Export]]:
+    """The exports that an import of a name, as `spelled`, reads, each with its place among the
+    exports, and not those already `followed` on the way to this import.
+
+    An export that writes the same name however its conditions hold, with nothing unknown in it,
+    is the one the import reads: an environment holds one export of a name. Without one, the
+    import reads none `surely`, and may read every export one of whose names its own may be."""
+    exports = [(n, export) for n, export in enumerate(context.exports) if n not in followed]
+    same = [(n, export) for n, export in exports if export.names == [asked] and UNKNOWN not in asked]
+    if same or surely:
+        return same
+    return [(n, export) for n, export in exports if any(name and may_be(asked, name) for name in export.names)]
 
 
-def problems(rule: Rule, group: Group, body: Mapping[str, Any], context: Context) -> Iterator[str]:
-    """What is refused in one rule of a group."""
-    peers = [peer for key in PEERS[rule.kind] if key in body for peer in groups_of(body[key], rule.path, context)]
+def group_of(
+    value: Any, path: str, context: Context, holds: Holds, followed: frozenset[int] = frozenset()
+) -> Group | None:
+    """The group that a value, written in the template at `path`, names: by `Ref`, by
+    `Fn::GetAtt` of `GroupId`, or through an import of either. None for a value that names a
+    group in any other way, or that is not there."""
+    function, argument = function_of(chosen(value, path, holds))
+    if function == "Fn::ImportValue":
+        read = read_by(spelled(argument, path, holds), context, followed, surely=True)
+        if len(read) != 1:
+            return None
+        ((n, export),) = read
+        return group_of(export.value, export.path, context, holds, followed | {n})
+    if function == "Fn::GetAtt" and isinstance(argument, str):
+        argument = argument.split(".", 1)
+    name = None
+    if function == "Ref":
+        name = argument
+    elif function == "Fn::GetAtt" and isinstance(argument, list) and argument[1:] == ["GroupId"]:
+        name = argument[0]
+    if isinstance(name, str) and context.templates[path].get("Resources", {}).get(name, {}).get("Type") == GROUP:
+        return path, name
+    return None
+
+
+def problems(kind: str, group: Group, body: Mapping[str, Any], path: str, context: Context, holds: Holds) -> list[str]:
+    """What is refused in one rule of a group, written in the template at `path`."""
+    found = []
+    named_by = {key: chosen(body[key], path, holds) for key in PEERS[kind] if key in body}
+    peers = [group_of(value, path, context, holds) for value in named_by.values() if value != NO_VALUE]
     if None in peers:
-        yield UNRESOLVED
+        found.append(UNRESOLVED)
     if any(peer in context.seats and peer != group for peer in peers):
-        yield NAMES_A_SEAT
-    if rule.kind != INGRESS:
-        return
-    sources = [key for key in (*RANGES, PREFIX_LIST, *PEERS[INGRESS]) if key in body]
-    if group in context.seats and (sources != ["SourceSecurityGroupId"] or set(peers) != {group}):
-        yield SEAT_ADMITS_ANOTHER
+        found.append(NAMES_A_SEAT)
+    if kind != INGRESS:
+        return found
+    # A range or a prefix list is a source however it is written.
+    sources = [key for key in (*RANGES, PREFIX_LIST) if key in body] + [
+        key for key, value in named_by.items() if value != NO_VALUE
+    ]
+    if group in context.seats and (sources != ["SourceSecurityGroupId"] or peers != [group]):
+        found.append(SEAT_ADMITS_ANOTHER)
     edge_on_https = group in context.edges and only_https(body)
     if is_open(body):
         if group not in context.edges:
-            yield NOT_THE_EDGE
+            found.append(NOT_THE_EDGE)
         elif not edge_on_https:
-            yield EDGE_PORT
+            found.append(EDGE_PORT)
     elif covers(body, context.vpcs) and not edge_on_https:
-        yield COVERS_THE_VPC
+        found.append(COVERS_THE_VPC)
+    return found
+
+
+def in_the_rules_of(
+    resource: Mapping[str, Any], kind: str, group: Group, context: Context, holds: Holds
+) -> list[Finding]:
+    """What is refused in the rules of one kind that a group writes inline."""
+    path = group[0]
+    listing = chosen(properties_of(resource).get(INLINE[kind]), path, holds)
+    if listing is None or listing == NO_VALUE:
+        return []
+    if not isinstance(listing, list):  # A list of rules not written as one may hold any rule.
+        return [(*group, NOT_READ)]
+    found = []
+    for written in listing:
+        body = chosen(written, path, holds)
+        if body == NO_VALUE:
+            continue
+        if isinstance(body, dict) and not any(map(FUNCTION.match, body)):
+            found += problems(kind, group, body, path, context, holds)
+        else:  # Nor is a rule that a function gives written as one.
+            found.append(NOT_READ)
+    return [(*group, what) for what in found]
+
+
+def in_the_rule(
+    resource: Mapping[str, Any], kind: str, written_in: Group, context: Context, holds: Holds
+) -> list[Finding]:
+    """What is refused in a rule written as a resource: on its group, or on the resource when its
+    group is not resolved, since the rule could be on any group, a seat included."""
+    body = properties_of(resource)
+    group = group_of(body.get("GroupId"), written_in[0], context, holds)
+    if group is None:
+        return [(*written_in, UNRESOLVED)]
+    return [(*group, what) for what in problems(kind, group, body, written_in[0], context, holds)]
+
+
+def in_rules(context: Context) -> Iterator[Finding]:
+    """What is refused in every rule of the templates, ingress and egress, inline and as a
+    resource, each way the conditions it depends on may hold."""
+    for path, logical_id, resource in resources(context.templates):
+        kind = resource.get("Type")
+        here = (path, logical_id)
+        if kind == GROUP:
+            for inline in INLINE:
+                read = functools.partial(in_the_rules_of, resource, inline, here, context)
+                yield from (finding for found in each_way(read) for finding in found)
+        elif kind in INLINE:
+            read = functools.partial(in_the_rule, resource, kind, here, context)
+            yield from (finding for found in each_way(read) for finding in found)
 
 
 def without(value: Any, keys: tuple[str, ...]) -> Any:
@@ -422,7 +520,7 @@ def named(value: Any, path: str, context: Context, followed: frozenset[int] = fr
     """Every resource that a value, written in the template at `path`, names at any depth,
     whichever value a condition chooses: by `Ref`, by `Fn::GetAtt` of any attribute, by a name in
     the text of `Fn::Sub` that the function does not bind itself, and through an import, read as
-    every export it may be, of a value that names it."""
+    every export it may read, of a value that names it."""
     if isinstance(value, list):
         for item in value:
             yield from named(item, path, context, followed)
@@ -440,75 +538,53 @@ def named(value: Any, path: str, context: Context, followed: frozenset[int] = fr
             if isinstance(text, str):
                 names = [name.split(".")[0] for name in SUBSTITUTED.findall(text) if name not in bound]
         elif function == "Fn::ImportValue":
-            for name in alternatives(argument):
-                for export, n in exported(name, context, followed, surely=False):
+            for asked in each_way(functools.partial(spelled, argument, path)):
+                for n, export in read_by(asked, context, followed, surely=False):
                     yield from named(export.value, export.path, context, followed | {n})
         yield from ((path, name) for name in names if isinstance(name, str))
         yield from named(argument, path, context, followed)
 
 
-def seats_elsewhere(context: Context) -> Iterator[tuple[str, str, str]]:
+def seats_elsewhere(context: Context) -> Iterator[Finding]:
     """Every resource with a property that names a seat where none may be named.
 
     A rule's source and destination are left to `problems`. A seat's own rules may name it in
     their other properties too, a description for one; nothing else of the seat may."""
     seats = set(context.seats)
-    for path, template in context.templates.items():
-        for logical_id, resource in template.get("Resources", {}).items():
-            kind = resource.get("Type")
-            properties = properties_of(resource)
-            # What is read, with the group that may be named there.
-            parts: list[tuple[Any, Group | None]] = [(properties, None)]
-            if kind == GROUP:
-                inline: Any = {key: properties[key] for key in INLINE.values() if key in properties}
-                rest = {key: value for key, value in properties.items() if key not in inline}
-                for rule_kind, key in INLINE.items():
-                    for peer in PEERS[rule_kind]:
-                        inline = without(inline, (key, peer))
-                parts = [(rest, None), (inline, (path, logical_id))]
-            elif kind in INLINE:
-                parts = [
-                    ({key: value for key, value in body.items() if key not in PEERS[kind]}, group)
-                    for body in alternatives(properties)
-                    for group in groups_of(body.get("GroupId"), path, context)
-                ]
-            elif kind in ENVIRONMENT:
-                parts = [(without(properties, ENVIRONMENT[kind]), None)]
-            if any(seats & (set(named(part, path, context)) - {own}) for part, own in parts):
-                yield path, logical_id, SEAT_ELSEWHERE
+    for path, logical_id, resource in resources(context.templates):
+        kind = resource.get("Type")
+        properties = properties_of(resource)
+        # What is read, with the groups that may be named there.
+        parts: list[tuple[Any, set[Group]]] = [(properties, set())]
+        if kind == GROUP:
+            inline: Any = {key: properties[key] for key in INLINE.values() if key in properties}
+            rest = {key: value for key, value in properties.items() if key not in inline}
+            for rule_kind, key in INLINE.items():
+                for peer in PEERS[rule_kind]:
+                    inline = without(inline, (key, peer))
+            parts = [(rest, set()), (inline, {(path, logical_id)})]
+        elif kind in INLINE:
+            # Each group the rule may be on, whichever way its conditions hold.
+            on = each_way(functools.partial(group_of, properties.get("GroupId"), path, context))
+            rest = {key: value for key, value in properties.items() if key not in PEERS[kind]}
+            parts = [(rest, {group for group in on if group})]
+        elif kind in ENVIRONMENT:
+            parts = [(without(properties, ENVIRONMENT[kind]), set())]
+        if any(seats & (set(named(part, path, context)) - own) for part, own in parts):
+            yield path, logical_id, SEAT_ELSEWHERE
 
 
-def exports_of(templates: Templates) -> list[Export]:
-    """Every export of the templates, once for each name its conditions may choose."""
-    found = []
-    for path, template in templates.items():
-        for output in template.get("Outputs", {}).values():
-            for export in alternatives(output.get("Export")):
-                if export is not None:
-                    name = export.get("Name") if isinstance(export, dict) else None
-                    found.append(Export(spelled(name), output.get("Value"), path))
-    return found
-
-
-def violations(templates: Templates) -> list[tuple[str, str, str]]:
+def violations(templates: Templates) -> list[Finding]:
     """Everything that is refused, as `(template path, logical ID, what)`: a rule by its group,
     or by the resource that writes it when its group is not resolved."""
     edges = tagged(templates, EDGE_TAG, EDGE_VALUE, always=True)
     context = Context(templates, exports_of(templates), edges, tagged(templates, SEAT_TAG), vpc_ranges(templates))
     found = [(path, logical_id, TWO_EDGES) for path, logical_id in edges] if len(edges) > 1 else []
-    for path, template in templates.items():
-        for logical_id, resource in template.get("Resources", {}).items():
-            if resource.get("Type") == GROUP and tag_lists(resource) is None:
-                # The group may be a seat.
-                found.append((path, logical_id, NOT_READ))
-    for rule in rules(context):
-        if rule.group is None:
-            # The rule could be on any group, a seat included.
-            found.append((rule.path, rule.written_in, UNRESOLVED))
-        elif rule.body is None:
-            found.append((*rule.group, NOT_READ))
-        else:
-            found.extend((*rule.group, problem) for problem in problems(rule, rule.group, rule.body, context))
+    for path, logical_id, resource in resources(templates):
+        if resource.get("Type") == GROUP and None in each_way(functools.partial(tags_of, resource, path)):
+            # The group may be a seat.
+            found.append((path, logical_id, NOT_READ))
+    found.extend(in_rules(context))
     found.extend(seats_elsewhere(context))
     return list(dict.fromkeys(found))
 
@@ -629,11 +705,10 @@ def test_detects_a_range_that_covers_the_private_subnets(group: str, rule: dict[
     [
         pytest.param(when([on_port(HTTPS, CidrIp="10.0.16.0/24")], []), [COVERS_THE_VPC], id="the list"),
         pytest.param([when(on_port(HTTPS, CidrIp="10.0.16.0/24"), NO_VALUE)], [COVERS_THE_VPC], id="a rule"),
+        pytest.param(when([on_port(HTTPS, CidrIp="192.0.2.0/24")], NO_VALUE), [], id="a range outside the VPC"),
+        # A range that a condition chooses is not a literal, wherever its two values are.
         pytest.param(
-            [on_port(HTTPS, CidrIp=when("192.0.2.0/24", "10.0.16.0/24"))], [COVERS_THE_VPC], id="the range of a rule"
-        ),
-        pytest.param(
-            when([on_port(HTTPS, CidrIp=when("192.0.2.0/24", NO_VALUE))], NO_VALUE), [], id="a range outside the VPC"
+            [on_port(HTTPS, CidrIp=when("192.0.2.0/24", "198.51.100.0/24"))], [NOT_THE_EDGE], id="the range of a rule"
         ),
         pytest.param({"Fn::GetAtt": ["Custom", "Rules"]}, [NOT_READ], id="a list that another resource gives"),
         pytest.param([{"Fn::GetAtt": ["Custom", "Rule"]}], [NOT_READ], id="a rule that another resource gives"),
@@ -928,6 +1003,7 @@ def test_follows_an_import_to_whatever_its_export_names() -> None:
 
 REGIONAL = {"Fn::Sub": "${AWS::Region}-Seat"}
 PER_STACK = {"Fn::Sub": "${AWS::StackName}-Seat"}
+BOUND = {"Fn::Sub": ["${Label}-${!Seat}", {"Label": "Class"}]}
 
 
 @pytest.mark.parametrize(
@@ -937,7 +1013,14 @@ PER_STACK = {"Fn::Sub": "${AWS::StackName}-Seat"}
         pytest.param(
             REGIONAL, {"Fn::Join": ["-", [{"Ref": "AWS::Region"}, "Seat"]]}, [], [SEAT_ELSEWHERE], id="the same text"
         ),
-        pytest.param(when("First:Other", EXPORT), EXPORT, [], [SEAT_ELSEWHERE], id="a name that a condition chooses"),
+        pytest.param(BOUND, "Class-${Seat}", [], [SEAT_ELSEWHERE], id="a variable bound to a literal"),
+        pytest.param(
+            when("First:Other", EXPORT),
+            EXPORT,
+            [UNRESOLVED, SEAT_ELSEWHERE],
+            [SEAT_ELSEWHERE],
+            id="a name that a condition chooses",
+        ),
         pytest.param(
             REGIONAL, "here-Seat", [UNRESOLVED, SEAT_ELSEWHERE], [SEAT_ELSEWHERE], id="a literal the name may be"
         ),
@@ -963,6 +1046,47 @@ def test_follows_an_import_by_the_name_its_export_writes(
         "Properties": {"SecurityGroupIds": [seat]},
     }
     assert found(templates) == [("Rule", what) for what in rule] + [("Placed", what) for what in placed]
+
+
+def test_follows_no_import_for_a_rule_to_an_export_that_a_condition_leaves_out() -> None:
+    templates = seated()
+    rule = {"GroupId": IMPORTED, "IpProtocol": "-1", "SourceSecurityGroupId": IMPORTED}
+    templates[SECOND]["Resources"]["Rule"] = {"Type": INGRESS, "Properties": rule}
+    assert violations(templates) == []
+    templates[FIRST]["Outputs"]["SeatId"]["Condition"] = "Enabled"
+    assert violations(templates) == [(SECOND, "Rule", UNRESOLVED), (SECOND, "Rule", SEAT_ELSEWHERE)]
+
+
+def test_reads_an_export_that_a_condition_chooses_as_one_group_wherever_a_rule_imports_it() -> None:
+    templates = seated()
+    resources = templates[FIRST]["Resources"]
+    resources["Second"] = resources["Seat"]
+    templates[FIRST]["Outputs"]["SeatId"]["Value"] = when(att("Seat"), att("Second"))
+    # Whichever seat is exported, the rule is on it and from it.
+    itself = {"GroupId": IMPORTED, "IpProtocol": "-1", "SourceSecurityGroupId": IMPORTED}
+    templates[SECOND]["Resources"]["Rule"] = {"Type": INGRESS, "Properties": itself}
+    assert violations(templates) == []
+    # One way the condition holds, a rule on the first seat from the exported one is from the second.
+    across = {"GroupId": att("Seat"), "IpProtocol": "-1", "SourceSecurityGroupId": IMPORTED}
+    resources["Rule"] = {"Type": INGRESS, "Properties": across}
+    assert violations(templates) == [(FIRST, "Seat", NAMES_A_SEAT), (FIRST, "Seat", SEAT_ADMITS_ANOTHER)]
+
+
+def test_tells_the_export_of_another_group_from_a_seat_s_by_what_their_names_do_not_share() -> None:
+    templates = seated()
+    templates[FIRST]["Outputs"]["SeatId"]["Export"]["Name"] = REGIONAL
+    other = {"Fn::Sub": "${AWS::Region}-Other-Seat"}
+    templates[FIRST]["Outputs"]["OtherId"] = {"Value": att("Other"), "Export": {"Name": other}}
+
+    def placed(name: Any) -> list[tuple[str, str]]:
+        properties = {"SecurityGroupIds": [{"Fn::ImportValue": name}]}
+        templates[SECOND]["Resources"]["Placed"] = {"Type": "AWS::EC2::Instance", "Properties": properties}
+        return found(templates)
+
+    assert placed(other) == []
+    # Nor when no export writes the import's name as the import does.
+    assert placed({"Fn::Join": ["", [{"Ref": "AWS::Region"}, "-Other", {"Ref": "Chosen"}]]}) == []
+    assert placed({"Fn::Join": ["", [{"Ref": "AWS::Region"}, {"Ref": "Chosen"}]]}) == [("Placed", SEAT_ELSEWHERE)]
 
 
 def test_follows_the_import_that_the_cdk_writes(cdk: ModuleType) -> None:
