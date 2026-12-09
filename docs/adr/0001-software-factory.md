@@ -81,12 +81,12 @@ repository's requirements:
    cursus repository at `a0dc6df` (engine 1.0.7), with its tests, prompts and scripts
    (`scripts/implement.sh`, `scripts/ship.sh`, `scripts/check-loop-guard.sh`), the `implement`
    and `ship` skills, the git hooks and the PR-only ruleset. `tools/implementation-loop/UPSTREAM.md`
-   records the source repository, commit, engine version, licence (MIT, same owner) and every
-   local patch by file. The states, roles, gates, budgets and supervisor of ADR 0012 apply here
-   unchanged unless a point below says otherwise. It was chosen over the three others for one
-   reason above all: it is the only candidate that already implements "never waits for a person"
-   with recovery paths that were paid for in real failures, and each rival proposal, read
-   closely, describes building it again.
+   records the source repository, commit, engine version and licence (MIT, same owner); each local
+   patch's reasons are in its pull request. The states, roles, gates, budgets and supervisor of ADR
+   0012 apply here unchanged unless a point below says otherwise. It was chosen over the three
+   others for one reason above all: it is the only candidate that already implements "never waits
+   for a person" with recovery paths that were paid for in real failures, and each rival proposal,
+   read closely, describes building it again.
 
 2. **Roles: Fable builds, the other vendor examines.** `explore` stays on a cheap Claude model;
    `plan` and `build` run on `claude-fable-5-2` (`loop.toml`, operator `claude`). Triage,
