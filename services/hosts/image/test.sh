@@ -17,8 +17,8 @@
 # sshd's settings must hold for every connection. They are read from sshd once, as it gives them
 # to no connection in particular, and a `Match` block is what would make one differ for some
 # users or addresses: a check of its own fails when any file sshd reads holds one. A file of
-# authorized keys is looked for wherever a file sshd reads names one, in a `Match` block or not:
-# a key in it is one sshd reads for some connection.
+# authorized keys is looked for wherever a file sshd reads names one for root or ubuntu, in a
+# `Match` block or not: a key in it is one sshd reads for some connection of theirs.
 #
 # Nothing of the instance is waited for without end. A program that has not ended in its time is
 # ended, whatever it has printed by then, and a file is read by a program held to the same time.
@@ -279,62 +279,407 @@ sshd_arguments() {   # the arguments systemd starts sshd with, in `arguments`: t
   arguments=("${arguments[@]#=}")
 }
 
-# What reads the files sshd reads: its configuration, the one the last `-f` of its command line
-# names or else /etc/ssh/sshd_config, and every file an `Include` in one of them names, as sshd
-# finds them: a name that is not a path from the root is one under /etc/ssh, a name may be a
-# pattern, and one that no file answers to is no error. A keyword is read as sshd reads one: in
-# either case, after blanks or a `=`, and through quotes. It prints `read`, then `match` for each
-# `Match` block, and `keys` with each name an `AuthorizedKeysFile` gives, in a `Match` block or
-# not. It fails when a file cannot be read, and when an `Include` or an `AuthorizedKeysFile` is
-# written in a way this script does not follow, with a quote, a backslash or, for a file to
-# include, a `~`.
+# What reads the files sshd reads, as OpenSSH 9.6 reads them (its servconf.c and misc.c): its
+# configuration, the one the last `-f` of its command line names or else /etc/ssh/sshd_config, and
+# every file an `Include` in one of them names. A name that is not a path from the root is one
+# under /etc/ssh, a name may be a pattern, and one that no file answers to is no error.
+# A keyword is read in either case, after blanks or a `=`, and its values through quotes.
+#
+# It prints `read`, then `match` for each `Match` block, then `keys`, a user and a path for each
+# file sshd reads that user's keys from for some connection, as `AuthorizedKeysFile` names it on
+# sshd's command line, outside every block, or in a block that is for that user: one whose `User`
+# and `Group` are theirs, whatever else it asks of the connection. It fails when a file cannot be
+# read, and on a line sshd would refuse.
+#
+# Its arguments: the root, the two users, each with its home after a `=`, and sshd's arguments.
 IFS= read -r -d '' sshd_files <<'PY'
-import glob
+import functools
+import os
 import re
+import subprocess
 import sys
 
-root, arguments = sys.argv[1], sys.argv[2:]
+BLANK = " \t\r\n"
+# A file's bytes are kept as they are, one character for each, and a name goes to the system as
+# the same bytes.
+root = os.fsencode(sys.argv[1]).decode("latin-1")
+homes = dict(user.split("=", 1) for user in sys.argv[2:4])
+arguments = [os.fsencode(argument).decode("latin-1") for argument in sys.argv[4:]]
+
+
+def word(text):
+    """The next word of a line and what follows it, as sshd's strdelim cuts them: at blanks, at one
+    `=`, and through a quote."""
+    if text is None:
+        return None, None
+    cut = re.search(r'[ \t\r\n"=]', text)
+    if not cut:
+        return text, None
+    at = cut.start()
+    if text[at] == '"':
+        end = text.find('"', at + 1)
+        if end < 0:
+            return None, None
+        return text[:at] + text[at + 1 : end], text[end + 1 :].lstrip(BLANK)
+    rest = text[at + 1 :].lstrip(BLANK)
+    if text[at] != "=" and rest.startswith("="):
+        rest = rest[1:].lstrip(BLANK)
+    return text[:at], rest
+
+
+def said(line):
+    """A line's keyword, in lower case, and what follows it; None for a line that sets nothing."""
+    keyword, rest = word(line[:1] + line[1:].rstrip(BLANK + "\f"))
+    if keyword == "":
+        keyword, rest = word(rest)
+    if not keyword or keyword.startswith("#"):
+        return None
+    return keyword.lower(), rest or ""
+
+
+def values(text):
+    """The values a keyword is given, as sshd's argv_split reads them: through quotes of both kinds
+    and backslashes, up to a comment. None for a quote that does not end."""
+    found, at = [], 0
+    while at < len(text):
+        if text[at] in " \t":
+            at += 1
+            continue
+        if text[at] == "#":
+            break
+        value, quote = "", ""
+        while at < len(text):
+            c, after = text[at], text[at + 1 : at + 2]
+            if c == "\\" and after and (after in "'\"\\" or (after == " " and not quote)):
+                value, at = value + after, at + 1
+            elif not quote and c in " \t":
+                break
+            elif not quote and c in "'\"":
+                quote = c
+            elif c == quote:
+                quote = ""
+            else:
+                value += c
+            at += 1
+        if quote:
+            return None
+        found.append(value)
+    return found
+
+
+def criteria(text):
+    """What a `Match` line asks of a connection, each with its value: nothing, for `all`."""
+    found = []
+    while True:
+        name, text = word(text)
+        if not name or name.startswith("#") or name.lower() == "all":
+            return tuple(found)
+        value, text = word(text)
+        found.append((name.lower(), value or ""))
+
+
+def listed(name, patterns):
+    """sshd's match_pattern_list: 1 when a pattern of the list is the name's, -1 when one after a
+    `!` is, and 0 when none is."""
+    matched = 0
+    for pattern in patterns.split(","):
+        refused = pattern.startswith("!")
+        form = "".join(".*" if c == "*" else "." if c == "?" else re.escape(c) for c in pattern[refused:])
+        if re.fullmatch(form, name, re.DOTALL):
+            if refused:
+                return -1
+            matched = 1
+    return matched
+
+
+def asked(*command):
+    """What a program of the instance prints."""
+    return subprocess.run(command, stdout=subprocess.PIPE, check=True, timeout=20).stdout.decode("latin-1")
+
+
+@functools.cache
+def groups(user):
+    return [group for group in asked("id", "--groups", "--name", "--zero", "--", user).split("\0") if group]
+
+
+def logins(user, block):
+    """The logins of a user a block's settings are for: 2 for every one, 1 for some, 0 for none.
+    What a block asks of the connection itself, an address or a port, some connection answers."""
+    every = 2
+    for name, value in block:
+        if name == "user":
+            if listed(user, value) != 1:
+                return 0
+        elif name == "group":
+            among = [listed(group, value) for group in groups(user)]
+            if -1 in among or 1 not in among:
+                return 0
+        else:
+            every = 1
+    return every
+
+
+def from_home(name):
+    """A name as sshd's tilde_expand makes it when it reads it: `~` is the home of the user sshd
+    runs as, root, and `~user` that user's."""
+    if not name.startswith("~"):
+        return name
+    user, _, path = name[1:].partition("/")
+    user = user or "root"
+    home = homes[user] if user in homes else asked("getent", "passwd", "--", user).split(":")[5]
+    return home + ("" if home.endswith("/") else "/") + path.lstrip("/")
+
+
+def for_user(name, user):
+    """The file a name is for a user, as sshd's expand_authorized_keys makes it: with the user's
+    home, name and number where the name asks for them, and from the user's home when it is not a
+    path from the root. sshd refuses any other `%`."""
+
+    def asked_for(token):
+        if token[1] == "U":
+            return asked("id", "--user", "--", user).strip()
+        return {"%": "%", "h": homes[user], "u": user}[token[1]]
+
+    path = re.sub("%(.?)", asked_for, name, flags=re.DOTALL)
+    return path if path.startswith("/") else homes[user] + "/" + path
+
+
+# A pattern as OpenSSH's own glob keeps it (openbsd-compat/glob.c, which Ubuntu's sshd is built
+# with): a number for each character, and these for what stands for more than itself.
+ALL, ONE, SET, NOT, RANGE, CLASS, END = range(0x8000, 0x8007)
+PROTECTED = 0x4000
+CLASSES = {
+    "alnum": "[0-9A-Za-z]",
+    "alpha": "[A-Za-z]",
+    "blank": "[ \t]",
+    "cntrl": "[\0-\x1f\x7f]",
+    "digit": "[0-9]",
+    "graph": "[!-~]",
+    "lower": "[a-z]",
+    "print": "[ -~]",
+    "punct": "[!-/:-@[-`{-~]",
+    "space": "[ \t\n\v\f\r]",
+    "upper": "[A-Z]",
+    "xdigit": "[0-9A-Fa-f]",
+}
+
+
+def pattern_of(text):
+    """A pattern as that glob reads one: a backslash keeps the character after it from standing
+    for more than itself, `!` alone turns a set around, and a set that does not end is no set.
+    None for a class of characters it does not know, which names no file."""
+    quoted, at = [], 0
+    while at < len(text):
+        c, at = ord(text[at]), at + 1
+        if c == ord("\\"):
+            if at < len(text):
+                c, at = ord(text[at]), at + 1
+            c |= PROTECTED
+        quoted.append(c)
+    quoted.append(0)
+    made, at = [], 0
+    while quoted[at]:
+        c, at = quoted[at], at + 1
+        if c == ord("?"):
+            made.append(ONE)
+        elif c == ord("*"):
+            if made[-1:] != [ALL]:
+                made.append(ALL)
+        elif c != ord("["):
+            made.append(c & 0xFF)
+        else:
+            turned = quoted[at] == ord("!")
+            at += turned
+            if not quoted[at] or ord("]") not in quoted[at + 1 :]:
+                made.append(c)
+                at -= turned
+                continue
+            made += [SET, NOT] if turned else [SET]
+            c, at = quoted[at], at + 1
+            while True:
+                if c == ord("[") and quoted[at] == ord(":"):
+                    while c == ord("[") and quoted[at] == ord(":"):
+                        colon = quoted.index(ord(":"), at + 1) if ord(":") in quoted[at + 1 :] else None
+                        if colon is None or quoted[colon + 1] != ord("]"):
+                            break
+                        name = "".join(map(chr, quoted[at + 1 : colon]))
+                        if name not in CLASSES:
+                            return None
+                        made += [CLASS, list(CLASSES).index(name)]
+                        c, at = quoted[colon + 2], colon + 3
+                    if c == ord("]"):
+                        break
+                made.append(c & 0xFF)
+                if quoted[at] == ord("-") and quoted[at + 1] != ord("]"):
+                    made += [RANGE, quoted[at + 1] & 0xFF]
+                    at += 2
+                c, at = quoted[at], at + 1
+                if c == ord("]"):
+                    break
+            made.append(END)
+    return made
+
+
+def answers_to(name, pattern):
+    """Whether a name of a folder answers to the part of a pattern that is for it."""
+    name = [*map(ord, name), 0]
+    at = of = 0
+    again = None
+    while True:
+        while at < len(pattern):
+            c, at = pattern[at], at + 1
+            if c == ALL:
+                if at == len(pattern):
+                    return True
+                if not name[of]:
+                    return False
+                again = (at - 1, of + 1)
+                continue
+            k, of = name[of], of + 1
+            if not k:
+                break
+            if c == SET:
+                turned = pattern[at] == NOT
+                at += turned
+                among = False
+                while pattern[at] != END:
+                    c, at = pattern[at], at + 1
+                    if c == CLASS:
+                        among |= bool(re.fullmatch(list(CLASSES.values())[pattern[at]], chr(k)))
+                        at += 1
+                    if pattern[at] == RANGE:
+                        among |= c <= k <= pattern[at + 1]
+                        at += 2
+                    else:
+                        among |= c == k
+                at += 1
+                if among == turned:
+                    break
+            elif c not in (ONE, k):
+                break
+        else:
+            if not name[of]:
+                return True
+        if again is None:
+            return False
+        at, of = again
+
+
+def named(path, pattern):
+    """The files a pattern names from a path, as that glob finds them: a name that begins with a
+    `.` answers only to a pattern that begins with one."""
+    while pattern:
+        part = pattern[: pattern.index(ord("/"))] if ord("/") in pattern else pattern
+        if any(c >= ALL for c in part):
+            try:
+                names = [".", "..", *(name.decode("latin-1") for name in os.listdir((path or ".").encode("latin-1")))]
+            except OSError:
+                return []
+            return [
+                found
+                for name in names
+                if (not name.startswith(".") or part[0] == ord(".")) and answers_to(name, part)
+                for found in named(path + name, pattern[len(part) :])
+            ]
+        path, pattern = path + "".join(map(chr, part)), pattern[len(part) :]
+        while pattern[:1] == [ord("/")]:
+            path, pattern = path + "/", pattern[1:]
+    return [path] if os.path.lexists(path.encode("latin-1")) else []
+
+
+def from_root(path):
+    """A path sshd is given, from the root: one that is not is from the folder sshd starts in,
+    and systemd starts a service in the root."""
+    return ("" if path.startswith("/") else "/") + path
+
+
+found, files = ["read"], []
+
+
+def read(path, outer, depth):
+    """One file sshd reads, and each file it includes. `outer` is the block the file is included
+    in: None outside every block, or else what the block asks."""
+    if depth > 16:
+        sys.exit(1)
+    try:
+        with open(path.encode("latin-1"), "rb") as file:
+            text = file.read().decode("latin-1")
+    except IsADirectoryError:
+        text = ""
+    # As sshd keeps a file: each line without the blanks before it, and cut at a NUL, which takes
+    # the end of the line with it.
+    text = "".join(line.lstrip(" \t\r").split("\0")[0] for line in re.findall(r"[^\n]*\n?", text))
+    block = outer
+    for line in text.split("\n"):
+        keyword, rest = said(line) or ("", "")
+        if keyword == "match":
+            found.append("match")
+            # A block of an included file holds only where the block it is included in does.
+            block = (outer or ()) + criteria(rest)
+        if keyword not in ("include", "authorizedkeysfile"):
+            continue
+        names = values(rest)
+        # sshd refuses a quote that does not end, an empty name, and an `Include` of nothing.
+        if names is None or "" in names or not names and keyword == "include":
+            sys.exit(1)
+        if keyword == "authorizedkeysfile":
+            # With no name, the line sets nothing, and a later one may.
+            if names:
+                files.append((block, [from_home(name) for name in names]))
+            continue
+        for name in names:
+            # A name that is not a path is one under sshd's folder; one that begins with `~` is
+            # read as it is written, from the folder sshd starts in.
+            pattern = name if name[0] in "/~" else "/etc/ssh/" + name
+            pattern = pattern_of(from_root(pattern))
+            for included in sorted(named(root, pattern)) if pattern else []:
+                read(included, block, depth + 1)
+
+
+# sshd's command line, as its getopt reads it: the last `-f` names its configuration, and each
+# `-o` is a line it reads before any file.
 config, at = "/etc/ssh/sshd_config", 0
 while at < len(arguments) and arguments[at].startswith("-") and arguments[at] not in ("-", "--"):
-    word, at = arguments[at], at + 1
-    for place, letter in enumerate(word[1:], 2):
+    option, at = arguments[at], at + 1
+    for place, letter in enumerate(option[1:], 2):
         # An option of sshd that takes a value: the rest of the word, or the next word.
         if letter in "CEbcfghkopu":
-            value = word[place:]
+            value = option[place:]
             if not value:
                 value, at = arguments[at], at + 1
             if letter == "f":
                 config = value
+            if letter == "o" and (said(value) or ("",))[0] == "authorizedkeysfile":
+                names = values(said(value)[1])
+                if names is None or "" in names:
+                    sys.exit(1)
+                if names:
+                    files.append((None, [from_home(name) for name in names]))
             break
-if not config.startswith("/"):
-    sys.exit(1)
-pending, read, found = [root + config], set(), ["read"]
-while pending:
-    path = pending.pop()
-    if path in read:
-        continue
-    read.add(path)
-    with open(path, encoding="latin-1") as file:
-        lines = file.read().split("\n")
-    for line in lines:
-        said = re.match(r"[\s=]*([a-z]+)(?:[\s=]+|$)(.*)", line.replace('"', ""), re.IGNORECASE)
-        keyword = said[1].lower() if said else ""
-        if keyword == "match":
-            found.append("match")
-        if keyword not in ("include", "authorizedkeysfile"):
+read(root + from_root(config), None, 0)
+
+# The files sshd reads a user's keys from. Of the settings sshd reads for a connection, the first
+# is the one kept: outside every block that is the first of all, and a block's is kept over it.
+for user in homes:
+    outside, blocks, seen = [names for block, names in files if block is None][:1], [], set()
+    for block, names in files:
+        if block is None or block in seen or not logins(user, block):
             continue
-        if re.search(r"""["'\\]""", line):
-            sys.exit(1)
-        for name in said[2].split():
-            if name.startswith("#"):
-                break
-            if keyword == "authorizedkeysfile":
-                found.append("keys " + name)
-            elif name.startswith("~"):
-                sys.exit(1)
-            else:
-                pending += glob.glob(glob.escape(root) + (name if name.startswith("/") else "/etc/ssh/" + name))
-sys.stdout.write("\n".join(found) + "\n")
+        seen.add(block)
+        blocks.append(names)
+        if logins(user, block) == 2:
+            # For every login of the user: sshd keeps for none of them a setting it reads later,
+            # or the one outside every block.
+            outside = []
+            break
+    # sshd reads no file for `none`.
+    found += [
+        f"keys {user} {for_user(name, user)}"
+        for names in outside + blocks
+        for name in names
+        if name.lower() != "none"
+    ]
+sys.stdout.buffer.write("\n".join(found).encode("latin-1") + b"\n")
 PY
 
 sshd_read() {   # what the files sshd reads hold, as the program above prints it, in `files`
@@ -342,16 +687,18 @@ sshd_read() {   # what the files sshd reads hold, as the program above prints it
   # of the instance.
   files=""
   [ "${#arguments[@]}" -gt 0 ] || return 1
-  answer 30 python3 -c "$sshd_files" "$root" "${arguments[@]:1}" || return 1
+  answer 30 python3 -c "$sshd_files" "$root" "root=${home[root]}" "ubuntu=${home[ubuntu]}" \
+    "${arguments[@]:1}" || return 1
   files="$answered"
 }
 
 sshd_settings() {   # the settings of the sshd that runs, as `sshd -T` prints them, in `settings`
-  # As sshd gives them to no connection in particular: what a `Match` block sets is not among
-  # them, and a `Match` block fails a check of its own.
+  # As sshd gives them to no connection in particular: what a `Match` block sets for some
+  # connections only is not among them, and a `Match` block fails a check of its own. sshd is
+  # asked from the root, where systemd starts it: a name on its command line may be one from there.
   settings=""
   [ "${#arguments[@]}" -gt 0 ] || return 1
-  answer 30 sshd -T "${arguments[@]:1}" || return 1
+  answer 30 env --chdir="$root/" sshd -T "${arguments[@]:1}" || return 1
   settings="$answered"
 }
 
@@ -408,44 +755,20 @@ host_keys_after_boot() {   # each host key was written later than the second the
   done
 }
 
-keys_file() {   # keys_file <user> <name>: the file a name of sshd's AuthorizedKeysFile is for that user
-  local name="$2" path=""
-  while [ -n "$name" ]; do
-    case "$name" in
-      %%*) path+="%" name="${name:2}" ;;
-      %h*) path+="${home[$1]}" name="${name:2}" ;;
-      %u*) path+="$1" name="${name:2}" ;;
-      # Another token, the user's number, is one this script does not follow.
-      %*) return 1 ;;
-      *) path+="${name:0:1}" name="${name:1}" ;;
-    esac
-  done
-  [[ "$path" == /* ]] || path="${home[$1]}/$path"
-  printf '%s\n' "$path"
-}
-
 no_authorized_key() {   # a file of authorized keys may be there, as cloud-init leaves one: it holds no key
   local user name file
-  local -a names held
-  # The files sshd reads a user's keys from. With none named, sshd's settings could not be read,
-  # and this check cannot say.
-  read -r -a names <<<"$(setting authorizedkeysfile)"
-  [ "${#names[@]}" -gt 0 ] || return 1
-  # And the files it reads them from for some connections only: every name a file sshd reads
-  # gives, which a `Match` block may give for some users or addresses. With nothing read of
-  # those files, this check cannot say either.
+  local -a held
+  # The files sshd reads a user's keys from come from the files sshd reads: sshd itself prints
+  # their names with nothing between two but a space, which a name may hold. With nothing read of
+  # those files, this check cannot say.
   grep --quiet --line-regexp --fixed-strings read <<<"$files" || return 1
-  while IFS= read -r name; do
-    names+=("$name")
-  done < <(sed -n 's/^keys //p' <<<"$files")
   for user in "${users[@]}"; do
     # The usual files, whatever sshd reads, and the files sshd reads that user's keys from.
     held=("$root${home[$user]}"/.ssh/authorized_keys*)
-    for name in "${names[@]}"; do
-      [ "$name" != none ] || continue
-      file="$(keys_file "$user" "$name")" || return 1
-      held+=("$root$file")
-    done
+    while IFS= read -r name; do
+      [[ "$name" == "keys $user "* ]] || continue
+      held+=("$root${name#"keys $user "}")
+    done <<<"$files"
     for file in "${held[@]}"; do
       [ -e "$file" ] || [ -L "$file" ] || continue
       # grep ends with 1 when every line is empty or a comment, and not when the file cannot be

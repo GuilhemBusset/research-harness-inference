@@ -3,8 +3,9 @@ design, section 4.2).
 
 The script runs here as the image's test runs it, with bash and no argument, against a temporary
 root. `PATH` holds the tools it may call, `ssh-keygen` among them, and stand-ins for the programs
-of an instance: systemd's two commands, sshd, dpkg, Docker, the Systems Manager agent, `runuser`
-and the four harnesses. A call to any other program fails the run. The stand-ins answer as an
+of an instance: systemd's two commands, sshd, dpkg, Docker, the Systems Manager agent, `runuser`,
+the four harnesses, and `id` and `getent` for what the instance knows of a user. A call to any
+other program fails the run. The stand-ins answer as an
 instance started from a good image would, and each fault below changes one thing of it.
 
 Every stand-in also says, on its error output and wherever its own output is not one exact value,
@@ -88,8 +89,11 @@ UBUNTU = "Include /etc/ssh/sshd_config.d/*.conf\nUsePAM yes\n#Match User anoncvs
 OPTIONS = "etc/default/ssh"
 ED25519 = "etc/ssh/ssh_host_ed25519_key"
 
+# The programs of an instance that every run of the script calls, each a stand-in here.
+PROGRAMS = ["systemctl", "busctl", "sshd", "dpkg-query", "docker", "amazon-ssm-agent", "runuser", *HARNESSES]
+
 # The tools the script may call beside the stand-ins.
-TOOLS = ["bash", "python3", "awk", "sed", "grep", "cat", "dirname", "stat", "timeout", "ssh-keygen"]
+TOOLS = ["bash", "python3", "awk", "sed", "grep", "cat", "dirname", "stat", "timeout", "env", "ssh-keygen"]
 
 STAND_IN = '''#!@python@
 """Each program of an instance that test.sh calls, by the name it is called under."""
@@ -98,6 +102,7 @@ import glob
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -130,7 +135,8 @@ def read(lines):
     for line in lines:
         found = re.fullmatch(r"\\s*([A-Za-z]+)(?:\\s*=\\s*|\\s+)(.*?)\\s*", line)
         if found:
-            kept.setdefault(found[1].lower(), []).append(found[2])
+            # A value as sshd prints it: without its quotes, and without a comment after it.
+            kept.setdefault(found[1].lower(), []).append(" ".join(shlex.split(found[2], comments=True)))
     return kept
 
 
@@ -157,7 +163,8 @@ elif name == "sshd":
     # As sshd reads its settings when it is asked for those of no connection in particular: the
     # options of its command line, then its configuration, with each file an `Include` names
     # where the `Include` stands, and the first value read for a keyword is the one kept. A
-    # `Match` block lasts to the end of its file, and what it sets is not among the settings.
+    # `Match` block lasts to the end of its file. What a block sets for some connections is not
+    # among the settings, and what a `Match all` block sets is, over any other value.
     parser = argparse.ArgumentParser()
     parser.add_argument("-T", action="store_true", required=True)
     parser.add_argument("-D", action="store_true")
@@ -167,17 +174,27 @@ elif name == "sshd":
     if not (root / "run/sshd").is_dir():
         refuse(255)
 
-    def lines(file):
+    def named(pattern):
+        """The files a pattern names, as the shell finds them."""
+        listed = 'IFS=; shopt -s nullglob; for found in $1; do echo "$found"; done'
+        found = subprocess.run(["bash", "-c", listed, "bash", pattern], capture_output=True, text=True, check=True)
+        return found.stdout.splitlines()
+
+    def lines(file, outer):
+        """Each line of a file that sets something, with the block it is in: "" for none, "all"
+        for one that is for every connection, "some" for any other."""
+        block = outer
         for line in Path(file).read_text(encoding="utf-8").splitlines():
-            keyword, *names = line.split() or [""]
+            keyword, *values = shlex.split(line, comments=True) or [""]
             if keyword.lower() == "match":
-                return
-            if keyword.lower() != "include":
-                yield line
-                continue
-            for name in names:
-                for included in sorted(glob.glob(f"{root}{'' if name.startswith('/') else '/etc/ssh/'}{name}")):
-                    yield from lines(included)
+                # A block of a file included in a block for some connections is for no more.
+                block = "all" if outer != "some" and [value.lower() for value in values] == ["all"] else "some"
+            elif keyword.lower() == "include":
+                for value in values:
+                    for included in named(f"{root}{'' if value.startswith('/') else '/etc/ssh/'}{value}"):
+                        yield from lines(included, block)
+            else:
+                yield block, line
 
     defaults = {
         "authorizedkeyscommand": ["none"],
@@ -187,7 +204,12 @@ elif name == "sshd":
         "authorizedkeysfile": [".ssh/authorized_keys .ssh/authorized_keys2"],
         "hostkey": [f"/etc/ssh/ssh_host_{kind}_key" for kind in ("rsa", "ecdsa", "ed25519")],
     }
-    for keyword, values in (defaults | read([*given.o, *lines(str(root) + given.f)])).items():
+    # A configuration that is not named from the root is one of the folder sshd is started in.
+    config = Path(str(root) + given.f) if given.f.startswith("/") else Path.cwd() / given.f
+    found = list(lines(config, ""))
+    kept = defaults | read([*given.o, *(line for block, line in found if not block)])
+    kept |= read(line for block, line in found if block == "all")
+    for keyword, values in kept.items():
         for value in values if keyword == "hostkey" else values[:1]:
             print(keyword, value)
     print("versionaddendum", said)
@@ -201,6 +223,13 @@ elif name == "docker" and arguments == ["version", "--format", "{{.Server.Versio
     print(instance["docker"])
 elif name == "amazon-ssm-agent" and arguments == ["-version"]:
     print("SSM Agent version:", instance["agent"])
+elif name == "id" and arguments[:-1] == ["--groups", "--name", "--zero", "--"] and arguments[-1] in instance["users"]:
+    print(*instance["users"][arguments[-1]]["groups"], sep="\\0", end="\\0")
+elif name == "id" and arguments[:-1] == ["--user", "--"] and arguments[-1] in instance["users"]:
+    print(instance["users"][arguments[-1]]["number"])
+elif name == "getent" and arguments[:-1] == ["passwd", "--"] and arguments[-1] in instance["users"]:
+    user = instance["users"][arguments[-1]]
+    print(arguments[-1], "x", user["number"], user["number"], "", user["home"], "/usr/sbin/nologin", sep=":")
 elif name == "runuser" and arguments[:1] == ["--login"] and arguments[2:] == ["ubuntu"]:
     # As runuser does with `--command`: the user's shell runs in a session of its own, and when
     # runuser is told to end it ends that shell, and nothing the shell started.
@@ -277,7 +306,7 @@ class Instance:
         stand_in = self.state / "stand-in"
         stand_in.write_text(STAND_IN.replace("@python@", sys.executable), encoding="utf-8")
         stand_in.chmod(0o755)
-        for name in ("systemctl", "busctl", "sshd", "dpkg-query", "docker", "amazon-ssm-agent", "runuser", *HARNESSES):
+        for name in (*PROGRAMS, "id", "getent"):
             (self.bin / name).symlink_to(stand_in)
 
         address = ".".join(str(secrets.randbelow(250) + 1) for _ in range(4))
@@ -294,6 +323,12 @@ class Instance:
             "instance_connect": True,
             "unit": UNIT,
             "environment": [],
+            # What the instance knows of a user: the two of a host, and one that holds others' keys.
+            "users": {
+                "root": {"number": 0, "home": "/root", "groups": ["root"]},
+                "ubuntu": {"number": 1000, "home": "/home/ubuntu", "groups": ["ubuntu", "adm", "sudo"]},
+                "keys": {"number": 990, "home": "/var/lib/keys", "groups": ["keys"]},
+            },
             "silent": [],
             "lingers": [],
             "workers": [],
@@ -412,6 +447,8 @@ A_KEY = "ssh-ed25519 {key} someone\n"
 ANOTHER_KEY = "ssh-ed25519 " + base64.b64encode(secrets.token_bytes(51)).decode() + " root\n"
 
 MATCH = "sshd-no-match-block"
+# A block for one user, which changes none of the settings sshd gives to no connection in particular.
+BLOCK = "Match User root\n    PermitTTY no\n"
 
 # Each fault: the one check it fails, and what it changes of the instance. A version one digit
 # longer than its pin begins with the pin.
@@ -466,7 +503,7 @@ FAULTS: dict[str, tuple[str, Callable[[Instance], None]]] = {
     ),
     "a Match block in sshd's configuration itself": (
         MATCH,
-        file(CONFIG, UBUNTU + "match host {host}\n    AuthenticationMethods any\n"),
+        file(CONFIG, UBUNTU + "match host {host}\n    X11Forwarding no\n"),
     ),
     "a Match block in a file that an included file includes, by a name under sshd's folder": (
         MATCH,
@@ -475,11 +512,61 @@ FAULTS: dict[str, tuple[str, Callable[[Instance], None]]] = {
             file("etc/ssh/more/keys.conf", "Match User ubuntu\n    AuthorizedKeysFile .ssh/more\n"),
         ),
     ),
+    "a Match block in an included file whose name is not ASCII": (
+        MATCH,
+        every(file(LAST, "Include extras/sécurité.conf\n"), file("etc/ssh/extras/sécurité.conf", BLOCK)),
+    ),
+    "a Match block in a file included by a pattern with a class of characters": (
+        MATCH,
+        every(file(LAST, "Include extras/[[:digit:]]*.conf\n"), file("etc/ssh/extras/10-policy.conf", BLOCK)),
+    ),
+    # sshd's own reading of a pattern: only a `!` turns a set around, so a `^` is one of this set.
+    "a Match block in a file included by a pattern with a set that holds a ^": (
+        MATCH,
+        every(file(LAST, "Include extras/[^a]*.conf\n"), file("etc/ssh/extras/a.conf", BLOCK)),
+    ),
+    "a Match block in a file included by a name in quotes": (
+        MATCH,
+        every(
+            file(LAST, 'Include "extras/local settings.conf"\n'),
+            file("etc/ssh/extras/local settings.conf", BLOCK),
+        ),
+    ),
     "a Match block in the configuration sshd's command line names": (
         MATCH,
         every(
             answers(unit=[*SSHD, "-f", "/etc/ssh/other_config", *EIC, *EIC_USER, "$SSHD_OPTS"]),
-            file("etc/ssh/other_config", UBUNTU + "Match all\n    KbdInteractiveAuthentication yes\n"),
+            file("etc/ssh/other_config", UBUNTU + BLOCK),
+        ),
+    ),
+    "a Match block in the configuration sshd's command line names from the folder sshd starts in": (
+        MATCH,
+        every(
+            answers(unit=[*SSHD, "-f", "etc/ssh/other_config", *EIC, *EIC_USER, "$SSHD_OPTS"]),
+            file("etc/ssh/other_config", UBUNTU + BLOCK),
+        ),
+    ),
+    # The block is the one fault: no key is held by root or ubuntu in a file sshd reads for them.
+    "a Match block that names an empty file of keys, in quotes": (
+        MATCH,
+        every(
+            file(LAST, 'Match User ubuntu\n    AuthorizedKeysFile ".ssh/their keys"\n'),
+            file("home/ubuntu/.ssh/their keys", ""),
+        ),
+    ),
+    "a Match block for another user, with a key in that user's file": (
+        MATCH,
+        every(
+            file(LAST, "Match User nobody\n    AuthorizedKeysFile /etc/ssh/service-keys/nobody\n"),
+            file("etc/ssh/service-keys/nobody", A_KEY),
+        ),
+    ),
+    "a Match block for every connection that reads no file of keys, over a file sshd is told": (
+        MATCH,
+        every(
+            file(FIRST, "AuthorizedKeysFile /etc/ssh/keys/%u\n"),
+            file("etc/ssh/keys/root", A_KEY),
+            file(LAST, "Match all\n    AuthorizedKeysFile none\n"),
         ),
     ),
     "a host key older than the boot": ("host-keys-after-boot", written("ssh_host_rsa_key.pub", -86400)),
@@ -511,9 +598,16 @@ FAULTS: dict[str, tuple[str, Callable[[Instance], None]]] = {
     ),
     "an authorized key of ubuntu": ("no-authorized-key", file("home/ubuntu/.ssh/authorized_keys", A_KEY)),
     "an authorized key of root": ("no-authorized-key", file("root/.ssh/authorized_keys2", "# cloud\n" + A_KEY)),
-    "an authorized key of ubuntu in a file sshd is told": (
+    "an authorized key of ubuntu in a file sshd is told, by a name in quotes": (
         "no-authorized-key",
-        every(file(FIRST, "AuthorizedKeysFile .ssh/keys\n"), file("home/ubuntu/.ssh/keys", A_KEY)),
+        every(file(FIRST, 'AuthorizedKeysFile ".ssh/their keys"\n'), file("home/ubuntu/.ssh/their keys", A_KEY)),
+    ),
+    "an authorized key of ubuntu in a file sshd's command line names": (
+        "no-authorized-key",
+        every(
+            answers(unit=[*SSHD, "-o", "AuthorizedKeysFile=none /etc/ssh/keys/%u", *EIC, *EIC_USER, "$SSHD_OPTS"]),
+            file("etc/ssh/keys/ubuntu", A_KEY),
+        ),
     ),
     "an authorized key of root in a folder for every user's": (
         "no-authorized-key",
@@ -585,17 +679,53 @@ def test_sshd_is_asked_with_its_options_as_systemd_gives_them(tmp_path: Path, un
 
 
 @pytest.mark.parametrize(
-    ("block", "keys"),
+    "change",
     [
-        ("Match User ubuntu Address {other}\n    AuthorizedKeysFile .ssh/sibling\n", "home/ubuntu/.ssh/sibling"),
-        ("match address {other}\n\tauthorizedkeysfile=none /etc/ssh/keys/%u # theirs\n", "etc/ssh/keys/root"),
+        every(
+            file(LAST, 'Include "extras/local settings.conf" none/*.conf\n'),
+            file("etc/ssh/extras/local settings.conf", "LogLevel INFO\n"),
+        ),
+        answers(unit=[*UNIT, "-f", "etc/ssh/sshd_config"]),
+        every(
+            file(FIRST, "AuthorizedKeysFile = '.ssh/their keys' none # no other\n"),
+            file("home/ubuntu/.ssh/their keys", "# none yet\n"),
+        ),
+    ],
+    ids=["a file included by a name in quotes", "a configuration named from sshd's folder", "an empty file of keys"],
+)
+def test_settings_written_in_another_way_that_sshd_reads_pass_every_check(
+    tmp_path: Path, change: Callable[[Instance], None]
+) -> None:
+    instance = Instance(tmp_path)
+    change(instance)
+
+    ended = instance.run()
+
+    assert ended.checks() == dict.fromkeys(CHECKS, "passed")
+    assert ended.status == 0
+
+
+@pytest.mark.parametrize(
+    ("block", "keys", "theirs"),
+    [
+        ("Match User ubuntu Address {other}\n    AuthorizedKeysFile .ssh/sibling\n", "home/ubuntu/.ssh/sibling", True),
+        ("match address {other}\n\tauthorizedkeysfile=none /etc/ssh/keys/%u # theirs\n", "etc/ssh/keys/root", True),
+        ("Match User root\n    AuthorizedKeysFile ~root/.ssh/custom\n", "root/.ssh/custom", True),
+        ('Match User ubuntu\n    AuthorizedKeysFile ".ssh/their keys"\n', "home/ubuntu/.ssh/their keys", True),
+        ("Match Group sudo\n    AuthorizedKeysFile /etc/ssh/keys/%u-%U\n", "etc/ssh/keys/ubuntu-1000", True),
+        ("Match Address {other}\n    AuthorizedKeysFile ~keys/%u\n", "var/lib/keys/root", True),
+        # A file sshd reads for no login of root or of ubuntu: for another user, for a group that
+        # root is not in, and for every user but the one whose name the file has.
+        ("Match User nobody Address {other}\n    AuthorizedKeysFile /etc/ssh/keys/root\n", "etc/ssh/keys/root", False),
+        ("Match Group sudo\n    AuthorizedKeysFile /etc/ssh/keys/%u\n", "etc/ssh/keys/root", False),
+        ("Match User !ubuntu,*\n    AuthorizedKeysFile %h/.ssh/kept\n", "home/ubuntu/.ssh/kept", False),
     ],
 )
-def test_an_authorized_key_that_a_match_block_names_the_file_of_fails_its_check_too(
-    tmp_path: Path, block: str, keys: str
+def test_a_key_in_a_file_a_match_block_names_fails_its_check_too_when_the_block_is_for_root_or_ubuntu(
+    tmp_path: Path, block: str, keys: str, theirs: bool
 ) -> None:
-    # Two faults: the block, and a key sshd reads for the connections the block is for, here those
-    # from another address than the instance's. sshd names that file for no other connection.
+    # The block is one fault. A key in the file it names is another when sshd reads that file for
+    # some login of root or ubuntu, here one from another address than the instance's.
     instance = Instance(tmp_path)
     other = ".".join(str(255 - int(part)) for part in instance.identity["address"].split("."))
     instance.write(LAST, block.format(other=other))
@@ -603,24 +733,25 @@ def test_an_authorized_key_that_a_match_block_names_the_file_of_fails_its_check_
 
     ended = instance.run()
 
-    assert ended.failed() == {MATCH, "no-authorized-key"}
+    assert ended.failed() == ({MATCH, "no-authorized-key"} if theirs else {MATCH})
     assert ended.status != 0
     assert ended.errors == ""
     assert ended.identity["key"] not in ended.output
 
 
-def test_a_file_of_keys_named_in_a_way_the_script_does_not_follow_passes_neither_check(tmp_path: Path) -> None:
+def test_a_match_block_for_every_connection_fails_the_check_of_a_setting_it_changes_too(tmp_path: Path) -> None:
+    # sshd gives what a `Match all` block sets to every connection, over what it read before.
     instance = Instance(tmp_path)
-    instance.write(LAST, 'Match User ubuntu\n    AuthorizedKeysFile ".ssh/their keys"\n')
+    instance.write(LAST, "Match all\n    KbdInteractiveAuthentication yes\n")
 
     ended = instance.run()
 
-    assert ended.failed() == {MATCH, "no-authorized-key"}
+    assert ended.failed() == {MATCH, "sshd-kbd-interactive-authentication"}
     assert ended.status != 0
 
 
 # What sshd's settings decide: with none read, each of these checks fails. Its command line is
-# read first, and names its configuration: without it, the check of a `Match` block fails too.
+# read first, and names its configuration: without it, the checks of the files sshd reads fail too.
 SSHD_CHECKS = {
     "sshd-authorized-keys-command",
     "sshd-authentication-methods",
@@ -628,8 +759,8 @@ SSHD_CHECKS = {
     "sshd-kbd-interactive-authentication",
     "host-key-ed25519",
     "host-keys-after-boot",
-    "no-authorized-key",
 }
+FILES_CHECKS = {MATCH, "no-authorized-key"}
 
 
 def test_one_run_names_every_failure(outcome: Callable[..., Outcome]) -> None:
@@ -647,8 +778,8 @@ def test_one_run_names_every_failure(outcome: Callable[..., Outcome]) -> None:
         ("docker", {"docker-daemon"}),
         ("amazon-ssm-agent", {"agent-version"}),
         ("dpkg-query", {"instance-connect-installed"}),
-        ("systemctl", {"agent-active", MATCH} | SSHD_CHECKS),
-        ("busctl", {MATCH} | SSHD_CHECKS),
+        ("systemctl", {"agent-active"} | FILES_CHECKS | SSHD_CHECKS),
+        ("busctl", FILES_CHECKS | SSHD_CHECKS),
         ("sshd", SSHD_CHECKS),
         ("codex", {"harness-codex"}),
     ],
@@ -675,8 +806,8 @@ def test_a_program_that_does_not_end_fails_its_checks_and_the_others_still_run(
         ("home/ubuntu/.ssh/authorized_keys", {"no-authorized-key"}),
         (ED25519, {"host-key-ed25519"}),
         (ED25519 + ".pub", {"host-key-ed25519"}),
-        (OPTIONS, {MATCH} | SSHD_CHECKS),
-        (CONFIG, {MATCH} | SSHD_CHECKS),
+        (OPTIONS, FILES_CHECKS | SSHD_CHECKS),
+        (CONFIG, FILES_CHECKS | SSHD_CHECKS),
         ("proc/stat", {"host-keys-after-boot"}),
     ],
 )
@@ -753,7 +884,7 @@ def test_the_output_names_nothing_of_the_instance(outcome: Callable[..., Outcome
 
     for ended in runs:
         # Every stand-in was called, and each says the five values on its error output.
-        assert ended.calls == {"systemctl", "busctl", "sshd", "dpkg-query", "docker", "amazon-ssm-agent", "runuser", *HARNESSES}
+        assert ended.calls == set(PROGRAMS)
         for name, value in ended.identity.items():
             assert value not in ended.output + ended.errors, name
     # Made at each run: no two instances share a value.
