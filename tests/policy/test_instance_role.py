@@ -25,9 +25,11 @@ Manager agent register and open its channels, and nothing else. The hosts' role 
 
 - a statement that allows names only the five actions, each by its name: a wildcard, `NotAction`
   and an action that is not written out may each be another action;
-- each of the five is allowed by a statement, and no statement that denies may name it: a denial
-  is read on any resource and under any condition, and its wildcard, its `NotAction` that leaves
-  the action out and its action that is not written out may each deny it;
+- each of the five is allowed by a statement on every resource, `*` written out, and under no
+  condition: a grant on a resource of its own or under a condition is not shown to reach the agent;
+- no statement that denies may name one of the five: a denial is read on any resource and under any
+  condition, and its wildcard, its `NotAction` that leaves the action out and its action that is
+  not written out may each deny it;
 - the app holds one such role, and no more: without the tag a role is not bound, so an app with no
   role so tagged is refused.
 """
@@ -385,7 +387,11 @@ def violations(templates: Templates) -> list[Finding]:
 
 
 def allows(statement: Mapping[str, Any], action: str) -> bool:
-    """Whether a statement that allows is shown to allow the action, read as IAM reads it."""
+    """Whether a statement that allows is shown to allow the action, read as IAM reads it, on every
+    resource and under no condition. `NotResource`, a resource that is not `*` written out and any
+    condition may each leave the agent's call out."""
+    if "Condition" in statement or "*" not in as_list(statement.get("Resource", [])):
+        return False
     if "Action" in statement:
         return any(
             isinstance(named, str) and fnmatchcase(action.lower(), named.lower())
@@ -652,6 +658,9 @@ def five(*also: str, without: str = "") -> dict[str, Any]:
     return allow(*(action for action in HOSTS_ACTIONS if action != without), *also)
 
 
+CHANNEL = "ssmmessages:OpenDataChannel"
+
+
 @pytest.mark.parametrize(
     ("given", "expected"),
     [
@@ -672,6 +681,33 @@ def five(*also: str, without: str = "") -> dict[str, Any]:
             hosts_template([{"Effect": "Allow", "NotAction": "iam:*", "Resource": "*"}]),
             [OTHER_ACTION],
             id="NotAction",
+        ),
+        pytest.param(
+            hosts_template([five(without=CHANNEL), allow(CHANNEL) | {"Resource": "arn:aws:s3:::example.com"}]),
+            [lacks(CHANNEL)],
+            id="ssmmessages:OpenDataChannel on one bucket only",
+        ),
+        pytest.param(
+            hosts_template([five(without=CHANNEL), allow(CHANNEL) | {"Resource": {"Ref": "Chosen"}}]),
+            [lacks(CHANNEL)],
+            id="ssmmessages:OpenDataChannel on a resource chosen at deployment",
+        ),
+        pytest.param(
+            hosts_template([five(without=CHANNEL), {"Effect": "Allow", "Action": CHANNEL, "NotResource": "*"}]),
+            [lacks(CHANNEL)],
+            id="ssmmessages:OpenDataChannel on NotResource",
+        ),
+        pytest.param(
+            hosts_template(
+                [five(without=CHANNEL), allow(CHANNEL) | {"Condition": {"Bool": {"aws:SecureTransport": "true"}}}]
+            ),
+            [lacks(CHANNEL)],
+            id="ssmmessages:OpenDataChannel under a condition",
+        ),
+        pytest.param(
+            hosts_template([five(), allow(CHANNEL) | {"Resource": "arn:aws:s3:::example.com"}]),
+            [],
+            id="one of the five on a resource also",
         ),
         pytest.param(
             hosts_template([five(), deny(Action="ssmmessages:OpenDataChannel")]),
