@@ -41,8 +41,9 @@ build, the whole of one and nothing else:
 **What is granted later.** Each grant is made by the construct that creates its resource, once
 both exist (`rhi.pools.role`). The execution role's start of an instance names no subnet and no
 security group here, so no build can run yet: the construct that creates the image's
-infrastructure configuration grants its subnet and its security group, each by its ARN, and the
-one that creates the components grants their read to the build instance's role. No statement
+infrastructure configuration grants its subnet and its security group, each by its ARN, and, to
+the build instance's role, the read of the components and of the archive they download, which
+`rhi.hosts.image` creates and grants to nobody. No statement
 names a launch template, and none may: the execution role starts no instance from the hosts'
 template, and none in a seat (`tests/policy/test_pipeline.py`).
 
