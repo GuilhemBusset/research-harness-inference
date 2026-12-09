@@ -14,14 +14,18 @@
 # that cannot be read fails the checks that need it, and so do settings of sshd that cannot be
 # read.
 #
-# No program of the instance is waited for without end: one that gives no answer is ended, its
-# check fails, and the checks after it still run.
+# Nothing of the instance is waited for without end. A program that has not ended in its time is
+# ended, whatever it has printed by then, and a file is read by a program held to the same time.
+# The check that needed it fails, and the checks after it still run.
 #
 # RHI_IMAGE_TEST_ROOT and RHI_IMAGE_TEST_WAIT are for the tests, which run the script against a
-# temporary root: the files of the instance are read under the first, and the second is the
+# temporary root: the files of the instance are read under the first, and the second is the whole
 # seconds a program is waited for, in place of each wait written here.
 
 set -u
+
+# Only a check's line is printed: what the shell itself or a program would say of an error is not.
+exec </dev/null 2>/dev/null
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 versions="$here/versions.toml"
@@ -41,8 +45,28 @@ bounded() {   # bounded <seconds> <command>...: the command, ended when it has n
   timeout --kill-after=5 "${RHI_IMAGE_TEST_WAIT:-$1}" "${@:2}"
 }
 
+answer() {   # answer <seconds> <command>...: what the command printed, in `answered`, without the newlines that end it
+  # It fails, and `answered` is empty, when the command failed or was ended: what a program printed
+  # before it had to be ended is no answer.
+  local got marked reader
+  answered=""
+  # Read up to a mark written once the command has ended, not to the end of its output: a program
+  # that the command started can hold that output open long after the command has ended.
+  IFS= read -r -d '' -t "$((${RHI_IMAGE_TEST_WAIT:-$1} + 10))" got < <(
+    bounded "$@"
+    status="$?"
+    printf '\0'
+    exit "$status"
+  )
+  marked="$?" reader="$!"
+  [ "$marked" -eq 0 ] || return 1
+  # The command's own status: a NUL it printed is not the mark of an end.
+  wait "$reader" || return 1
+  answered="${got%"${got##*[!$'\n']}"}"
+}
+
 pins() {   # pins <table>: every `name=version` of a table of versions.toml, as install.sh reads them
-  awk -v table="[$1]" '
+  bounded 30 awk -v table="[$1]" '
     /^#/ { next }
     /^\[/ { inside = ($0 == table); next }
     inside && / = "/ { gsub(/"/, ""); print $1 "=" $3; found = 1 }
@@ -65,28 +89,31 @@ agent_active() {
 agent_version() {
   local version
   version="$(pin amazon-ssm-agent version)" || return 1
-  bounded 30 amazon-ssm-agent -version | grep --quiet --line-regexp --fixed-strings "SSM Agent version: $version"
+  answer 30 amazon-ssm-agent -version || return 1
+  grep --quiet --line-regexp --fixed-strings "SSM Agent version: $version" <<<"$answered"
 }
 
 docker_daemon() {   # the daemon answers, with the engine's version: its package's, less the epoch and the revision
-  local version answered
+  local version
   version="$(pin docker.packages docker-ce)" || return 1
   version="${version#*:}"
   version="${version%%-*}"
   # The command fails when the daemon refuses, and is ended when the daemon gives no answer at all.
-  answered="$(bounded 30 docker version --format '{{.Server.Version}}')" || return 1
+  answer 30 docker version --format '{{.Server.Version}}' || return 1
   [ "$answered" = "$version" ]
 }
 
 # --- Instance Connect, and the settings of the sshd that runs.
 
 instance_connect_installed() {
-  [ "$(bounded 30 dpkg-query --show --showformat='${db:Status-Status}' ec2-instance-connect)" = installed ]
+  answer 30 dpkg-query --show --showformat='${db:Status-Status}' ec2-instance-connect || return 1
+  [ "$answered" = installed ]
 }
 
-# The command systemd starts sshd with, each argument ended by a NUL. It reads three properties of
-# sshd's unit as busctl prints them, one JSON value on a line: the unit's command, each argument
-# whole, the unit's own variables, and the files it reads more from. It puts the variables in as
+# The command systemd starts sshd with, each argument on a line of its own, after a `=`. It reads
+# three properties of sshd's unit as busctl prints them, one JSON value on a line: the unit's
+# command, each argument whole, the unit's own variables, and the files it reads more from. An
+# argument that holds a newline is one this script does not follow. It puts the variables in as
 # systemd does when it starts the command (systemd.service(5), "Command lines"; systemd.exec(5),
 # EnvironmentFile=): `$NAME` as a word of its own becomes the words of the value, split at blanks
 # with quotes kept together and then removed; `${NAME}` within a word becomes the value as it is.
@@ -201,7 +228,7 @@ def words(value):
     return found if word is None else [*found, word]
 
 
-(command,), settings, files = (json.loads(line)["data"] for line in sys.stdin if line.strip())
+(command,), settings, files = (json.loads(line)["data"] for line in sys.argv[2].splitlines() if line.strip())
 environment = dict(setting.split("=", 1) for setting in settings)
 for path, optional in files:
     try:
@@ -222,28 +249,32 @@ for word in command[1]:
                 word,
             )
         )
-sys.stdout.write("".join(argument + "\0" for argument in arguments))
+if any("\n" in argument for argument in arguments):
+    sys.exit(1)
+sys.stdout.write("".join("=" + argument + "\n" for argument in arguments))
 PY
 
-sshd_settings() {   # sshd_settings [<user>]: the effective settings of the sshd that runs, as `sshd -T` prints them
+sshd_settings() {   # sshd_settings [<user>]: the effective settings of the sshd that runs, as `sshd -T` prints them, in `answered`
   # Instance Connect gives sshd its command for a user's keys on sshd's command line, in the
   # unit systemd starts it from, and sshd keeps an option of its command line before any file's.
   # So sshd is asked for its settings with the arguments systemd gives it: they are then those of
   # the sshd that runs, cloud-init's file of this boot included. With a user, they are the
   # settings of a login of that user: a `Match` block for that user or one of its groups counts.
   local arguments=()
+  answered=""
   # sshd answers a connection only once its unit has started, and reads its settings only where
   # its unit's runtime folder exists. A start of a unit that runs changes nothing.
-  bounded 30 systemctl start ssh.service || return 1
-  mapfile -d '' -t arguments < <(
-    bounded 30 busctl --json=short get-property org.freedesktop.systemd1 \
-      /org/freedesktop/systemd1/unit/ssh_2eservice org.freedesktop.systemd1.Service \
-      ExecStart Environment EnvironmentFiles |
-      python3 -c "$sshd_command" "$root"
-  )
+  bounded 30 systemctl start ssh.service >/dev/null || return 1
+  answer 30 busctl --json=short get-property org.freedesktop.systemd1 \
+    /org/freedesktop/systemd1/unit/ssh_2eservice org.freedesktop.systemd1.Service \
+    ExecStart Environment EnvironmentFiles || return 1
+  # Held to a time as well: it reads files of the instance.
+  answer 30 python3 -c "$sshd_command" "$root" "$answered" || return 1
   # The first is sshd itself. With none, the command could not be read.
-  [ "${#arguments[@]}" -gt 0 ] || return 1
-  bounded 30 sshd -T ${1:+-C "user=$1"} "${arguments[@]:1}"
+  [ -n "$answered" ] || return 1
+  mapfile -t arguments <<<"$answered"
+  arguments=("${arguments[@]#=}")
+  answer 30 sshd -T ${1:+-C "user=$1"} "${arguments[@]:1}"
 }
 
 setting() {   # setting <user or nothing> <keyword>: each value sshd gives the keyword, one on a line
@@ -262,13 +293,14 @@ sshd_setting() {   # sshd_setting <keyword> <value>: exactly that value, for a l
 # --- What the image must not hold: an SSH host key, an authorized key, an inference key.
 
 host_key_ed25519() {   # the key the enrolment prints: sshd presents it, it is an ed25519 key, and its public half is its own
-  local key=/etc/ssh/ssh_host_ed25519_key derived
+  local key=/etc/ssh/ssh_host_ed25519_key
   local -a made=() held=()
   setting "" hostkey | grep --quiet --line-regexp --fixed-strings "$key" || return 1
   # The public half, made again from the private one: its type, then the key.
-  derived="$(ssh-keygen -y -f "$root$key")" || return 1
-  read -r -a made <<<"$derived"
-  read -r -a held <"$root$key.pub"
+  answer 30 ssh-keygen -y -f "$root$key" || return 1
+  read -r -a made <<<"$answered"
+  answer 30 cat "$root$key.pub" || return 1
+  read -r -a held <<<"$answered"
   [ "${made[0]-}" = ssh-ed25519 ] && [ -n "${made[1]-}" ] &&
     [ "${held[0]-} ${held[1]-}" = "${made[0]} ${made[1]}" ]
 }
@@ -276,7 +308,8 @@ host_key_ed25519() {   # the key the enrolment prints: sshd presents it, it is a
 host_keys_after_boot() {   # each host key was written later than the second the instance booted in
   local boot key file written
   local -a files=()
-  boot="$(awk '$1 == "btime" { print $2 }' "$root/proc/stat")"
+  answer 30 awk '$1 == "btime" { print $2 }' "$root/proc/stat" || return 1
+  boot="$answered"
   [[ "$boot" =~ ^[0-9]+$ ]] || return 1
   # The keys sshd presents, wherever its settings put them, each with its public half. With none
   # named, sshd's settings could not be read, and this check cannot say.
@@ -324,8 +357,9 @@ no_authorized_key() {   # a file of authorized keys may be there, as cloud-init 
     done
     for file in "${files[@]}"; do
       [ -e "$file" ] || [ -L "$file" ] || continue
-      # grep ends with 1 when every line is empty or a comment.
-      grep --quiet --invert-match --extended-regexp '^[[:space:]]*(#|$)' "$file"
+      # grep ends with 1 when every line is empty or a comment, and not when the file cannot be
+      # read or gives nothing to read in grep's time.
+      bounded 30 grep --quiet --invert-match --extended-regexp '^[[:space:]]*(#|$)' "$file"
       [ "$?" -eq 1 ] || return 1
     done
   done
@@ -342,14 +376,15 @@ no_inference_key() {   # the key file of the rhi CLI, where rhi_cli.store keeps 
 # --- The harnesses.
 
 harness() {   # harness <command> <its name in versions.toml>: as a student starts it, it prints its pin
-  local version printed word found=1
+  local version word found=1
   local -a words=()
   version="$(pin harnesses "$2")" || return 1
-  # In a login shell of ubuntu, as a student's own. A harness that does not end has failed.
-  printed="$(bounded 60 runuser --login --command="$1 --version" ubuntu)" || return 1
+  # In a login shell of ubuntu, as a student's own. A harness that does not end has failed,
+  # whatever it printed, and it is waited for no longer because a program it started goes on.
+  answer 60 runuser --login --command="$1 --version" ubuntu || return 1
   # Whatever it prints around it, it prints its pin and no other version: every word that begins
   # as a version does is the pin and nothing more, and there is one.
-  read -r -d '' -a words <<<"$printed"
+  read -r -d '' -a words <<<"$answered"
   for word in "${words[@]}"; do
     [[ "$word" =~ ^[vV]?[0-9]+\.[0-9] ]] || continue
     [ "$word" = "$version" ] || return 1
@@ -366,7 +401,8 @@ failed=0
 # that needs them fails.
 declare -A settings=()
 for login in "" "${users[@]}"; do
-  settings["login:$login"]="$(sshd_settings ${login:+"$login"} </dev/null 2>/dev/null)" || settings["login:$login"]=""
+  settings["login:$login"]=""
+  sshd_settings ${login:+"$login"} && settings["login:$login"]="$answered"
 done
 
 check() {   # check <name> <command>...: the check's line. Nothing the command prints is printed.

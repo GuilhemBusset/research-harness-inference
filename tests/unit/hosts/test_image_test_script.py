@@ -16,6 +16,7 @@ which `ssh-keygen` makes, and the fingerprint is that key's.
 from __future__ import annotations
 
 import base64
+import contextlib
 import functools
 import hashlib
 import json
@@ -23,6 +24,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -83,7 +85,7 @@ OPTIONS = "etc/default/ssh"
 ED25519 = "etc/ssh/ssh_host_ed25519_key"
 
 # The tools the script may call beside the stand-ins.
-TOOLS = ["bash", "python3", "awk", "sed", "grep", "dirname", "stat", "timeout", "ssh-keygen"]
+TOOLS = ["bash", "python3", "awk", "sed", "grep", "cat", "dirname", "stat", "timeout", "ssh-keygen"]
 
 STAND_IN = '''#!@python@
 """Each program of an instance that test.sh calls, by the name it is called under."""
@@ -91,6 +93,8 @@ import argparse
 import json
 import os
 import re
+import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -108,6 +112,7 @@ if name in instance["silent"]:
     # A program that gives no answer: it outlasts any run of the script that waits for it.
     time.sleep(300)
 SSHD_UNIT = ["org.freedesktop.systemd1", "/org/freedesktop/systemd1/unit/ssh_2eservice"]
+status = 0
 
 
 def refuse(status=1):
@@ -125,7 +130,7 @@ def read(lines):
 
 
 if name == "systemctl" and arguments == ["is-active", "--quiet", "amazon-ssm-agent.service"]:
-    sys.exit(0 if instance["agent_active"] else 3)
+    status = 0 if instance["agent_active"] else 3
 elif name == "systemctl" and arguments == ["start", "ssh.service"]:
     # The unit's runtime folder, which sshd refuses to go without.
     (root / "run/sshd").mkdir(parents=True, exist_ok=True)
@@ -189,18 +194,42 @@ elif name == "docker" and arguments == ["version", "--format", "{{.Server.Versio
 elif name == "amazon-ssm-agent" and arguments == ["-version"]:
     print("SSM Agent version:", instance["agent"])
 elif name == "runuser" and arguments[:1] == ["--login"] and arguments[2:] == ["ubuntu"]:
+    # As runuser does with `--command`: the user's shell runs in a session of its own, and when
+    # runuser is told to end it ends that shell, and nothing the shell started.
     option, _, command = arguments[1].partition("=")
     if option != "--command":
         refuse()
-    os.execvpe("bash", ["bash", "-c", command], os.environ | {"RHI_TEST_USER": "ubuntu"})
+    user = os.environ | {"RHI_TEST_USER": "ubuntu"}
+    shell = subprocess.Popen(["bash", "-c", command], start_new_session=True, env=user)
+
+    def end(*_):
+        shell.terminate()
+        sys.exit(143)
+
+    signal.signal(signal.SIGTERM, end)
+    status = shell.wait()
 elif name in instance["harnesses"] and arguments == ["--version"] and os.environ.get("RHI_TEST_USER") == "ubuntu":
     if instance["harnesses"][name] is None:
         refuse()
     print(instance["harnesses"][name])
     # All but the address, which has the form of a version.
     print(*(value for what, value in identity.items() if what != "address"))
+    if name in instance["workers"]:
+        # A harness that waits for a program it started, which holds the harness's output open
+        # and leaves a file when it ends by itself.
+        sys.stdout.flush()
+        worker = "import sys, time; time.sleep(20); open(sys.argv[1], 'w').close()"
+        started = subprocess.Popen([sys.executable, "-c", worker, str(state / "worker-ended")])
+        (state / "worker").write_text(str(started.pid), encoding="utf-8")
+        started.wait()
 else:
     refuse()
+if name in instance["lingers"]:
+    # A program that answers and does not end: it too outlasts any run of the script.
+    sys.stdout.flush()
+    time.sleep(300)
+if status:
+    sys.exit(status)
 '''
 
 
@@ -258,6 +287,8 @@ class Instance:
             "unit": UNIT,
             "environment": [],
             "silent": [],
+            "lingers": [],
+            "workers": [],
             "harnesses": {
                 command: printed.format(VERSIONS["harnesses"][name]) for command, (name, printed) in HARNESSES.items()
             },
@@ -545,6 +576,7 @@ SSHD_CHECKS = {
 }
 
 
+@pytest.mark.parametrize("answer", ["silent", "lingers"])
 @pytest.mark.parametrize(
     ("program", "failed"),
     [
@@ -557,16 +589,59 @@ SSHD_CHECKS = {
         ("codex", {"harness-codex"}),
     ],
 )
-def test_a_program_that_gives_no_answer_fails_its_checks_and_the_others_still_run(
-    tmp_path: Path, program: str, failed: set[str]
+def test_a_program_that_does_not_end_fails_its_checks_and_the_others_still_run(
+    tmp_path: Path, program: str, failed: set[str], answer: str
 ) -> None:
     # The run ends long before the program would: the script stops waiting for it, and goes on.
+    # A program that is "silent" gives no answer, and one that "lingers" gives the right one and
+    # does not end: what it printed before it was ended passes nothing.
     instance = Instance(tmp_path)
-    instance.answers["silent"] = [program]
+    instance.answers[answer] = [program]
 
     ended = instance.run(wait=1)
 
     assert ended.failed() == failed
+    assert ended.status != 0
+    assert ended.errors == ""
+
+
+@pytest.mark.parametrize(
+    ("path", "failed"),
+    [
+        ("home/ubuntu/.ssh/authorized_keys", {"no-authorized-key"}),
+        (ED25519, {"host-key-ed25519"}),
+        (ED25519 + ".pub", {"host-key-ed25519"}),
+        (OPTIONS, SSHD_CHECKS),
+        ("proc/stat", {"host-keys-after-boot"}),
+    ],
+)
+def test_a_file_that_gives_nothing_to_read_fails_its_checks_and_the_others_still_run(
+    tmp_path: Path, path: str, failed: set[str]
+) -> None:
+    # A pipe that no one writes to, where the file is: a program that opens it waits without end.
+    instance = Instance(tmp_path)
+    (instance.root / path).unlink()
+    os.mkfifo(instance.root / path)
+
+    ended = instance.run(wait=1)
+
+    assert ended.failed() == failed
+    assert ended.status != 0
+    assert ended.errors == ""
+
+
+def test_a_harness_is_waited_for_no_longer_than_its_time_when_a_program_it_started_goes_on(tmp_path: Path) -> None:
+    instance = Instance(tmp_path)
+    instance.answers["workers"] = ["codex"]
+
+    ended = instance.run(wait=1)
+
+    # The program codex started has not ended by itself: the run did not wait for it.
+    waited = (instance.state / "worker-ended").exists()
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(int((instance.state / "worker").read_text(encoding="utf-8")), signal.SIGKILL)
+    assert not waited
+    assert ended.failed() == {"harness-codex"}
     assert ended.status != 0
     assert ended.errors == ""
 
