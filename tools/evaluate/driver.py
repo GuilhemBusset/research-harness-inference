@@ -92,6 +92,7 @@ import stat
 import struct
 import tempfile
 import threading
+import time
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -546,9 +547,12 @@ class Driver:
         return listener
 
     def close(self, *, wait: float | None = 60.0) -> None:
-        """Stops listening and gives the socket up, then waits up to `wait` seconds for the runs.
-        The root is given up once every run and connection of this driver has ended: a run still
-        going is resumed by the next driver of the root after that. Closing again does nothing more."""
+        """Stops listening and gives the socket up, then waits up to `wait` seconds in all (`None`:
+        without limit) for this driver's runs and connections to end. When none is going, the root
+        is given up before this returns. When one still is, which a `wait` of 0 does not wait for,
+        this returns with the root held: a thread gives it up once the last has ended, and a run
+        still going is resumed by the next driver of the root after that. Closing again waits
+        again."""
         self._stopping.set()
         server = self._server
         if server is not None and server is not threading.current_thread():
@@ -562,12 +566,26 @@ class Driver:
             self.socket_path.unlink(missing_ok=True)
         if held is not None:
             os.close(held)
-        for thread in self._busy():
-            thread.join(wait)
-        if not self._busy():
-            self._release_root()
-        else:
-            threading.Thread(target=self._release_root_when_idle, name="evaluate-driver-handover", daemon=True).start()
+        deadline = None if wait is None else time.monotonic() + wait
+        # Listed again after each join: one may have begun, or outlived the join, since the last list.
+        # The clock is read on both sides of the list. Before it: only one listed after the wait
+        # passed is left to the handover, never one that ended within it while this thread was kept
+        # from running. After it: no join begins once the wait has passed.
+        while True:
+            late = deadline is not None and time.monotonic() >= deadline
+            busy = self._busy()
+            if not busy:
+                self._release_root()
+                return
+            if late:
+                handover = threading.Thread(
+                    target=self._release_root_when_idle, name="evaluate-driver-handover", daemon=True
+                )
+                handover.start()
+                return
+            left = None if deadline is None else deadline - time.monotonic()
+            if left is None or left > 0:
+                busy[0].join(left)
 
     def _busy(self) -> list[threading.Thread]:
         """This driver's runs and connections still going, but the calling thread."""
@@ -582,10 +600,12 @@ class Driver:
         self._release_root()
 
     def _release_root(self) -> None:
+        """Gives the root up. The lock is closed under the guard: when two threads ask at once (a
+        `close`, and the handover an earlier one left), each returns only once the root is free."""
         with self._guard:
             held, self._root_lock = self._root_lock, None
-        if held is not None:
-            os.close(held)
+            if held is not None:
+                os.close(held)
 
     def serve_forever(self) -> None:
         """Starts the driver and keeps it until the process is interrupted or terminated. The runs
