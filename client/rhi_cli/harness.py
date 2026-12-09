@@ -55,8 +55,6 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from rhi_cli import files
-
 HELPER = ("rhi", "token")
 NAME = "rhi"
 # How full, in tokens, Claude Code lets a session's context get before it compacts it.
@@ -99,9 +97,7 @@ def default_model(models: Any) -> str | None:
 def _read(path: Path) -> str:
     """The file's text; empty when there is no file."""
     try:
-        with path.open(encoding="utf-8") as opened:
-            files.reading(opened.fileno())  # never half of what a write is giving the file
-            return opened.read()
+        return path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return ""
     except (OSError, UnicodeDecodeError) as error:
@@ -109,17 +105,10 @@ def _read(path: Path) -> str:
 
 
 def _write(path: Path, text: str) -> None:
-    # The text is made into the file's bytes first: JSON can hold half of a character's escape,
-    # which is no text that UTF-8 writes.
-    try:
-        data = text.encode("utf-8")
-    except UnicodeEncodeError as error:
-        raise HarnessError(f"{path} holds text that cannot be written again: it is left as it is.") from error
-    # The file a link leads to is the one written, so that a file a student keeps as a link stays
-    # one; its mode, its access list and its other names stay too (`rhi_cli.files`).
+    # In place, so that a file a student keeps as a link, or with a mode of their own, stays so.
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        files.write(Path(os.path.realpath(path)), data)
+        path.write_text(text, encoding="utf-8")
     except OSError as error:
         raise HarnessError(f"{path} cannot be written.") from error
 

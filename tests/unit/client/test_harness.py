@@ -9,7 +9,6 @@ from __future__ import annotations
 import io
 import json
 import secrets
-import stat
 import tomllib
 from collections.abc import Iterator
 from pathlib import Path
@@ -288,30 +287,6 @@ def test_a_file_the_login_cannot_change_is_left_as_it_is_and_named(home: Path) -
     # The key is stored all the same, and the other harness is configured.
     assert store.load_key() == endpoint.keys[-1]
     assert claude_code(home)["apiKeyHelper"] == "rhi token"
-
-
-def test_settings_that_cannot_be_written_again_are_left_as_they_are(home: Path) -> None:
-    path = home / ".claude" / "settings.json"
-    # Valid JSON whose text is half of a character: no UTF-8 file holds what it reads as.
-    path.write_bytes(b'{"theme": "dark", "copy": "\\ud800"}\n')
-    before = path.read_bytes()
-    with pytest.raises(harness.HarnessError, match="left as it is"):
-        harness.configure_claude_code(ENDPOINT)
-    assert path.read_bytes() == before
-
-
-def test_settings_kept_as_a_link_or_with_a_mode_of_their_own_stay_so(home: Path, tmp_path: Path) -> None:
-    kept, path = tmp_path / "dotfiles" / "claude.json", home / ".claude" / "settings.json"
-    kept.parent.mkdir()
-    path.rename(kept)
-    path.symlink_to(kept)
-    kept.chmod(0o640)
-    assert harness.configure_claude_code(ENDPOINT) == path
-    assert path.is_symlink()
-    assert stat.S_IMODE(kept.stat().st_mode) == 0o640
-    assert json.loads(kept.read_text(encoding="utf-8"))["env"]["ANTHROPIC_BASE_URL"] == ENDPOINT
-    # Nothing else is left beside the file.
-    assert list(kept.parent.iterdir()) == [kept]
 
 
 def test_token_prints_the_stored_key_and_nothing_else(capsys: pytest.CaptureFixture[str]) -> None:

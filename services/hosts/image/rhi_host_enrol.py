@@ -15,19 +15,18 @@ host. The script:
   the type and base64 body of the host's ed25519 SSH public host key, without the file's comment,
   which names the host.
 
-Run again with the same address, it writes nothing and prints the same two lines. A key file that
-is there is never replaced: of two runs at once, one stores its key and both print the hash of
-that one. Everything is checked before anything is written, and the CLI writes a file's content
-whole beside it before the file changes, or puts back what the file held where it has to write
-into the file itself (`rhi_cli.files`): a write that cannot finish, on a full disk say, leaves the
-settings and the configuration as they were and no part of a key, so the next run can do what
-this one could not. Writes and readings of one file take turns there, so a run beside this one
-waits while a file is written or put back, and what it then reads and writes is whole: a run that
-fails undoes nothing of one that enrols. The two lines are printed once the files hold the key and
+Run again with the same address, it writes nothing and prints the same two lines. Everything is
+checked before anything is written, and the two lines are printed once the files hold the key and
 the address. A run that cannot do all of it prints nothing on standard output, says why in one
-fixed sentence on standard error and exits 1. The key is never printed, and no sentence quotes
-the address or a file's content, a failure nobody foresaw included: what Run Command records is a
-hash and a public key.
+fixed sentence on standard error and exits 1; a key file that is there is left as it is. The key
+is never printed, and no sentence quotes the address or a file's content, a failure nobody foresaw
+included: what Run Command records is a hash and a public key.
+
+One run at a time: the host issuer sends the command again when the one it sent timed out, and
+that one may still be running. From before it reads or writes any of those files until it ends,
+a run holds an exclusive lock on a file of its own in the CLI's folder, so a second run waits for
+the first, then finds its key and prints the same hash. The lock is the whole answer to runs that
+overlap: nothing else here guards a file against another process that writes it meanwhile.
 
 A host holds the standard library and the CLI's package, not `rhi_common`. So the form of a key and
 its hash, which `services/common/rhi_common/keys.py` decides for the issuer and the gateway, are
@@ -40,13 +39,16 @@ which runs it on that environment's interpreter.
 from __future__ import annotations
 
 import base64
+import contextlib
+import fcntl
 import hashlib
+import os
 import re
 import secrets
 import string
 import sys
 import zlib
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
 from pathlib import Path
 
 from rhi_cli import harness, login, store
@@ -57,6 +59,9 @@ HOST_KEY_TYPE = b"ssh-ed25519"
 # What the base64 body of such a key holds: the type's name, then the 32 bytes of the key, each
 # after its length.
 _HOST_KEY_START = len(HOST_KEY_TYPE).to_bytes(4) + HOST_KEY_TYPE + (32).to_bytes(4)
+
+# The file a run holds its lock on, in the CLI's folder. It holds nothing and is never removed.
+LOCK_FILE = "rhi-host-enrol.lock"
 
 # A key's form, as rhi_common.keys writes it: the prefix, 40 random characters, and the CRC-32 of
 # both as 6 digits in base 62.
@@ -151,10 +156,28 @@ def _stored_config() -> store.Config:
         raise Refusal("the rhi CLI's configuration cannot be read: it is left as it is.") from error
 
 
-def enrol(arguments: Sequence[str]) -> tuple[str, str]:
-    """Do what the module says; return the hash of the stored key and the host's SSH public host key."""
+@contextlib.contextmanager
+def _one_run_at_a_time() -> Generator[None]:
+    """Hold the exclusive lock of a run, after waiting for the run that holds it to end."""
+    try:
+        folder = store.config_dir()
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock = os.open(folder / LOCK_FILE, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError as error:
+        raise Refusal("the rhi CLI's folder cannot hold the lock of this run.") from error
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        except OSError as error:
+            raise Refusal("the lock of this run cannot be taken.") from error
+        yield
+    finally:
+        os.close(lock)  # which gives the lock up, as the end of the process does
+
+
+def enrol(address: str) -> tuple[str, str]:
+    """Do what the module says, under the lock; return the hash of the stored key and the host's SSH public host key."""
     # Everything that can be checked, before anything is written.
-    address = _address(arguments)
     host_key = _host_key()
     key = _stored_key()
     config = _stored_config()
@@ -168,36 +191,30 @@ def enrol(arguments: Sequence[str]) -> tuple[str, str]:
         if key is None:
             # The folder may be older than this run, with another mode: the key goes into one
             # that only its owner can open.
-            folder = store.config_dir()
-            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-            folder.chmod(0o700)
-            # Made only if no file is there: a run that stored its key meanwhile keeps it, and
-            # this run prints the hash of that one.
-            store.create_key_file(make_key())
+            store.config_dir().chmod(0o700)
+            key = make_key()
+            store.save_key_file(key)
         if config.endpoint != address:
             store.save_config(store.Config(endpoint=address, installation=config.installation))
     except OSError as error:
         raise Refusal("the key or the rhi CLI's configuration cannot be written.") from error
-    # What the files hold now is what the CLI reads: the hash is of the key `rhi token` prints.
-    stored = _stored_key()
-    if stored is None:
-        raise Refusal("the key file is not there after it was written.")
-    if _stored_config().endpoint != address:
-        raise Refusal("the rhi CLI's configuration does not hold the address after it was written.")
-    return hash_of(stored), host_key
+    return hash_of(key), host_key
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run with the process's arguments by default; the exit status."""
     try:
-        digest, host_key = enrol(sys.argv[1:] if argv is None else argv)
+        address = _address(sys.argv[1:] if argv is None else argv)  # which reads no file
+        with _one_run_at_a_time():
+            digest, host_key = enrol(address)
+            sys.stdout.write(f"{digest}\n{host_key}\n")
+            sys.stdout.flush()
     except Refusal as refusal:
         print(f"rhi-host-enrol: {refusal}", file=sys.stderr)
         return 1
     except Exception as error:  # noqa: BLE001 - a traceback quotes what failed, which may be the address or a file's content
         print(f"rhi-host-enrol: the run failed ({type(error).__name__}).", file=sys.stderr)
         return 1
-    sys.stdout.write(f"{digest}\n{host_key}\n")
     return 0
 
 

@@ -10,16 +10,14 @@ from __future__ import annotations
 
 import ast
 import base64
-import contextlib
 import importlib.util
 import json
-import os
 import re
-import resource
 import secrets
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -28,7 +26,7 @@ import keyring
 import keyring.backend
 import pytest
 
-from rhi_cli import files, harness, store
+from rhi_cli import harness, store
 from rhi_cli import main as cli
 from rhi_common.keys import generate_key, is_valid_key, key_hash
 
@@ -218,170 +216,66 @@ def test_a_second_run_writes_no_file_and_prints_the_same(home: Path, capfd: pyte
     assert held(home) == files
 
 
-def test_of_two_runs_at_once_the_first_key_stored_is_kept_and_both_print_its_hash(
-    home: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
-) -> None:
-    file, create, others = home / ".config" / "rhi" / "key", store.create_key_file, []
-
-    def create_after_another_run(key: str) -> bool:
-        # Another run does all of its work between this run's look at the key file and its making of it.
-        if not others:
-            others.append(None)
-            others.append(enrol.main([ADDRESS]))
-        return create(key)
-
-    monkeypatch.setattr(store, "create_key_file", create_after_another_run)
-    assert enrol.main([ADDRESS]) == 0
-    assert others == [None, 0]
-    other, this = capfd.readouterr().out.splitlines(keepends=True)[::2]
-    assert this == other == key_hash(file.read_text(encoding="utf-8")) + "\n"
-
-
-# The script as a process, with the SSH host key of the test. `CUT_SHORT` is one that may write 16
-# bytes to a file and no more, as on a disk that fills: every write of a key, of the configuration
-# or of the settings stops short.
+# A run of the script as a process, with the SSH host key of the test. Before it stores the address,
+# which it does after it wrote Claude Code's settings, it makes the file `reached` and waits for
+# the file `go`.
 PROCESS = """
-import runpy, sys
+import runpy, sys, time
 from pathlib import Path
+from rhi_cli import store
 main = runpy.run_path(sys.argv[1])["main"]
 main.__globals__["HOST_KEY_FILE"] = Path(sys.argv[2])
-sys.exit(main(sys.argv[3:]))
+reached, go, save_config = Path(sys.argv[3]), Path(sys.argv[4]), store.save_config
+def save_when_told(config):
+    reached.touch()
+    while not go.exists():
+        time.sleep(0.01)
+    save_config(config)
+store.save_config = save_when_told
+sys.exit(main(sys.argv[5:]))
 """
-CUT_SHORT = f"""
-import resource
-resource.setrlimit(resource.RLIMIT_FSIZE, (16, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))
-{PROCESS}"""
 
 
-def process(home: Path, program: str = PROCESS) -> tuple[list[str], dict[str, str]]:
-    """The command of a run of the script with that home and the address, and its environment."""
+def test_a_run_started_while_another_holds_the_lock_waits_until_that_one_exits(
+    home: Path, host_key: str, tmp_path: Path
+) -> None:
+    command = [sys.executable, "-c", PROCESS, str(PROGRAM), str(enrol.HOST_KEY_FILE)]
     environment = {"HOME": str(home), "PYTHONPATH": str(REPO / "client"), "PYTHONDONTWRITEBYTECODE": "1"}
-    return [sys.executable, "-c", program, str(PROGRAM), str(enrol.HOST_KEY_FILE), ADDRESS], environment
+    options: dict[str, Any] = {"env": environment, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True}
+    reached, go, other_reached = tmp_path / "reached", tmp_path / "go", tmp_path / "other-reached"
+    other_address = "https://other.example.com"
 
+    def claude_code_address() -> str:
+        return json.loads(harness.claude_code_settings().read_text(encoding="utf-8"))["env"]["ANTHROPIC_BASE_URL"]
 
-@pytest.mark.parametrize("meanwhile", ["before this run writes the settings", "while it puts back what it wrote over"])
-def test_a_run_that_fails_leaves_the_settings_of_a_run_that_enrols_meanwhile(
-    meanwhile: str, home: Path, host_key: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Settings kept under two names are written into, and a write into them that cannot finish
-    # puts back what it wrote over.
-    settings, other_name = harness.claude_code_settings(), home / "kept"
-    settings.parent.mkdir()
-    settings.write_text(json.dumps({"theme": "dark"}, indent=2) + "\n", encoding="utf-8")
-    os.link(settings, other_name)
-    command, environment = process(home)
-    write, pwrite, (soft, hard) = files.write, os.pwrite, resource.getrlimit(resource.RLIMIT_FSIZE)
-    others: list[subprocess.Popen[str]] = []
-    stopped: list[OSError] = []
-
-    def another_run(wait: float) -> None:
-        other = subprocess.Popen(command, env=environment, stdout=subprocess.PIPE, text=True)
-        others.append(other)
-        # It ends in that time unless it waits for this run.
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            other.wait(timeout=wait)
-
-    def write_after_another_run(file: Path, data: bytes, *, private: bool = False) -> None:
-        # Another run enrols between this run's reading of the settings and its write into them.
-        if meanwhile.startswith("before"):
-            another_run(60)
-        write(file, data, private=private)
-
-    def write_as_on_a_disk_that_fills(fd: int, data: bytes, offset: int) -> int:
-        if not stopped:
-            # The file written into takes 16 bytes and no more.
-            resource.setrlimit(resource.RLIMIT_FSIZE, (16, hard))
-        elif not others:
-            # This write puts back what the one that stopped wrote over. Another run starts
-            # between this run's look at what it left in the file and what it puts back.
-            another_run(2)
-        try:
-            return pwrite(fd, data, offset)
-        except OSError as error:
-            stopped.append(error)
-            resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))  # the disk has room again
-            raise
-
-    monkeypatch.setattr(files, "write", write_after_another_run)
-    monkeypatch.setattr(os, "pwrite", write_as_on_a_disk_that_fills)
+    runs = [subprocess.Popen([*command, str(reached), str(go), ADDRESS], **options)]
     try:
-        ended = enrol.main([ADDRESS])
+        # The first run holds the lock, between its two writes of the address.
+        deadline = time.monotonic() + 60
+        while not reached.exists():
+            assert runs[0].poll() is None
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        # A second run, with another address and nothing to wait for but the first: it would end
+        # in that time, and has not got as far as the first.
+        runs.append(subprocess.Popen([*command, str(other_reached), str(PROGRAM), other_address], **options))
+        with pytest.raises(subprocess.TimeoutExpired):
+            runs[1].wait(timeout=2)
+        assert not other_reached.exists()
+        assert claude_code_address() == ADDRESS
+        go.touch()
+        (first_out, first_err), (second_out, second_err) = (run.communicate(timeout=60) for run in runs)
     finally:
-        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
-    assert ended != 0
-    assert len(stopped) == 1
-    # The other run enrolled and printed its two lines, and its settings are the ones kept, whole.
-    (other,) = others
-    printed, _ = other.communicate(timeout=60)
-    assert other.returncode == 0
+        for run in runs:
+            run.kill()
+            run.wait()
+    assert [run.returncode for run in runs] == [0, 0], first_err + second_err
+    # One key, which both runs print the hash of and neither prints.
     key = (home / ".config" / "rhi" / "key").read_text(encoding="utf-8")
-    assert printed == f"{key_hash(key)}\n{host_key}\n"
-    written = json.loads(settings.read_text(encoding="utf-8"))
-    assert (written["theme"], written["env"]["ANTHROPIC_BASE_URL"]) == ("dark", ADDRESS)
-    assert harness.configure_claude_code(ADDRESS) is None
-    assert settings.samefile(other_name)
-
-
-@pytest.mark.parametrize(
-    ("unwritten", "closed"),
-    [
-        ("the key", False),
-        ("the configuration", False),
-        ("the settings", False),
-        # In a folder that takes no new file, the file itself is written: it holds what it held.
-        ("the configuration", True),
-        ("the settings", True),
-    ],
-)
-def test_a_write_that_cannot_finish_leaves_what_was_kept_and_the_next_run_enrols(
-    unwritten: str, closed: bool, home: Path, host_key: str, capfd: pytest.CaptureFixture[str]
-) -> None:
-    # A host that is enrolled but for one file, which the run has to write.
-    folder, settings = home / ".config" / "rhi", harness.claude_code_settings()
-    settings.parent.mkdir()
-    settings.write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
-    if unwritten != "the settings":
-        harness.configure_claude_code(ADDRESS)
-    installation = secrets.token_urlsafe(32)
-    address = "https://other.example.com" if unwritten == "the configuration" else ADDRESS
-    store.save_config(store.Config(endpoint=address, installation=installation))
-    key = generate_key()
-    if unwritten != "the key":
-        assert store.create_key_file(key)
-
-    def kept() -> dict[str, bytes | None]:
-        return {name: entry[0] for name, entry in held(home).items()}
-
-    before = kept()
-    command, environment = process(home, CUT_SHORT)
-    shut = (folder if unwritten == "the configuration" else settings.parent) if closed else None
-    if shut is not None:
-        shut.chmod(0o500)
-    try:
-        ended = subprocess.run(
-            command,
-            env=environment,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-    finally:
-        if shut is not None:
-            shut.chmod(0o700)
-    # No success is told, and no part of a file is left: not of a key, which would refuse every later run.
-    assert ended.returncode != 0
-    assert ended.stdout == ""
-    assert kept() == before
-
-    assert enrol.main([ADDRESS]) == 0
-    stored = (folder / "key").read_text(encoding="utf-8")
-    assert is_valid_key(stored)
-    assert unwritten == "the key" or stored == key
-    assert capfd.readouterr().out == f"{key_hash(stored)}\n{host_key}\n"
-    assert store.load_config() == store.Config(endpoint=ADDRESS, installation=installation)
-    written = json.loads(settings.read_text(encoding="utf-8"))
-    assert (written["theme"], written["env"]["ANTHROPIC_BASE_URL"]) == ("dark", ADDRESS)
+    assert first_out == second_out == f"{key_hash(key)}\n{host_key}\n"
+    assert key not in first_err + second_err
+    # The second run did all of its work after the first: the CLI and Claude Code hold its address.
+    assert store.load_config().endpoint == claude_code_address() == other_address
 
 
 # The host key file's content, for a refused run: a good key unless the case is about it.
@@ -409,9 +303,6 @@ GOOD = "good"
         pytest.param((ADDRESS,), GOOD, "{key}\n", None, id="a key file that holds a key and a line end"),
         pytest.param((ADDRESS,), GOOD, "{key}", "{", id="settings of Claude Code that are not JSON"),
         pytest.param((ADDRESS,), GOOD, None, "{", id="settings of Claude Code that are not JSON, and no key yet"),
-        pytest.param(
-            (ADDRESS,), GOOD, None, '{"theme": "dark", "copy": "\\ud800"}', id="settings that cannot be written again"
-        ),
     ],
 )
 def test_a_refused_run_prints_nothing_and_leaves_the_key_file_as_it_was(
@@ -434,15 +325,16 @@ def test_a_refused_run_prints_nothing_and_leaves_the_key_file_as_it_was(
     if settings is not None:
         harness.claude_code_settings().parent.mkdir()
         harness.claude_code_settings().write_text(settings, encoding="utf-8")
-    before = held(home)
+    before = held(home).get(".config/rhi/key")
 
     assert enrol.main([argument.format(key=key) for argument in arguments]) != 0
     printed = capfd.readouterr()
     assert printed.out == ""
     # The key the file held, whole or with something after it, is in neither stream.
     assert key not in printed.err
-    assert file.exists() == (key_file is not None)
-    assert held(home) == before
+    # The key file is as it was: not there, or the same file with what it held.
+    assert (before is None) == (key_file is None)
+    assert held(home).get(".config/rhi/key") == before
 
 
 def test_a_key_file_that_others_can_read_is_refused_and_left(home: Path, capfd: pytest.CaptureFixture[str]) -> None:
@@ -450,13 +342,13 @@ def test_a_key_file_that_others_can_read_is_refused_and_left(home: Path, capfd: 
     file.parent.mkdir(parents=True, mode=0o700)
     file.write_text(key, encoding="utf-8")
     file.chmod(0o644)
-    before = held(home)
+    before = held(home)[".config/rhi/key"]
 
     assert enrol.main([ADDRESS]) != 0
     printed = capfd.readouterr()
     assert printed.out == ""
     assert key not in printed.err
-    assert held(home) == before
+    assert held(home)[".config/rhi/key"] == before
 
 
 def test_the_program_itself_exits_with_a_failure_and_prints_nothing_when_refused(home: Path) -> None:

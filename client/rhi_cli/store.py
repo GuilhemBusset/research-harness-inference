@@ -20,8 +20,6 @@ import keyring
 import keyring.errors
 from keyring.backends import fail
 
-from rhi_cli import files
-
 # The keychain entry: one key per installation, so one entry per user of the machine.
 SERVICE = "rhi"
 USERNAME = "api-key"
@@ -47,12 +45,13 @@ def _private_folder() -> Path:
 
 
 def _write_private(path: Path, text: str) -> None:
-    """Write a file that only its owner can read or write, whatever the umask or an older mode.
-
-    A link at `path` is refused, and a write that cannot finish leaves what the file held
-    (`rhi_cli.files`).
-    """
-    files.write(path, text.encode("utf-8"), private=True)
+    """Write a file that only its owner can read or write, whatever the umask or an older mode."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, text.encode("utf-8"))
+    finally:
+        os.close(fd)
 
 
 def _read_private(path: Path) -> str | None:
@@ -67,7 +66,6 @@ def _read_private(path: Path) -> str | None:
         status = os.fstat(fd)
         if status.st_uid != os.getuid() or stat.S_IMODE(status.st_mode) & 0o077:
             raise StoreError(f"{path} can be read by other users: it is not used. Delete it and run rhi login again.")
-        files.reading(fd)  # never half of what a write is giving the file
         with os.fdopen(fd, encoding="utf-8", closefd=False) as file:
             return file.read()
     finally:
@@ -86,9 +84,7 @@ def load_config() -> Config:
     """The stored configuration; an empty one before the first login."""
     path = config_dir() / CONFIG_FILE
     try:
-        with path.open(encoding="utf-8") as opened:
-            files.reading(opened.fileno())  # never half of what a write is giving the file
-            text = opened.read()
+        text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return Config()
     try:
@@ -135,23 +131,13 @@ def save_key(key: str) -> str:
     return str(path)
 
 
-def create_key_file(key: str) -> bool:
-    """Store the key in the file unless the file is there, whatever keychain there is; whether it was stored.
+def save_key_file(key: str) -> None:
+    """Store the key in the file, whatever keychain there is.
 
     For a machine that makes its own key and keeps it in the file: an agent host, where
-    `rhi-host-enrol` runs. A file that is there is never replaced, so of two runs at once one
-    stores its key and the other is told that a key is kept already. The file is there only once
-    it holds the whole key: a call that fails leaves none, and the next one can store its key.
+    `rhi-host-enrol` runs.
     """
-    path = _private_folder() / KEY_FILE
-    whole = files.whole(path, key.encode("utf-8"), 0o600)
-    try:
-        os.link(whole, path)  # refused when anything is at `path`; what it puts there is the whole key
-    except FileExistsError:
-        return False
-    finally:
-        whole.unlink(missing_ok=True)
-    return True
+    _write_private(_private_folder() / KEY_FILE, key)
 
 
 def load_key_file() -> str | None:
