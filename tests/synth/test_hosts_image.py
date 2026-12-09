@@ -195,7 +195,7 @@ exit "$RHI_TEST_STATUS"
 def test_a_component_downloads_the_archive_and_runs_its_script_from_the_unpacked_root(
     hosts: Built, tmp_path: Path, phase: str
 ) -> None:
-    from rhi.hosts.image import UNPACKED, build_archive
+    from rhi.hosts.image import REBOOT, UNPACKED, build_archive
 
     _, component, document = hosts.component(phase)
     assert component["Platform"] == "Linux"
@@ -216,13 +216,18 @@ def test_a_component_downloads_the_archive_and_runs_its_script_from_the_unpacked
     script = commands.replace(fetched["destination"], str(downloaded)).replace(UNPACKED, str(unpacked))
     assert fetched["destination"] not in script
     assert UNPACKED not in script
-    for status in (0, 7):
+    # Image Builder's bash action fails its step on any status but 0 and one: it reads 194 as a
+    # request to restart the instance and run the step again.
+    assert REBOOT == 194
+    for status in (0, 1, 7, REBOOT):
         build_archive(downloaded, repo=tmp_path / "repo")
         record.unlink(missing_ok=True)
         environment = os.environ | {"RHI_TEST_RECORD": str(record), "RHI_TEST_STATUS": str(status)}
         ran = subprocess.run(["bash", "-c", script], env=environment, cwd=tmp_path, check=False)
-        # The script's failure is the commands' failure, which fails the step and so the image.
-        assert ran.returncode == status
+        # The script's failure, whatever its status, is the commands' failure, which fails the
+        # step and so the image: never the status that asks for a restart.
+        assert (ran.returncode == 0) == (status == 0)
+        assert ran.returncode != REBOOT
         # Its own script and not the other, by bash, with no argument, from the unpacked root, as
         # the user the commands run as: Image Builder runs them as root.
         expected = [SCRIPTS[phase], "0", str(unpacked), "bash", str(os.getuid())]

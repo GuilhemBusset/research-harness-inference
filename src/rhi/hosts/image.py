@@ -21,9 +21,12 @@ archive from its object with Image Builder's S3 download action, unpacks it, and
 with bash from the unpacked root, with no argument: `install.sh` in the phase `build`, on the
 build instance, and `test.sh` in the phase `test`, on the instance Image Builder starts from the
 new image. Image Builder runs a Linux component as root. The commands stop at the first that
-fails, so a script's failure is the step's, and a step that fails fails the image. What the
-commands wrote is removed once the script has passed: the image holds what `install.sh` installed
-and nothing of the build's own files. Nothing of this project is fetched from the network.
+fails, so a script's failure is the step's, and a step that fails fails the image. Whatever
+status a script fails with, the commands end with `FAILED`: Image Builder reads one status,
+`REBOOT`, as a request to restart the instance and run the step again, so a script that ended
+with it would not fail the image. What the commands wrote is removed once the script has passed:
+the image holds what `install.sh` installed and nothing of the build's own files. Nothing of this
+project is fetched from the network.
 
 **The recipe.** The build component, then the test component, on one version of the Ubuntu 24.04
 x86-64 image that Image Builder publishes: `PARENT_NAME` at `PARENT_VERSION`, in an ARN built from
@@ -108,6 +111,12 @@ SCRIPTS = {"build": "install.sh", "test": "test.sh"}
 # Where a component downloads the archive on the instance, and where it unpacks it.
 DOWNLOADED = "/tmp/rhi-hosts-image.tar"
 UNPACKED = "/tmp/rhi-hosts-image"
+# The status the commands of a component end with when their script fails, whatever the script's
+# own, and the one status they must never end with: Image Builder's bash action restarts the
+# instance and runs its step again when its commands end with `REBOOT`, where every other status
+# but 0 fails the step.
+FAILED = 1
+REBOOT = 194
 # What stands for the address of the archive's object in the text a component's name is made from.
 ADDRESS = "s3://archive"
 
@@ -142,6 +151,7 @@ def document(phase: str, source: str = ADDRESS) -> str:
     """The text of the component of `phase`, which downloads the archive from `source`.
 
     One multi-line command: bash reads it as one script, which `set -eu` ends at its first failure.
+    The script's failure ends it with `FAILED`, never with the script's own status.
     """
     return f"""\
 name: {NAME}-{phase}
@@ -165,7 +175,7 @@ phases:
               mkdir {UNPACKED}
               tar --extract --file {DOWNLOADED} --directory {UNPACKED} --no-same-owner
               cd {UNPACKED}
-              bash {SCRIPTS[phase]}
+              bash {SCRIPTS[phase]} || exit {FAILED}
               cd /
               rm -rf {UNPACKED} {DOWNLOADED}
 """
