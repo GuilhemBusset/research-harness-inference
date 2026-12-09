@@ -6,13 +6,15 @@ Stand-ins answer for EC2, Systems Manager and the SDK's session, and three small
 temporary `PATH` for `ssh`, `ssh-keygen` and `session-manager-plugin`. The stand-ins have no method
 the module should not call, so such a call fails the test, and no request leaves the process. The
 clock and the sleep are the test's: nothing waits. Where the SDK's own behaviour matters, its
-retries, the launch call goes through a client of the pinned SDK whose network is a stand-in too.
+retries, its reading of an answer and what it logs, the launch call goes through a client of the
+pinned SDK whose network is a stand-in too.
 """
 
 from __future__ import annotations
 
 import ast
 import hashlib
+import logging
 import os
 import re
 import signal
@@ -22,14 +24,15 @@ import time
 from fnmatch import fnmatchcase
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import parse_qs
 
 import pytest
 from botocore import UNSIGNED
 from botocore.awsrequest import AWSResponse
 from botocore.config import Config
-from botocore.exceptions import ClientError, ReadTimeoutError
+from botocore.credentials import CredentialProvider, DeferredRefreshableCredentials
+from botocore.exceptions import ClientError, CredentialRetrievalError, ReadTimeoutError
 from botocore.httpsession import URLLib3Session
 from botocore.session import Session
 
@@ -271,11 +274,13 @@ class Wired(Ec2):
     """The same stage, whose launch calls go through a client of the pinned SDK: the SDK's own
     handling of an answer, its retries included, is then part of what a test sees. The stand-in
     answers each request the SDK sends, in place of the network. `wire` holds the subnet and the
-    client token of each request."""
+    client token of each request, and `garbled` what an answer the SDK cannot read holds in place
+    of the instance EC2 started."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         super().__init__()
         self.wire: list[tuple[str, str]] = []
+        self.garbled: str | None = None
         self.asked: dict[str, Any] = {}
         self.sdk = Session().create_client("ec2", region_name=REGION, config=Config(signature_version=UNSIGNED))
         self.meta = self.sdk.meta
@@ -300,7 +305,7 @@ class Wired(Ec2):
             )
         else:
             status = 200
-            answer = (
+            answer = self.garbled or (
                 "<RunInstancesResponse><instancesSet><item>"
                 f"<instanceId>{instance['InstanceId']}</instanceId>"
                 "</item></instancesSet></RunInstancesResponse>"
@@ -396,6 +401,7 @@ def test_the_launch_call(programs: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     assert hosts_fixture.SEAT_TAG == constants("src/rhi/hosts/seats.py")["SEAT_TAG"]
     assert hosts_fixture.HOST_TAG == constants("src/rhi/hosts/connect.py")["HOST_TAG"]
     assert hosts_fixture.PRIVATE == constants("src/rhi/network/vpc.py")["PRIVATE"]
+    assert hosts_fixture.ZONES == constants("src/rhi/network/vpc.py")["ZONES"] == len(SUBNETS)
 
     # One call, with exactly these parameters, then a read of the state every second.
     world = World(programs)
@@ -514,6 +520,8 @@ def test_the_launch_call(programs: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     assert missing(lambda world: world.ec2.groups.pop(1)) is Refusal.NO_FIXTURE
     assert missing(lambda world: world.ec2.groups.pop(2)) is Refusal.NO_FIXTURE
     assert missing(lambda world: world.ec2.subnets.__delitem__(slice(2, None))) is Refusal.NO_FIXTURE
+    # The VPC has a private subnet in each of its three zones: two of them are a part missing.
+    assert missing(lambda world: world.ec2.subnets.pop()) is Refusal.NO_FIXTURE
     assert missing(far_seat) is Refusal.NO_FIXTURE
     assert missing(plugin=None) is Refusal.NO_PLUGIN
     assert missing(plugin="1.2.763.9") is Refusal.NO_PLUGIN
@@ -605,6 +613,19 @@ def test_every_launched_instance_is_terminated(programs: Path) -> None:
         script.launch()
     assert (len(world.ec2.instances), world.ec2.alive(), script.left) == (1, [], 0)
 
+    # A call that takes long, and that EC2 accepts at its last moment: the patience counts from the
+    # end of the call, whether a signal or the SDK's timeout ended it.
+    for lost in (None, Lost(ReadTimeoutError(endpoint_url="https://ec2.example.com"))):
+        world = World(programs)
+        world.ec2.shown_after = 20.0
+        world.ec2.answers = [lost]
+        world.ec2.during["run_instances"] = lambda world=world: world.sleep(hosts_fixture.LAUNCH_GRACE - 10.0)
+        if lost is None:
+            world.ec2.during["started"] = lambda: send(signal.SIGINT)
+        with pytest.raises(LaunchEnded if lost else Interrupted), world.script() as script:
+            script.launch()
+        assert (len(world.ec2.instances), world.ec2.alive(), script.left) == (1, [], 0), lost
+
     # The patience has an end, the launch grace, after which the instance is counted as left.
     world = World(programs)
     world.ec2.shown_after = float("inf")
@@ -653,7 +674,9 @@ def test_every_launched_instance_is_terminated(programs: Path) -> None:
     assert not world.ec2.calls("run_instances")
 
 
-def test_nothing_identifying_is_printed(programs: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_nothing_identifying_is_printed(
+    programs: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     sentences = {
         *Refusal,
         *(getattr(hosts_fixture, name) for name in ("READY", "INTERRUPTED", "NOT_ENDED", "UNSETTLED", "NO_ARGUMENT")),
@@ -722,6 +745,51 @@ def test_nothing_identifying_is_printed(programs: Path, capsys: pytest.CaptureFi
     )
     assert world.main() == 1
     assert "launch: launch_failed in 0.0 s (ClientError)" in printed(world)
+
+    world = World(programs)
+    world.ec2.answers = [refusal("InsufficientInstanceCapacity", 500)] * 3
+    assert world.main() == 1
+    assert "launch: capacity_unavailable in 0.0 s (ClientError)" in printed(world)
+
+    # An answer the SDK cannot read is an error of the launch too, whose class is no error of the
+    # SDK's own bases. What the answer held is not printed, and the instance EC2 started is ended.
+    wired = Wired(monkeypatch)
+    wired.garbled = f"<RunInstancesResponse {MESSAGE}"
+    world = World(programs, ec2=wired)
+    assert world.main() == 1
+    assert printed(world)[-2:] == [
+        "launch: launch_failed in 0.0 s (ResponseParserError)",
+        "hosts: 1 ended in 0.0 s",
+    ]
+    assert len(wired.instances) == 1
+    assert not wired.alive()
+
+    # What the SDK writes to its loggers of an error, its message and its traceback, reaches no
+    # handler the script has set: here, credentials that cannot be refreshed to sign the call.
+    class Stale(CredentialProvider):
+        def load(self) -> DeferredRefreshableCredentials:
+            return DeferredRefreshableCredentials(refresh, "fixture")
+
+    def refresh() -> NoReturn:
+        raise CredentialRetrievalError(provider="fixture", error_msg=MESSAGE)
+
+    sent: list[object] = []
+    monkeypatch.setattr(URLLib3Session, "send", lambda *request: sent.append(request))
+    session = Session()
+    session.get_component("credential_provider").insert_before("env", Stale())
+    world = World(programs)
+    world.ec2.run_instances = session.create_client("ec2", region_name=REGION).run_instances
+    levels = [logging.getLogger(name).getEffectiveLevel() for name in hosts_fixture.SDK_LOGGERS]
+    handler = logging.StreamHandler()
+    logging.getLogger().addHandler(handler)
+    try:
+        assert world.main() == 1
+    finally:
+        logging.getLogger().removeHandler(handler)
+    assert "launch: launch_failed in 0.0 s (CredentialRetrievalError)" in printed(world)
+    assert not sent, "a call that cannot be signed is not sent"
+    # Afterwards the loggers are as the script had them.
+    assert [logging.getLogger(name).getEffectiveLevel() for name in hosts_fixture.SDK_LOGGERS] == levels
 
     world = World(programs)
     world.ec2.reported = lambda instance: instance | {"PublicIpAddress": PUBLIC_ADDRESS}
