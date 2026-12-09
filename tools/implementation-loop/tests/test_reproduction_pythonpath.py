@@ -211,7 +211,7 @@ def test_the_directory_is_quoted_for_the_shell():
     # sets none
     "uv run --locked pytest -q tests",
     "MYPYTHONPATH=src pytest -q tests",
-    # removes it on purpose, as the examiner's prompt says for the type checker
+    # unsets PYTHONPATH without assigning a value
     "env -u PYTHONPATH scripts/check.sh types",
     # a value that is not literal: where its word ends, and what it holds, is the shell's to say
     "PYTHONPATH=src:<(true) pytest -q tests",
