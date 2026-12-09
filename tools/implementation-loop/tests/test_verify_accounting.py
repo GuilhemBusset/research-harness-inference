@@ -369,8 +369,8 @@ class RunCheckTests(TempTree):
     def test_a_runner_that_asks_pytest_for_its_version_first_is_judged_by_its_tests(self):
         """A runner asks pytest for its version (or its help, its markers) before it runs the
         tests, as a process of its own, in the same interpreter, or in the same interpreter before
-        it starts pytest as another process: that invocation runs no test session and finishes, so
-        the tests decide. They fail the check when they fail, also when the runner ignores how its
+        it starts pytest as another process, also with the option grouped with others (`-qV`,
+        `-qh`): that invocation runs no test session and finishes, so the tests decide. They fail the check when they fail, also when the runner ignores how its
         pytest process exits, and so does a run of them that leaves no record: the answer alone is
         no test run."""
         self.write("tests/test_a.py", "def test_a():\n    pass\n")
@@ -397,7 +397,9 @@ class RunCheckTests(TempTree):
                                    ("A2", f"{PY} run.py --version tests/test_a.py"),
                                    ("A3", f"{PY} run.py --help tests/test_a.py"),
                                    ("A4", f"{PY} run.py --markers tests/test_a.py"),
-                                   ("A5", f"{PY} spawn.py tests/test_a.py")):
+                                   ("A5", f"{PY} spawn.py tests/test_a.py"),
+                                   ("A6", f"{PY} -m pytest -qV && {PY} -m pytest -q tests/test_a.py"),
+                                   ("A7", f"{PY} -m pytest -qh >/dev/null && {PY} -m pytest -q tests/test_a.py")):
             with self.subTest(command=command):
                 ev, cases = self.check(command, criterion)
                 self.assertTrue(ev.passed, ev.note + ev.output_tail)
@@ -417,13 +419,68 @@ class RunCheckTests(TempTree):
                 self.assertFalse(ev.passed, ev.output_tail)
                 self.assertEqual(ev.note, note)
 
+    def test_a_pytest_the_process_starts_after_its_session_is_recorded(self):
+        """A pytest session in the runner's own interpreter holds the process while it runs, so a
+        pytest one of its tests starts as another process is that test's fixture. Once the
+        session has ended, a pytest the runner starts as another process is one of the check's
+        runs: its failing test fails the check, although the runner ignores how it exits, with or
+        without an answer to `--version` in between."""
+        self.write("tests/test_a.py", "def test_a():\n    pass\n")
+        self.write("tests/test_b.py", "def test_b():\n    assert False\n")
+        self.write("fixtures/check_inner.py", "def test_inner():\n    assert False\n")
+        self.write("tests/test_runner.py", f"""
+            import subprocess
+
+            def test_runner_reports_the_failure():
+                proc = subprocess.run([{PY!r}, "-m", "pytest", "-q", "fixtures/check_inner.py"])
+                assert proc.returncode == 1
+        """)
+        self.write("session.py", """
+            import subprocess
+            import sys
+
+            import pytest
+
+            assert pytest.main(["-q", sys.argv[1]]) == 0
+            if sys.argv[2:] == ["--version"]:
+                assert pytest.main(["--version"]) == 0
+            subprocess.run([sys.executable, "-m", "pytest", "-q", "tests/test_b.py"])
+        """)
+        for criterion, command in (("B1", f"{PY} session.py tests/test_a.py"),
+                                   ("B2", f"{PY} session.py tests/test_a.py --version")):
+            with self.subTest(command=command):
+                ev, cases = self.check(command, criterion)
+                self.assertEqual(ev.exit_code, 0)
+                self.assertFalse(ev.passed, ev.output_tail)
+                self.assertEqual(ev.note, "failed tests: ['tests/test_b.py::test_b']")
+                self.assertEqual(cases["passed"], ["tests/test_a.py::test_a"])
+        ev, cases = self.check(f"{PY} -c \"import pytest; raise SystemExit(pytest.main(['-q', 'tests/test_runner.py']))\"")
+        self.assertTrue(ev.passed, ev.note + ev.output_tail)
+        self.assertEqual((cases["passed"], cases["processes"]),
+                         (["tests/test_runner.py::test_runner_reports_the_failure"], 1))
+
     def test_only_an_answer_the_invocation_asked_for_itself_counts_as_finished(self):
         """An invocation counts as answered only when its own arguments asked pytest for
-        information and it returned 0: the project's configuration asking for the version keeps a
-        suite from running and is a pytest that did not finish, and so is an answer that raised."""
+        information and it returned 0: the project's configuration or PYTEST_ADDOPTS asking for the
+        version (also grouped, `-qV`) keeps a suite from running and is a pytest that did not
+        finish, and so is an answer that raised, and one to an option that is no request for
+        information (`-rV`, where `V` is the value of `-r`)."""
         self.write("tests/test_a.py", "def test_a():\n    pass\n")
         self.write("quiet/pytest.ini", "[pytest]\naddopts = --version\n")
         self.write("quiet/test_q.py", "def test_q():\n    assert False\n")
+        self.write("grouped/pytest.ini", "[pytest]\naddopts = -qV\n")
+        self.write("grouped/test_g.py", "def test_g():\n    assert False\n")
+        self.write("loud/test_l.py", "def test_l():\n    assert False\n")
+        # A plugin's own command that answers without a session: `-rV` gives `-r` its value, and
+        # asks for no version.
+        self.write("answer/conftest.py", """
+            def pytest_addoption(parser):
+                parser.addoption("--answer", action="store_true")
+
+            def pytest_cmdline_main(config):
+                if config.option.answer:
+                    return 0
+        """)
         self.write("boom.py", "def pytest_configure(config):\n    raise RuntimeError('boom')\n")
         self.write("run.py", """
             import sys
@@ -437,7 +494,11 @@ class RunCheckTests(TempTree):
             sys.exit(pytest.main(["-q", "tests/test_a.py"]))
         """)
         for criterion, command in (("A1", f"{PY} -m pytest -q tests/test_a.py && {PY} -m pytest quiet"),
-                                   ("A2", f"{PY} run.py")):
+                                   ("A2", f"{PY} run.py"),
+                                   ("A3", f"{PY} -m pytest -q tests/test_a.py && {PY} -m pytest grouped"),
+                                   ("A4", (f"{PY} -m pytest -q tests/test_a.py && "
+                                           f"PYTEST_ADDOPTS=\"$PYTEST_ADDOPTS -qV\" {PY} -m pytest loud/test_l.py")),
+                                   ("A5", f"{PY} -m pytest -q tests/test_a.py && {PY} -m pytest -rV --answer answer")):
             with self.subTest(command=command):
                 ev, cases = self.check(command, criterion)
                 self.assertEqual(ev.exit_code, 0)

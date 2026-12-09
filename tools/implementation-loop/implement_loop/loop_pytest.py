@@ -25,8 +25,9 @@ arguments asked for (`--version`, `--help`, `--markers`) as a run that finished 
 A pytest invocation started without both LOOP_REPORT_DIR and LOOP_REPO_ROOT records nothing;
 this is read for each invocation, as the plugin is registered for it, so a test that clears or
 sets them around a `pytest.main` of its own is followed. Nor does a pytest record that a
-recording pytest started as another process (a test of a test runner, an xdist worker): that
-run's tests are fixtures of the outer test, not the check's. It runs inside whatever Python the
+recording pytest started as another process while it ran (a test of a test runner, an xdist
+worker): that run's tests are fixtures of the outer test, not the check's. A pytest the process
+starts once its invocations have finished records. It runs inside whatever Python the
 command uses, so it keeps to the standard library and to Python 3.8 syntax.
 """
 
@@ -35,7 +36,6 @@ from __future__ import annotations
 import atexit
 import json
 import os
-import re
 import sys
 import threading
 import time
@@ -206,14 +206,19 @@ def pytest_addoption(parser, pluginmanager) -> None:
             INVOCATIONS[pluginmanager] = {**recording, "cwd": os.getcwd(), "unfinished": not _running()}
 
 
-def _asks_for_information(args) -> bool:
+def _asks_for_information(config) -> bool:
     """Whether an invocation's own arguments (its command line, the list given `pytest.main`, not
     the project's configuration) ask pytest for information instead of tests: its version, its
-    help or the markers."""
-    args = list(args)
-    if "--" in args:
-        args = args[:args.index("--")]
-    return any(re.fullmatch(r"-V+|--version|-h|--help|--markers", str(arg)) for arg in args)
+    help or the markers. They are read by pytest's own parser, as pytest reads them: `-qV` asks for
+    the version, `-rV` does not (`V` is the value of `-r`)."""
+    args = getattr(getattr(config, "invocation_params", None), "args", None)
+    if args is None:
+        return False
+    try:
+        known = config._parser.parse_known_args([str(arg) for arg in args])
+    except Exception as e:  # noqa: BLE001 - any pytest's parser: it stops at a help option (PrintHelp); else no answer
+        return type(e).__name__ == "PrintHelp"
+    return bool(getattr(known, "version", 0) or getattr(known, "help", False) or getattr(known, "markers", False))
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -223,19 +228,21 @@ def pytest_cmdline_main(config):
     finished and ran no test, rather than one that did not finish. One that raised or returned
     another status still leaves, at exit, the record of a pytest that did not finish.
 
-    Having run no test, it gives back the claim on this process it made (OWNER), unless another
-    invocation is unfinished: a pytest the process starts afterwards is one of the command's own
-    runs, recorded, not a fixture of a test."""
+    An invocation that finished, its session recorded or its answer, gives back the claim on this
+    process it made (OWNER), unless another invocation is unfinished: a pytest the process starts
+    afterwards is one of the command's own runs, recorded, not a fixture of a test. A pytest that a
+    test starts as another process while the session runs records nothing."""
     outcome = yield
     invocation = INVOCATIONS.get(config.pluginmanager)
-    if invocation is None or not invocation["unfinished"] or outcome.excinfo is not None or outcome.get_result() != 0:
+    if invocation is None:
         return
-    if _asks_for_information(getattr(getattr(config, "invocation_params", None), "args", ())) and _write(
-            {"cwd": invocation["cwd"], "rootdir": None, "exitstatus": 0, "cases": [], "collected": []},
-            invocation["report_dir"]):
+    if (invocation["unfinished"] and outcome.excinfo is None and outcome.get_result() == 0
+            and _asks_for_information(config)
+            and _write({"cwd": invocation["cwd"], "rootdir": None, "exitstatus": 0, "cases": [], "collected": []},
+                       invocation["report_dir"])):
         invocation["unfinished"] = False
-        if invocation.get("claimed") and not any(other["unfinished"] for other in list(INVOCATIONS.values())):
-            os.environ.pop(OWNER, None)
+    if invocation.get("claimed") and not any(other["unfinished"] for other in list(INVOCATIONS.values())):
+        os.environ.pop(OWNER, None)
 
 
 @pytest.hookimpl(tryfirst=True)
