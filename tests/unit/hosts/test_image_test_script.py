@@ -32,7 +32,7 @@ import time
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
 
@@ -77,7 +77,9 @@ CHECKS = [
 # openssh-server, `sshd -D $SSHD_OPTS`, with the two options the drop-in of the package
 # ec2-instance-connect puts before the variable.
 SSHD = ["/usr/sbin/sshd", "-D"]
-EIC = ["-o", "AuthorizedKeysCommand /usr/share/ec2-instance-connect/eic_run_authorized_keys %u %f"]
+# The program of that package which sshd runs for a user's keys, as a file of the root.
+EIC_PROGRAM = "usr/share/ec2-instance-connect/eic_run_authorized_keys"
+EIC = ["-o", f"AuthorizedKeysCommand /{EIC_PROGRAM} %u %f"]
 EIC_USER = ["-o", "AuthorizedKeysCommandUser ec2-instance-connect"]
 UNIT = [*SSHD, *EIC, *EIC_USER, "$SSHD_OPTS"]
 
@@ -315,6 +317,9 @@ class Outcome:
 class Instance:
     """A temporary root as an instance started from a good image has it, and the stand-ins."""
 
+    # The private addresses of the instances made so far: as in a network, no two share one.
+    addresses: ClassVar[set[str]] = set()
+
     def __init__(self, folder: Path) -> None:
         self.root, self.state, self.bin = folder / "root", folder / "state", folder / "bin"
         for made in (self.root, self.state, self.bin):
@@ -329,7 +334,11 @@ class Instance:
         for name in (*PROGRAMS, "id"):
             (self.bin / name).symlink_to(stand_in)
 
-        address = ".".join(str(secrets.randbelow(250) + 1) for _ in range(4))
+        # A private address, as an instance has: one of 10.0.0.0/8.
+        address = ""
+        while not address or address in self.addresses:
+            address = ".".join(("10", *(str(secrets.randbelow(250) + 1) for _ in range(3))))
+        self.addresses.add(address)
         self.identity = {
             "instance": "-".join(("i", secrets.token_hex(9)[:17])),
             "address": address,
@@ -375,6 +384,9 @@ class Instance:
         self.write("etc/ssh/sshd_config.d/00-rhi.conf", (FOLDER / "sshd_config").read_text(encoding="utf-8"))
         self.write("etc/ssh/sshd_config.d/50-cloud-init.conf", "PasswordAuthentication yes\n")
         self.write("etc/default/ssh", "# Options to pass to sshd\nSSHD_OPTS=\n")
+        # Instance Connect's program, which its package installs. Nothing here runs it.
+        self.write(EIC_PROGRAM, "#!/bin/sh\n")
+        (self.root / EIC_PROGRAM).chmod(0o755)
         # The two users, with the empty file of authorized keys cloud-init leaves each.
         for home in ("root", "home/ubuntu"):
             self.write(f"{home}/.ssh/authorized_keys", "")
@@ -459,6 +471,10 @@ def behind_a_link(host_key: str, seconds_after_boot: int) -> Callable[[Instance]
     return link
 
 
+def mode(path: str, bits: int) -> Callable[[Instance], None]:
+    return lambda instance: (instance.root / path).chmod(bits)
+
+
 def without(*paths: str) -> Callable[[Instance], None]:
     def remove(instance: Instance) -> None:
         for path in paths:
@@ -498,6 +514,15 @@ FAULTS: dict[str, tuple[str, Callable[[Instance], None]]] = {
     "Instance Connect given the user and the fingerprint as one argument": (
         "sshd-authorized-keys-command",
         answers(unit=[*SSHD, "-o", EIC[1].replace("%u %f", '"%u %f"'), *EIC_USER, "$SSHD_OPTS"]),
+    ),
+    # sshd looks for the program before it runs it, and without one asks no one for a user's keys.
+    "Instance Connect's program for a user's keys is not there": (
+        "sshd-authorized-keys-command",
+        without(EIC_PROGRAM),
+    ),
+    "Instance Connect's program for a user's keys is a file that cannot be run": (
+        "sshd-authorized-keys-command",
+        mode(EIC_PROGRAM, 0o644),
     ),
     # sshd looks the account up when a user logs in, and without one runs no command for their keys.
     "Instance Connect's command run as an account the instance does not have": (
@@ -807,7 +832,7 @@ def test_a_key_in_a_file_a_match_block_names_fails_its_check_too_when_the_block_
     # The block is one fault. A key in the file it names is another when sshd reads that file for
     # some login of root or ubuntu, here one from another address than the instance's.
     instance = Instance(tmp_path)
-    other = ".".join(str(255 - int(part)) for part in instance.identity["address"].split("."))
+    other = ".".join(("10", *(str(255 - int(part)) for part in instance.identity["address"].split(".")[1:])))
     instance.write(LAST, block.format(other=other))
     instance.write(keys, A_KEY.format(**instance.identity))
 

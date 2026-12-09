@@ -759,7 +759,7 @@ sshd_runs_as_an_account() {   # the account sshd runs the command as, for each o
   done
 }
 
-sshd_authorized_keys_command() {   # sshd runs Instance Connect's program, with its two arguments
+sshd_authorized_keys_command() {   # sshd runs Instance Connect's program, with its two arguments, and the program is there
   # sshd keeps the command as it is written, and `sshd -T` prints it so. When a user logs in, sshd
   # cuts it into arguments (argv_split of OpenSSH's misc.c): at blanks, through quotes of both
   # kinds, which it removes, and with a backslash before a quote, a backslash or, outside quotes,
@@ -804,7 +804,10 @@ sshd_authorized_keys_command() {   # sshd runs Instance Connect's program, with 
   for at in "${!made[@]}"; do
     [ "${made[at]}" = "${eic_command[at]}" ] || return 1
   done
-  # And sshd can run it: a command it has no account to run as is one it does not ask.
+  # And sshd can run it. It looks for the program before it runs it, and runs nothing when it is
+  # not there (subprocess of OpenSSH's misc.c): the program is a file, and one that can be run.
+  [ -f "$root${eic_command[0]}" ] && [ -x "$root${eic_command[0]}" ] || return 1
+  # A command it has no account to run as is one it does not ask either.
   sshd_runs_as_an_account
 }
 
