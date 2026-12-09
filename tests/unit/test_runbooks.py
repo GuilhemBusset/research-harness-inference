@@ -451,7 +451,15 @@ def test_the_retained_inventory_is_complete_or_fails(tmp_path: Path, fail: str |
     if fail is None:
         assert result.returncode == 0, result.stderr
         stacks = [line.split("\t")[0] for line in result.stdout.splitlines()[:-1]]
-        assert stacks == ["RhiPipeline", "Rhi-Network", "Rhi-Access", "Rhi-Observability", "Rhi-Pools", "Rhi-Guardrails"]
+        assert stacks == [
+            "RhiPipeline",
+            "Rhi-Network",
+            "Rhi-Access",
+            "Rhi-Observability",
+            "Rhi-Pools",
+            "Rhi-Guardrails",
+            "Rhi-Hosts",
+        ]
         assert result.stdout.splitlines()[-1] == "The list is complete."
     else:
         assert result.returncode != 0
