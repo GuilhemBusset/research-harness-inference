@@ -4,8 +4,10 @@ What only the owner can do, once, in this order (system design, section 8.6).
 [`setup/owner-setup.sh`](../../setup/owner-setup.sh) walks through the nine steps. This page says,
 for each one, what it needs, the command, how to check it, and the decision of section 15 of the
 design that it rests on. Step 4 has a second half, 4b, which is not a step of section 8.6: it
-writes the list of real values that the hygiene scanner checks for on your machine. The page ends
-with the one task that recurs: booking each session ahead of its class, and stopping it after.
+writes the list of real values that the hygiene scanner checks for on your machine. After step 9,
+the section [Agent hosts: before a first host](#agent-hosts-before-a-first-host) gives the five
+steps that come before a first agent host: the script runs none of them. The page ends with the
+one task that recurs: booking each session ahead of its class, and stopping it after.
 
 **The owner runs the script, from a shell no agent runs in.** No agent runs it, and nothing here
 is claimed as done until the owner has seen the check.
@@ -639,6 +641,223 @@ aws secretsmanager describe-secret --secret-id rhi/canary-key --query Name --out
 ```
 
 **Decision.** None of section 15.
+
+## Agent hosts: before a first host
+
+Agent hosts add steps to what the owner does once
+([agent hosts design](../design/agent-hosts.md), section 8.6). Its steps 1 to 5 come before a first
+host, the hosts fixture's included, and are given here under the same numbers, as hosts steps 1 to
+5. Each needs the account, so no agent can do or check it.
+
+**`setup/owner-setup.sh` runs none of them.** Run each by hand, from a shell no agent runs in, with
+credentials for the account and the region the endpoint lives in. The script's steps 1 to 9 do not
+change.
+
+The other steps of that section are not here. Steps 6 and 7, the alarms arriving and the emergency
+drain, wait for the phase that builds the alarms and the runbook. Step 9, the decisions, is the
+ADR's and the spikes'. Step 8, the spikes, is run as each spike's own issue says: the end of this
+section says only what it needs on your machine.
+
+**The issues.** A step names an issue by its backlog ID, which the first line of the issue's body
+carries: E10-03 asks for these five steps, E10-12 adds the image the hosts stack builds, E10-19 is
+the script of spike S13, E10-20 is spike S15, and E10-22 closes spike S13.
+
+**Recording a result.** The rule of this page holds here: no real value goes to GitHub, and
+neither does anything AWS prints. This section adds one rule: it names no region, not even as a
+placeholder. No command below takes one. Each reads the region from your credentials, as "The
+region and the sign-in" says for the AWS CLI.
+
+A result is recorded on the GitHub issue that asks for the step, in the comment that discharges its
+owner item. It is one outcome of this list, written by hand, and nothing else:
+
+| Outcome | What it records |
+| --- | --- |
+| `done` | The quota of hosts step 1 shows the value asked for |
+| A zone by its position | A zone of hosts step 2: the first, the second or the third of the private subnets' zones, never its name |
+| A date | The date the notice of hosts step 3 gives |
+| A number of minutes | The idle limit of hosts step 4 |
+| `present` or `absent` | An instance type in a zone (hosts step 2), the notice (hosts step 3), a maximum session duration (hosts step 4), the role (hosts step 5) |
+
+Never the text AWS printed: no account, no ARN, no ID, no zone name, no region. Read the output on
+your terminal, then write the outcome yourself.
+
+### Hosts step 1. Raise the quota of standard instances
+
+**Needs.** The account's Service Quotas, with the right to ask for an increase, and read access to
+CloudWatch for what the account has in use. The quota is per region.
+
+The hosts' family runs under another quota than the GPU pools of step 1: "Running On-Demand Standard
+(A, C, D, H, I, M, R, T, Z) instances", counted in vCPUs. A new account may run 5
+([evidence](../design/evidence.md), E40). The request is 112 vCPUs at the defaults:
+
+- 96 for the class cap, the most vCPUs the hosts of the class may hold at once (agent hosts
+  design, section 5.5);
+- 16 for what else runs under the same quota: the mock pool's instances, and an image's build and
+  test instances.
+
+The 16 is a round number: set it from what the account shows in use. This prints the most vCPUs
+the account ran under this quota on any of the last fourteen days, or `None` when it ran nothing.
+Read it after a session on the mock pool, so that the pool's instances are in the number:
+
+```sh
+aws cloudwatch get-metric-statistics --namespace AWS/Usage --metric-name ResourceCount \
+  --dimensions Name=Service,Value=EC2 Name=Type,Value=Resource Name=Resource,Value=vCPU \
+    Name=Class,Value=Standard/OnDemand \
+  --start-time "$(date -u -d '14 days ago' +%FT%TZ)" --end-time "$(date -u +%FT%TZ)" \
+  --period 86400 --statistics Maximum --query 'max(Datapoints[].Maximum)' --output text
+```
+
+No image is built yet, so its build and test instances are not in that number: the 16 leaves room
+for them. When the account shows more in use than the 16 leaves room for, ask for 96 plus what it
+needs; otherwise ask for 112. Either way, ask no higher than needed. The quota is the bound on
+number of the trust boundary (agent hosts design, section 8.4): it holds whatever the hosts'
+functions do, a hosts API that was taken over included.
+
+**Command.** Look the quota's code up by its name, then ask, as step 1 does for the G family:
+
+```sh
+aws service-quotas list-service-quotas --service-code ec2 \
+  --query "Quotas[?QuotaName=='Running On-Demand Standard (A, C, D, H, I, M, R, T, Z) instances'].[QuotaCode,Value]" --output text
+aws service-quotas request-service-quota-increase --service-code ec2 \
+  --quota-code <quota code> --desired-value 112
+```
+
+**Check.** While the request is open, its status, with the first check of step 1 and this quota's
+code. Done when the first command above, `aws service-quotas list-service-quotas --service-code
+ec2` filtered on the quota's name, shows the new value.
+
+**Record.** `done`, on the issue that asks for these steps (E10-03). Not the value, and not the
+request's ID.
+
+**Decision.** 16 of the agent hosts design (its section 15), the numbers: the class cap and the
+quota request follow the class's size.
+
+### Hosts step 2. See the four instance types in each zone
+
+**Needs.** Read access to EC2, and the zones the private subnets use, in their order: the key
+`zones` of the configuration of step 4 or, when the file leaves the key out, the region's first
+three zones by name. Step 4 shows the command that lists the region's zones.
+
+**Command.** The command of step 4 for a pool's type, here for the hosts' four types,
+`m7i-flex.large`, `m7i-flex.xlarge`, `m7i-flex.2xlarge` and `m7i-flex.4xlarge`. It prints one line
+for each zone that offers each type, on your terminal only:
+
+```sh
+aws ec2 describe-instance-type-offerings --location-type availability-zone \
+  --filters Name=instance-type,Values=m7i-flex.large,m7i-flex.xlarge,m7i-flex.2xlarge,m7i-flex.4xlarge \
+  --query 'sort_by(InstanceTypeOfferings, &Location)[].[Location,InstanceType]' --output text
+```
+
+**Check.** Each zone of the private subnets has four lines, one for each type: twelve lines for
+three zones, among those of the region's other zones.
+
+**Record.** On the issue that asks for these steps (E10-03), for each zone of the private subnets
+by its position, whether it offers each of the four types: `present` or `absent`, twelve outcomes
+for three zones. For example, for the second zone: `large` present, `xlarge` present, `2xlarge`
+present, `4xlarge` absent. A type that a zone does not offer is recorded as `absent`, and the step
+is done all the same: a launch tries the zones in turn (agent hosts design, section 5.4). Never a
+zone's name: its position says which one to whoever holds the configuration, and to nobody else.
+
+**Decision.** None of its own. Whether the family has capacity in those zones on a class day is
+not something an offering shows (agent hosts design, section 5.4).
+
+### Hosts step 3. Read the notice on Session Manager's signed data channel
+
+**Needs.** The console, and in it the account's AWS Health dashboard.
+
+**Command.** None: it is an observation. AWS's Session Manager plugin signs the opening of a
+session's data channel since its version 1.2.764.0, and AWS has said that it will stop supporting
+earlier versions. No public page of AWS gives the date from which an unsigned opening is refused
+(evidence E37): AWS tells each account in a notice. In the Health dashboard, under the account's
+own health, look for that notice among the scheduled changes, the other notifications and the
+event log.
+
+**Check.** The notice is read, and the date it gives is known: the date from which Session Manager
+refuses a data channel that is opened unsigned. An account that shows no such notice is an outcome
+too: `absent`.
+
+**Record.** The date, or `absent`, with decision 14 of the agent hosts design (the access path,
+its section 15), on the issue that closes spike S13 (E10-22), which asks for it. On the issue that
+asks for these steps (E10-03), `done`. Nowhere the notice's text, its title or its identifier.
+
+**Decision.** 14 of the agent hosts design: the hand-off of a session rests on what the service
+accepts, and until when (its section 6.2).
+
+### Hosts step 4. Read Session Manager's preferences for the account
+
+**Needs.** Read access to Systems Manager, and `jq`. The step reads, and changes nothing.
+
+**Command.** Session Manager keeps an account's preferences, for one region, in the document
+`SSM-SessionManagerRunShell`. Two of its fields matter to a host's connection, each a number of
+minutes written as text:
+
+```sh
+aws ssm get-document --name SSM-SessionManagerRunShell --document-format JSON \
+  --query Content --output text | jq '.inputs | {idleSessionTimeout, maxSessionDuration}'
+```
+
+- `idleSessionTimeout` is the idle limit: Session Manager ends a session with no activity after
+  that time. It is 20 minutes by default and 60 at most (evidence E37). An empty field is the
+  default, 20.
+- `maxSessionDuration` is the longest a session may last. There is none by default, and an empty
+  field is none. One that is set would cut a long connection, busy or not.
+
+An account whose preferences were never saved has no such document. The command then fails for
+want of the document, and both defaults hold: 20 minutes, and no maximum. The Preferences tab of
+Session Manager in the console shows the same two settings.
+
+**Check.** Both are read: the idle limit as a number from 1 to 60, and whether a maximum session
+duration is set.
+
+**Record.** On the issue that asks for these steps (E10-03), two outcomes: the idle limit as a
+number of minutes, and the maximum session duration as `present` or `absent`. Then give the idle
+limit, in minutes, to the run of spike S13's script (E10-19), which measures whether a quiet
+connection outlasts it.
+
+**Decision.** None of its own. Spike S13 may ask to raise the idle limit to 60 minutes (agent hosts
+design, section 13): that is a later change of the preferences, and not part of this step.
+
+### Hosts step 5. Read whether the account holds Image Builder's service-linked role
+
+**Needs.** Read access to IAM. **Do it before the first deployment that builds the hosts' image**:
+before the change that adds the image to the hosts stack (E10-12) is merged, since a merge to
+`main` is a deployment.
+
+**Command.** It prints a count and nothing else: `1` when the account holds the role, `0` when it
+does not.
+
+```sh
+aws iam list-roles --path-prefix /aws-service-role/ \
+  --query "length(Roles[?RoleName=='AWSServiceRoleForImageBuilder'])" --output json
+```
+
+**Check.** The command printed `0` or `1`, and no image of the hosts stack was built before it
+ran.
+
+**Record.** `present` or `absent`, on the issue that asks for these steps (E10-03). The same
+outcome is then repeated as a row of spike S15's record (E10-20).
+
+Image Builder creates this role at an account's first image, unless the image names an execution
+role. The hosts' image names one so that none is needed, and the permissions boundary denies the
+deployment the creation of a service-linked role (agent hosts design, sections 4.2 and 8.4;
+evidence E39). Spike S15 reads whether a deployment created the role all the same, which means
+something only if the role was not there before. An account that already holds it proves nothing:
+record `present`, and S15's record says so.
+
+**Decision.** None of section 15 of the agent hosts design. It is the condition of spike S15's
+question on the role (its section 12, "Validation spikes").
+
+### What the spikes need on your machine
+
+Step 8 of section 8.6: the owner runs the spikes S12 to S16 from a checkout, with the owner's own
+credentials. They need two programs on your machine that the script's steps do not:
+
+- AWS's Session Manager plugin, at version 1.2.764.0 or later: the first version that signs the
+  opening of the data channel, and the oldest that AWS supports (evidence E37).
+  `session-manager-plugin --version` prints the version.
+- an SSH client: `ssh -V` prints its version.
+
+Each spike's own issue says how it runs.
 
 ## Recurring: book each session ahead of its class, and stop it after
 
