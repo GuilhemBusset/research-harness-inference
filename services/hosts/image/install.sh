@@ -18,7 +18,10 @@
 # - the rhi CLI, from client/ of the archive, with the libraries of requirements.txt, each
 #   checked against its hashes. Nothing of this project comes from the network;
 # - rhi-host-enrol, the script rhi_host_enrol.py beside this one, as a command that runs it on
-#   the CLI's interpreter. The enrolment command runs it on a host; a build does not.
+#   the CLI's interpreter. The enrolment command runs it on a host; a build does not;
+# - rhi-host-expiry, the program rhi_host_expiry.py and its unit rhi-host-expiry.service, which
+#   powers a host off eight hours and five minutes after its launch. The unit is enabled, so that
+#   it starts at every boot of a host, and it is not started here.
 #
 # The agent: Ubuntu's image carries it as a snap, which snapd replaces by itself whenever its
 # publisher releases another. The script removes that snap and installs AWS's package of the
@@ -246,6 +249,15 @@ step "installed the rhi CLI"
 install --owner root --group root --mode 0644 "$here/rhi_host_enrol.py" /opt/rhi/rhi_host_enrol.py
 printf '%s\n' '#!/bin/sh' 'exec /opt/rhi/bin/python /opt/rhi/rhi_host_enrol.py "$@"' >"$work/rhi-host-enrol"
 install --owner root --group root --mode 0755 "$work/rhi-host-enrol" /usr/local/bin/rhi-host-enrol
+
+# --- rhi-host-expiry: the program and its unit, enabled and not started.
+
+# The unit runs the program on Ubuntu's Python, at the path it is given here. Enabled, the unit is
+# part of every boot of a host. Started here, it would count from the launch of the build's
+# instance, so nothing starts it: a host's first boot does.
+install --owner root --group root --mode 0644 "$here/rhi_host_expiry.py" /opt/rhi/rhi_host_expiry.py
+install --owner root --group root --mode 0644 "$here/rhi-host-expiry.service" /etc/systemd/system/rhi-host-expiry.service
+systemctl enable rhi-host-expiry.service
 
 # --- sshd: the image's settings, read before Ubuntu's own and before cloud-init's.
 
