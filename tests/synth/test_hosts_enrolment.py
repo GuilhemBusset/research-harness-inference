@@ -176,10 +176,19 @@ def may_match(pattern: str, wanted: str) -> bool:
     return False
 
 
+def completed(pattern: str) -> str:
+    """`pattern` as IAM completes an ARN that stops before its six fields: each field it lacks is
+    `*`, so `arn:aws:ssm` is every resource of Systems Manager. A variable's own colon ends no field."""
+    fields = re.sub(r"\$\{[^}]*\}", "", pattern).count(":") + 1
+    return pattern + ":*" * max(0, 6 - fields)
+
+
 def surely_matches(pattern: str, wanted: str) -> bool:
     """Whether `pattern` takes in `wanted` whatever the deployment and the request are: by its own
-    text and its wildcards alone, the case as written."""
-    expression = "".join({"*": ".*", "?": "."}.get(character, re.escape(character)) for character in pattern)
+    text and its wildcards alone, the case as written. `?` is one character, which a partition, a
+    region or an account is not: only `*`, or the same deployed value, takes one in."""
+    wildcards = {"*": ".*", "?": f"[^{DEPLOYED}]"}
+    expression = "".join(wildcards.get(character, re.escape(character)) for character in pattern)
     return re.fullmatch(expression, wanted, re.DOTALL) is not None
 
 
@@ -197,13 +206,18 @@ def statements(value: Any) -> Iterator[dict[str, Any]]:
 
 def covers(statement: dict[str, Any], key: str, wanted: str, template: dict[str, Any]) -> bool:
     """Whether what the statement gives as `key`, `Action` or `Resource`, may take in `wanted` once
-    deployed: by one reading of a pattern, by a `Not` form that does not surely exclude it, or by
-    giving neither."""
+    deployed: by one reading of a pattern, a resource's also as IAM completes it, by a `Not` form
+    that does not surely exclude it, or by giving neither."""
     if "Not" + key in statement:
         excluded = statement["Not" + key]
         each = [readings(pattern, template) for pattern in (excluded if isinstance(excluded, list) else [excluded])]
         return not any(len(only) == 1 and surely_matches(*only, wanted) for only in each)
-    return key not in statement or any(may_match(pattern, wanted) for pattern in readings(statement[key], template))
+    if key not in statement:
+        return True
+    patterns = readings(statement[key], template)
+    if key == "Resource":
+        patterns |= {completed(pattern) for pattern in patterns}
+    return any(may_match(pattern, wanted) for pattern in patterns)
 
 
 def may_send(templates: dict[str, dict[str, Any]], name: str) -> list[tuple[str, dict[str, Any]]]:
@@ -244,6 +258,8 @@ ALLOW = {"Effect": "Allow", "Action": SEND}
 # request from a tag of whoever asks.
 ELSEWHERE = "arn:${AWS::Partition}:ssm:eu-*:${AWS::AccountId}:document/"
 TAGGED = ":*:document/${aws:PrincipalTag/Document}"
+# The enrolment document's ARN with a pattern as its region.
+IN = "arn:${AWS::Partition}:ssm:%s:${AWS::AccountId}:document/rhi-host-enrol"
 
 
 @pytest.mark.parametrize(
@@ -260,7 +276,10 @@ TAGGED = ":*:document/${aws:PrincipalTag/Document}"
         ALLOW | {"Resource": {"Fn::Sub": ELSEWHERE + "rhi-host-enrol"}},
         ALLOW | {"Resource": {"Fn::Join": ["", ["arn:aws:ssm:", {"Ref": "AWS::Region"}, TAGGED]]}},
         ALLOW | {"Resource": {"Fn::Sub": PREFIX + "${!aws:PrincipalTag/Document}"}},
+        ALLOW | {"Resource": {"Fn::Sub": "arn:${AWS::Partition}:ssm:${AWS::Region}"}},
+        ALLOW | {"Resource": "arn:aws:ssm:${aws:RequestedRegion}:123456789012"},
         ALLOW | {"NotResource": {"Fn::Sub": ELSEWHERE + "rhi-host-enrol"}},
+        ALLOW | {"NotResource": {"Fn::Sub": IN % "?"}},
         ALLOW | {"NotResource": {"Fn::Sub": PREFIX + "${!aws:PrincipalTag/Document}"}},
         ALLOW | {"NotResource": {"Fn::If": ["Off", ENROL, CONTRACT]}},
         ALLOW | {"NotResource": {"Fn::Sub": PREFIX + "rhi-${Chosen}"}},
@@ -282,7 +301,9 @@ def test_a_grant_is_found_however_the_template_composes_it(statement: dict[str, 
         ALLOW | {"Resource": {"Fn::Sub": PREFIX + "${!aws:PrincipalTag/Document}-contract"}},
         ALLOW | {"Resource": {"Fn::Sub": PREFIX + "rhi-host-enrol${!*}"}},
         ALLOW | {"Resource": {"Fn::Sub": "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"}},
+        ALLOW | {"Resource": {"Fn::Sub": "arn:${AWS::Partition}:ec2:${AWS::Region}"}},
         ALLOW | {"NotResource": [CONTRACT, ENROL]},
+        ALLOW | {"NotResource": {"Fn::Sub": IN % "*"}},
         {"Effect": "Deny", "Action": SEND, "Resource": ENROL},
         {"Effect": "Allow", "Action": "ssm:StartSession", "Resource": ENROL},
     ],
