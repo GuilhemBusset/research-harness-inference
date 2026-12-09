@@ -32,10 +32,15 @@ SEND = "ssm:SendCommand"
 # The step's line for the example configuration, whose domain is example.com.
 LINE = "sudo -H -u ubuntu /usr/local/bin/rhi-host-enrol https://example.com"
 # What a template leaves to the deployment, which may be any text, and what stands for the
-# deploying partition, region and account where a statement names them. `AWS::NoValue` leaves a
-# value out: it stands for a text that no pattern is and that no pattern takes in.
-ANYTHING = "\0"
-PSEUDO = {"AWS::Partition": "aws", "AWS::Region": "region", "AWS::AccountId": "123456789012", "AWS::NoValue": "\1"}
+# deploying partition, region and account, in a statement that names them and in the ARN of a
+# document of the app: each is some text with no colon, the same wherever it stands. `AWS::NoValue`
+# leaves a value out: it stands for a text that no pattern is and that no pattern takes in.
+ANYTHING, NO_VALUE = "\0", "\1"
+PARTITION, REGION, ACCOUNT = DEPLOYED = "\2\3\4"
+PSEUDO = {"AWS::Partition": PARTITION, "AWS::Region": REGION, "AWS::AccountId": ACCOUNT, "AWS::NoValue": NO_VALUE}
+# What one character of a text may be, where a pattern does not fix it: any character, or any that
+# a partition, a region or an account may hold.
+ANY, SEGMENT = "any", "segment"
 
 
 @pytest.fixture(scope="module")
@@ -114,25 +119,68 @@ def readings(value: Any, template: dict[str, Any]) -> set[str]:
     if function == "Fn::Sub":
         string, own = argument if isinstance(argument, list) else (argument, {})
         # Every second piece is the name of a variable: one of the function's own, an attribute, or
-        # what `Ref` reads. `${!name}` is the text `${name}`, which no ARN holds.
+        # what `Ref` reads. `${!name}` is the text `${name}`, which IAM reads as a variable of its own.
         pieces = re.split(r"\$\{([^!}][^}]*)\}", string)
         variables = [
             readings(own.get(name, {"Fn::GetAtt": name} if "." in name else {"Ref": name}), template)
             for name in pieces[1::2]
         ]
-        texts = [{text} for text in pieces[::2]]
+        texts = [{text.replace("${!", "${")} for text in pieces[::2]]
         each = chain.from_iterable(zip_longest(texts, variables, fillvalue={""}))
         return {"".join(chosen) for chosen in product(*each)}
     return {ANYTHING}
 
 
-def matches(wanted: str, pattern: str, *, surely: bool = False) -> bool:
-    """Whether `pattern` takes in `wanted` as IAM reads a pattern: `*` is any text, `?` any one
-    character, and case does not count. What may be anything takes in any text, unless the match
-    must hold `surely`, whatever the deployment makes of it."""
-    wild = {"*": ".*", "?": "."} | ({} if surely else {ANYTHING: ".*"})
-    expression = "".join(wild.get(character, re.escape(character)) for character in pattern)
-    return re.fullmatch(expression, wanted, re.IGNORECASE | re.DOTALL) is not None
+def tokens(pattern: str) -> list[tuple[str, bool]]:
+    """`pattern` as IAM reads it, piece by piece: what one character may be, and whether the piece
+    is any number of them. `*` is any text and `?` any one character; a variable IAM fills in at
+    the request, `${aws:PrincipalTag/...}`, may be any text, as what the deployment chooses may;
+    `${*}`, `${?}` and `${$}` are the one character they hold; case does not count."""
+    read = []
+    for piece in re.findall(r"\$\{[^}]*\}|.", pattern, re.DOTALL):
+        if piece in ("*", ANYTHING) or (len(piece) > 1 and piece not in ("${*}", "${?}", "${$}")):
+            read.append((ANY, True))
+        elif piece in DEPLOYED:
+            read.append((SEGMENT, True))
+        else:
+            read.append((ANY, False) if piece == "?" else ((piece[2:3] or piece).lower(), False))
+    return read
+
+
+def both(one: str, other: str) -> bool:
+    """Whether some character is what `one` and `other` may each be."""
+    if ANY in (one, other) or one == other:
+        return True
+    return SEGMENT in (one, other) and not {one, other} & {":", NO_VALUE}
+
+
+def may_match(pattern: str, wanted: str) -> bool:
+    """Whether some deployment and some request make `pattern` take in `wanted`: whether one text
+    is both, each read by `tokens`. A region written `eu-*` takes in the region of a deployment
+    there, and a variable may hold the document's name."""
+    one, other = tokens(pattern), tokens(wanted)
+    seen, reached = set(), [(0, 0)]
+    while reached:
+        i, j = at = reached.pop()
+        if at == (len(one), len(other)):
+            return True
+        if at in seen:
+            continue
+        seen.add(at)
+        if i < len(one) and one[i][1]:
+            reached.append((i + 1, j))
+        if j < len(other) and other[j][1]:
+            reached.append((i, j + 1))
+        if i < len(one) and j < len(other) and both(one[i][0], other[j][0]):
+            reached.append((i + (not one[i][1]), j + (not other[j][1])))
+    return False
+
+
+def surely_matches(pattern: str, wanted: str) -> bool:
+    """Whether `pattern` takes in `wanted` whatever the deployment and the request are: by its own
+    text and its wildcards alone, the case as written."""
+    expression = "".join({"*": ".*", "?": "."}.get(character, re.escape(character)) for character in pattern)
+    return re.fullmatch(expression, wanted, re.DOTALL) is not None
 
 
 def statements(value: Any) -> Iterator[dict[str, Any]]:
@@ -154,14 +202,14 @@ def covers(statement: dict[str, Any], key: str, wanted: str, template: dict[str,
     if "Not" + key in statement:
         excluded = statement["Not" + key]
         each = [readings(pattern, template) for pattern in (excluded if isinstance(excluded, list) else [excluded])]
-        return not any(len(only) == 1 and matches(wanted, *only, surely=True) for only in each)
-    return key not in statement or any(matches(wanted, pattern) for pattern in readings(statement[key], template))
+        return not any(len(only) == 1 and surely_matches(*only, wanted) for only in each)
+    return key not in statement or any(may_match(pattern, wanted) for pattern in readings(statement[key], template))
 
 
 def may_send(templates: dict[str, dict[str, Any]], name: str) -> list[tuple[str, dict[str, Any]]]:
     """The statements that may allow `ssm:SendCommand` on the document `name` of the deploying
-    account, each with its template's path."""
-    arn = f"arn:aws:ssm:region:123456789012:document/{name}"
+    account, wherever it deploys, each with its template's path."""
+    arn = f"arn:{PARTITION}:ssm:{REGION}:{ACCOUNT}:document/{name}"
     return [
         (path, statement)
         for path, template in templates.items()
@@ -192,6 +240,10 @@ def policy(**statement: Any) -> dict[str, dict[str, Any]]:
 PREFIX = "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/"
 ENROL, CONTRACT = {"Fn::Sub": PREFIX + "rhi-host-enrol"}, {"Fn::Sub": PREFIX + "rhi-engine-contract"}
 ALLOW = {"Effect": "Allow", "Action": SEND}
+# A document's ARN whose region is a pattern, and the end of one whose name IAM fills in at the
+# request from a tag of whoever asks.
+ELSEWHERE = "arn:${AWS::Partition}:ssm:eu-*:${AWS::AccountId}:document/"
+TAGGED = ":*:document/${aws:PrincipalTag/Document}"
 
 
 @pytest.mark.parametrize(
@@ -205,6 +257,11 @@ ALLOW = {"Effect": "Allow", "Action": SEND}
         ALLOW | {"Resource": {"Fn::Sub": PREFIX + "${Enrolment}"}},
         ALLOW | {"Resource": {"Fn::Sub": PREFIX + "rhi-${Chosen}"}},
         ALLOW | {"Resource": {"Fn::ImportValue": "elsewhere"}},
+        ALLOW | {"Resource": {"Fn::Sub": ELSEWHERE + "rhi-host-enrol"}},
+        ALLOW | {"Resource": {"Fn::Join": ["", ["arn:aws:ssm:", {"Ref": "AWS::Region"}, TAGGED]]}},
+        ALLOW | {"Resource": {"Fn::Sub": PREFIX + "${!aws:PrincipalTag/Document}"}},
+        ALLOW | {"NotResource": {"Fn::Sub": ELSEWHERE + "rhi-host-enrol"}},
+        ALLOW | {"NotResource": {"Fn::Sub": PREFIX + "${!aws:PrincipalTag/Document}"}},
         ALLOW | {"NotResource": {"Fn::If": ["Off", ENROL, CONTRACT]}},
         ALLOW | {"NotResource": {"Fn::Sub": PREFIX + "rhi-${Chosen}"}},
         {"Effect": "Allow", "Action": {"Fn::If": ["Off", "s3:GetObject", "ssm:Send*"]}, "Resource": "*"},
@@ -221,6 +278,9 @@ def test_a_grant_is_found_however_the_template_composes_it(statement: dict[str, 
     [
         ALLOW | {"Resource": {"Fn::Sub": [PREFIX + "${Name}", {"Name": "rhi-engine-contract"}]}},
         ALLOW | {"Resource": {"Fn::If": ["Off", CONTRACT, {"Ref": "AWS::NoValue"}]}},
+        ALLOW | {"Resource": {"Fn::Sub": ELSEWHERE + "rhi-engine-contract"}},
+        ALLOW | {"Resource": {"Fn::Sub": PREFIX + "${!aws:PrincipalTag/Document}-contract"}},
+        ALLOW | {"Resource": {"Fn::Sub": PREFIX + "rhi-host-enrol${!*}"}},
         ALLOW | {"Resource": {"Fn::Sub": "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"}},
         ALLOW | {"NotResource": [CONTRACT, ENROL]},
         {"Effect": "Deny", "Action": SEND, "Resource": ENROL},
