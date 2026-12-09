@@ -61,6 +61,8 @@ include = [
     "services/engine/vllm/fetch_model.py",
     # The contract check's pytest plugin, which the release carries beside the suite: the same.
     "services/engine/contract/rhi_contract_outcomes.py",
+    # The agent hosts' enrolment script, which the image runs on the CLI's interpreter: the same.
+    "services/hosts/image/rhi_host_enrol.py",
     "client",
     "admin",
     "dashboards",
