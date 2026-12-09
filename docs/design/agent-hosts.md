@@ -1,6 +1,6 @@
 # Design: agent hosts, machines a student launches to run coding agents
 
-- **Status:** Draft, not accepted. Accepting it is a new ADR, which also records the amendments to the system design that section 8.7 lists. Section 15 lists the decisions that are the owner's, settled and open.
+- **Status:** Accepted ([ADR 0004](../adr/0004-agent-hosts.md)), which also records the amendments to the system design that section 8.7 lists. Section 15 lists the decisions that are the owner's, settled and open.
 - **Date:** 2026-12-08
 - **Evidence:** a claim marked `[E n]` is traced in [`evidence.md`](evidence.md), with its source and how far it was verified; entries E35 to E43 were written for this design. A claim marked `[S n]` is an assumption that a named validation spike must confirm (section 12); the spikes continue the system design's numbering, from S12.
 - **Relation to the system design:** this document adds one subsystem to [`system-design.md`](system-design.md), called "the system design" below. It keeps that document's section numbers, so that section n here reads beside section n there, and it repeats nothing that document settles.
@@ -657,7 +657,7 @@ And recurring: after each class with hosts, read the Hosts dashboard for launch 
 
 ### 8.7 Amendments to the system design
 
-Accepting this design changes these statements of the system design. The ADR records each; none is changed by this draft.
+This design, accepted by [ADR 0004](../adr/0004-agent-hosts.md), changes these statements of the system design. The ADR records each as an amendment.
 
 | Section | Today | Becomes |
 | --- | --- | --- |

@@ -51,8 +51,10 @@ follows are in [`AGENTS.md`](AGENTS.md).
 **Live.** The endpoint is deployed by CodePipeline from `main`, and the instructor books its
 sessions. The system design is accepted
 ([ADR 0002](docs/adr/0002-accept-the-system-design.md)) and amended by
-[ADR 0003](docs/adr/0003-sessions-only-and-usage-logged.md). The backlog is published as GitHub
-issues: one epic per phase, each with its issues as sub-issues.
+[ADR 0003](docs/adr/0003-sessions-only-and-usage-logged.md) and by
+[ADR 0004](docs/adr/0004-agent-hosts.md), which accepts the design of one more subsystem, the
+agent hosts: machines a student launches to run coding agents. Nothing of the hosts is built yet.
+The backlog is published as GitHub issues: one epic per phase, each with its issues as sub-issues.
 
 ## Where to read
 
@@ -62,7 +64,7 @@ issues: one epic per phase, each with its issues as sub-issues.
 | [`docs/design/`](docs/design/README.md) | The system design: the reasons behind each choice, scaling, access, observability, delivery, cost, risks, and the evidence behind each claim |
 | [`docs/student-guide.md`](docs/student-guide.md) | For students: install `rhi`, log in, point a harness at the endpoint, read an error |
 | [`docs/runbooks/`](docs/runbooks/) | For the instructor and the owner: sessions, capacity failures, leaked keys, bad deployments, the course's end |
-| [`docs/adr/`](docs/adr/) | The decisions: the software factory, the accepted design, sessions only |
+| [`docs/adr/`](docs/adr/) | The decisions: the software factory, the accepted design, sessions only, the agent hosts ([ADR 0004](docs/adr/0004-agent-hosts.md)) |
 | [`docs/factory/`](docs/factory/) | Running the factory: the [green-light checklist](docs/factory/green-light.md) and how to [operate the implement loop](docs/factory/operating.md) |
 | [`AGENTS.md`](AGENTS.md) | The working conventions, for people and for every coding agent |
 | [`setup/README.md`](setup/README.md) | What a machine needs, and the one-time setup scripts |
