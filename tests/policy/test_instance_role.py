@@ -17,6 +17,17 @@ The statements are those of the role's inline policies and of every policy that 
 by reference or by its name, in any template of the app. An action is read as IAM reads it, wildcards included, and
 `NotAction` may be any action. A resource the test cannot resolve, `NotResource`, and a policy it
 cannot read count against the role: the rules fail closed.
+
+**The hosts' role allows exactly its five actions** (agent hosts design, sections 4.3 and 8.3). A
+student has `sudo` on a host and can read its role's credentials, so that role may let the Systems
+Manager agent register and open its channels, and nothing else. The hosts' role is the role tagged
+`rhi-instance-role` with the value `hosts`. Its statements, read as above, are held to these rules:
+
+- a statement that allows names only the five actions, each by its name: a wildcard, `NotAction`
+  and an action that is not written out may each be another action;
+- each of the five is allowed by a statement;
+- the app holds one such role, and no more: without the tag a role is not bound, so an app with no
+  role so tagged is refused.
 """
 
 from __future__ import annotations
@@ -38,6 +49,17 @@ if TYPE_CHECKING:
     Exports = dict[str, tuple[Any, str]]
 
 POOL_TAG = "rhi-pool"
+# The tag that marks an instance role bound by its kind, and the value of the hosts' role.
+ROLE_TAG = "rhi-instance-role"
+HOSTS = "hosts"
+# What the Systems Manager agent needs of a host: the whole of the hosts' role.
+HOSTS_ACTIONS = (
+    "ssm:UpdateInstanceInformation",
+    "ssmmessages:CreateControlChannel",
+    "ssmmessages:CreateDataChannel",
+    "ssmmessages:OpenControlChannel",
+    "ssmmessages:OpenDataChannel",
+)
 EC2 = re.compile(r"ec2\.(amazonaws\.com|\$\{AWS::URLSuffix\})")
 
 PARAMETER_READS = ("ssm:GetParameter", "ssm:GetParameters", "ssm:GetParametersByPath", "ssm:GetParameterHistory")
@@ -62,6 +84,14 @@ OTHER_SECRET = "may read a secret other than its own pool's"
 SESSION_MANAGER_POLICY = "carries the AWS managed Session Manager policy"
 OTHER_MANAGED_POLICY = "carries an AWS managed policy, whose statements the test cannot read"
 NOT_READ = "holds a policy the test cannot read"
+OTHER_ACTION = "is the hosts' role, and allows an action other than its five"
+NO_HOSTS_ROLE = "no role is tagged as the hosts' role"
+SEVERAL_HOSTS_ROLES = "is one of several roles tagged as the hosts' role"
+
+
+def lacks(action: str) -> str:
+    return f"is the hosts' role, and does not allow {action}"
+
 
 SUBSTITUTION = re.compile(r"\$\{[^}]*\}")
 
@@ -277,66 +307,143 @@ def names(name: Any, path: str, role: tuple[str, str], templates: Templates, exp
     return role_name is None or overlaps(text, role_name)
 
 
-def violations(templates: Templates) -> list[Finding]:
-    """Every rule an instance role of the templates breaks."""
-    exports: Exports = {
+def exports_of(templates: Templates) -> Exports:
+    return {
         output["Export"]["Name"]: (output.get("Value"), path)
         for path, template in templates.items()
         for output in template.get("Outputs", {}).values()
         if isinstance(output.get("Export", {}).get("Name"), str)
     }
+
+
+def tags_of(properties: Mapping[str, Any]) -> dict[Any, Any]:
+    return {tag.get("Key"): tag.get("Value") for tag in properties.get("Tags", []) if isinstance(tag, dict)}
+
+
+def held(role: tuple[str, str], templates: Templates, exports: Exports) -> tuple[list[tuple[Any, str]], list[str]]:
+    """What a role holds: each policy document, with the template it is read in, and what is wrong
+    with each managed policy whose statements the test cannot read. The documents are those of the
+    role's inline policies and of every policy that names the role or that the role names."""
+    path, logical_id = role
+    properties = templates[path]["Resources"][logical_id].get("Properties", {})
+    documents = [
+        (policy.get("PolicyDocument") if isinstance(policy, dict) else None, path)
+        for policy in as_list(properties.get("Policies", []))
+    ]
+    not_read = []
+    for arn in as_list(properties.get("ManagedPolicyArns", [])):
+        policy = target(arn, path, templates, exports)
+        text = written(arn, path, templates, exports)
+        managed = AWS_MANAGED.fullmatch(without_substitutions(text)) if text is not None else None
+        if policy is not None and templates[policy[0]]["Resources"][policy[1]].get("Type") == "AWS::IAM::ManagedPolicy":
+            continue  # Read below, as a policy that names the role.
+        if managed is not None and managed["name"] in SESSION_MANAGER_POLICIES:
+            not_read.append(SESSION_MANAGER_POLICY)
+        elif managed is not None:
+            not_read.append(OTHER_MANAGED_POLICY)
+        else:
+            not_read.append(NOT_READ)
+    for other, template in templates.items():
+        for policy_id, resource in template.get("Resources", {}).items():
+            if resource.get("Type") not in ("AWS::IAM::Policy", "AWS::IAM::ManagedPolicy"):
+                continue
+            policy_properties = resource.get("Properties", {})
+            named = any(
+                names(name, other, role, templates, exports) for name in as_list(policy_properties.get("Roles", []))
+            )
+            attached = [
+                target(arn, path, templates, exports) for arn in as_list(properties.get("ManagedPolicyArns", []))
+            ]
+            if named or (other, policy_id) in attached:
+                documents.append((policy_properties.get("PolicyDocument"), other))
+    return documents, not_read
+
+
+def statements_of(document: Any) -> list[Any]:
+    """The statements of a policy document; one that cannot be read, when the document cannot."""
+    return as_list(document.get("Statement")) if isinstance(document, dict) else [None]
+
+
+def violations(templates: Templates) -> list[Finding]:
+    """Every rule an instance role of the templates breaks."""
+    exports = exports_of(templates)
     found = []
     for role in instance_roles(templates):
         path, logical_id = role
-        properties = templates[path]["Resources"][logical_id].get("Properties", {})
-        tags = {tag.get("Key"): tag.get("Value") for tag in properties.get("Tags", []) if isinstance(tag, dict)}
-        pool = tags.get(POOL_TAG) if isinstance(tags.get(POOL_TAG), str) else None
-        # Each document, with the template it is read in.
-        documents = [
-            (policy.get("PolicyDocument") if isinstance(policy, dict) else None, path)
-            for policy in as_list(properties.get("Policies", []))
-        ]
-        for arn in as_list(properties.get("ManagedPolicyArns", [])):
-            policy = target(arn, path, templates, exports)
-            text = written(arn, path, templates, exports)
-            managed = AWS_MANAGED.fullmatch(without_substitutions(text)) if text is not None else None
-            if (
-                policy is not None
-                and templates[policy[0]]["Resources"][policy[1]].get("Type") == "AWS::IAM::ManagedPolicy"
-            ):
-                continue  # Read below, as a policy that names the role.
-            if managed is not None and managed["name"] in SESSION_MANAGER_POLICIES:
-                found.append(Finding(path, logical_id, SESSION_MANAGER_POLICY))
-            elif managed is not None:
-                found.append(Finding(path, logical_id, OTHER_MANAGED_POLICY))
-            else:
-                found.append(Finding(path, logical_id, NOT_READ))
-        for other, template in templates.items():
-            for policy_id, resource in template.get("Resources", {}).items():
-                if resource.get("Type") not in ("AWS::IAM::Policy", "AWS::IAM::ManagedPolicy"):
-                    continue
-                policy_properties = resource.get("Properties", {})
-                named = any(
-                    names(name, other, role, templates, exports) for name in as_list(policy_properties.get("Roles", []))
-                )
-                attached = [
-                    target(arn, path, templates, exports) for arn in as_list(properties.get("ManagedPolicyArns", []))
-                ]
-                if named or (other, policy_id) in attached:
-                    documents.append((policy_properties.get("PolicyDocument"), other))
-        for document, where in documents:
-            statements = as_list(document.get("Statement")) if isinstance(document, dict) else [None]
-            found.extend(
-                Finding(path, logical_id, problem)
-                for statement in statements
-                for problem in problems(statement, pool, where, templates, exports)
-            )
+        pool = tags_of(templates[path]["Resources"][logical_id].get("Properties", {})).get(POOL_TAG)
+        documents, not_read = held(role, templates, exports)
+        found.extend(Finding(path, logical_id, problem) for problem in not_read)
+        found.extend(
+            Finding(path, logical_id, problem)
+            for document, where in documents
+            for statement in statements_of(document)
+            for problem in problems(statement, pool if isinstance(pool, str) else None, where, templates, exports)
+        )
+    return list(dict.fromkeys(found))
+
+
+def allows(statement: Mapping[str, Any], action: str) -> bool:
+    """Whether a statement that allows is shown to allow the action, read as IAM reads it."""
+    if "Action" in statement:
+        return any(
+            isinstance(named, str) and fnmatchcase(action.lower(), named.lower())
+            for named in as_list(statement["Action"])
+        )
+    return all(
+        isinstance(named, str) and not fnmatchcase(action.lower(), named.lower())
+        for named in as_list(statement.get("NotAction", [None]))
+    )
+
+
+def hosts_roles(templates: Templates) -> list[tuple[str, str]]:
+    """Every role tagged as the hosts' role, as `(template path, logical ID)`."""
+    return [
+        (path, logical_id)
+        for path, template in templates.items()
+        for logical_id, resource in template.get("Resources", {}).items()
+        if resource.get("Type") == "AWS::IAM::Role" and tags_of(resource.get("Properties", {})).get(ROLE_TAG) == HOSTS
+    ]
+
+
+def hosts_violations(templates: Templates) -> list[Finding]:
+    """Every way the templates do not hold one hosts' role that allows exactly its five actions."""
+    exports = exports_of(templates)
+    roles = hosts_roles(templates)
+    if not roles:
+        return [Finding("", "", NO_HOSTS_ROLE)]
+    five = {action.lower() for action in HOSTS_ACTIONS}
+    found = []
+    for role in roles:
+        documents, wrong = held(role, templates, exports)
+        if len(roles) > 1:
+            wrong.append(SEVERAL_HOSTS_ROLES)
+        allowing = []
+        for document, _ in documents:
+            for statement in statements_of(document):
+                if not isinstance(statement, dict) or "Effect" not in statement:
+                    wrong.append(NOT_READ)
+                elif statement["Effect"] != "Deny":
+                    allowing.append(statement)
+        if any(
+            not isinstance(named, str) or named.lower() not in five
+            for statement in allowing
+            for named in as_list(statement.get("Action", [None]))
+        ):
+            wrong.append(OTHER_ACTION)
+        wrong.extend(
+            lacks(action) for action in HOSTS_ACTIONS if not any(allows(statement, action) for statement in allowing)
+        )
+        found.extend(Finding(*role, problem) for problem in wrong)
     return list(dict.fromkeys(found))
 
 
 def test_the_apps_instance_roles_read_only_their_own_pools(templates: Templates) -> None:
     assert instance_roles(templates), "the app has no instance role"
     assert violations(templates) == []
+
+
+def test_the_hosts_role_allows_exactly_its_five_actions(templates: Templates) -> None:
+    assert hosts_violations(templates) == []
 
 
 def built(cdk: ModuleType, build: Any) -> Templates:
@@ -491,3 +598,64 @@ def test_reads_a_policy_that_names_the_role_by_its_name(kind: str, named: Any, e
     policy = {"Type": kind, "Properties": {"Roles": [named], "PolicyDocument": {"Statement": [read]}}}
     template = {"Parameters": {"Chosen": {"Type": "String"}}, "Resources": {"Role": role, "Policy": policy}}
     assert problems_of({"built.template.json": template}) == expected
+
+
+def hosts_template(*roles: list[dict[str, Any]], tag: str = HOSTS) -> Templates:
+    """A template with one instance role for each list of statements, each role tagged
+    `rhi-instance-role` with `tag` and holding its statements in a policy that names it."""
+    trust = {"Effect": "Allow", "Action": "sts:AssumeRole", "Principal": {"Service": "ec2.amazonaws.com"}}
+    resources: dict[str, Any] = {}
+    for number, statements in enumerate(roles):
+        resources[f"Role{number}"] = {
+            "Type": "AWS::IAM::Role",
+            "Properties": {
+                "AssumeRolePolicyDocument": {"Statement": [trust]},
+                "Tags": [{"Key": ROLE_TAG, "Value": tag}],
+            },
+        }
+        resources[f"Policy{number}"] = {
+            "Type": "AWS::IAM::Policy",
+            "Properties": {"Roles": [{"Ref": f"Role{number}"}], "PolicyDocument": {"Statement": statements}},
+        }
+    return {"built.template.json": {"Resources": resources}}
+
+
+def allow(*actions: str) -> dict[str, Any]:
+    return {"Effect": "Allow", "Action": list(actions), "Resource": "*"}
+
+
+def five(*also: str, without: str = "") -> dict[str, Any]:
+    """A statement that allows the five actions, `without` one of them, and `also` others."""
+    return allow(*(action for action in HOSTS_ACTIONS if action != without), *also)
+
+
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    [
+        pytest.param(hosts_template([five()]), [], id="exactly its five"),
+        pytest.param(hosts_template([five("ssm:GetParameter")]), [OTHER_ACTION], id="also ssm:GetParameter"),
+        pytest.param(hosts_template([five(), allow("s3:GetObject")]), [OTHER_ACTION], id="also s3:GetObject"),
+        pytest.param(
+            hosts_template([five("ssm:*", without="ssm:UpdateInstanceInformation")]),
+            [OTHER_ACTION],
+            id="ssm:* in place of ssm:UpdateInstanceInformation",
+        ),
+        pytest.param(
+            hosts_template([five(without="ssmmessages:OpenDataChannel")]),
+            [lacks("ssmmessages:OpenDataChannel")],
+            id="without ssmmessages:OpenDataChannel",
+        ),
+        pytest.param(
+            hosts_template([{"Effect": "Allow", "NotAction": "iam:*", "Resource": "*"}]),
+            [OTHER_ACTION],
+            id="NotAction",
+        ),
+        # A role marked under the same key with another value is not the hosts' role.
+        pytest.param(hosts_template([five()], tag="build"), [NO_HOSTS_ROLE], id="no hosts' role"),
+        pytest.param(
+            hosts_template([five()], [five()]), [SEVERAL_HOSTS_ROLES, SEVERAL_HOSTS_ROLES], id="two hosts' roles"
+        ),
+    ],
+)
+def test_detects_each_breach_of_the_hosts_role(given: Templates, expected: list[str]) -> None:
+    assert [finding.problem for finding in hosts_violations(given)] == expected
