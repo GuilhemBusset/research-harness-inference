@@ -18,7 +18,7 @@ from unittest import mock
 
 from helpers import HAS_PYTEST, INVARIANTS, SHIP, git, issue_body, present
 from implement_loop import VERSION, gate, verify
-from implement_loop.agents import FakeAgents, Objection, Probe, Script
+from implement_loop.agents import FakeAgents, Objection, Probe, Request, Script
 from implement_loop.config import Caps, Config
 from implement_loop.engine import Engine
 from implement_loop.graph import build_plan
@@ -301,39 +301,48 @@ class Finding08TriageDependency(FixCase):
         self.assertIn("- [ ] It plays in the widget.", self.gh.issues[2]["body"])
 
 
-# #3 is still in flight when #2 plans: both plans are admitted in the first pass
+# #3 is still in flight when #2 asks for it: with one writer, whichever issue takes the slot
+# first decides the order, and #3 may land before #2 ever asks
 TWO_WRITERS = Caps(ci_poll_s=0, queue_poll_s=0, max_parallel_writers=2)
 
 
-class Finding09InRunDependencyRestart(FixCase):
-    def test_9_a_dependency_found_at_planning_waits_and_survives_a_restart(self):
+class Finding09MidBuildDependency(FixCase):
+    def test_9_an_approved_mid_build_dependency_waits_and_survives_a_restart(self):
         self.gh.add_issue(3, "Prerequisite widget", issue_body("feat/issue-3", ["`docs/b.txt` contains `beta`."],
                                                                 ["The test passes on main."]), labels=("size:M",))
-        self.scripts[3] = Script(files={"docs/b.txt": "beta"}, wrong_attempts=1)   # still in flight when #2 plans
+        self.scripts[3] = Script(files={"docs/b.txt": "beta"}, wrong_attempts=1)   # still in flight when #2 asks
         self.add_work(2, "docs/a.txt", "alpha", items=["`docs/a.txt` contains `alpha`.",
-                                                        "It plays in the prerequisite widget."], deferred=(("D2", 3),))
+                                                        "It plays in the prerequisite widget."])
         self.epic(2, 3)
-        real = Engine._step_plan
+
+        def ask_for_the_prerequisite(result, req, worktree, k):
+            if req.issue.number == 2 and k == 0:
+                result.requests = [Request("depends", "D2 needs #3's widget", item="D2", depends_on=3,
+                                           depends_quote="Prerequisite widget")]
+            return result
+        agents = Agents(self.scripts, build=ask_for_the_prerequisite)
+        real = Engine._step_build
 
         def stop_once_it_waits(engine, n):
             real(engine, n)
             if n == 2 and engine.store.issue(2).phase == Phase.PENDING:
                 (engine.store.dir / "STOP").write_text("stop\n")
-        with mock.patch.object(Engine, "_step_plan", stop_once_it_waits):
-            self.run_engine(caps=TWO_WRITERS)
+        with mock.patch.object(Engine, "_step_build", stop_once_it_waits):
+            self.run_engine(agents=agents, caps=TWO_WRITERS)
         st = self.store.issue(2)
         self.assertEqual((st.phase, st.extra_deps), (Phase.PENDING, [3]))
+        self.assertTrue(self.events("waits_for_prerequisite", 2))
         self.assertNotIn(self.phase(3), (Phase.DONE, Phase.DELIVERED), "the fixture stops before #3 lands")
         (self.store_dir() / "STOP").unlink()
 
         restart = self.last_seq()
-        self.run_engine(agents=self.agents, caps=TWO_WRITERS)   # a fresh plan: the edge comes back from the state
+        self.run_engine(agents=agents, caps=TWO_WRITERS)   # a fresh plan: the edge comes back from the state
         self.assertIn(3, self.engine.plan.deps[2])
         self.assertEqual((self.phase(2), self.phase(3)), (Phase.DONE, Phase.DONE))
         three_done = min(e["seq"] for e in self.after("phase", restart, 3) if e["to"] == "done")
         two_builds = [e["seq"] for e in self.after("phase", restart, 2) if e["to"] == "build"]
         self.assertTrue(two_builds)
-        self.assertLess(three_done, min(two_builds), "#2 builds only once #3 is delivered")
+        self.assertLess(three_done, min(two_builds), "#2 builds again only once #3 is delivered")
 
 
 class Finding10OwnerAgentPart(FixCase):

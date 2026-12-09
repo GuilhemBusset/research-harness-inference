@@ -1206,7 +1206,7 @@ class Engine:
                     self._decide(st, d)
                 fixed.append(i)
             items = fixed
-        plan: dict = {"items": items, "notes": res.notes}
+        plan = {"items": items, "notes": res.notes}
         st.plan = plan
         st.examinations = 0   # the examiner bound counts from the latest plan (`_examination_note`)
         self.store.put(st)
@@ -1217,7 +1217,21 @@ class Engine:
         feedback = []
         infra = self._infra(n)
         for o in kept:
-            if o["kind"] == "dependency":
+            if o["kind"] == "classification":
+                ruling = self.agents.arbitrate(self.other, self._req(n), {
+                    "kind": "classification", "item": o["item"], "item_text": item_text.get(o["item"]),
+                    "plan": next((i for i in items if i["id"] == o["item"]), None), "objection": o,
+                    "lacks": self.lacks})
+                if ruling.upheld and o.get("proof") in ("test", "command", "review", "owner", "deferred"):
+                    item = next(i for i in plan["items"] if i["id"] == o["item"])
+                    candidate = {**item, "proof": o["proof"], "capability": o.get("capability"),
+                                 "depends_on": o.get("depends_on"), "depends_quote": o.get("depends_quote"),
+                                 "agent_part": item.get("agent_part") or "the parts agents can do"}
+                    if not gate.lint_plan([candidate], [o["item"]], item_text, self.lacks, self._lookup_issue):
+                        plan["items"] = [candidate if i["id"] == o["item"] else i for i in plan["items"]]
+                        self._decide(st, {"id": f"classification-{o['item']}", "choice": f"{o['item']} is {o['proof']}",
+                                          "rationale": f"the arbiter upheld the examiner: {ruling.reason}"})
+            elif o["kind"] == "dependency":
                 self._depend(n, st, o["item"], o["depends_on"], o.get("depends_quote") or "")
             elif o["kind"] == "misreading":
                 feedback.append(f"The examiner says the plan misreads {o['item']} (\"{o['quote']}\"): {o['text']} "
@@ -1631,6 +1645,10 @@ class Engine:
         if requests:
             self._decide_requests(n, wt)
             st = self.store.issue(n)
+            if not scheduler.prerequisites_met(self.plan, self._phases(), n):
+                self.store.event("waits_for_prerequisite", issue=n, on=sorted(self.plan.deps.get(n, ())))
+                return self._set_phase(n, Phase.PENDING, feedback=self._request_feedback(
+                    [r for r in st.requests if r["id"] in {q["id"] for q in requests}]))
         if result.status != "done":
             decided = [r for r in st.requests if r["id"] in {q["id"] for q in requests}]
             if any(r["status"] in ("approved", "ruled_for") for r in decided):
@@ -1717,7 +1735,7 @@ class Engine:
                     continue
                 r["status"], r["reason"] = ("approved" if d.approve else "refused"), d.reason
                 if d.approve:
-                    self._apply_request(st, r)
+                    self._apply_request(n, st, r)
         for r in disputes:
             f = next((x for x in st.findings if x["id"] == r.get("finding")), None)
             if f is None:
@@ -1749,9 +1767,11 @@ class Engine:
                 return f"`owner` is only for a capability this host lacks ({', '.join(self.lacks)})"
             if r.get("item") not in self._agent_items(st):
                 return "only an agent item can be reclassified"
+        if r["kind"] == "depends" and not r.get("depends_on"):
+            return "name the issue it depends on"
         return None
 
-    def _apply_request(self, st: IssueState, r: dict) -> None:
+    def _apply_request(self, n: int, st: IssueState, r: dict) -> None:
         kind = r["kind"]
         if kind == "protected_change":
             for p in r.get("paths") or []:
@@ -1762,6 +1782,8 @@ class Engine:
                                  "agent_part": r.get("detail")} if i["id"] == r["item"] else i for i in st.plan["items"]]
             self._obligate(st, {"item": r["item"], "kind": "capability", "detail": r.get("capability"),
                                 "agent_part": r.get("detail")})
+        elif kind == "depends":
+            self._depend(n, st, r.get("item") or "", int(r["depends_on"]), r.get("depends_quote") or "")
         self._decide(st, {"id": r["id"], "choice": f"{kind}: {r.get('detail', '')[:200]}",
                           "rationale": f"approved by {self.other}: {r.get('reason', '')[:300]}"})
 

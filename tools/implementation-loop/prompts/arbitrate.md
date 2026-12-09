@@ -7,5 +7,5 @@ any. The facts: what the host lacks ({{lacks}}), the safety invariants:
 {{dispute}}
 </dispute>
 
-Return `upheld`: true when the disputed claim stands (the finding is required, the refusal
-holds), false otherwise, and your `reason`, quoting the item.
+Return `upheld`: true when the disputed claim stands (the finding is required, the classification
+objection is right, the refusal holds), false otherwise, and your `reason`, quoting the item.

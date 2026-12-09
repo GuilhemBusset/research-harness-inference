@@ -50,6 +50,7 @@ You are the builder. Build this issue in your working directory, following your 
     why);
   - `reclassify`: an agent item that needs a capability this host lacks (`item`, `capability`, and
     in `detail` the part agents still deliver);
+  - `depends`: an item needs another open issue (`item`, `depends_on`, `depends_quote`);
   - `dispute`: an open finding the item as written does not require (`finding`, your evidence).
 - If main's merge is in progress (the feedback says so), resolve every conflict marker in the files
   it names, keeping both sides' intent; do not run `git merge`, `commit` or `abort`.
