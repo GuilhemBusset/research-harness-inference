@@ -11,6 +11,11 @@ stand-in is on the PATH for `snap`, the one program of snapd the script runs: it
 Ubuntu's image for EC2, where the agent is a snap, and records what it is asked. The agent that
 runs, the Docker daemon and the sshd that runs are checked on the image's test instance.
 
+A host makes its SSH host keys at its first boot, and the enrolment command then runs
+`rhi-host-enrol` as `ubuntu`. Here `ssh-keygen` makes the container's host keys for that one
+check, which removes them and what the script wrote when it ends, so the image is as install.sh
+left it for the checks around it. The key the script makes is no host's: no gateway knows it.
+
 The script runs once, for every check: it downloads for some minutes. It needs a container
 runtime and the network, so CI's job `container-tests` runs it and the local gate does not
 (tests/container/README.md). Nothing here skips: without a runtime the fixture fails.
@@ -28,6 +33,7 @@ from uuid import uuid4
 import pytest
 
 import harnesses
+from rhi_common.keys import is_valid_key, key_hash
 
 REPO = Path(__file__).resolve().parents[2]
 FOLDER = REPO / "services" / "hosts" / "image"
@@ -183,3 +189,29 @@ def test_no_user_is_given_a_configuration_of_rhi(host: str) -> None:
     found = run(host, "find", "/", "-xdev", "-path", "*/.config/rhi*")
     assert found.returncode == 0, found.stderr
     assert found.stdout == ""
+
+
+def test_rhi_host_enrol_makes_the_hosts_key_and_prints_its_hash_and_the_host_key(host: str) -> None:
+    try:
+        made = run(host, "ssh-keygen", "-A")
+        assert made.returncode == 0, made.stderr
+        ended = run(host, "rhi-host-enrol", "https://example.com", user="ubuntu")
+        assert ended.returncode == 0, ended.stderr
+        lines = ended.stdout.splitlines()
+        assert len(lines) == 2, ended.stdout
+
+        asked = run(host, "rhi", "token", user="ubuntu")
+        assert asked.returncode == 0, asked.stderr
+        # Compared as a hash, and judged before the assertion: a failure's report shows no key.
+        key = asked.stdout.removesuffix("\n")
+        well_formed, hashed = is_valid_key(key), key_hash(key)
+        assert well_formed
+        assert lines[0] == hashed
+
+        # The host key's type and body, without the comment that names the machine.
+        public = run(host, "cat", "/etc/ssh/ssh_host_ed25519_key.pub").stdout.split()
+        assert len(public) == 3, public
+        assert lines[1] == " ".join(public[:2])
+    finally:
+        # The image as install.sh left it: no host key, and none of the files the script wrote.
+        run(host, "sh", "-c", "rm -rf /etc/ssh/ssh_host_* /home/ubuntu/.config/rhi /home/ubuntu/.claude/settings.json")

@@ -131,6 +131,23 @@ def save_key(key: str) -> str:
     return str(path)
 
 
+def save_key_file(key: str) -> None:
+    """Store the key in the file, as `save_key` writes it there, whatever keychain there is.
+
+    For a machine that makes its own key and keeps it in the file: an agent host, where
+    `rhi-host-enrol` runs.
+    """
+    _write_private(_private_folder() / KEY_FILE, key)
+
+
+def load_key_file() -> str | None:
+    """What the key file holds, None when there is no file; the keychain is not read.
+
+    A key file that other users can read raises `StoreError`.
+    """
+    return _read_private(config_dir() / KEY_FILE)
+
+
 def load_key() -> str | None:
     """The stored key, None if there is none.
 
