@@ -40,15 +40,18 @@ It does not start while a file under `spikes/` holds an uncommitted change
   that is refused may never have had an ID. An event need not carry properties: the recipe the
   resource holds is the last one that the events of the attempt that left its image named. An
   update in place and a rollback's return to the previous image are no creation: neither is
-  anything of the image's that begins while the stack rolls back. An update that failed with no
-  new ID and no other recipe in its events is not told apart from a creation: when it is the last
-  thing the events show of the image, the reading is not measured. The seconds are from the first
-  of those events to the last: the build, or the wait until it failed. The image was replaced when the most recent creation completed while the
-  resource held an earlier image, and that image was deleted in the same update: in the cleanup
-  the stack's own events open with `CLEANUP`, before any other event of the stack's. A rollback,
-  the update's end or a later update is such an event, so what a later update deletes replaces
-  nothing. The shape of these events is from memory, as the tag is: the owner's runs are its
-  first test.
+  anything of the image's that begins while the stack rolls back. Nor is what CloudFormation
+  cancelled, because another resource of the update failed: its event is a `FAILED` one whose
+  status reason is `CANCELLED`, the one use the script makes of a status reason, and the creation
+  before it stays the most recent one. An update that failed with no new ID and no other recipe in
+  its events is not told apart from a creation: when it is the last thing the events show of the
+  image, the reading is not measured. The seconds are from the first of those events to the last:
+  the build, or the wait until it failed. The image was replaced when the most recent creation
+  completed while the resource held an earlier image, and that image was deleted in the same
+  update: in the cleanup the stack's own events open with `CLEANUP`, before any other event of the
+  stack's. A rollback, the update's end or a later update is such an event, so what a later update
+  deletes replaces nothing. The shape of these events is from memory, as the tag is: the owner's
+  runs are its first test.
 - `images`: the AMIs the account owns whose tag `TAG` names an image of the hosts' recipe, by the
   start of the recipe's name (`RECIPE`). EC2 goes on listing an AMI for a while after it is
   deregistered, in the state `DEREGISTERED`: such an entry is an AMI that no longer exists, in
@@ -57,7 +60,9 @@ It does not start while a file under `spikes/` holds an uncommitted change
   among the counted ones is not measured.
 - `snapshots`: the snapshots the account owns that are behind those AMIs, and those whose
   description, as EC2 writes it for an image's snapshot (`SNAPSHOT_OF`), names an AMI that the
-  account does not hold.
+  account does not hold. EC2 writes one description for the snapshot of an image it makes from an
+  instance, and another for the snapshot of an image it copies, which names the copy, the image
+  it was copied from and that image's snapshot: the snapshot is the copy's.
 - `launch_template_image_available`: the AMI that the default version of the launch template
   `LAUNCH_TEMPLATE` names is available, whether it is one of the account's or another account's
   that the account may launch: the first is read among the account's own, the second by its ID.
@@ -84,9 +89,13 @@ run of its label. A reading that is not whole, the first case, is written with n
 ARN, name or status reason, and no other text of AWS's, reaches the terminal, a log or the record:
 whatever the reading raises is printed as the name of its class, with no message and no traceback,
 and the record holds one of `REASONS`. The SDK writes what it sends, receives and fails on to
-Python's logging, so logging is off while the script reads (`_no_log`). The SDK also asks for the
-code of an MFA device, when the owner's profile assumes a role with one, in a sentence that names
-the device by its ARN: the script asks in its own words instead (`_ask_in_its_own_words`).
+Python's logging, and Python prints a warning with the path of the file that gave it, so logging
+and warnings are off while the script reads (`_quiet`). The SDK also asks for the code of an MFA
+device, when the owner's profile assumes a role with one, in a sentence that names the device by
+its ARN: the script asks in its own words instead (`_ask_in_its_own_words`), and only where the
+code is not shown as it is typed. With no terminal to ask on, it asks nothing, reads nothing from
+its standard input and says so in a sentence of its own (`NO_TERMINAL`): no call is made, and the
+run is pending as one whose call failed.
 """
 
 from __future__ import annotations
@@ -97,6 +106,7 @@ import json
 import logging
 import re
 import sys
+import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -136,8 +146,15 @@ RECIPE = "rhi-hosts-image"
 # recipe's name after `image/`.
 TAG = "Ec2ImageBuilderArn"
 OF_THE_RECIPE = re.compile(rf"arn:[^:]+:imagebuilder:[^:]*:[^:]*:image/{RECIPE}-[0-9a-f]{{64}}/.+")
-# The description EC2 gives the snapshot it makes for an image: it names the image.
-SNAPSHOT_OF = re.compile(r"Created by CreateImage\(i-[0-9a-f]+\) for (ami-[0-9a-f]+)\b.*")
+# The status reason of the event with which CloudFormation ends, as failed, what it cancelled of a
+# resource because another resource of the update failed.
+CANCELLED = re.compile(r"Resource (creation|update) cancelled\.?", re.IGNORECASE)
+# The descriptions EC2 gives the snapshot of an image, each with the image the snapshot is of: an
+# image it makes from an instance, and the copy it makes of an image.
+SNAPSHOT_OF = (
+    re.compile(r"Created by CreateImage\(i-[0-9a-f]+\) for (ami-[0-9a-f]+)\b.*"),
+    re.compile(r"Copied for DestinationAmi (ami-[0-9a-f]+) from SourceAmi ami-[0-9a-f]+\b.*"),
+)
 # The state in which EC2 still lists, for a while, an AMI that was deregistered.
 DEREGISTERED = "deregistered"
 SERVICE_LINKED_ROLE = "AWSServiceRoleForImageBuilder"
@@ -147,6 +164,8 @@ NO_SUCH_ROLE = "NoSuchEntity"
 NO_SUCH_IMAGE = ("InvalidAMIID.NotFound", "InvalidAMIID.Unavailable")
 # What the script asks in place of the SDK's own prompt for the code of an MFA device.
 MFA_PROMPT = "MFA code: "
+# What the script prints when it has no terminal on which the code is not shown as it is typed.
+NO_TERMINAL = "the code of an MFA device was not asked: there is no terminal that hides it"
 
 # What each run's pass needs of each row it reads. `None` is a row that is recorded, whatever it is.
 EXPECTED: Mapping[str, Mapping[str, bool | int | None]] = {
@@ -201,6 +220,10 @@ class NotMeasured(Exception):
     """The stack's resources or events do not hold what a row is read from."""
 
 
+class NoTerminal(Exception):
+    """There is no terminal on which the code of an MFA device is not shown as it is typed."""
+
+
 @dataclass(frozen=True)
 class Creation:
     """One creation of the image resource, as the stack's events show it."""
@@ -252,7 +275,8 @@ def _deleted_in_the_update(later: Sequence[Mapping[str, Any]], image: str) -> bo
 def creations(events: Sequence[Mapping[str, Any]]) -> list[Creation | None]:
     """The creations of the image resource that ended, oldest first, from the stack's events,
     oldest first. `None` stands for an update that failed with no new physical ID and no other
-    recipe in its events, which may be a creation and may not."""
+    recipe in its events, which may be a creation and may not. What CloudFormation cancelled is
+    not among them."""
     found: list[Creation | None] = []
     known: set[str] = set()  # the physical IDs the events have carried so far
     current = ""  # the image the resource holds: the one its last completed creation or update left
@@ -280,13 +304,15 @@ def creations(events: Sequence[Mapping[str, Any]]) -> list[Creation | None]:
             other_recipe = other_recipe or (named is not None and recipe is not None and named != recipe)
             if outcome in ("COMPLETE", "FAILED") and start is not None:
                 failed = outcome == "FAILED"
+                cancelled = failed and bool(CANCELLED.fullmatch((event.get("ResourceStatusReason") or "").strip()))
                 # A creation that completed left an image of its own. One that failed may have shown
-                # no more than its recipe. What began while the stack rolled back is neither.
+                # no more than its recipe. What began while the stack rolled back is neither, and
+                # nor is what CloudFormation cancelled for the failure of another resource.
                 made = bool(fresh or other_recipe) if failed else physical in fresh
-                if action == "CREATE" or (made and not undoing):
+                if not cancelled and (action == "CREATE" or (made and not undoing)):
                     replaced = not failed and bool(current) and _deleted_in_the_update(events[index + 1 :], current)
                     found.append(Creation(failed, (at - start).total_seconds(), replaced))
-                elif failed and not undoing:
+                elif failed and not cancelled and not undoing:
                     found.append(None)
                 start = None
             if outcome == "COMPLETE":
@@ -399,8 +425,9 @@ def read(run: str, session: Any, role_before: bool | None) -> tuple[dict[str, bo
     held = {image["ImageId"] for image in owned}
     rows["snapshots"] = 0
     for snapshot in _pages(ec2, "describe_snapshots", "Snapshots", OwnerIds=["self"]):
-        named = SNAPSHOT_OF.fullmatch(snapshot.get("Description", ""))
-        if snapshot["SnapshotId"] in behind or (named and named.group(1) not in held):
+        description = snapshot.get("Description", "")
+        of = [named.group(1) for named in (written.fullmatch(description) for written in SNAPSHOT_OF) if named]
+        if snapshot["SnapshotId"] in behind or any(image not in held for image in of):
             rows["snapshots"] += 1
 
     versions = ec2.describe_launch_template_versions(LaunchTemplateName=LAUNCH_TEMPLATE, Versions=["$Default"])
@@ -440,8 +467,16 @@ def _shown(value: bool | float) -> str:
 
 
 def _mfa_code(_: str) -> str:
-    """Asks for the code of an MFA device in this file's words, whatever sentence the SDK gives."""
-    return getpass.getpass(MFA_PROMPT)
+    """Asks for the code of an MFA device in this file's words, whatever sentence the SDK gives,
+    on a terminal that does not show it. Where there is none, Python would warn, with the path of
+    its own file, and read the code from the standard input, shown as it is typed: the warning is
+    taken as the refusal it is, before anything is asked or read."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            return getpass.getpass(MFA_PROMPT)
+        except getpass.GetPassWarning:
+            raise NoTerminal from None
 
 
 def _ask_in_its_own_words(session: Any) -> None:
@@ -457,13 +492,16 @@ def _ask_in_its_own_words(session: Any) -> None:
 
 
 @contextmanager
-def _no_log() -> Generator[None]:
-    """Turns Python's logging off, whatever its configuration, and back to what it was: the SDK
-    logs what it sends and receives, and the errors it meets with their text."""
+def _quiet() -> Generator[None]:
+    """Turns Python's logging and its warnings off, whatever their configuration, and back to what
+    they were: the SDK logs what it sends and receives, and the errors it meets with their text,
+    and a warning is printed with the path of the file that gave it."""
     was = logging.root.manager.disable
     logging.disable(logging.CRITICAL)
     try:
-        yield
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            yield
     finally:
         logging.disable(was)
 
@@ -497,10 +535,13 @@ def main(arguments: Sequence[str] | None = None, *, checkout: Path = hosts_recor
     rows: dict[str, bool | float] = {}
     reason: str | None
     try:
-        with _no_log():
+        with _quiet():
             rows, measured = read(run, boto3.Session(), None if before is None else before == PRESENT)
     except NotMeasured:
         verdict, reason = "pending", NOT_READ
+    except NoTerminal:
+        print(NO_TERMINAL)
+        verdict, reason = "pending", CALL_FAILED
     # Whatever the reading raises: the SDK's errors are not of one class (the error of an answer it
     # cannot read is a plain `Exception`), and a traceback would show the message of any of them.
     except Exception as error:  # noqa: BLE001 - see above; only the name of the class is printed

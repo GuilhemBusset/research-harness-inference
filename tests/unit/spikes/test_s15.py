@@ -7,14 +7,16 @@ repository: nothing here opens a connection, and no number is a measurement.
 from __future__ import annotations
 
 import ast
-import getpass
+import fcntl
 import hashlib
-import io
 import json
 import logging
 import os
+import pty
+import select
 import subprocess
 import sys
+import termios
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -26,7 +28,6 @@ import botocore.session
 import pytest
 from botocore import xform_name
 from botocore.exceptions import ClientError
-from botocore.httpsession import URLLib3Session
 from botocore.parsers import ResponseParserError
 from botocore.validate import validate_parameters
 
@@ -80,6 +81,15 @@ def ami(build: int, *, tagged: bool = True) -> dict[str, Any]:
 def snapshot(build: int) -> dict[str, Any]:
     made_for = f"Created by CreateImage({an_id('i', build)}) for {an_id('ami', build)}"
     return {"SnapshotId": an_id("snap", build), "Description": identifying("name", made_for)}
+
+
+def snapshot_of_a_copy(build: int) -> dict[str, Any]:
+    """The snapshot of an AMI that EC2 copied from an image of elsewhere, as EC2 describes it."""
+    copied = (
+        f"Copied for DestinationAmi {an_id('ami', build)} from SourceAmi {an_id('ami', 'elsewhere')} "
+        f"for SourceSnapshot {an_id('snap', 'elsewhere')}. Task created on 1,700,000,000,000."
+    )
+    return {"SnapshotId": an_id("snap", f"copy {build}"), "Description": identifying("name", copied)}
 
 
 STACK_ID = arn("cloudformation", "stack/Rhi-Hosts/1")
@@ -197,6 +207,15 @@ def failed_test(*, image_failed: bool = True, new_id: bool = True) -> Left:
         *([event(f"DELETE_{state}", image_arn(2), end + 60, build=2) for state in STATES] if new_id else []),
         of_the_stack("UPDATE_ROLLBACK_COMPLETE", end + 100),
     ]
+    return left
+
+
+def cancelled(*, new_id: bool) -> Left:
+    """The same update, which failed at another resource: CloudFormation cancelled what it had begun
+    of the image, and ends it as failed, with its own reason."""
+    left = failed_test(new_id=new_id)
+    (ended,) = [entry for entry in left.events if entry["ResourceStatus"] == "UPDATE_FAILED"]
+    ended["ResourceStatusReason"] = identifying("reason", "Resource update cancelled")
     return left
 
 
@@ -384,6 +403,14 @@ def _ends_without_properties(left: Left) -> Left:
     return left
 
 
+def _beside_a_copied_image() -> Left:
+    """The account also holds an AMI that is not the hosts', copied from elsewhere, and its snapshot."""
+    left = replacement()
+    left.images.append(ami(7, tagged=False))
+    left.snapshots.append(snapshot_of_a_copy(7))
+    return left
+
+
 ABSENT = ("first-build", "--role-before-first-build", "absent")
 COMMON = {"images": 1, "snapshots": 1, "launch_template_image_available": True, "service_linked_role": False}
 
@@ -436,6 +463,11 @@ COMMON = {"images": 1, "snapshots": 1, "launch_template_image_available": True, 
             ("replacement",),
             {"image_creation_failed": False, "image_creation_seconds": BUILD_SECONDS, "image_replaced": True},
         ),
+        (
+            _beside_a_copied_image,
+            ("replacement",),
+            {"image_creation_failed": False, "image_creation_seconds": BUILD_SECONDS, "image_replaced": True},
+        ),
     ],
     ids=[
         "first-build",
@@ -443,6 +475,7 @@ COMMON = {"images": 1, "snapshots": 1, "launch_template_image_available": True, 
         "failed-test-with-no-new-id",
         "failed-test-with-no-new-id-and-ends-without-properties",
         "replacement",
+        "replacement-beside-a-copied-image",
     ],
 )
 def test_a_run_passes_with_the_rows_its_column_gives(
@@ -465,6 +498,13 @@ def _two_images() -> Left:
 def _snapshot_left_behind() -> Left:
     left = replacement()
     left.snapshots = [snapshot(1), snapshot(3)]
+    return left
+
+
+def _snapshot_of_a_deleted_copy() -> Left:
+    """A snapshot stayed of an AMI that EC2 had copied, and that the account no longer holds."""
+    left = replacement()
+    left.snapshots.append(snapshot_of_a_copy(1))
     return left
 
 
@@ -499,6 +539,7 @@ def _launches_a_deleted_image() -> Left:
     [
         (_two_images, ("replacement",), {"images": 2, "snapshots": 2}),
         (_snapshot_left_behind, ("replacement",), {"snapshots": 2}),
+        (_snapshot_of_a_deleted_copy, ("replacement",), {"snapshots": 2}),
         (_deregistered_image_still_listed, ("replacement",), {"snapshots": 2}),
         (lambda: failed_test(image_failed=False), ("failed-test",), {"image_creation_failed": False}),
         (_role_appeared, ABSENT, {"service_linked_role": True}),
@@ -508,6 +549,7 @@ def _launches_a_deleted_image() -> Left:
     ids=[
         "two-images",
         "snapshot-of-a-deleted-image",
+        "snapshot-of-a-deleted-copied-image",
         "snapshot-of-a-deregistered-image-still-listed",
         "image-creation-did-not-fail",
         "role-appeared",
@@ -527,6 +569,15 @@ def test_a_run_fails_on_the_rows_that_do_not_hold(
     assert {
         name: read[name] for name, wanted in expected.items() if wanted is not None and read[name] != wanted
     } == not_held
+
+
+@pytest.mark.parametrize("new_id", [True, False])
+def test_what_cloudformation_cancelled_of_the_image_is_no_creation(take: Callable[..., Taken], new_id: bool) -> None:
+    taken = take(cancelled(new_id=new_id), "failed-test")
+    assert taken.run("failed-test")["verdict"] == "fail"
+    # The most recent creation is still the first build: the stack did not fail with the test.
+    rows = taken.rows("failed-test")
+    assert (rows["image_creation_failed"], rows["image_creation_seconds"]) == (False, BUILD_SECONDS)
 
 
 def _not_tagged() -> Left:
@@ -723,15 +774,30 @@ def test_nothing_identifying_is_printed(
     assert not any(mark in written for mark in ("ami-", "snap-", "arn:", "123456789012", "Resource handler"))
 
 
-class Offline(Exception):
-    """The test sends nothing."""
+# The script as the owner runs it, with the SDK as it is pinned, which sends nothing: its first
+# request, for the role's credentials, fails as `RuntimeError`.
+OFFLINE = """
+import sys
+from pathlib import Path
+from botocore.httpsession import URLLib3Session
+import s15_image_build as s15
+
+def send(*_, **__):
+    raise RuntimeError
+
+URLLib3Session.send = send
+sys.exit(s15.main(["failed-test"], checkout=Path(sys.argv[1])))
+"""
+CODE = "135790"
 
 
-def test_the_code_of_an_mfa_device_is_asked_without_naming_the_device(
-    checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("terminal", [True, False])
+def test_the_code_of_an_mfa_device_is_asked_in_its_own_words_and_only_hidden(
+    checkout: Path, tmp_path: Path, terminal: bool
 ) -> None:
-    """The SDK itself, as it is pinned, with a profile that assumes a role with an MFA device: it
-    asks for the code before its first request, which is never sent."""
+    """A profile that assumes a role with an MFA device makes the SDK ask for the code before its
+    first request. The script runs in a session of its own, whose terminal is one the test holds
+    the other end of, or which has none."""
     device = arn("iam", "mfa/owner", region="")
     configuration = tmp_path / "config"
     configuration.write_text(
@@ -745,42 +811,58 @@ def test_the_code_of_an_mfa_device_is_asked_without_naming_the_device(
         "aws_secret_access_key = example\n",
         encoding="utf-8",
     )
-    for name in [name for name in os.environ if name.startswith("AWS_")]:
-        monkeypatch.delenv(name)
-    monkeypatch.setenv("AWS_CONFIG_FILE", str(configuration))
-    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", os.devnull)
-    monkeypatch.setenv("AWS_PROFILE", "owner")
-    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
-    monkeypatch.setenv("BOTO_CONFIG", os.devnull)
+    environment = {name: value for name, value in os.environ.items() if not name.startswith("AWS_")}
+    environment |= {
+        "AWS_CONFIG_FILE": str(configuration),
+        "AWS_SHARED_CREDENTIALS_FILE": os.devnull,
+        "AWS_PROFILE": "owner",
+        "AWS_EC2_METADATA_DISABLED": "true",
+        "BOTO_CONFIG": os.devnull,
+        "PYTHONPATH": os.pathsep.join([str(REPO / "spikes"), environment.get("PYTHONPATH", "")]),
+    }
+    # The test keeps its own hold on the script's end of the terminal, which is otherwise closed,
+    # and unreadable, between the moments the script holds it.
+    ours, theirs = pty.openpty()
 
-    def send(*_: object, **__: object) -> None:
-        raise Offline
+    def take_the_terminal() -> None:
+        fcntl.ioctl(theirs, termios.TIOCSCTTY, 0)
 
-    monkeypatch.setattr(URLLib3Session, "send", send)
+    script = subprocess.Popen(
+        [sys.executable, "-Walways", "-c", OFFLINE, str(checkout)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=environment,
+        start_new_session=True,
+        preexec_fn=take_the_terminal if terminal else None,  # noqa: PLW1509 - it only takes the terminal
+    )
+    try:
+        shown = b""
+        while terminal and s15.MFA_PROMPT.encode() not in shown:  # the terminal hides what follows the prompt
+            assert select.select([ours], [], [], 60)[0]
+            shown += os.read(ours, 1024)
+        if terminal:
+            os.write(ours, f"{CODE}\n".encode())
+        printed, errors = script.communicate(f"{CODE}\n", timeout=60)
+        while select.select([ours], [], [], 0)[0]:
+            shown += os.read(ours, 1024)
+    finally:
+        script.kill()
+        script.communicate()
+        os.close(ours)
+        os.close(theirs)
+    written = printed + errors + shown.decode() + (checkout / RECORD).read_text(encoding="utf-8")
 
-    # With no terminal to ask on, the prompt goes to the standard error and the code is read from
-    # the standard input, with a warning that the code is echoed.
-    opened = os.open
-
-    def no_terminal(path: Any, *arguments: Any, **options: Any) -> int:
-        if path == "/dev/tty":
-            raise OSError
-        return opened(path, *arguments, **options)
-
-    monkeypatch.setattr(os, "open", no_terminal)
-    monkeypatch.setattr(sys, "stdin", io.StringIO("123456\n"))
-
-    with pytest.warns(getpass.GetPassWarning):
-        status = s15.main(["failed-test"], checkout=checkout)
-    printed = capsys.readouterr()
-    written = printed.out + printed.err + (checkout / RECORD).read_text(encoding="utf-8")
-
-    # It asked, in the script's words, and the SDK went on to its first request.
-    assert status == 1
-    assert s15.MFA_PROMPT in printed.err
-    assert "a call to AWS failed: Offline\n" in printed.out
-    assert device not in written
-    assert not any(mark in written for mark in ("arn:", "123456789012", "mfa/"))
+    # Asked, the SDK went on to its first request. Not asked, the script said so and made none. The
+    # run is pending either way, and nothing but the script's sentences is printed: no warning of
+    # Python's, with the path of its file, and neither the device nor the code.
+    assert script.returncode == 1
+    assert errors == ""
+    said = "a call to AWS failed: RuntimeError" if terminal else s15.NO_TERMINAL
+    assert f"{said}\nverdict: pending ({s15.CALL_FAILED})\n" in printed
+    assert shown.decode().strip() == (s15.MFA_PROMPT.strip() if terminal else "")
+    assert not any(mark in written for mark in (CODE, device, "arn:", "123456789012", "mfa/", "Warning", str(REPO)))
 
 
 def test_the_names_it_reads_by_are_the_stack_s() -> None:
