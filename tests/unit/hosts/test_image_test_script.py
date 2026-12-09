@@ -92,6 +92,7 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 name, arguments = os.path.basename(sys.argv[0]), sys.argv[1:]
@@ -103,6 +104,9 @@ with (state / "calls").open("a", encoding="utf-8") as calls:
 identity = instance["identity"]
 said = " ".join(identity.values())
 print(name, "on", said, file=sys.stderr)
+if name in instance["silent"]:
+    # A program that gives no answer: it outlasts any run of the script that waits for it.
+    time.sleep(300)
 SSHD_UNIT = ["org.freedesktop.systemd1", "/org/freedesktop/systemd1/unit/ssh_2eservice"]
 
 
@@ -253,6 +257,7 @@ class Instance:
             "instance_connect": True,
             "unit": UNIT,
             "environment": [],
+            "silent": [],
             "harnesses": {
                 command: printed.format(VERSIONS["harnesses"][name]) for command, (name, printed) in HARNESSES.items()
             },
@@ -294,13 +299,16 @@ class Instance:
         """The second a host key was last written in."""
         os.utime(self.root / "etc/ssh" / host_key, (moment, moment))
 
-    def run(self, script: Path = SCRIPT) -> Outcome:
+    def run(self, script: Path = SCRIPT, wait: int | None = None) -> Outcome:
+        """One run of the script; with `wait`, it waits that many seconds for a program, not its own."""
         (self.state / "instance.json").write_text(json.dumps(self.answers), encoding="utf-8")
         environment = {
             "PATH": str(self.bin),
             "RHI_IMAGE_TEST_ROOT": str(self.root),
             "RHI_TEST_STATE": str(self.state),
         }
+        if wait is not None:
+            environment["RHI_IMAGE_TEST_WAIT"] = str(wait)
         command = [str(self.bin / "bash"), str(script)]
         ended = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=120, check=False)
         calls = frozenset((self.state / "calls").read_text(encoding="utf-8").split())
@@ -523,6 +531,44 @@ def test_one_run_names_every_failure(outcome: Callable[..., Outcome]) -> None:
 
     assert ended.failed() == {"agent-active", "host-key-ed25519", "harness-pi"}
     assert ended.status != 0
+
+
+# What sshd's settings decide: with none read, each of these checks fails.
+SSHD_CHECKS = {
+    "sshd-authorized-keys-command",
+    "sshd-authentication-methods",
+    "sshd-password-authentication",
+    "sshd-kbd-interactive-authentication",
+    "host-key-ed25519",
+    "host-keys-after-boot",
+    "no-authorized-key",
+}
+
+
+@pytest.mark.parametrize(
+    ("program", "failed"),
+    [
+        ("docker", {"docker-daemon"}),
+        ("amazon-ssm-agent", {"agent-version"}),
+        ("dpkg-query", {"instance-connect-installed"}),
+        ("systemctl", {"agent-active"} | SSHD_CHECKS),
+        ("busctl", SSHD_CHECKS),
+        ("sshd", SSHD_CHECKS),
+        ("codex", {"harness-codex"}),
+    ],
+)
+def test_a_program_that_gives_no_answer_fails_its_checks_and_the_others_still_run(
+    tmp_path: Path, program: str, failed: set[str]
+) -> None:
+    # The run ends long before the program would: the script stops waiting for it, and goes on.
+    instance = Instance(tmp_path)
+    instance.answers["silent"] = [program]
+
+    ended = instance.run(wait=1)
+
+    assert ended.failed() == failed
+    assert ended.status != 0
+    assert ended.errors == ""
 
 
 def test_a_pin_the_script_cannot_read_fails_the_checks_that_need_it(tmp_path: Path) -> None:

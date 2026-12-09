@@ -14,8 +14,12 @@
 # that cannot be read fails the checks that need it, and so do settings of sshd that cannot be
 # read.
 #
-# RHI_IMAGE_TEST_ROOT is for the tests, which run the script against a temporary root: the files
-# of the instance are read under it.
+# No program of the instance is waited for without end: one that gives no answer is ended, its
+# check fails, and the checks after it still run.
+#
+# RHI_IMAGE_TEST_ROOT and RHI_IMAGE_TEST_WAIT are for the tests, which run the script against a
+# temporary root: the files of the instance are read under the first, and the second is the
+# seconds a program is waited for, in place of each wait written here.
 
 set -u
 
@@ -31,6 +35,11 @@ declare -A home=([root]=/root [ubuntu]=/home/ubuntu)
 # package's own program, asked for the keys of the user who logs in (%u) and for the fingerprint
 # of the key they offer (%f).
 eic_command="/usr/share/ec2-instance-connect/eic_run_authorized_keys %u %f"
+
+bounded() {   # bounded <seconds> <command>...: the command, ended when it has not ended by itself in that time
+  # Ended for good a little later if it does not heed the first signal. Its status is then not 0.
+  timeout --kill-after=5 "${RHI_IMAGE_TEST_WAIT:-$1}" "${@:2}"
+}
 
 pins() {   # pins <table>: every `name=version` of a table of versions.toml, as install.sh reads them
   awk -v table="[$1]" '
@@ -50,13 +59,13 @@ pin() {   # pin <table> <key>: one value of a table of versions.toml; fails when
 # --- The Systems Manager agent and the Docker daemon.
 
 agent_active() {
-  systemctl is-active --quiet amazon-ssm-agent.service
+  bounded 30 systemctl is-active --quiet amazon-ssm-agent.service
 }
 
 agent_version() {
   local version
   version="$(pin amazon-ssm-agent version)" || return 1
-  amazon-ssm-agent -version | grep --quiet --line-regexp --fixed-strings "SSM Agent version: $version"
+  bounded 30 amazon-ssm-agent -version | grep --quiet --line-regexp --fixed-strings "SSM Agent version: $version"
 }
 
 docker_daemon() {   # the daemon answers, with the engine's version: its package's, less the epoch and the revision
@@ -64,15 +73,15 @@ docker_daemon() {   # the daemon answers, with the engine's version: its package
   version="$(pin docker.packages docker-ce)" || return 1
   version="${version#*:}"
   version="${version%%-*}"
-  # The command fails when the daemon does not answer.
-  answered="$(docker version --format '{{.Server.Version}}')" || return 1
+  # The command fails when the daemon refuses, and is ended when the daemon gives no answer at all.
+  answered="$(bounded 30 docker version --format '{{.Server.Version}}')" || return 1
   [ "$answered" = "$version" ]
 }
 
 # --- Instance Connect, and the settings of the sshd that runs.
 
 instance_connect_installed() {
-  [ "$(dpkg-query --show --showformat='${db:Status-Status}' ec2-instance-connect)" = installed ]
+  [ "$(bounded 30 dpkg-query --show --showformat='${db:Status-Status}' ec2-instance-connect)" = installed ]
 }
 
 # The command systemd starts sshd with, each argument ended by a NUL. It reads three properties of
@@ -225,16 +234,16 @@ sshd_settings() {   # sshd_settings [<user>]: the effective settings of the sshd
   local arguments=()
   # sshd answers a connection only once its unit has started, and reads its settings only where
   # its unit's runtime folder exists. A start of a unit that runs changes nothing.
-  systemctl start ssh.service || return 1
+  bounded 30 systemctl start ssh.service || return 1
   mapfile -d '' -t arguments < <(
-    busctl --json=short get-property org.freedesktop.systemd1 \
+    bounded 30 busctl --json=short get-property org.freedesktop.systemd1 \
       /org/freedesktop/systemd1/unit/ssh_2eservice org.freedesktop.systemd1.Service \
       ExecStart Environment EnvironmentFiles |
       python3 -c "$sshd_command" "$root"
   )
   # The first is sshd itself. With none, the command could not be read.
   [ "${#arguments[@]}" -gt 0 ] || return 1
-  sshd -T ${1:+-C "user=$1"} "${arguments[@]:1}"
+  bounded 30 sshd -T ${1:+-C "user=$1"} "${arguments[@]:1}"
 }
 
 setting() {   # setting <user or nothing> <keyword>: each value sshd gives the keyword, one on a line
@@ -337,7 +346,7 @@ harness() {   # harness <command> <its name in versions.toml>: as a student star
   local -a words=()
   version="$(pin harnesses "$2")" || return 1
   # In a login shell of ubuntu, as a student's own. A harness that does not end has failed.
-  printed="$(timeout 60 runuser --login --command="$1 --version" ubuntu)" || return 1
+  printed="$(bounded 60 runuser --login --command="$1 --version" ubuntu)" || return 1
   # Whatever it prints around it, it prints its pin and no other version: every word that begins
   # as a version does is the pin and nothing more, and there is one.
   read -r -d '' -a words <<<"$printed"
