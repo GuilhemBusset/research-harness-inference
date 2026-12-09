@@ -13,13 +13,14 @@ from __future__ import annotations
 import json
 import os
 import stat
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 import keyring
 import keyring.errors
 from keyring.backends import fail
+
+from rhi_cli import files
 
 # The keychain entry: one key per installation, so one entry per user of the machine.
 SERVICE = "rhi"
@@ -45,37 +46,13 @@ def _private_folder() -> Path:
     return folder
 
 
-def _whole(path: Path, text: str) -> Path:
-    """A new file beside `path` that holds the whole text, and that only its owner can read or write.
-
-    What is kept is written there first and put at `path` once it is whole. So a write that cannot
-    finish, on a full disk say, leaves what `path` held, or no file: never a part of the text.
-    """
-    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
-    try:
-        with os.fdopen(fd, "wb") as file:
-            os.fchmod(fd, 0o600)  # whatever the umask
-            file.write(text.encode("utf-8"))
-            file.flush()
-            os.fsync(fd)
-    except BaseException:
-        os.unlink(name)
-        raise
-    return Path(name)
-
-
 def _write_private(path: Path, text: str) -> None:
     """Write a file that only its owner can read or write, whatever the umask or an older mode.
 
-    The file is replaced, never written into: a link at `path` is not followed, and a write that
-    fails leaves what the file held.
+    A link at `path` is refused, and a write that cannot finish leaves what the file held
+    (`rhi_cli.files`).
     """
-    whole = _whole(path, text)
-    try:
-        os.replace(whole, path)
-    except BaseException:
-        whole.unlink(missing_ok=True)
-        raise
+    files.write(path, text.encode("utf-8"), private=True)
 
 
 def _read_private(path: Path) -> str | None:
@@ -164,7 +141,7 @@ def create_key_file(key: str) -> bool:
     it holds the whole key: a call that fails leaves none, and the next one can store its key.
     """
     path = _private_folder() / KEY_FILE
-    whole = _whole(path, key)
+    whole = files.whole(path, key.encode("utf-8"), 0o600)
     try:
         os.link(whole, path)  # refused when anything is at `path`; what it puts there is the whole key
     except FileExistsError:

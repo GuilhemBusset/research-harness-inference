@@ -17,9 +17,10 @@ host. The script:
 
 Run again with the same address, it writes nothing and prints the same two lines. A key file that
 is there is never replaced: of two runs at once, one stores its key and both print the hash of
-that one. Everything is checked before anything is written, and each file is written whole or not
-at all: a write that cannot finish, on a full disk say, leaves the settings and the configuration
-as they were and no part of a key, so the next run can do what this one could not. The two lines
+that one. Everything is checked before anything is written, and the CLI writes a file's content
+whole beside it before the file changes (`rhi_cli.files`): a write that cannot finish, on a full
+disk say, leaves the settings and the configuration as they were and no part of a key, so the next
+run can do what this one could not. The two lines
 are printed once the files hold the key and the address. A run that cannot do all of it prints
 nothing on standard output, says why in one fixed sentence on standard error and exits 1. The key
 is never printed, and no sentence quotes the address or a file's content, a failure nobody foresaw
