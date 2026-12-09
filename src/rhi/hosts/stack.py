@@ -4,7 +4,7 @@
 two roles of the image's build with the build's log group (`rhi.hosts.image_roles`), what
 spike S13 runs against, a connect role and an SSH document with its port fixed
 (`rhi.hosts.connect`), and the enrolment document, the one command that makes a host ready
-(`rhi.hosts.enrolment`), and each later construct of the fixture is added beside them.
+(`rhi.hosts.enrolment`). Each later construct of the fixture is added beside them.
 
 **It reads the VPC, and nothing reads it.** The stack takes the network stack's VPC, by its ID
 alone, and reads nothing else of another stack. It declares no output and exports nothing, so no
