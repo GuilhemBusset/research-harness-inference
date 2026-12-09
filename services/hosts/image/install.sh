@@ -62,10 +62,10 @@ fetch() {   # fetch <url> <file>: one published file, or a failure
 }
 
 retry() {   # retry <seconds> <command>: a command that only downloads, given that long, tried again when it fails
-  # Ubuntu's snapshot service refuses a request now and then, more often for a file it has not
-  # served before, and apt gives up after the tries it is set; a download can also stall.
-  # Nothing is installed by these commands, so one that is cut short or run again leaves the
-  # machine as it was.
+  # Ubuntu's snapshot service refuses a request now and then, for some files many times over,
+  # and apt gives up on a file after the tries it is set; a download can also stall. Nothing is
+  # installed by these commands, so one that is cut short or run again leaves the machine as it
+  # was, and apt does not download again a file it has whole.
   local seconds="$1" try
   shift
   for try in 1 2 3; do
@@ -78,39 +78,50 @@ retry() {   # retry <seconds> <command>: a command that only downloads, given th
   fail "failed: $*"
 }
 
+step() {   # step <what is done>: said in the build's log, with the seconds the script has run
+  echo "install.sh: $1, after $SECONDS s" >&2
+}
+
 apt_settings() {   # apt_settings [<setting>...]: apt's settings for this build, and those given with them
   # The snapshot; an index that cannot be read is a failure, not a warning; a wait for the lock
-  # another apt of the machine may hold at its boot; a longer wait for an answer and more tries
-  # at a file, a little further apart each time, because the snapshot service is slow to answer
-  # for a file it has not served before and refuses the requests made meanwhile; and no question
-  # about a settings file the machine has changed, which is kept.
+  # another apt of the machine may hold at its boot; a longer wait for an answer, because the
+  # snapshot service is slow to answer for a file it has not served lately; many tries at a
+  # file, a few seconds apart at most, because the service refuses requests in runs, at once,
+  # and has refused one file for minutes before sending it; and no question about a settings
+  # file the machine has changed, which is kept.
   cat >"$work/apt.conf" <<EOF
 APT::Snapshot "$moment";
 APT::Update::Error-Mode "any";
 DPkg::Lock::Timeout "600";
 Acquire::http::Timeout "120";
 Acquire::https::Timeout "120";
-Acquire::Retries "10";
+Acquire::Retries "30";
+Acquire::Retries::Delay::Maximum "10";
 DPkg::Options { "--force-confdef"; "--force-confold"; };
 EOF
   printf '%s\n' "$@" >>"$work/apt.conf"
 }
 
 install_packages() {   # install_packages <package=version or package file>...: installed, with what they need
-  # What apt must download for them comes from the snapshot. Its service sends one file slowly,
-  # and apt asks a server for one file at a time, so the files are downloaded here first, several
-  # at a time: each by apt, which checks it against the snapshot's signed indices. apt then
-  # finds them where it keeps the files it downloads, and installs from them.
+  # What apt must download for them comes from the snapshot. Its service takes a third of a
+  # minute over a file it has not served lately, however many others it is asked for meanwhile,
+  # and one apt asks a server for one file at a time: left to one apt, the files of a machine
+  # that has few of them yet take longer than a build can wait. So they are downloaded here
+  # first, by many apts at a time, each asked for two files, which it checks against the
+  # snapshot's signed indices. apt then finds them where it keeps the files it downloads, and
+  # installs from them.
   local needed="$work/needed" partial=/var/cache/apt/archives/partial
   # A line of --print-uris is a file's address, then its name: the package's name, its version
   # and its architecture.
   apt-get install --print-uris --yes "$@" |
     sed -n "s/^'http[^ ]* \([^_ ]*\)_\([^_ ]*\)_[^_ ]*\.deb .*/\1=\2/p" | sed 's/%3a/:/' >"$needed"
   if [ -s "$needed" ]; then
-    (cd "$partial" && retry 900 xargs --arg-file "$needed" --max-procs 8 --max-args 8 apt-get download)
+    (cd "$partial" && retry 900 xargs --arg-file "$needed" --max-procs 24 --max-args 2 apt-get download)
     mv "$partial"/*.deb /var/cache/apt/archives/
   fi
+  step "downloaded $(wc -l <"$needed") packages of the snapshot"
   apt-get install --yes "$@"
+  step "installed them"
 }
 
 package() {   # package <url> <file> <version>: a package file, refused unless it is that version
@@ -159,9 +170,11 @@ export DEBIAN_FRONTEND=noninteractive
 if [ -s /etc/ssl/certs/ca-certificates.crt ]; then
   apt_settings
   retry 900 apt-get update
+  step "read the indices of the snapshot"
 else
   apt_settings 'Acquire::https::Verify-Peer "false";' 'Acquire::https::Verify-Host "false";'
   retry 900 apt-get update
+  step "read the indices of the snapshot"
   install_packages "ca-certificates=$ca_certificates"
   apt_settings
 fi
@@ -213,6 +226,7 @@ PATH="/opt/node/bin:$PATH" HOME="$work/home" TMPDIR="$work/tmp" \
   --allow-scripts="${npm_package[claude_code]},${npm_package[opencode]}" "${specs[@]}"
 # node, npm and each harness's command, for every user.
 ln --symbolic --force /opt/node/bin/* /usr/local/bin/
+step "installed uv, Node.js and the harnesses"
 
 # --- The rhi CLI of the archive, in its own environment on Ubuntu's Python.
 
@@ -221,6 +235,7 @@ uv venv --python /usr/bin/python3 /opt/rhi
 uv pip install --python /opt/rhi/bin/python --require-hashes --no-deps --requirement "$here/requirements.txt"
 uv pip install --python /opt/rhi/bin/python --no-deps "$here/client"
 ln --symbolic --force /opt/rhi/bin/rhi /usr/local/bin/rhi
+step "installed the rhi CLI"
 
 # --- sshd: the image's settings, read before Ubuntu's own and before cloud-init's.
 
@@ -244,6 +259,7 @@ apt-get install --yes "$work/amazon-ssm-agent.deb"
 
 # --- What a host must not inherit from the machine of the build.
 
+step "installed the Systems Manager agent"
 # The packages apt downloaded, and its indices of the snapshot, which a host's apt does not read.
 apt-get clean
 rm -rf /var/lib/apt/lists/*
