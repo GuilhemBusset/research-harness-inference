@@ -2,20 +2,22 @@
 design, section 4.2).
 
 The script runs here as the image's test runs it, with bash and no argument, against a temporary
-root. `PATH` holds the tools it may call and stand-ins for the programs of an instance: systemd's
-two commands, sshd, dpkg, Docker, the Systems Manager agent, `runuser` and the four harnesses. A
-call to any other program fails the run. The stand-ins answer as an instance started from a good
-image would, and each fault below changes one thing of it.
+root. `PATH` holds the tools it may call, `ssh-keygen` among them, and stand-ins for the programs
+of an instance: systemd's two commands, sshd, dpkg, Docker, the Systems Manager agent, `runuser`
+and the four harnesses. A call to any other program fails the run. The stand-ins answer as an
+instance started from a good image would, and each fault below changes one thing of it.
 
 Every stand-in also says, on its error output and wherever its own output is not one exact value,
 what a program of an instance may say of it: an instance ID, a private address, a host name, a key
-and a fingerprint. The five are made at each run, and the files of the root hold the key.
+and a fingerprint. The five are made at each run: the key is the instance's ed25519 host key,
+which `ssh-keygen` makes, and the fingerprint is that key's.
 """
 
 from __future__ import annotations
 
 import base64
 import functools
+import hashlib
 import json
 import os
 import re
@@ -75,14 +77,20 @@ EIC = ["-o", "AuthorizedKeysCommand /usr/share/ec2-instance-connect/eic_run_auth
 EIC_USER = ["-o", "AuthorizedKeysCommandUser ec2-instance-connect"]
 UNIT = [*SSHD, *EIC, *EIC_USER, "$SSHD_OPTS"]
 
-# The tools the script may call beside the stand-ins.
-TOOLS = ["bash", "python3", "awk", "sed", "grep", "dirname", "head", "stat", "timeout"]
+# The file of the machine's options for sshd, which sshd's unit reads its variables from, and the
+# ed25519 host key.
+OPTIONS = "etc/default/ssh"
+ED25519 = "etc/ssh/ssh_host_ed25519_key"
 
-STAND_IN = '''#!{python}
+# The tools the script may call beside the stand-ins.
+TOOLS = ["bash", "python3", "awk", "sed", "grep", "dirname", "stat", "timeout", "ssh-keygen"]
+
+STAND_IN = '''#!@python@
 """Each program of an instance that test.sh calls, by the name it is called under."""
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -92,12 +100,24 @@ state = Path(os.environ["RHI_TEST_STATE"])
 instance = json.loads((state / "instance.json").read_text(encoding="utf-8"))
 with (state / "calls").open("a", encoding="utf-8") as calls:
     calls.write(name + "\\n")
-said = " ".join(instance["identity"].values())
+identity = instance["identity"]
+said = " ".join(identity.values())
 print(name, "on", said, file=sys.stderr)
+SSHD_UNIT = ["org.freedesktop.systemd1", "/org/freedesktop/systemd1/unit/ssh_2eservice"]
 
 
 def refuse(status=1):
     sys.exit(status)
+
+
+def read(lines):
+    """Each keyword of some lines of sshd's settings, with its values in their order."""
+    kept = {}
+    for line in lines:
+        found = re.fullmatch(r"\\s*([A-Za-z]+)(?:\\s*=\\s*|\\s+)(.*?)\\s*", line)
+        if found:
+            kept.setdefault(found[1].lower(), []).append(found[2])
+    return kept
 
 
 if name == "systemctl" and arguments == ["is-active", "--quiet", "amazon-ssm-agent.service"]:
@@ -108,46 +128,57 @@ elif name == "systemctl" and arguments == ["start", "ssh.service"]:
 elif name == "busctl" and arguments == [
     "--json=short",
     "get-property",
-    "org.freedesktop.systemd1",
-    "/org/freedesktop/systemd1/unit/ssh_2eservice",
+    *SSHD_UNIT,
     "org.freedesktop.systemd1.Service",
     "ExecStart",
+    "Environment",
+    "EnvironmentFiles",
 ]:
+    # One JSON value on a line for each property, as busctl prints them.
     command = [instance["unit"][0], instance["unit"], False, 0, 0, 0, 0, 0, 0, 0]
-    print(json.dumps({{"type": "a(sasbttttuii)", "data": [command]}}))
+    files = [["/etc/default/ssh", True]]
+    for kind, data in (("a(sasbttttuii)", [command]), ("as", instance["environment"]), ("a(sb)", files)):
+        print(json.dumps({"type": kind, "data": data}, separators=(",", ":")))
 elif name == "sshd":
     # As sshd reads its settings: the options of its command line, then the files of
-    # sshd_config.d in their order, and the first value read for a keyword is the one kept.
+    # sshd_config.d in their order, and the first value read for a keyword is the one kept. A
+    # `Match User` block lasts to the end of its file, and what it sets comes before the rest
+    # for a login of that user, the one `-C user=` names.
     parser = argparse.ArgumentParser()
     parser.add_argument("-T", action="store_true", required=True)
     parser.add_argument("-D", action="store_true")
     parser.add_argument("-o", action="append", default=[])
+    parser.add_argument("-C", action="append", default=[])
     given = parser.parse_args(arguments)
     if not (root / "run/sshd").is_dir():
         refuse(255)
-    lines = list(given.o)
+    login = dict(part.split("=", 1) for spec in given.C for part in spec.split(","))
+    general, matched = list(given.o), []
     for file in sorted((root / "etc/ssh/sshd_config.d").glob("*.conf")):
-        lines += file.read_text(encoding="utf-8").splitlines()
-    settings = {{}}
-    for line in lines:
-        keyword, _, value = line.strip().replace("=", " ", 1).partition(" ")
-        if keyword and not keyword.startswith("#"):
-            settings.setdefault(keyword.lower(), value.strip())
-    defaults = {{
-        "authorizedkeyscommand": "none",
-        "authenticationmethods": "any",
-        "passwordauthentication": "yes",
-        "kbdinteractiveauthentication": "yes",
-    }}
-    for keyword, value in (defaults | settings).items():
-        print(keyword, value)
-    print("listenaddress", instance["identity"]["address"])
-    print("hostkey", said)
-elif name == "dpkg-query" and arguments == ["--show", "--showformat=${{db:Status-Status}}", "ec2-instance-connect"]:
+        block = general
+        for line in file.read_text(encoding="utf-8").splitlines():
+            if line.split()[:1] == ["Match"]:
+                block = matched if line.split()[1:] == ["User", login.get("user")] else []
+            else:
+                block.append(line)
+    defaults = {
+        "authorizedkeyscommand": ["none"],
+        "authenticationmethods": ["any"],
+        "passwordauthentication": ["yes"],
+        "kbdinteractiveauthentication": ["yes"],
+        "authorizedkeysfile": [".ssh/authorized_keys .ssh/authorized_keys2"],
+        "hostkey": [f"/etc/ssh/ssh_host_{kind}_key" for kind in ("rsa", "ecdsa", "ed25519")],
+    }
+    for keyword, values in (defaults | read(general) | read(matched)).items():
+        for value in values if keyword == "hostkey" else values[:1]:
+            print(keyword, value)
+    print("listenaddress", identity["address"])
+    print("versionaddendum", said)
+elif name == "dpkg-query" and arguments == ["--show", "--showformat=${db:Status-Status}", "ec2-instance-connect"]:
     if not instance["instance_connect"]:
         refuse()
     print("installed", end="")
-elif name == "docker" and arguments == ["version", "--format", "{{{{.Server.Version}}}}"]:
+elif name == "docker" and arguments == ["version", "--format", "{{.Server.Version}}"]:
     if instance["docker"] is None:
         refuse()
     print(instance["docker"])
@@ -157,12 +188,13 @@ elif name == "runuser" and arguments[:1] == ["--login"] and arguments[2:] == ["u
     option, _, command = arguments[1].partition("=")
     if option != "--command":
         refuse()
-    os.execvpe("bash", ["bash", "-c", command], os.environ | {{"RHI_TEST_USER": "ubuntu"}})
+    os.execvpe("bash", ["bash", "-c", command], os.environ | {"RHI_TEST_USER": "ubuntu"})
 elif name in instance["harnesses"] and arguments == ["--version"] and os.environ.get("RHI_TEST_USER") == "ubuntu":
     if instance["harnesses"][name] is None:
         refuse()
     print(instance["harnesses"][name])
-    print(said)
+    # All but the address, which has the form of a version.
+    print(*(value for what, value in identity.items() if what != "address"))
 else:
     refuse()
 '''
@@ -202,7 +234,7 @@ class Instance:
             assert found is not None, tool
             (self.bin / tool).symlink_to(found)
         stand_in = self.state / "stand-in"
-        stand_in.write_text(STAND_IN.format(python=sys.executable), encoding="utf-8")
+        stand_in.write_text(STAND_IN.replace("@python@", sys.executable), encoding="utf-8")
         stand_in.chmod(0o755)
         for name in ("systemctl", "busctl", "sshd", "dpkg-query", "docker", "amazon-ssm-agent", "runuser", *HARNESSES):
             (self.bin / name).symlink_to(stand_in)
@@ -212,8 +244,6 @@ class Instance:
             "instance": "-".join(("i", secrets.token_hex(9)[:17])),
             "address": address,
             "host": f"ip-{address.replace('.', '-')}.{secrets.token_hex(6)}.internal",
-            "key": base64.b64encode(secrets.token_bytes(51)).decode(),
-            "fingerprint": "SHA256:" + base64.b64encode(secrets.token_bytes(32)).decode().rstrip("="),
         }
         self.answers: dict[str, Any] = {
             "identity": self.identity,
@@ -222,6 +252,7 @@ class Instance:
             "docker": ENGINE,
             "instance_connect": True,
             "unit": UNIT,
+            "environment": [],
             "harnesses": {
                 command: printed.format(VERSIONS["harnesses"][name]) for command, (name, printed) in HARNESSES.items()
             },
@@ -231,9 +262,12 @@ class Instance:
         self.boot = int(time.time()) - 600
         self.write("proc/stat", f"cpu  4705 356 584 3699176\nbtime {self.boot}\nprocesses 2915\n")
         for kind in ("rsa", "ecdsa", "ed25519"):
+            self.host_key(kind, kind)
             for name in (f"ssh_host_{kind}_key", f"ssh_host_{kind}_key.pub"):
-                self.write(f"etc/ssh/{name}", f"ssh-{kind} {self.identity['key']} root@{self.identity['host']}\n")
                 self.written(name, self.boot + 30)
+        key = (self.root / (ED25519 + ".pub")).read_text(encoding="utf-8").split()[1]
+        digest = hashlib.sha256(base64.b64decode(key)).digest()
+        self.identity |= {"key": key, "fingerprint": "SHA256:" + base64.b64encode(digest).decode().rstrip("=")}
         # sshd's settings: the image's file, then cloud-init's of this boot, and no option of the machine's.
         self.write("etc/ssh/sshd_config.d/00-rhi.conf", (FOLDER / "sshd_config").read_text(encoding="utf-8"))
         self.write("etc/ssh/sshd_config.d/50-cloud-init.conf", "PasswordAuthentication yes\n")
@@ -246,6 +280,15 @@ class Instance:
         file = self.root / path
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text(text, encoding="utf-8")
+
+    def host_key(self, name: str, kind: str) -> None:
+        """A new host key of one kind, with its public half, under the name of a kind's."""
+        key = self.root / f"etc/ssh/ssh_host_{name}_key"
+        key.parent.mkdir(parents=True, exist_ok=True)
+        for old in (key, key.with_suffix(".pub")):
+            old.unlink(missing_ok=True)
+        made = [self.bin / "ssh-keygen", "-q", "-t", kind, "-N", "", "-C", f"root@{self.identity['host']}", "-f", key]
+        subprocess.run(made, check=True)
 
     def written(self, host_key: str, moment: int) -> None:
         """The second a host key was last written in."""
@@ -283,6 +326,28 @@ def written(host_key: str, seconds_after_boot: int) -> Callable[[Instance], None
     return lambda instance: instance.written(host_key, instance.boot + seconds_after_boot)
 
 
+def every(*faults: Callable[[Instance], None]) -> Callable[[Instance], None]:
+    """A fault that takes several changes."""
+
+    def change(instance: Instance) -> None:
+        for fault in faults:
+            fault(instance)
+
+    return change
+
+
+def behind_a_link(host_key: str, seconds_after_boot: int) -> Callable[[Instance], None]:
+    """A host key that is a link made now, to a file last written at another moment."""
+
+    def link(instance: Instance) -> None:
+        key = instance.root / "etc/ssh" / host_key
+        key.rename(key.with_name("kept"))
+        key.symlink_to("kept")
+        instance.written("kept", instance.boot + seconds_after_boot)
+
+    return link
+
+
 def without(*paths: str) -> Callable[[Instance], None]:
     def remove(instance: Instance) -> None:
         for path in paths:
@@ -291,9 +356,11 @@ def without(*paths: str) -> Callable[[Instance], None]:
     return remove
 
 
-# A file of sshd's settings that sshd reads before the image's.
+# A file of sshd's settings that sshd reads before the image's, and one it reads after every other.
 FIRST = "etc/ssh/sshd_config.d/00-first.conf"
+LAST = "etc/ssh/sshd_config.d/99-last.conf"
 A_KEY = "ssh-ed25519 {key} someone\n"
+ANOTHER_KEY = "ssh-ed25519 " + base64.b64encode(secrets.token_bytes(51)).decode() + " root\n"
 
 # Each fault: the one check it fails, and what it changes of the instance. A version one digit
 # longer than its pin begins with the pin.
@@ -322,7 +389,23 @@ FAULTS: dict[str, tuple[str, Callable[[Instance], None]]] = {
     ),
     "a password login admitted by the machine's options for sshd": (
         "sshd-password-authentication",
-        file("etc/default/ssh", 'SSHD_OPTS="-o PasswordAuthentication=yes"\n'),
+        file(OPTIONS, "SSHD_OPTS=-o PasswordAuthentication=yes\n"),
+    ),
+    "a password login admitted by an option of the machine's in quotes": (
+        "sshd-password-authentication",
+        file(OPTIONS, """SSHD_OPTS='-D -o "PasswordAuthentication yes"'\n"""),
+    ),
+    "a password login admitted by a variable of sshd's unit": (
+        "sshd-password-authentication",
+        every(answers(environment=["SSHD_OPTS=-oPasswordAuthentication=yes"]), file(OPTIONS, "# nothing set\n")),
+    ),
+    "a password login admitted to ubuntu alone": (
+        "sshd-password-authentication",
+        file(LAST, "Match User ubuntu\n    PasswordAuthentication yes\n"),
+    ),
+    "a login by another method admitted to root alone": (
+        "sshd-authentication-methods",
+        file(LAST, "Match User root\n    AuthenticationMethods any\n"),
     ),
     "a keyboard-interactive login admitted": (
         "sshd-kbd-interactive-authentication",
@@ -334,19 +417,50 @@ FAULTS: dict[str, tuple[str, Callable[[Instance], None]]] = {
     ),
     "a host key older than the boot": ("host-keys-after-boot", written("ssh_host_rsa_key.pub", -86400)),
     "a host key written in the second of the boot": ("host-keys-after-boot", written("ssh_host_ecdsa_key", 0)),
-    "no ed25519 host key": (
+    "a host key older than the boot behind a link made since": (
+        "host-keys-after-boot",
+        behind_a_link("ssh_host_rsa_key", -30),
+    ),
+    "a host key older than the boot under a name sshd is told": (
+        "host-keys-after-boot",
+        every(
+            file(FIRST, "HostKey /etc/ssh/ssh_host_ed25519_key\nHostKey /etc/ssh/keys/host\n"),
+            file("etc/ssh/keys/host", "{key}\n"),
+            written("keys/host", -30),
+        ),
+    ),
+    "no ed25519 host key": ("host-key-ed25519", without(ED25519, ED25519 + ".pub")),
+    "a key of another kind where the ed25519 host key is": (
         "host-key-ed25519",
-        without("etc/ssh/ssh_host_ed25519_key", "etc/ssh/ssh_host_ed25519_key.pub"),
+        lambda instance: instance.host_key("ed25519", "ecdsa"),
+    ),
+    "the public half of another key beside the ed25519 host key": (
+        "host-key-ed25519",
+        file(ED25519 + ".pub", ANOTHER_KEY),
+    ),
+    "an ed25519 host key that sshd does not present": (
+        "host-key-ed25519",
+        file(FIRST, "HostKey /etc/ssh/ssh_host_ecdsa_key\n"),
     ),
     "an authorized key of ubuntu": ("no-authorized-key", file("home/ubuntu/.ssh/authorized_keys", A_KEY)),
     "an authorized key of root": ("no-authorized-key", file("root/.ssh/authorized_keys2", "# cloud\n" + A_KEY)),
+    "an authorized key of ubuntu in a file sshd is told": (
+        "no-authorized-key",
+        every(file(FIRST, "AuthorizedKeysFile .ssh/keys\n"), file("home/ubuntu/.ssh/keys", A_KEY)),
+    ),
+    "an authorized key of root in a folder for every user's": (
+        "no-authorized-key",
+        every(file(FIRST, "AuthorizedKeysFile /etc/ssh/keys/%u\n"), file("etc/ssh/keys/root", A_KEY)),
+    ),
     "a key file of the CLI for ubuntu": ("no-inference-key", file("home/ubuntu/.config/rhi/key", "{key}\n")),
     "a key file of the CLI for root": ("no-inference-key", file("root/.config/rhi/key", "{key}\n")),
 }
 for _command, (_name, _printed) in HARNESSES.items():
-    _other = _printed.format(VERSIONS["harnesses"][_name] + "1")
+    _pin = VERSIONS["harnesses"][_name]
     FAULTS[f"{_command} fails"] = (f"harness-{_command}", harness(_command, None))
-    FAULTS[f"{_command} prints another version"] = (f"harness-{_command}", harness(_command, _other))
+    # One digit longer, and with a build's name after it: neither is the pin.
+    for _fault, _other in (("another version", _pin + "1"), ("its pin with more after it", _pin + "+local")):
+        FAULTS[f"{_command} prints {_fault}"] = (f"harness-{_command}", harness(_command, _printed.format(_other)))
 
 
 @pytest.fixture(scope="module")
@@ -378,6 +492,29 @@ def test_a_fault_fails_its_check_and_no_other(outcome: Callable[..., Outcome], f
     assert ended.failed() == {FAULTS[fault][0]}
     assert ended.status != 0
     assert ended.errors == ""
+
+
+@pytest.mark.parametrize(
+    ("unit", "options"),
+    [
+        (UNIT, """SSHD_OPTS='-o "PasswordAuthentication no"'\n"""),
+        (UNIT, """SSHD_OPTS="-o 'PasswordAuthentication no'"\n"""),
+        (UNIT, "SSHD_OPTS=-o PasswordAuthentication=no\n"),
+        ([*SSHD, "-o", "${SSHD_OPTS}", *EIC, *EIC_USER], "SSHD_OPTS=  PasswordAuthentication no\n"),
+    ],
+)
+def test_sshd_is_asked_with_its_options_as_systemd_gives_them(tmp_path: Path, unit: list[str], options: str) -> None:
+    # A settings file admits a password login, and an option of the machine's, which sshd reads
+    # first, refuses it: every check passes only if that option reaches sshd as one argument.
+    instance = Instance(tmp_path)
+    instance.answers["unit"] = unit
+    instance.write(FIRST, "PasswordAuthentication yes\n")
+    instance.write(OPTIONS, options)
+
+    ended = instance.run()
+
+    assert ended.checks() == dict.fromkeys(CHECKS, "passed")
+    assert ended.status == 0
 
 
 def test_one_run_names_every_failure(outcome: Callable[..., Outcome]) -> None:

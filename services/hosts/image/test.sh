@@ -11,7 +11,8 @@
 # exits 0 when every check passed, and 1 otherwise.
 #
 # Every version comes from versions.toml beside this script, and this script names none. A pin
-# that cannot be read fails the checks that need it.
+# that cannot be read fails the checks that need it, and so do settings of sshd that cannot be
+# read.
 #
 # RHI_IMAGE_TEST_ROOT is for the tests, which run the script against a temporary root: the files
 # of the instance are read under it.
@@ -22,8 +23,9 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 versions="$here/versions.toml"
 root="${RHI_IMAGE_TEST_ROOT:-}"
 
-# The two users of a host: root, and the one a student logs in as.
-homes=("$root/root" "$root/home/ubuntu")
+# The two users of a host, root and the one a student logs in as, with their homes.
+users=(root ubuntu)
+declare -A home=([root]=/root [ubuntu]=/home/ubuntu)
 
 # What Ubuntu's package of EC2 Instance Connect gives sshd as its command for a user's keys: the
 # package's own program, asked for the keys of the user who logs in (%u) and for the fingerprint
@@ -73,74 +75,245 @@ instance_connect_installed() {
   [ "$(dpkg-query --show --showformat='${db:Status-Status}' ec2-instance-connect)" = installed ]
 }
 
-sshd_settings() {   # the effective settings of the sshd that runs, as `sshd -T` prints them
+# The command systemd starts sshd with, each argument ended by a NUL. It reads three properties of
+# sshd's unit as busctl prints them, one JSON value on a line: the unit's command, each argument
+# whole, the unit's own variables, and the files it reads more from. It puts the variables in as
+# systemd does when it starts the command (systemd.service(5), "Command lines"; systemd.exec(5),
+# EnvironmentFile=): `$NAME` as a word of its own becomes the words of the value, split at blanks
+# with quotes kept together and then removed; `${NAME}` within a word becomes the value as it is.
+# A variable that systemd itself gives a service is not known here, and counts as not set.
+IFS= read -r -d '' sshd_command <<'PY'
+import json
+import re
+import sys
+
+root = sys.argv[1]
+NEWLINE, BLANK = "\n\r", " \t\n\r"
+NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def assignments(text):
+    """The variables a file of EnvironmentFile= sets, read as systemd reads one."""
+    found, state, key, value, blank = {}, "pre-key", "", "", None
+
+    def push(chomp):
+        if NAME.fullmatch(key.rstrip(BLANK)):
+            found[key.rstrip(BLANK)] = value[:blank] if chomp and blank is not None else value
+
+    for c in text:
+        if state == "pre-key":
+            if c in "#;":
+                state = "comment"
+            elif c not in BLANK:
+                state, key = "key", c
+        elif state == "key":
+            if c in NEWLINE:
+                state = "pre-key"
+            elif c == "=":
+                state, value, blank = "pre-value", "", None
+            else:
+                key += c
+        elif state == "pre-value":
+            if c in NEWLINE:
+                push(False)
+                state = "pre-key"
+            elif c in "'\"":
+                state = "single" if c == "'" else "double"
+            elif c == "\\":
+                state = "escape"
+            elif c not in BLANK:
+                state, value = "value", value + c
+        elif state == "value":
+            if c in NEWLINE:
+                push(True)
+                state = "pre-key"
+            elif c == "\\":
+                state, blank = "escape", None
+            else:
+                if c not in BLANK:
+                    blank = None
+                elif blank is None:
+                    blank = len(value)
+                value += c
+        elif state == "escape":
+            state = "value"
+            if c not in NEWLINE:
+                value += c
+        elif state == "single":
+            if c == "'":
+                state = "pre-value"
+            else:
+                value += c
+        elif state == "double":
+            if c == '"':
+                state = "pre-value"
+            elif c == "\\":
+                state = "double-escape"
+            else:
+                value += c
+        elif state == "double-escape":
+            state = "double"
+            if c in '"\\`$':
+                value += c
+            elif c != "\n":
+                value += "\\" + c
+        elif state == "comment":
+            if c == "\\":
+                state = "comment-escape"
+            elif c in NEWLINE:
+                state = "pre-key"
+        else:
+            state = "pre-key" if c in NEWLINE else "comment"
+    if state not in ("pre-key", "key", "comment", "comment-escape"):
+        push(state == "value")
+    return found
+
+
+def words(value):
+    """The words of a value: split at blanks, with a quoted part and the character after a backslash kept."""
+    found, word, quote, escaped = [], None, "", False
+    for c in value:
+        if escaped:
+            word, escaped = word + c, False
+        elif c == "\\":
+            word, escaped = word or "", True
+        elif quote:
+            if c == quote:
+                quote = ""
+            else:
+                word += c
+        elif c in "'\"":
+            word, quote = word or "", c
+        elif c not in BLANK:
+            word = (word or "") + c
+        elif word is not None:
+            found.append(word)
+            word = None
+    return found if word is None else [*found, word]
+
+
+(command,), settings, files = (json.loads(line)["data"] for line in sys.stdin if line.strip())
+environment = dict(setting.split("=", 1) for setting in settings)
+for path, optional in files:
+    try:
+        with open(root + path, encoding="utf-8") as file:
+            environment.update(assignments(file.read()))
+    except FileNotFoundError:
+        if not optional:
+            raise
+arguments = []
+for word in command[1]:
+    if word.startswith("$") and word[1:2] not in ("{", "$"):
+        arguments += words(environment.get(word[1:], ""))
+    else:
+        arguments.append(
+            re.sub(
+                r"\$(?:\$|\{([^}:]*)\})",
+                lambda found: "$" if found[1] is None else environment.get(found[1], ""),
+                word,
+            )
+        )
+sys.stdout.write("".join(argument + "\0" for argument in arguments))
+PY
+
+sshd_settings() {   # sshd_settings [<user>]: the effective settings of the sshd that runs, as `sshd -T` prints them
   # Instance Connect gives sshd its command for a user's keys on sshd's command line, in the
   # unit systemd starts it from, and sshd keeps an option of its command line before any file's.
   # So sshd is asked for its settings with the arguments systemd gives it: they are then those of
-  # the sshd that runs, cloud-init's file of this boot included.
-  local unit=() arguments=() words=() options word
+  # the sshd that runs, cloud-init's file of this boot included. With a user, they are the
+  # settings of a login of that user: a `Match` block for that user or one of its groups counts.
+  local arguments=()
   # sshd answers a connection only once its unit has started, and reads its settings only where
   # its unit's runtime folder exists. A start of a unit that runs changes nothing.
   systemctl start ssh.service || return 1
-  # The command of the unit as systemd holds it, each argument whole: sshd, then what it is given.
-  mapfile -d '' -t unit < <(
+  mapfile -d '' -t arguments < <(
     busctl --json=short get-property org.freedesktop.systemd1 \
-      /org/freedesktop/systemd1/unit/ssh_2eservice org.freedesktop.systemd1.Service ExecStart |
-      python3 -c '
-import json, sys
-[[path, arguments, *status]] = json.load(sys.stdin)["data"]
-sys.stdout.write("".join(argument + "\0" for argument in arguments))
-'
+      /org/freedesktop/systemd1/unit/ssh_2eservice org.freedesktop.systemd1.Service \
+      ExecStart Environment EnvironmentFiles |
+      python3 -c "$sshd_command" "$root"
   )
-  [ "${#unit[@]}" -gt 0 ] || return 1
-  # systemd puts in the place of $SSHD_OPTS the words of the options /etc/default/ssh sets, a
-  # file of shell assignments. Another variable is one this script cannot follow.
-  options="$(
-    unset SSHD_OPTS
-    [ ! -e "$root/etc/default/ssh" ] || . "$root/etc/default/ssh"
-    printf '%s' "${SSHD_OPTS-}"
-  )" || return 1
-  for word in "${unit[@]:1}"; do
-    case "$word" in
-      '$SSHD_OPTS' | '${SSHD_OPTS}') read -r -a words <<<"$options" && arguments+=("${words[@]}") ;;
-      *'$'*) return 1 ;;
-      *) arguments+=("$word") ;;
-    esac
+  # The first is sshd itself. With none, the command could not be read.
+  [ "${#arguments[@]}" -gt 0 ] || return 1
+  sshd -T ${1:+-C "user=$1"} "${arguments[@]:1}"
+}
+
+setting() {   # setting <user or nothing> <keyword>: each value sshd gives the keyword, one on a line
+  sed -n "s/^$2 //p" <<<"${settings[login:$1]}"
+}
+
+sshd_setting() {   # sshd_setting <keyword> <value>: exactly that value, for a login of no one named and of each user
+  local login words
+  for login in "" "${users[@]}"; do
+    # With one space between its words.
+    read -r -a words <<<"$(setting "$login" "$1")"
+    [ "${words[*]}" = "$2" ] || return 1
   done
-  sshd -T "${arguments[@]}"
-}
-
-setting() {   # setting <keyword>: the value sshd gives it, with one space between its words
-  local words
-  read -r -a words <<<"$(sed -n "s/^$1 //p" <<<"$settings")"
-  printf '%s\n' "${words[*]}"
-}
-
-sshd_setting() {   # sshd_setting <keyword> <value>: the keyword has exactly that value
-  [ "$(setting "$1")" = "$2" ]
 }
 
 # --- What the image must not hold: an SSH host key, an authorized key, an inference key.
 
-host_key_ed25519() {   # the key the enrolment prints, made at this boot
-  [ -s "$root/etc/ssh/ssh_host_ed25519_key" ] && [ -s "$root/etc/ssh/ssh_host_ed25519_key.pub" ]
+host_key_ed25519() {   # the key the enrolment prints: sshd presents it, it is an ed25519 key, and its public half is its own
+  local key=/etc/ssh/ssh_host_ed25519_key derived
+  local -a made=() held=()
+  setting "" hostkey | grep --quiet --line-regexp --fixed-strings "$key" || return 1
+  # The public half, made again from the private one: its type, then the key.
+  derived="$(ssh-keygen -y -f "$root$key")" || return 1
+  read -r -a made <<<"$derived"
+  read -r -a held <"$root$key.pub"
+  [ "${made[0]-}" = ssh-ed25519 ] && [ -n "${made[1]-}" ] &&
+    [ "${held[0]-} ${held[1]-}" = "${made[0]} ${made[1]}" ]
 }
 
 host_keys_after_boot() {   # each host key was written later than the second the instance booted in
-  local boot key written
+  local boot key file written
+  local -a files=()
   boot="$(awk '$1 == "btime" { print $2 }' "$root/proc/stat")"
   [[ "$boot" =~ ^[0-9]+$ ]] || return 1
-  for key in "$root"/etc/ssh/ssh_host_*; do
-    [ -e "$key" ] || [ -L "$key" ] || continue
-    written="$(stat --format=%Y "$key")" || return 1
+  # The keys sshd presents, wherever its settings put them, each with its public half. With none
+  # named, sshd's settings could not be read, and this check cannot say.
+  while IFS= read -r key; do
+    files+=("$root$key" "$root$key.pub")
+  done < <(setting "" hostkey)
+  [ "${#files[@]}" -gt 0 ] || return 1
+  # And every file under the names cloud-init makes host keys at, whether sshd presents it or not.
+  for file in "${files[@]}" "$root"/etc/ssh/ssh_host_*; do
+    [ -e "$file" ] || continue
+    # Of the file a link leads to: a link made at this boot can lead to a key of the image.
+    written="$(stat --dereference --format=%Y "$file")" || return 1
     [ "$written" -gt "$boot" ] || return 1
   done
 }
 
+keys_file() {   # keys_file <user> <name>: the file a name of sshd's AuthorizedKeysFile is for that user
+  local name="$2" path=""
+  while [ -n "$name" ]; do
+    case "$name" in
+      %%*) path+="%" name="${name:2}" ;;
+      %h*) path+="${home[$1]}" name="${name:2}" ;;
+      %u*) path+="$1" name="${name:2}" ;;
+      # Another token, the user's number, is one this script does not follow.
+      %*) return 1 ;;
+      *) path+="${name:0:1}" name="${name:1}" ;;
+    esac
+  done
+  [[ "$path" == /* ]] || path="${home[$1]}/$path"
+  printf '%s\n' "$path"
+}
+
 no_authorized_key() {   # a file of authorized keys may be there, as cloud-init leaves one: it holds no key
-  local home file
-  for home in "${homes[@]}"; do
-    for file in "$home"/.ssh/authorized_keys*; do
+  local user name file
+  local -a names files
+  for user in "${users[@]}"; do
+    # The files sshd reads that user's keys from, and the usual ones whatever sshd reads.
+    files=("$root${home[$user]}"/.ssh/authorized_keys*)
+    read -r -a names <<<"$(setting "$user" authorizedkeysfile)"
+    [ "${#names[@]}" -gt 0 ] || return 1
+    for name in "${names[@]}"; do
+      [ "$name" != none ] || continue
+      file="$(keys_file "$user" "$name")" || return 1
+      files+=("$root$file")
+    done
+    for file in "${files[@]}"; do
       [ -e "$file" ] || [ -L "$file" ] || continue
       # grep ends with 1 when every line is empty or a comment.
       grep --quiet --invert-match --extended-regexp '^[[:space:]]*(#|$)' "$file"
@@ -150,26 +323,42 @@ no_authorized_key() {   # a file of authorized keys may be there, as cloud-init 
 }
 
 no_inference_key() {   # the key file of the rhi CLI, where rhi_cli.store keeps it
-  local home
-  for home in "${homes[@]}"; do
-    [ ! -e "$home/.config/rhi/key" ] && [ ! -L "$home/.config/rhi/key" ] || return 1
+  local user file
+  for user in "${users[@]}"; do
+    file="$root${home[$user]}/.config/rhi/key"
+    [ ! -e "$file" ] && [ ! -L "$file" ] || return 1
   done
 }
 
 # --- The harnesses.
 
 harness() {   # harness <command> <its name in versions.toml>: as a student starts it, it prints its pin
-  local version printed
+  local version printed word found=1
+  local -a words=()
   version="$(pin harnesses "$2")" || return 1
   # In a login shell of ubuntu, as a student's own. A harness that does not end has failed.
   printed="$(timeout 60 runuser --login --command="$1 --version" ubuntu)" || return 1
-  # The first version it prints, whatever it prints around it.
-  [ "$(grep --only-matching --extended-regexp '[0-9]+(\.[0-9]+)+(-[0-9A-Za-z.-]+)?' <<<"$printed" | head -n 1)" = "$version" ]
+  # Whatever it prints around it, it prints its pin and no other version: every word that begins
+  # as a version does is the pin and nothing more, and there is one.
+  read -r -d '' -a words <<<"$printed"
+  for word in "${words[@]}"; do
+    [[ "$word" =~ ^[vV]?[0-9]+\.[0-9] ]] || continue
+    [ "$word" = "$version" ] || return 1
+    found=0
+  done
+  return "$found"
 }
 
 # --- Every check, one line each.
 
 failed=0
+
+# sshd's settings, read once: for a login of no one named, and of each user. With none, each check
+# that needs them fails.
+declare -A settings=()
+for login in "" "${users[@]}"; do
+  settings["login:$login"]="$(sshd_settings ${login:+"$login"} </dev/null 2>/dev/null)" || settings["login:$login"]=""
+done
 
 check() {   # check <name> <command>...: the check's line. Nothing the command prints is printed.
   local name="$1"
@@ -187,8 +376,6 @@ check agent-active agent_active
 check agent-version agent_version
 check docker-daemon docker_daemon
 check instance-connect-installed instance_connect_installed
-# Read once. With no settings, each of the four checks fails.
-settings="$(sshd_settings </dev/null 2>/dev/null)" || settings=""
 check sshd-authorized-keys-command sshd_setting authorizedkeyscommand "$eic_command"
 check sshd-authentication-methods sshd_setting authenticationmethods publickey
 check sshd-password-authentication sshd_setting passwordauthentication no

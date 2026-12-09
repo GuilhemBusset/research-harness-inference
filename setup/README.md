@@ -12,6 +12,7 @@ that call them.** No agent runs them.
 | --- | --- | --- |
 | Any change | `git`, `bash`, Python 3.12 or newer as `python3` | The hygiene scanner and the hooks are standard-library Python and Bash |
 | `scripts/check.sh fast` and `all` | [uv](https://docs.astral.sh/uv/) | CI pins uv 0.11.28 (`.github/workflows/ci.yml`). uv fetches the Python in `.python-version`, and Python 3.12 for the engine tests |
+| `scripts/check.sh all` | `ssh-keygen`, of OpenSSH's client | `tests/unit/hosts/test_image_test_script.py` makes the SSH host keys of a stand-in instance with it, as the image's test reads them with it; CI's runners have it |
 | The implement loop | The GitHub CLI (`gh`) logged in, the Claude Code and Codex CLIs both logged in, bubblewrap (`bwrap`) | See [`docs/factory/operating.md`](../docs/factory/operating.md); `scripts/implement.sh doctor` checks all of it |
 | `setup/apply-ruleset.sh` | `gh` logged in as a repository admin, `jq` | Once per repository |
 | `cdk synth` and the synthesis tests | Node.js 24 with npm, as `node` on the `PATH` | The version [`.node-version`](../.node-version) names; Node 22 works too, and the CDK supports no other. See [Node and the CDK CLI](#node-and-the-cdk-cli) |
