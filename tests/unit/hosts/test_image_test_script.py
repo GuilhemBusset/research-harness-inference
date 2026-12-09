@@ -1,0 +1,416 @@
+"""The test a new image of the agent hosts must pass (`services/hosts/image/test.sh`; agent hosts
+design, section 4.2).
+
+The script runs here as the image's test runs it, with bash and no argument, against a temporary
+root. `PATH` holds the tools it may call and stand-ins for the programs of an instance: systemd's
+two commands, sshd, dpkg, Docker, the Systems Manager agent, `runuser` and the four harnesses. A
+call to any other program fails the run. The stand-ins answer as an instance started from a good
+image would, and each fault below changes one thing of it.
+
+Every stand-in also says, on its error output and wherever its own output is not one exact value,
+what a program of an instance may say of it: an instance ID, a private address, a host name, a key
+and a fingerprint. The five are made at each run, and the files of the root hold the key.
+"""
+
+from __future__ import annotations
+
+import base64
+import functools
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+FOLDER = Path(__file__).resolve().parents[3] / "services/hosts/image"
+SCRIPT = FOLDER / "test.sh"
+VERSIONS: dict[str, Any] = tomllib.loads((FOLDER / "versions.toml").read_text(encoding="utf-8"))
+
+AGENT: str = VERSIONS["amazon-ssm-agent"]["version"]
+# The engine's version is its package's, between the epoch and the package's revision.
+ENGINE: str = VERSIONS["docker"]["packages"]["docker-ce"].partition(":")[2].partition("-")[0]
+# Each harness's command, with its name in versions.toml and what its `--version` prints around
+# the version.
+HARNESSES = {
+    "claude": ("claude_code", "{} (Claude Code)"),
+    "codex": ("codex", "codex-cli {}"),
+    "opencode": ("opencode", "{}"),
+    "pi": ("pi", "{}"),
+}
+
+# The checks, in the order of their lines.
+CHECKS = [
+    "agent-active",
+    "agent-version",
+    "docker-daemon",
+    "instance-connect-installed",
+    "sshd-authorized-keys-command",
+    "sshd-authentication-methods",
+    "sshd-password-authentication",
+    "sshd-kbd-interactive-authentication",
+    "host-key-ed25519",
+    "host-keys-after-boot",
+    "no-authorized-key",
+    "no-inference-key",
+    *(f"harness-{command}" for command in HARNESSES),
+]
+
+# The command of sshd's unit as systemd holds it on Ubuntu's image for EC2: the unit of
+# openssh-server, `sshd -D $SSHD_OPTS`, with the two options the drop-in of the package
+# ec2-instance-connect puts before the variable.
+SSHD = ["/usr/sbin/sshd", "-D"]
+EIC = ["-o", "AuthorizedKeysCommand /usr/share/ec2-instance-connect/eic_run_authorized_keys %u %f"]
+EIC_USER = ["-o", "AuthorizedKeysCommandUser ec2-instance-connect"]
+UNIT = [*SSHD, *EIC, *EIC_USER, "$SSHD_OPTS"]
+
+# The tools the script may call beside the stand-ins.
+TOOLS = ["bash", "python3", "awk", "sed", "grep", "dirname", "head", "stat", "timeout"]
+
+STAND_IN = '''#!{python}
+"""Each program of an instance that test.sh calls, by the name it is called under."""
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+name, arguments = os.path.basename(sys.argv[0]), sys.argv[1:]
+root = Path(os.environ["RHI_IMAGE_TEST_ROOT"])
+state = Path(os.environ["RHI_TEST_STATE"])
+instance = json.loads((state / "instance.json").read_text(encoding="utf-8"))
+with (state / "calls").open("a", encoding="utf-8") as calls:
+    calls.write(name + "\\n")
+said = " ".join(instance["identity"].values())
+print(name, "on", said, file=sys.stderr)
+
+
+def refuse(status=1):
+    sys.exit(status)
+
+
+if name == "systemctl" and arguments == ["is-active", "--quiet", "amazon-ssm-agent.service"]:
+    sys.exit(0 if instance["agent_active"] else 3)
+elif name == "systemctl" and arguments == ["start", "ssh.service"]:
+    # The unit's runtime folder, which sshd refuses to go without.
+    (root / "run/sshd").mkdir(parents=True, exist_ok=True)
+elif name == "busctl" and arguments == [
+    "--json=short",
+    "get-property",
+    "org.freedesktop.systemd1",
+    "/org/freedesktop/systemd1/unit/ssh_2eservice",
+    "org.freedesktop.systemd1.Service",
+    "ExecStart",
+]:
+    command = [instance["unit"][0], instance["unit"], False, 0, 0, 0, 0, 0, 0, 0]
+    print(json.dumps({{"type": "a(sasbttttuii)", "data": [command]}}))
+elif name == "sshd":
+    # As sshd reads its settings: the options of its command line, then the files of
+    # sshd_config.d in their order, and the first value read for a keyword is the one kept.
+    parser = argparse.ArgumentParser()
+    parser.add_argument("-T", action="store_true", required=True)
+    parser.add_argument("-D", action="store_true")
+    parser.add_argument("-o", action="append", default=[])
+    given = parser.parse_args(arguments)
+    if not (root / "run/sshd").is_dir():
+        refuse(255)
+    lines = list(given.o)
+    for file in sorted((root / "etc/ssh/sshd_config.d").glob("*.conf")):
+        lines += file.read_text(encoding="utf-8").splitlines()
+    settings = {{}}
+    for line in lines:
+        keyword, _, value = line.strip().replace("=", " ", 1).partition(" ")
+        if keyword and not keyword.startswith("#"):
+            settings.setdefault(keyword.lower(), value.strip())
+    defaults = {{
+        "authorizedkeyscommand": "none",
+        "authenticationmethods": "any",
+        "passwordauthentication": "yes",
+        "kbdinteractiveauthentication": "yes",
+    }}
+    for keyword, value in (defaults | settings).items():
+        print(keyword, value)
+    print("listenaddress", instance["identity"]["address"])
+    print("hostkey", said)
+elif name == "dpkg-query" and arguments == ["--show", "--showformat=${{db:Status-Status}}", "ec2-instance-connect"]:
+    if not instance["instance_connect"]:
+        refuse()
+    print("installed", end="")
+elif name == "docker" and arguments == ["version", "--format", "{{{{.Server.Version}}}}"]:
+    if instance["docker"] is None:
+        refuse()
+    print(instance["docker"])
+elif name == "amazon-ssm-agent" and arguments == ["-version"]:
+    print("SSM Agent version:", instance["agent"])
+elif name == "runuser" and arguments[:1] == ["--login"] and arguments[2:] == ["ubuntu"]:
+    option, _, command = arguments[1].partition("=")
+    if option != "--command":
+        refuse()
+    os.execvpe("bash", ["bash", "-c", command], os.environ | {{"RHI_TEST_USER": "ubuntu"}})
+elif name in instance["harnesses"] and arguments == ["--version"] and os.environ.get("RHI_TEST_USER") == "ubuntu":
+    if instance["harnesses"][name] is None:
+        refuse()
+    print(instance["harnesses"][name])
+    print(said)
+else:
+    refuse()
+'''
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """One run of the script: how it ended, what it printed, and what it was run against."""
+
+    status: int
+    output: str
+    errors: str
+    calls: frozenset[str]
+    identity: dict[str, str]
+
+    def checks(self) -> dict[str, str]:
+        """Each check's name with `passed` or `failed`, from lines that hold nothing else."""
+        lines = self.output.splitlines()
+        for line in lines:
+            assert re.fullmatch(r"[a-z0-9-]+ (passed|failed)", line), "a line that is not a check's"
+        assert [line.split()[0] for line in lines] == CHECKS
+        return dict(line.split() for line in lines)
+
+    def failed(self) -> set[str]:
+        return {name for name, result in self.checks().items() if result == "failed"}
+
+
+class Instance:
+    """A temporary root as an instance started from a good image has it, and the stand-ins."""
+
+    def __init__(self, folder: Path) -> None:
+        self.root, self.state, self.bin = folder / "root", folder / "state", folder / "bin"
+        for made in (self.root, self.state, self.bin):
+            made.mkdir()
+        for tool in TOOLS:
+            found = shutil.which(tool)
+            assert found is not None, tool
+            (self.bin / tool).symlink_to(found)
+        stand_in = self.state / "stand-in"
+        stand_in.write_text(STAND_IN.format(python=sys.executable), encoding="utf-8")
+        stand_in.chmod(0o755)
+        for name in ("systemctl", "busctl", "sshd", "dpkg-query", "docker", "amazon-ssm-agent", "runuser", *HARNESSES):
+            (self.bin / name).symlink_to(stand_in)
+
+        address = ".".join(str(secrets.randbelow(250) + 1) for _ in range(4))
+        self.identity = {
+            "instance": "-".join(("i", secrets.token_hex(9)[:17])),
+            "address": address,
+            "host": f"ip-{address.replace('.', '-')}.{secrets.token_hex(6)}.internal",
+            "key": base64.b64encode(secrets.token_bytes(51)).decode(),
+            "fingerprint": "SHA256:" + base64.b64encode(secrets.token_bytes(32)).decode().rstrip("="),
+        }
+        self.answers: dict[str, Any] = {
+            "identity": self.identity,
+            "agent_active": True,
+            "agent": AGENT,
+            "docker": ENGINE,
+            "instance_connect": True,
+            "unit": UNIT,
+            "harnesses": {
+                command: printed.format(VERSIONS["harnesses"][name]) for command, (name, printed) in HARNESSES.items()
+            },
+        }
+
+        # The instance booted ten minutes ago, and cloud-init made its host keys half a minute later.
+        self.boot = int(time.time()) - 600
+        self.write("proc/stat", f"cpu  4705 356 584 3699176\nbtime {self.boot}\nprocesses 2915\n")
+        for kind in ("rsa", "ecdsa", "ed25519"):
+            for name in (f"ssh_host_{kind}_key", f"ssh_host_{kind}_key.pub"):
+                self.write(f"etc/ssh/{name}", f"ssh-{kind} {self.identity['key']} root@{self.identity['host']}\n")
+                self.written(name, self.boot + 30)
+        # sshd's settings: the image's file, then cloud-init's of this boot, and no option of the machine's.
+        self.write("etc/ssh/sshd_config.d/00-rhi.conf", (FOLDER / "sshd_config").read_text(encoding="utf-8"))
+        self.write("etc/ssh/sshd_config.d/50-cloud-init.conf", "PasswordAuthentication yes\n")
+        self.write("etc/default/ssh", "# Options to pass to sshd\nSSHD_OPTS=\n")
+        # The two users, with the empty file of authorized keys cloud-init leaves each.
+        for home in ("root", "home/ubuntu"):
+            self.write(f"{home}/.ssh/authorized_keys", "")
+
+    def write(self, path: str, text: str) -> None:
+        file = self.root / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text, encoding="utf-8")
+
+    def written(self, host_key: str, moment: int) -> None:
+        """The second a host key was last written in."""
+        os.utime(self.root / "etc/ssh" / host_key, (moment, moment))
+
+    def run(self, script: Path = SCRIPT) -> Outcome:
+        (self.state / "instance.json").write_text(json.dumps(self.answers), encoding="utf-8")
+        environment = {
+            "PATH": str(self.bin),
+            "RHI_IMAGE_TEST_ROOT": str(self.root),
+            "RHI_TEST_STATE": str(self.state),
+        }
+        command = [str(self.bin / "bash"), str(script)]
+        ended = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=120, check=False)
+        calls = frozenset((self.state / "calls").read_text(encoding="utf-8").split())
+        return Outcome(ended.returncode, ended.stdout, ended.stderr, calls, self.identity)
+
+
+def answers(**changed: object) -> Callable[[Instance], None]:
+    """A fault in what the stand-ins answer."""
+    return lambda instance: instance.answers.update(changed)
+
+
+def harness(command: str, printed: str | None) -> Callable[[Instance], None]:
+    """A fault of one harness: what its `--version` prints, or None when it fails."""
+    return lambda instance: instance.answers["harnesses"].update({command: printed})
+
+
+def file(path: str, text: str) -> Callable[[Instance], None]:
+    """A fault that is one file of the root; `{key}` in its text is the key made for the run."""
+    return lambda instance: instance.write(path, text.format(**instance.identity))
+
+
+def written(host_key: str, seconds_after_boot: int) -> Callable[[Instance], None]:
+    return lambda instance: instance.written(host_key, instance.boot + seconds_after_boot)
+
+
+def without(*paths: str) -> Callable[[Instance], None]:
+    def remove(instance: Instance) -> None:
+        for path in paths:
+            (instance.root / path).unlink()
+
+    return remove
+
+
+# A file of sshd's settings that sshd reads before the image's.
+FIRST = "etc/ssh/sshd_config.d/00-first.conf"
+A_KEY = "ssh-ed25519 {key} someone\n"
+
+# Each fault: the one check it fails, and what it changes of the instance. A version one digit
+# longer than its pin begins with the pin.
+FAULTS: dict[str, tuple[str, Callable[[Instance], None]]] = {
+    "an agent of another version": ("agent-version", answers(agent=AGENT + "1")),
+    "an agent that is not active": ("agent-active", answers(agent_active=False)),
+    "a daemon that does not answer": ("docker-daemon", answers(docker=None)),
+    "a daemon of another version": ("docker-daemon", answers(docker=ENGINE + "1")),
+    "no Instance Connect": ("instance-connect-installed", answers(instance_connect=False)),
+    "no command for a user's keys": ("sshd-authorized-keys-command", answers(unit=[*SSHD, "$SSHD_OPTS"])),
+    "another program for a user's keys": (
+        "sshd-authorized-keys-command",
+        answers(unit=[*SSHD, "-o", "AuthorizedKeysCommand /usr/local/bin/keys %u %f", *EIC_USER, "$SSHD_OPTS"]),
+    ),
+    "Instance Connect asked for the keys of another user": (
+        "sshd-authorized-keys-command",
+        answers(unit=[*SSHD, "-o", EIC[1].replace("%u", "root"), *EIC_USER, "$SSHD_OPTS"]),
+    ),
+    "a password login admitted by a settings file": (
+        "sshd-password-authentication",
+        file(FIRST, "PasswordAuthentication yes\n"),
+    ),
+    "a password login admitted on sshd's command line": (
+        "sshd-password-authentication",
+        answers(unit=[*SSHD, "-o", "PasswordAuthentication yes", *EIC, *EIC_USER, "$SSHD_OPTS"]),
+    ),
+    "a password login admitted by the machine's options for sshd": (
+        "sshd-password-authentication",
+        file("etc/default/ssh", 'SSHD_OPTS="-o PasswordAuthentication=yes"\n'),
+    ),
+    "a keyboard-interactive login admitted": (
+        "sshd-kbd-interactive-authentication",
+        file(FIRST, "KbdInteractiveAuthentication yes\n"),
+    ),
+    "a login by another method than a public key": (
+        "sshd-authentication-methods",
+        file(FIRST, "AuthenticationMethods publickey password\n"),
+    ),
+    "a host key older than the boot": ("host-keys-after-boot", written("ssh_host_rsa_key.pub", -86400)),
+    "a host key written in the second of the boot": ("host-keys-after-boot", written("ssh_host_ecdsa_key", 0)),
+    "no ed25519 host key": (
+        "host-key-ed25519",
+        without("etc/ssh/ssh_host_ed25519_key", "etc/ssh/ssh_host_ed25519_key.pub"),
+    ),
+    "an authorized key of ubuntu": ("no-authorized-key", file("home/ubuntu/.ssh/authorized_keys", A_KEY)),
+    "an authorized key of root": ("no-authorized-key", file("root/.ssh/authorized_keys2", "# cloud\n" + A_KEY)),
+    "a key file of the CLI for ubuntu": ("no-inference-key", file("home/ubuntu/.config/rhi/key", "{key}\n")),
+    "a key file of the CLI for root": ("no-inference-key", file("root/.config/rhi/key", "{key}\n")),
+}
+for _command, (_name, _printed) in HARNESSES.items():
+    _other = _printed.format(VERSIONS["harnesses"][_name] + "1")
+    FAULTS[f"{_command} fails"] = (f"harness-{_command}", harness(_command, None))
+    FAULTS[f"{_command} prints another version"] = (f"harness-{_command}", harness(_command, _other))
+
+
+@pytest.fixture(scope="module")
+def outcome(tmp_path_factory: pytest.TempPathFactory) -> Callable[..., Outcome]:
+    """The run against an instance with the faults named, each instance run once for the module."""
+
+    @functools.cache
+    def run(*faults: str) -> Outcome:
+        instance = Instance(tmp_path_factory.mktemp("instance"))
+        for fault in faults:
+            FAULTS[fault][1](instance)
+        return instance.run()
+
+    return run
+
+
+def test_every_check_passes_on_an_instance_of_a_good_image(outcome: Callable[..., Outcome]) -> None:
+    ended = outcome()
+
+    assert ended.checks() == dict.fromkeys(CHECKS, "passed")
+    assert ended.status == 0
+    assert ended.errors == ""
+
+
+@pytest.mark.parametrize("fault", FAULTS)
+def test_a_fault_fails_its_check_and_no_other(outcome: Callable[..., Outcome], fault: str) -> None:
+    ended = outcome(fault)
+
+    assert ended.failed() == {FAULTS[fault][0]}
+    assert ended.status != 0
+    assert ended.errors == ""
+
+
+def test_one_run_names_every_failure(outcome: Callable[..., Outcome]) -> None:
+    # The first check, one in the middle and the last: none ends the run before the others.
+    ended = outcome("an agent that is not active", "no ed25519 host key", "pi fails")
+
+    assert ended.failed() == {"agent-active", "host-key-ed25519", "harness-pi"}
+    assert ended.status != 0
+
+
+def test_a_pin_the_script_cannot_read_fails_the_checks_that_need_it(tmp_path: Path) -> None:
+    # The script in an archive whose versions.toml names no agent: no version is the script's own.
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    shutil.copy(SCRIPT, archive / "test.sh")
+    pins = (FOLDER / "versions.toml").read_text(encoding="utf-8")
+    assert "[amazon-ssm-agent]" in pins
+    (archive / "versions.toml").write_text(pins.replace("[amazon-ssm-agent]", "[another-agent]"), encoding="utf-8")
+
+    ended = Instance(tmp_path).run(archive / "test.sh")
+
+    assert ended.failed() == {"agent-version"}
+    assert ended.status != 0
+
+
+def test_the_output_names_nothing_of_the_instance(outcome: Callable[..., Outcome]) -> None:
+    runs = [outcome(), *(outcome(fault) for fault in FAULTS)]
+
+    for ended in runs:
+        # Every stand-in was called, and each says the five values on its error output.
+        assert ended.calls == {"systemctl", "busctl", "sshd", "dpkg-query", "docker", "amazon-ssm-agent", "runuser", *HARNESSES}
+        for name, value in ended.identity.items():
+            assert value not in ended.output + ended.errors, name
+    # Made at each run: no two instances share a value.
+    for name in runs[0].identity:
+        assert len({ended.identity[name] for ended in runs}) == len(runs), name
