@@ -20,7 +20,8 @@
 #
 # The agent: Ubuntu's image carries it as a snap, which snapd replaces by itself whenever its
 # publisher releases another. The script removes that snap and installs AWS's package of the
-# pinned version, which no source on a host updates.
+# pinned version, which no source on a host updates. It stops when snapd does not say which
+# snaps are installed.
 #
 # It ends by removing the SSH host keys of the machine it ran on: a host makes its own at its
 # first boot. It writes no authorized key, and no settings of the rhi CLI or of a harness for
@@ -227,9 +228,15 @@ install --owner root --group root --mode 0644 "$here/sshd_config" /etc/ssh/sshd_
 
 # --- The Systems Manager agent, at its pin.
 
-# AWS's package refuses to install beside the snap, so the snap goes first. Its service leaves
-# the commands the agent started running when it stops, this script among them in a build.
-if snap list amazon-ssm-agent >/dev/null 2>&1; then
+# The snap goes first, and AWS's package is installed only once snapd has said what is installed:
+# beside the snap, the package would leave an agent that snapd goes on replacing. snapd first
+# ends installing the snaps the image came with; its list then names the agent's snap, which is
+# removed, or shows that there is none. A snapd that does not answer ends the script here, as any
+# step that fails. The snap's service leaves the commands the agent started running when it
+# stops, this script among them in a build.
+snap wait system seed.loaded
+snaps="$(snap list)"
+if grep --quiet '^amazon-ssm-agent[[:space:]]' <<<"$snaps"; then
   snap remove --purge amazon-ssm-agent
 fi
 package "https://s3.amazonaws.com/ec2-downloads-windows/SSMAgent/$agent/debian_amd64/amazon-ssm-agent.deb" "$work/amazon-ssm-agent.deb" "$agent"

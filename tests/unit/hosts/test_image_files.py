@@ -128,10 +128,61 @@ def test_the_script_ends_by_removing_the_host_keys_and_writes_no_authorized_key(
     assert "authorized_keys" not in SCRIPT
 
 
+def sshd_settings(text: str) -> dict[str, str]:
+    """What sshd holds after reading `text`: for a keyword, whatever its case, the first value it reads."""
+    held: dict[str, str] = {}
+    for line in text.splitlines():
+        if line.strip() and not line.lstrip().startswith("#"):
+            keyword, _, value = line.strip().partition(" ")
+            held.setdefault(keyword.lower(), value.strip())
+    return held
+
+
+def agent_step(snap: str) -> subprocess.CompletedProcess[str]:
+    """Run the script's step for the agent, with `snap` as what snapd's command does.
+
+    The commands that would install something print their names instead.
+    """
+    step = SCRIPT.split("# --- The Systems Manager agent", 1)[1].split("\n# --- ", 1)[0].partition("\n")[2]
+    before = f"""set -euo pipefail; shopt -s inherit_errexit; agent=pin work=/nowhere
+snap() {{ {snap} }}
+package() {{ echo "package" >&2; }}
+apt-get() {{ echo "apt-get" >&2; }}
+"""
+    return subprocess.run(["bash", "-c", before + step], capture_output=True, text=True, check=False)
+
+
+LISTED = 'echo "Name Version Rev"; echo "amazon-ssm-agent 0 1";'
+
+
+@pytest.mark.parametrize(
+    "snap",
+    [
+        'echo "error: cannot communicate with server" >&2; return 1;',
+        f'case "$1" in wait) ;; list) {LISTED} ;; *) return 1 ;; esac;',
+    ],
+    ids=["snapd does not answer", "the removal fails"],
+)
+def test_the_agents_package_is_not_installed_while_its_snap_may_be_there(snap: str) -> None:
+    ended = agent_step(snap)
+    assert ended.returncode != 0
+    assert "package" not in ended.stderr
+    assert "apt-get" not in ended.stderr
+
+
+@pytest.mark.parametrize(("listed", "removals"), [(LISTED, 1), ('echo "Name Version Rev"; echo "snapd 0 1";', 0)])
+def test_the_agents_snap_is_removed_before_its_package_is_installed(listed: str, removals: int) -> None:
+    ended = agent_step(f'case "$1" in wait) ;; list) {listed} ;; remove) echo "removed $*" >&2 ;; esac;')
+    assert ended.returncode == 0, ended.stderr
+    assert ended.stderr.splitlines() == ["removed remove --purge amazon-ssm-agent"] * removals + ["package", "apt-get"]
+
+
+def test_sshd_keeps_the_first_value_of_a_keyword() -> None:
+    assert sshd_settings("PasswordAuthentication yes\npasswordauthentication no\n") == {"passwordauthentication": "yes"}
+
+
 def test_sshd_admits_a_public_key_only_and_sets_no_command_for_authorized_keys() -> None:
-    lines = (FOLDER / "sshd_config").read_text(encoding="utf-8").splitlines()
-    settings = dict(line.split(maxsplit=1) for line in lines if line.strip() and not line.startswith("#"))
-    held = {keyword.lower(): value for keyword, value in settings.items()}
+    held = sshd_settings((FOLDER / "sshd_config").read_text(encoding="utf-8"))
     assert held["authenticationmethods"] == "publickey"
     assert held["passwordauthentication"] == "no"
     assert held["kbdinteractiveauthentication"] == "no"

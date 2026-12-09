@@ -42,12 +42,17 @@ PLATFORM = "linux/amd64"
 ARCHIVE = "/opt/archive"
 STAND_INS = "/opt/stand-ins"
 PATH = f"{STAND_INS}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-# `snap`, as the script meets it on Ubuntu's image: the agent is an installed snap until it is
-# removed. Any other request fails, and the script with it.
+# `snap`, as the script meets it on Ubuntu's image: snapd has installed the image's snaps, and
+# the agent is one of them until it is removed. Any other request fails, and the script with it.
 SNAP = f"""#!/bin/sh
 echo "$*" >>{STAND_INS}/snap.calls
 case "$*" in
-  "list amazon-ssm-agent") [ ! -e {STAND_INS}/agent-removed ] ;;
+  "wait system seed.loaded") ;;
+  "list")
+    echo "Name              Version  Rev  Tracking       Publisher  Notes"
+    [ -e {STAND_INS}/agent-removed ] || echo "amazon-ssm-agent  0        1    latest/stable  aws        classic"
+    echo "snapd             0        1    latest/stable  canonical  snap"
+    ;;
   "remove --purge amazon-ssm-agent") touch {STAND_INS}/agent-removed ;;
   *) exit 64 ;;
 esac
@@ -62,9 +67,19 @@ def docker(*arguments: str, timeout: float = 60) -> subprocess.CompletedProcess[
     return subprocess.run(["docker", *arguments], capture_output=True, text=True, timeout=timeout, check=False)
 
 
-def run(host: str, *command: str, user: str = "root", timeout: float = 60) -> subprocess.CompletedProcess[str]:
-    """Run one command in the container, as `user`, with the stand-ins first on its PATH."""
-    return docker("exec", f"--user={user}", "--env", f"PATH={PATH}", host, *command, timeout=timeout)
+def run(
+    host: str, *command: str, user: str = "root", folder: str = "/", timeout: float = 60
+) -> subprocess.CompletedProcess[str]:
+    """Run one command in the container, as `user` from `folder`, with the stand-ins first on its PATH."""
+    return docker("exec", f"--user={user}", f"--workdir={folder}", "--env", f"PATH={PATH}", host, *command, timeout=timeout)
+
+
+def installed(host: str, package: str) -> str:
+    """The version of a package dpkg holds as installed: one it removed keeps its version, and is not."""
+    held = run(host, "dpkg-query", "--show", "--showformat=${db:Status-Status} ${Version}", package)
+    state, _, version = held.stdout.partition(" ")
+    assert state == "installed", f"{package}: {held.stdout}{held.stderr}"
+    return version
 
 
 def tail(printed: str | bytes | None) -> str:
@@ -94,12 +109,13 @@ def host(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
             copied = docker("cp", f"{folder}/.", f"{name}:{target}")
             assert copied.returncode == 0, copied.stderr
         try:
-            installed = run(name, "bash", f"{ARCHIVE}/install.sh", timeout=INSTALL_SECONDS)
+            # As a build runs it: as root, from the root of the unpacked archive.
+            ended = run(name, "bash", "install.sh", folder=ARCHIVE, timeout=INSTALL_SECONDS)
         except subprocess.TimeoutExpired as late:
             # What it had printed says where it was: the exception alone does not show it.
             printed = f"{tail(late.stdout)}\n{tail(late.stderr)}"
             raise AssertionError(f"install.sh had not ended after {INSTALL_SECONDS} s:\n{printed}") from late
-        assert installed.returncode == 0, f"install.sh failed:\n{tail(installed.stdout)}\n{tail(installed.stderr)}"
+        assert ended.returncode == 0, f"install.sh failed:\n{tail(ended.stdout)}\n{tail(ended.stderr)}"
         yield name
     finally:
         docker("rm", "--force", "--volumes", name)
@@ -109,8 +125,7 @@ def test_each_package_is_installed_at_its_pin(host: str) -> None:
     # What apt installed, Ubuntu's packages and the projects' own package files, as dpkg holds it.
     packages = VERSIONS["ubuntu"]["packages"] | VERSIONS["docker"]["packages"] | {"gh": VERSIONS["gh"]["version"]}
     for package, version in packages.items():
-        held = run(host, "dpkg-query", "--show", "--showformat=${Version}", package)
-        assert held.stdout == version, package
+        assert installed(host, package) == version, package
     # The rest, as each command prints it for the hosts' user.
     commands = {"uv": VERSIONS["uv"]["version"], "node": VERSIONS["node"]["version"]}
     commands |= {harness.command: VERSIONS["harnesses"][harness.name] for harness in harnesses.HARNESSES}
@@ -124,8 +139,7 @@ def test_the_agents_snap_gives_way_to_the_package_of_the_pinned_version(host: st
     asked = run(host, "cat", f"{STAND_INS}/snap.calls").stdout.splitlines()
     assert "remove --purge amazon-ssm-agent" in asked
     # The package's version is the agent's, with the package's revision after it.
-    held = run(host, "dpkg-query", "--show", "--showformat=${Version}", "amazon-ssm-agent").stdout
-    assert held.rpartition("-")[0] == VERSIONS["amazon-ssm-agent"]["version"]
+    assert installed(host, "amazon-ssm-agent").rpartition("-")[0] == VERSIONS["amazon-ssm-agent"]["version"]
 
 
 def test_rhi_runs_for_the_hosts_user_and_finds_no_key(host: str) -> None:
