@@ -202,7 +202,7 @@ that `rhi_admin roster list` prints.
 
    **Deleting the stage.** The stacks are named as the CloudFormation console lists them: the
    pipeline stack `RhiPipeline`, and the stage's stacks `Rhi-Network`, `Rhi-Access`,
-   `Rhi-Observability`, `Rhi-Pools`, `Rhi-Gateway` and `Rhi-Guardrails`.
+   `Rhi-Observability`, `Rhi-Pools`, `Rhi-Gateway`, `Rhi-Guardrails` and `Rhi-Hosts`.
 
    a. **Write down what the stacks retain.** Some resources are retained when their stack is
       deleted, so that no deployment can delete them by mistake (section 8.5): the tables, the
@@ -213,7 +213,7 @@ that `rhi_admin roster list` prints.
 
       ```sh
       (
-        for stack in RhiPipeline Rhi-Network Rhi-Access Rhi-Observability Rhi-Pools Rhi-Gateway Rhi-Guardrails; do
+        for stack in RhiPipeline Rhi-Network Rhi-Access Rhi-Observability Rhi-Pools Rhi-Gateway Rhi-Guardrails Rhi-Hosts; do
           template=$(aws cloudformation get-template --stack-name "$stack" --query TemplateBody --output json) || { echo "INCOMPLETE: the template of $stack was not read" >&2; exit 1; }
           ids=$(printf '%s' "$template" | jq -r '.Resources | to_entries[] | select(.value.DeletionPolicy == "Retain" or .value.DeletionPolicy == "RetainExceptOnCreate") | .key') || { echo "INCOMPLETE: the template of $stack was not understood" >&2; exit 1; }
           for id in $ids; do
@@ -240,8 +240,10 @@ that `rhi_admin roster list` prints.
       | `Rhi-Guardrails` | `AWS::KMS::Key` | The alerts key, which encrypts the alerts topic | No |
       | `RhiPipeline` | `AWS::S3::Bucket` | The pipeline's artifact bucket | No |
 
-      A line that is not in this table is retained too: it is deleted or kept like the line of its
-      type in step d. Steps d and the Verify section use these identifiers, and only these.
+      `Rhi-Hosts` is read like the others and has no line: it holds the agent hosts' seats, which
+      are security groups, and retains nothing. A line that is not in this table is retained too:
+      it is deleted or kept like the line of its type in step d. Steps d and the Verify section
+      use these identifiers, and only these.
 
       One more retained resource is not in the list. A pipeline stack once deployed with the
       approval on widened permissions, which the pipeline no longer holds (system design, section
@@ -264,10 +266,11 @@ that `rhi_admin roster list` prints.
       aws cloudformation wait stack-delete-complete --stack-name RhiPipeline
       ```
 
-   c. **Delete the stage's stacks,** each after the stacks that import from it:
+   c. **Delete the stage's stacks,** each after the stacks that import from it. `Rhi-Hosts`
+      imports from `Rhi-Network` and nothing imports from it, so it goes first:
 
       ```sh
-      for stack in Rhi-Guardrails Rhi-Gateway Rhi-Pools Rhi-Observability Rhi-Access Rhi-Network; do aws cloudformation delete-stack --stack-name "$stack" && aws cloudformation wait stack-delete-complete --stack-name "$stack" || break; done
+      for stack in Rhi-Hosts Rhi-Guardrails Rhi-Gateway Rhi-Pools Rhi-Observability Rhi-Access Rhi-Network; do aws cloudformation delete-stack --stack-name "$stack" && aws cloudformation wait stack-delete-complete --stack-name "$stack" || break; done
       ```
 
       The loop stops at the first stack that does not delete; read its events in the
