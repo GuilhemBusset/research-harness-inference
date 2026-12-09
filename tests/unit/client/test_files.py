@@ -11,6 +11,7 @@ import os
 import resource
 import stat
 import struct
+import threading
 from pathlib import Path
 
 import pytest
@@ -123,3 +124,62 @@ def test_a_write_that_cannot_finish_leaves_what_the_file_held(kept: str, private
     assert file.read_bytes() == before
     assert stat.S_IMODE(file.stat().st_mode) == 0o640
     assert sorted(folder.iterdir()) == names
+
+
+def test_a_write_waits_for_the_one_that_puts_back_what_it_wrote_over(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    file, other = tmp_path / "kept", tmp_path / "other"
+    file.write_bytes(b"before" * 8)
+    os.link(file, other)
+    second = threading.Thread(target=files.write, args=(file, b"second" * 16))
+    pwrite, (soft, hard), stopped = os.pwrite, resource.getrlimit(resource.RLIMIT_FSIZE), []
+
+    def write_as_on_a_disk_that_fills(fd: int, data: bytes, offset: int) -> int:
+        if not stopped:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (16, hard))
+        elif second.ident is None:
+            # The first write has looked at what it left in the file, and now puts back. The
+            # second starts here: it ends in that time unless it waits.
+            second.start()
+            second.join(timeout=1)
+        try:
+            return pwrite(fd, data, offset)
+        except OSError as error:
+            stopped.append(error)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))  # the disk has room again
+            raise
+
+    monkeypatch.setattr(os, "pwrite", write_as_on_a_disk_that_fills)
+    try:
+        with pytest.raises(OSError, match="File too large"):
+            files.write(file, b"first" * 16)
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+    second.join(timeout=60)
+    assert file.read_bytes() == b"second" * 16
+    assert file.samefile(other)
+
+
+def test_a_write_that_waited_writes_the_file_another_put_in_its_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    file = tmp_path / "kept"
+    file.write_bytes(b"before")
+    file.chmod(0o640)
+    second = threading.Thread(target=files.write, args=(file, b"second"))
+    replace = os.replace
+
+    def replace_while_another_write_waits(new: Path, old: Path) -> None:
+        if second.ident is None:
+            second.start()
+            second.join(timeout=1)
+        replace(new, old)
+
+    monkeypatch.setattr(os, "replace", replace_while_another_write_waits)
+    files.write(file, b"first")
+    second.join(timeout=60)
+    # Not in the file that held `before`, which has no name left.
+    assert file.read_bytes() == b"second"
+    assert stat.S_IMODE(file.stat().st_mode) == 0o640
+    assert list(tmp_path.iterdir()) == [file]

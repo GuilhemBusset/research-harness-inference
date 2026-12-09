@@ -67,6 +67,7 @@ def _read_private(path: Path) -> str | None:
         status = os.fstat(fd)
         if status.st_uid != os.getuid() or stat.S_IMODE(status.st_mode) & 0o077:
             raise StoreError(f"{path} can be read by other users: it is not used. Delete it and run rhi login again.")
+        files.reading(fd)  # never half of what a write is giving the file
         with os.fdopen(fd, encoding="utf-8", closefd=False) as file:
             return file.read()
     finally:
@@ -85,7 +86,9 @@ def load_config() -> Config:
     """The stored configuration; an empty one before the first login."""
     path = config_dir() / CONFIG_FILE
     try:
-        text = path.read_text(encoding="utf-8")
+        with path.open(encoding="utf-8") as opened:
+            files.reading(opened.fileno())  # never half of what a write is giving the file
+            text = opened.read()
     except FileNotFoundError:
         return Config()
     try:

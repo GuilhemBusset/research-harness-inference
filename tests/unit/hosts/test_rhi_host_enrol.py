@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import contextlib
 import importlib.util
 import json
 import os
@@ -27,7 +28,7 @@ import keyring
 import keyring.backend
 import pytest
 
-from rhi_cli import harness, store
+from rhi_cli import files, harness, store
 from rhi_cli import main as cli
 from rhi_common.keys import generate_key, is_valid_key, key_hash
 
@@ -236,52 +237,89 @@ def test_of_two_runs_at_once_the_first_key_stored_is_kept_and_both_print_its_has
     assert this == other == key_hash(file.read_text(encoding="utf-8")) + "\n"
 
 
-def test_a_run_that_fails_leaves_the_settings_of_a_run_that_enrolled_meanwhile(
-    home: Path, host_key: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+# The script as a process, with the SSH host key of the test. `CUT_SHORT` is one that may write 16
+# bytes to a file and no more, as on a disk that fills: every write of a key, of the configuration
+# or of the settings stops short.
+PROCESS = """
+import runpy, sys
+from pathlib import Path
+main = runpy.run_path(sys.argv[1])["main"]
+main.__globals__["HOST_KEY_FILE"] = Path(sys.argv[2])
+sys.exit(main(sys.argv[3:]))
+"""
+CUT_SHORT = f"""
+import resource
+resource.setrlimit(resource.RLIMIT_FSIZE, (16, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))
+{PROCESS}"""
+
+
+def process(home: Path, program: str = PROCESS) -> tuple[list[str], dict[str, str]]:
+    """The command of a run of the script with that home and the address, and its environment."""
+    environment = {"HOME": str(home), "PYTHONPATH": str(REPO / "client"), "PYTHONDONTWRITEBYTECODE": "1"}
+    return [sys.executable, "-c", program, str(PROGRAM), str(enrol.HOST_KEY_FILE), ADDRESS], environment
+
+
+@pytest.mark.parametrize("meanwhile", ["before this run writes the settings", "while it puts back what it wrote over"])
+def test_a_run_that_fails_leaves_the_settings_of_a_run_that_enrols_meanwhile(
+    meanwhile: str, home: Path, host_key: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Settings kept under two names are written into, and a write into them that cannot finish
     # puts back what it wrote over.
     settings, other_name = harness.claude_code_settings(), home / "kept"
     settings.parent.mkdir()
-    settings.write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+    settings.write_text(json.dumps({"theme": "dark"}, indent=2) + "\n", encoding="utf-8")
     os.link(settings, other_name)
-    write, (soft, hard), others = os.pwrite, resource.getrlimit(resource.RLIMIT_FSIZE), []
+    command, environment = process(home)
+    write, pwrite, (soft, hard) = files.write, os.pwrite, resource.getrlimit(resource.RLIMIT_FSIZE)
+    others: list[subprocess.Popen[str]] = []
+    stopped: list[OSError] = []
 
-    def write_after_another_run(fd: int, data: bytes, offset: int) -> int:
-        # Another run enrols between this run's reading of the settings and its write into them,
-        # and from then on no file takes more than 16 bytes, as on a disk that fills.
-        if not others:
-            others.append(None)
-            others.append(enrol.main([ADDRESS]))
+    def another_run(wait: float) -> None:
+        other = subprocess.Popen(command, env=environment, stdout=subprocess.PIPE, text=True)
+        others.append(other)
+        # It ends in that time unless it waits for this run.
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            other.wait(timeout=wait)
+
+    def write_after_another_run(file: Path, data: bytes, *, private: bool = False) -> None:
+        # Another run enrols between this run's reading of the settings and its write into them.
+        if meanwhile.startswith("before"):
+            another_run(60)
+        write(file, data, private=private)
+
+    def write_as_on_a_disk_that_fills(fd: int, data: bytes, offset: int) -> int:
+        if not stopped:
+            # The file written into takes 16 bytes and no more.
             resource.setrlimit(resource.RLIMIT_FSIZE, (16, hard))
-        return write(fd, data, offset)
+        elif not others:
+            # This write puts back what the one that stopped wrote over. Another run starts
+            # between this run's look at what it left in the file and what it puts back.
+            another_run(2)
+        try:
+            return pwrite(fd, data, offset)
+        except OSError as error:
+            stopped.append(error)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))  # the disk has room again
+            raise
 
-    monkeypatch.setattr(os, "pwrite", write_after_another_run)
+    monkeypatch.setattr(files, "write", write_after_another_run)
+    monkeypatch.setattr(os, "pwrite", write_as_on_a_disk_that_fills)
     try:
         ended = enrol.main([ADDRESS])
     finally:
         resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
     assert ended != 0
-    assert others == [None, 0]
-    # The run that enrolled printed its two lines, and its settings are the ones kept.
+    assert len(stopped) == 1
+    # The other run enrolled and printed its two lines, and its settings are the ones kept, whole.
+    (other,) = others
+    printed, _ = other.communicate(timeout=60)
+    assert other.returncode == 0
     key = (home / ".config" / "rhi" / "key").read_text(encoding="utf-8")
-    assert capsys.readouterr().out == f"{key_hash(key)}\n{host_key}\n"
+    assert printed == f"{key_hash(key)}\n{host_key}\n"
     written = json.loads(settings.read_text(encoding="utf-8"))
     assert (written["theme"], written["env"]["ANTHROPIC_BASE_URL"]) == ("dark", ADDRESS)
     assert harness.configure_claude_code(ADDRESS) is None
     assert settings.samefile(other_name)
-
-
-# The script as a process that may write 16 bytes to a file and no more, as on a disk that fills:
-# every write of a key, of the configuration or of the settings stops short.
-CUT_SHORT = """
-import resource, runpy, sys
-from pathlib import Path
-main = runpy.run_path(sys.argv[1])["main"]
-main.__globals__["HOST_KEY_FILE"] = Path(sys.argv[2])
-resource.setrlimit(resource.RLIMIT_FSIZE, (16, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))
-sys.exit(main(sys.argv[3:]))
-"""
 
 
 @pytest.mark.parametrize(
@@ -315,13 +353,13 @@ def test_a_write_that_cannot_finish_leaves_what_was_kept_and_the_next_run_enrols
         return {name: entry[0] for name, entry in held(home).items()}
 
     before = kept()
-    environment = {"HOME": str(home), "PYTHONPATH": str(REPO / "client"), "PYTHONDONTWRITEBYTECODE": "1"}
+    command, environment = process(home, CUT_SHORT)
     shut = (folder if unwritten == "the configuration" else settings.parent) if closed else None
     if shut is not None:
         shut.chmod(0o500)
     try:
         ended = subprocess.run(
-            [sys.executable, "-c", CUT_SHORT, str(PROGRAM), str(enrol.HOST_KEY_FILE), ADDRESS],
+            command,
             env=environment,
             capture_output=True,
             text=True,

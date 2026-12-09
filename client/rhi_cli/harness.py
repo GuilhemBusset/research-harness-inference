@@ -99,7 +99,9 @@ def default_model(models: Any) -> str | None:
 def _read(path: Path) -> str:
     """The file's text; empty when there is no file."""
     try:
-        return path.read_text(encoding="utf-8")
+        with path.open(encoding="utf-8") as opened:
+            files.reading(opened.fileno())  # never half of what a write is giving the file
+            return opened.read()
     except FileNotFoundError:
         return ""
     except (OSError, UnicodeDecodeError) as error:
