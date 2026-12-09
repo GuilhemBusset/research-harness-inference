@@ -128,13 +128,23 @@ def test_the_script_ends_by_removing_the_host_keys_and_writes_no_authorized_key(
     assert "authorized_keys" not in SCRIPT
 
 
+# A line of sshd's settings: a keyword, then spaces, tabs or one "=" among them, then its value.
+SSHD_LINE = re.compile(r"([^\s=]+)(?:\s*=\s*|\s+)(.*)")
+
+
 def sshd_settings(text: str) -> dict[str, str]:
-    """What sshd holds after reading `text`: for a keyword, whatever its case, the first value it reads."""
+    """What sshd holds after reading `text`: for a keyword, whatever its case, the first value it reads.
+
+    As sshd parts a line: at spaces or tabs, or at one "=", a value without its quotes and without
+    the comment that follows it.
+    """
     held: dict[str, str] = {}
     for line in text.splitlines():
         if line.strip() and not line.lstrip().startswith("#"):
-            keyword, _, value = line.strip().partition(" ")
-            held.setdefault(keyword.lower(), value.strip())
+            parted = SSHD_LINE.fullmatch(line.strip())
+            assert parted is not None, line
+            value = re.sub(r"\s+#.*", "", parted[2]).strip()
+            held.setdefault(parted[1].lower(), value.strip('"'))
     return held
 
 
@@ -177,8 +187,20 @@ def test_the_agents_snap_is_removed_before_its_package_is_installed(listed: str,
     assert ended.stderr.splitlines() == ["removed remove --purge amazon-ssm-agent"] * removals + ["package", "apt-get"]
 
 
-def test_sshd_keeps_the_first_value_of_a_keyword() -> None:
-    assert sshd_settings("PasswordAuthentication yes\npasswordauthentication no\n") == {"passwordauthentication": "yes"}
+@pytest.mark.parametrize(
+    "line",
+    [
+        "PasswordAuthentication yes",
+        "PasswordAuthentication\tyes",
+        "  passwordauthentication \t yes  ",
+        "PasswordAuthentication=yes",
+        "PasswordAuthentication = yes",
+        'PasswordAuthentication "yes"',
+        "PasswordAuthentication yes # for now",
+    ],
+)
+def test_sshd_keeps_the_first_value_of_a_keyword_however_the_line_parts_them(line: str) -> None:
+    assert sshd_settings(f"# First\n{line}\nPasswordAuthentication no\n") == {"passwordauthentication": "yes"}
 
 
 def test_sshd_admits_a_public_key_only_and_sets_no_command_for_authorized_keys() -> None:
