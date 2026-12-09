@@ -67,6 +67,12 @@ def run(host: str, *command: str, user: str = "root", timeout: float = 60) -> su
     return docker("exec", f"--user={user}", "--env", f"PATH={PATH}", host, *command, timeout=timeout)
 
 
+def tail(printed: str | bytes | None) -> str:
+    """The end of what a command printed, which a command cut short leaves as bytes."""
+    text = printed.decode(errors="replace") if isinstance(printed, bytes) else printed or ""
+    return text[-4000:]
+
+
 @pytest.fixture(scope="module")
 def host(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     """A container in which install.sh has run once, to its end; the container is removed here."""
@@ -87,8 +93,13 @@ def host(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
         for folder, target in ((archive, ARCHIVE), (stand_ins, STAND_INS)):
             copied = docker("cp", f"{folder}/.", f"{name}:{target}")
             assert copied.returncode == 0, copied.stderr
-        installed = run(name, "bash", f"{ARCHIVE}/install.sh", timeout=INSTALL_SECONDS)
-        assert installed.returncode == 0, f"install.sh failed:\n{installed.stdout[-4000:]}\n{installed.stderr[-4000:]}"
+        try:
+            installed = run(name, "bash", f"{ARCHIVE}/install.sh", timeout=INSTALL_SECONDS)
+        except subprocess.TimeoutExpired as late:
+            # What it had printed says where it was: the exception alone does not show it.
+            printed = f"{tail(late.stdout)}\n{tail(late.stderr)}"
+            raise AssertionError(f"install.sh had not ended after {INSTALL_SECONDS} s:\n{printed}") from late
+        assert installed.returncode == 0, f"install.sh failed:\n{tail(installed.stdout)}\n{tail(installed.stderr)}"
         yield name
     finally:
         docker("rm", "--force", "--volumes", name)
@@ -149,5 +160,12 @@ def test_no_host_key_and_no_authorized_key_is_left(host: str) -> None:
     # On the whole file system of the container, and no other.
     names = ("(", "-name", "ssh_host_*", "-o", "-name", "authorized_keys*", ")")
     found = run(host, "find", "/", "-xdev", *names, "-not", "-path", "/usr/share/*")
+    assert found.returncode == 0, found.stderr
+    assert found.stdout == ""
+
+
+def test_no_user_is_given_a_configuration_of_rhi(host: str) -> None:
+    # The CLI's folder, `rhi` in a user's configuration folder: a login on a host makes it.
+    found = run(host, "find", "/", "-xdev", "-path", "*/.config/rhi*")
     assert found.returncode == 0, found.stderr
     assert found.stdout == ""

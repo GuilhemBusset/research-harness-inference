@@ -121,6 +121,13 @@ def test_the_script_parses_and_names_no_version() -> None:
     assert MOMENT.search(SCRIPT) is None
 
 
+def test_the_script_ends_by_removing_the_host_keys_and_writes_no_authorized_key() -> None:
+    # Later steps are added to this script: the removal stays its last command.
+    commands = [line for line in SCRIPT.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    assert commands[-1] == "rm -f /etc/ssh/ssh_host_*"
+    assert "authorized_keys" not in SCRIPT
+
+
 def test_sshd_admits_a_public_key_only_and_sets_no_command_for_authorized_keys() -> None:
     lines = (FOLDER / "sshd_config").read_text(encoding="utf-8").splitlines()
     settings = dict(line.split(maxsplit=1) for line in lines if line.strip() and not line.startswith("#"))

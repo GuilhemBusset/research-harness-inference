@@ -9,7 +9,8 @@
 # Every version comes from versions.toml beside this script, and this script names none:
 # - the packages of Ubuntu's archive, from that archive as it was at the moment versions.toml
 #   names. apt reads Ubuntu's snapshot of that moment in place of the archive, for this build
-#   only: the settings are a file of the build, and a host reads Ubuntu's archive as it is;
+#   only: the settings are a file of the build, and a host reads Ubuntu's archive as it is. apt
+#   knows where the snapshots of Ubuntu's own mirrors are, the regional ones of EC2 among them;
 # - Docker's packages, the GitHub CLI, uv, Node.js and the Systems Manager agent, each as the
 #   file its project publishes for that version; what such a package needs of Ubuntu's archive
 #   comes from the snapshot;
@@ -60,9 +61,10 @@ fetch() {   # fetch <url> <file>: one published file, or a failure
 }
 
 retry() {   # retry <seconds> <command>: a command that only downloads, given that long, tried again when it fails
-  # Ubuntu's snapshot service refuses a request now and then, and apt does not ask twice for a
-  # signed index; a download can also stall. Nothing is installed by these commands, so one that
-  # is cut short or run again leaves the machine as it was.
+  # Ubuntu's snapshot service refuses a request now and then, more often for a file it has not
+  # served before, and apt gives up after the tries it is set; a download can also stall.
+  # Nothing is installed by these commands, so one that is cut short or run again leaves the
+  # machine as it was.
   local seconds="$1" try
   shift
   for try in 1 2 3; do
@@ -77,16 +79,17 @@ retry() {   # retry <seconds> <command>: a command that only downloads, given th
 
 apt_settings() {   # apt_settings [<setting>...]: apt's settings for this build, and those given with them
   # The snapshot; an index that cannot be read is a failure, not a warning; a wait for the lock
-  # another apt of the machine may hold at its boot; a longer wait for an answer and more than
-  # one try at a file, because the snapshot service is slow to answer for a file it has not
-  # served before; and no question about a settings file the machine has changed, which is kept.
+  # another apt of the machine may hold at its boot; a longer wait for an answer and more tries
+  # at a file, a little further apart each time, because the snapshot service is slow to answer
+  # for a file it has not served before and refuses the requests made meanwhile; and no question
+  # about a settings file the machine has changed, which is kept.
   cat >"$work/apt.conf" <<EOF
 APT::Snapshot "$moment";
 APT::Update::Error-Mode "any";
 DPkg::Lock::Timeout "600";
 Acquire::http::Timeout "120";
 Acquire::https::Timeout "120";
-Acquire::Retries "5";
+Acquire::Retries "10";
 DPkg::Options { "--force-confdef"; "--force-confold"; };
 EOF
   printf '%s\n' "$@" >>"$work/apt.conf"
@@ -197,10 +200,11 @@ while IFS='=' read -r name version; do
 done <<<"$harnesses"
 [ "${#specs[@]}" -eq "${#npm_package[@]}" ] || fail "versions.toml does not name every harness"
 
-# npm runs the install scripts of two packages and of no other: the ones that put the native
-# binary of Claude Code and of OpenCode in place, without which the two commands are
-# placeholders. Its home, its cache and its temporary folder are the build's, so that what npm
-# and those scripts keep for themselves is not left in root's home.
+# npm is told the two packages whose install scripts the image needs: the ones that put the
+# native binary of Claude Code and of OpenCode in place, without which the two commands are
+# placeholders. The npm of the pinned Node.js still runs a script it was not told of, and says
+# so; a later one is to refuse it. Its home, its cache and its temporary folder are the build's,
+# so that what npm and those scripts keep for themselves is not left in root's home.
 mkdir "$work/home" "$work/tmp"
 PATH="/opt/node/bin:$PATH" HOME="$work/home" TMPDIR="$work/tmp" \
   npm_config_cache="$work/npm" npm_config_update_notifier=false \
