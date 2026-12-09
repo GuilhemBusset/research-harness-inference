@@ -7,7 +7,9 @@ name, and both have the same owner, group, mode and extended attributes, an acce
 them. Otherwise the content is written into the file itself, so a file kept under two names, a
 file whose access list says who reads it, and another user's file that this user may write all
 stay what they were. That is also how a file is written where no new file can be made beside it,
-and where the system cannot tell a file's attributes.
+and where the system cannot tell a file's attributes. A file written into is never cut first: the
+content goes over what it holds, and a write that cannot finish puts back what it wrote over, so
+the file is left as it was there too.
 
 A link is never written through here: `write` refuses one and leaves it and what it leads to.
 Whoever wants a link followed gives the file it leads to.
@@ -61,13 +63,56 @@ def write(file: Path, data: bytes, *, private: bool = False) -> None:
                     return
             finally:
                 new.unlink(missing_ok=True)
-    # Here the content was written whole beside the file a moment ago, wherever the folder takes
-    # a file: there was room for it.
+    if held is not None and stat.S_ISREG(held.st_mode):
+        _over(file, data, private=private)
+        return
+    # No file, in a folder that takes no other name than this one, or what keeps no content, a
+    # device say: nothing is held that a write could lose.
     fd = os.open(file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600 if private else 0o666)
     with os.fdopen(fd, "wb") as opened:
         if private:
             os.fchmod(fd, 0o600)
         opened.write(data)
+
+
+def _over(file: Path, data: bytes, *, private: bool) -> None:
+    """Write the content into a file that holds some: over it, and cut to its length once all of it is there.
+
+    A write that cannot finish puts back what it wrote over, the file's length and its mode. A
+    file that cannot be read is not written: what it holds could not be put back.
+    """
+    fd = os.open(file, os.O_RDWR | os.O_NOFOLLOW)
+    try:
+        held = os.fstat(fd)
+        before = _content(fd)
+        written = 0
+        try:
+            if private:
+                os.fchmod(fd, 0o600)
+            while written < len(data):
+                written += os.pwrite(fd, data[written:], written)
+            os.ftruncate(fd, len(data))
+        except BaseException:
+            # Only what was written over goes back: the bytes the file kept need no room.
+            over, back = before[:written], 0
+            while back < len(over):
+                back += os.pwrite(fd, over[back:], back)
+            if os.fstat(fd).st_size != len(before):
+                os.ftruncate(fd, len(before))
+            if private:
+                os.fchmod(fd, stat.S_IMODE(held.st_mode))
+            raise
+    finally:
+        os.close(fd)
+
+
+def _content(fd: int) -> bytes:
+    """All that the file holds."""
+    parts, size = [], 0
+    while part := os.pread(fd, 1 << 16, size):
+        parts.append(part)
+        size += len(part)
+    return b"".join(parts)
 
 
 def _stands_for(new: Path, file: Path, held: os.stat_result) -> bool:

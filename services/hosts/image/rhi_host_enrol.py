@@ -18,13 +18,14 @@ host. The script:
 Run again with the same address, it writes nothing and prints the same two lines. A key file that
 is there is never replaced: of two runs at once, one stores its key and both print the hash of
 that one. Everything is checked before anything is written, and the CLI writes a file's content
-whole beside it before the file changes (`rhi_cli.files`): a write that cannot finish, on a full
-disk say, leaves the settings and the configuration as they were and no part of a key, so the next
-run can do what this one could not. The two lines
-are printed once the files hold the key and the address. A run that cannot do all of it prints
-nothing on standard output, says why in one fixed sentence on standard error and exits 1. The key
-is never printed, and no sentence quotes the address or a file's content, a failure nobody foresaw
-included: what Run Command records is a hash and a public key.
+whole beside it before the file changes, or puts back what the file held where it has to write
+into the file itself (`rhi_cli.files`): a write that cannot finish, on a full disk say, leaves the
+settings and the configuration as they were and no part of a key, so the next run can do what
+this one could not. The two lines are printed once the files hold the key and the address. A run
+that cannot do all of it prints nothing on standard output, says why in one fixed sentence on
+standard error and exits 1. The key is never printed, and no sentence quotes the address or a
+file's content, a failure nobody foresaw included: what Run Command records is a hash and a public
+key.
 
 A host holds the standard library and the CLI's package, not `rhi_common`. So the form of a key and
 its hash, which `services/common/rhi_common/keys.py` decides for the issuer and the gateway, are

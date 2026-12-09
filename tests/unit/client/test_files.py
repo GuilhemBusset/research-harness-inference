@@ -98,19 +98,28 @@ def test_a_file_is_written_where_its_folder_takes_no_new_file(tmp_path: Path) ->
     assert list(folder.iterdir()) == [file]
 
 
-@pytest.mark.parametrize("names", [1, 2])
-def test_a_write_that_cannot_finish_leaves_what_the_file_held(names: int, tmp_path: Path) -> None:
-    file = tmp_path / "kept"
-    file.write_bytes(b"before")
-    if names == 2:
-        os.link(file, tmp_path / "other")
-    # No file may grow past 16 bytes, as on a disk that fills.
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("kept", ["under one name", "under two names", "where its folder takes no new file"])
+def test_a_write_that_cannot_finish_leaves_what_the_file_held(kept: str, private: bool, tmp_path: Path) -> None:
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    file, before = folder / "kept", b"before" * 8
+    file.write_bytes(before)
+    file.chmod(0o640)
+    if kept == "under two names":
+        os.link(file, folder / "other")
+    names = sorted(folder.iterdir())
+    if kept == "where its folder takes no new file":
+        folder.chmod(0o500)
+    # No file may be written past its 16th byte, as on a disk that fills.
     soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
     resource.setrlimit(resource.RLIMIT_FSIZE, (16, hard))
     try:
         with pytest.raises(OSError, match="File too large"):
-            files.write(file, b"after" * 16)
+            files.write(file, b"after" * 16, private=private)
     finally:
         resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
-    assert file.read_bytes() == b"before"
-    assert len(list(tmp_path.iterdir())) == names
+        folder.chmod(0o700)
+    assert file.read_bytes() == before
+    assert stat.S_IMODE(file.stat().st_mode) == 0o640
+    assert sorted(folder.iterdir()) == names

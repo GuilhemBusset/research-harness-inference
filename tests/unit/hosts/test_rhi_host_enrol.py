@@ -246,9 +246,19 @@ sys.exit(main(sys.argv[3:]))
 """
 
 
-@pytest.mark.parametrize("unwritten", ["the key", "the configuration", "the settings"])
+@pytest.mark.parametrize(
+    ("unwritten", "closed"),
+    [
+        ("the key", False),
+        ("the configuration", False),
+        ("the settings", False),
+        # In a folder that takes no new file, the file itself is written: it holds what it held.
+        ("the configuration", True),
+        ("the settings", True),
+    ],
+)
 def test_a_write_that_cannot_finish_leaves_what_was_kept_and_the_next_run_enrols(
-    unwritten: str, home: Path, host_key: str, capfd: pytest.CaptureFixture[str]
+    unwritten: str, closed: bool, home: Path, host_key: str, capfd: pytest.CaptureFixture[str]
 ) -> None:
     # A host that is enrolled but for one file, which the run has to write.
     folder, settings = home / ".config" / "rhi", harness.claude_code_settings()
@@ -268,14 +278,21 @@ def test_a_write_that_cannot_finish_leaves_what_was_kept_and_the_next_run_enrols
 
     before = kept()
     environment = {"HOME": str(home), "PYTHONPATH": str(REPO / "client"), "PYTHONDONTWRITEBYTECODE": "1"}
-    ended = subprocess.run(
-        [sys.executable, "-c", CUT_SHORT, str(PROGRAM), str(enrol.HOST_KEY_FILE), ADDRESS],
-        env=environment,
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
+    shut = (folder if unwritten == "the configuration" else settings.parent) if closed else None
+    if shut is not None:
+        shut.chmod(0o500)
+    try:
+        ended = subprocess.run(
+            [sys.executable, "-c", CUT_SHORT, str(PROGRAM), str(enrol.HOST_KEY_FILE), ADDRESS],
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    finally:
+        if shut is not None:
+            shut.chmod(0o700)
     # No success is told, and no part of a file is left: not of a key, which would refuse every later run.
     assert ended.returncode != 0
     assert ended.stdout == ""
