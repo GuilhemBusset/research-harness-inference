@@ -76,9 +76,10 @@ Return, in **one** pass:
   steps as written: the script clears `PYTHONPATH` for ty. A type check run directly is written
   `env -u PYTHONPATH uv run --locked ty check <paths>`. A reproduction or probe that runs pytest
   keeps `PYTEST_ADDOPTS` and the `PYTHONPATH` it inherits; if it needs another path, it extends it
-  (`PYTHONPATH=src:$PYTHONPATH`). When pytest could not load the verifier's pytest plugin, the
-  engine runs the command once more with a plain `PYTHONPATH=<paths>` that opens it extended; it
-  extends nothing else.
+  (`PYTHONPATH=src:$PYTHONPATH`). If a reproduction reports the recorder import error and leaves no
+  pytest record, the engine retries once only when it can extend a leading literal `PYTHONPATH`
+  assignment, such as `PYTHONPATH=src` or `env PYTHONPATH=src`. It appends a directory containing
+  only the recorder package and uses the retry result only if pytest leaves a record.
 - `probes`: optional, only to reproduce a finding (the finding names it in `probe`). No item needs
   a probe, and no probe is ever committed: the engine keeps it with its finding and writes it into
   its own copy of each later head, until it passes. There is no test file per issue or per
