@@ -404,6 +404,46 @@ def test_a_close_kept_from_running_past_its_wait_gives_the_root_up_when_its_last
     host.start()
 
 
+class Outlasting(Connection):
+    """A connection still open when the thread that made it has waited: `then` runs each time that
+    thread lists it, and `joins` holds how long that thread then asked to wait for its end, which
+    it is not made to do. It ends once `awaited` is set."""
+
+    def __init__(self, of: served.Driver, then: Callable[[], object]) -> None:
+        self.joins: list[float | None] = []
+        super().__init__(of, then)
+
+    def is_alive(self) -> bool:
+        if threading.current_thread() is self.maker and not self.awaited.is_set():
+            self.then()
+        return super().is_alive()
+
+    def join(self, timeout: float | None = None) -> None:
+        if threading.current_thread() is self.maker and not self.awaited.is_set():
+            self.joins.append(timeout)
+        else:
+            threading.Thread.join(self, timeout)
+
+
+def test_a_close_whose_wait_passes_while_it_lists_a_connection_still_open_waits_no_longer_and_leaves_the_root(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock, behind = time.monotonic, [0.0]
+    monkeypatch.setattr(served.time, "monotonic", lambda: clock() + behind[0])
+    old = host.start()
+    # The wait passes while the closing thread lists the connection, which is still open.
+    still = Outlasting(old, then=lambda: behind.__setitem__(0, behind[0] + 120.0))
+    old.close(wait=60)
+
+    assert [asked for asked in still.joins if asked is None or asked > 0] == []
+    with pytest.raises(served.InUse):
+        host.start()
+    # The root is given up once the connection has ended.
+    still.awaited.set()
+    old.close()
+    host.start()
+
+
 def test_the_issue_a_later_publication_confirmed_is_shown(host: Host) -> None:
     host.services.fake.github.faults.append(("POST", "unsent"))
     host.start()

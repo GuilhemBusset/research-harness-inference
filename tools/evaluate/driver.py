@@ -568,21 +568,24 @@ class Driver:
             os.close(held)
         deadline = None if wait is None else time.monotonic() + wait
         # Listed again after each join: one may have begun, or outlived the join, since the last list.
-        # The clock is read before the list: only one listed after the wait passed is left to the
-        # handover, never one that ended within it while this thread was kept from running.
+        # The clock is read on both sides of the list. Before it: only one listed after the wait
+        # passed is left to the handover, never one that ended within it while this thread was kept
+        # from running. After it: no join begins once the wait has passed.
         while True:
-            left = None if deadline is None else deadline - time.monotonic()
+            late = deadline is not None and time.monotonic() >= deadline
             busy = self._busy()
             if not busy:
                 self._release_root()
                 return
-            if left is not None and left <= 0:
+            if late:
                 handover = threading.Thread(
                     target=self._release_root_when_idle, name="evaluate-driver-handover", daemon=True
                 )
                 handover.start()
                 return
-            busy[0].join(left)
+            left = None if deadline is None else deadline - time.monotonic()
+            if left is None or left > 0:
+                busy[0].join(left)
 
     def _busy(self) -> list[threading.Thread]:
         """This driver's runs and connections still going, but the calling thread."""
