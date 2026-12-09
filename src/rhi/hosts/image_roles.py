@@ -14,19 +14,29 @@ EC2 Image Builder builds and tests the hosts' image inside a deployment. Two rol
 Neither holds an AWS managed policy. AWS's guide attaches two to a build instance's role, and
 `tests/policy/test_instance_role.py` admits none on a role EC2 may assume: the second would let an
 instance read the project's parameters (evidence E39). Both roles are written out here from the
-two policies AWS publishes, `EC2ImageBuilderExecutionPolicy` and
-`EC2InstanceProfileForImageBuilder`, reduced to what one build of an AMI needs in the deploying
-account and region: no distribution to another region or account, no container, no workflow of the
-image's own, no image scanning, no enhanced image metadata, no Fast Launch, no license
-configuration, no notification, and Linux alone. `tests/policy/acknowledged/hosts_image_roles.toml`
-holds the inventory of each role's statements, what was left out of AWS's policies and why, and
-the reason of each action AWS grants only on every resource.
+policies AWS publishes, `EC2ImageBuilderExecutionPolicy` and `EC2InstanceProfileForImageBuilder`,
+reduced to what one build of an AMI needs in the deploying account and region: no distribution to
+another region or account, no container, no workflow of the image's own, no image scanning, no
+enhanced image metadata, no Fast Launch, no license configuration, no notification, and Linux
+alone. `tests/policy/acknowledged/hosts_image_roles.toml` holds the inventory of each role's
+statements, what was left out of AWS's policies and why, and the reason of each action a role
+holds on every resource.
 
 Each statement names every resource it can name. What a build creates has no ID before it runs,
 so instances, volumes and network interfaces are named by pattern in the deploying account and
 region, and images and snapshots in the deploying region, whose ARNs hold no account. The
 conditions are AWS's: Image Builder tags what it creates `CreatedBy`, and acts on what carries
-that tag.
+that tag. The role differs from AWS's execution policy in three places, so that it reaches a
+build, the whole of one and nothing else:
+
+- an action that can name no resource, a description of EC2's or the reading of a command's
+  result, holds only for a request made in the deploying region (`aws:RequestedRegion`);
+- a tag is written in the call that creates its resource, or on an image or a snapshot that
+  carries Image Builder's tag already, which this role's creation of an image requires of both;
+- the snapshot of the image a new one replaces is deleted under the statement AWS publishes for
+  it in `EC2ImageBuilderLifecycleExecutionPolicy`, the execution policy holding none: EC2 asks
+  for `ec2:DeleteSnapshot` of whoever removes an image with its snapshots, and the image's
+  deletion settings name this role.
 
 **What is granted later.** Each grant is made by the construct that creates its resource, once
 both exist (`rhi.pools.role`). The execution role's start of an instance names no subnet and no
@@ -79,7 +89,8 @@ RUN_SHELL_SCRIPT = "AWS-RunShellScript"
 
 STATE_ACTIONS = ("ec2:StartInstances", "ec2:StopInstances", "ec2:TerminateInstances")
 # What EC2 grants only on every resource: a build finds its base image, its instance type and its
-# subnet, and waits on its instances, its image and its snapshots.
+# subnet, and waits on its instances, its image and its snapshots. Here and for the reading of a
+# command, only by a request made in the deploying region.
 DESCRIBE_ACTIONS = (
     "ec2:DescribeImages",
     "ec2:DescribeInstances",
@@ -98,7 +109,9 @@ COMMAND_READ_ACTIONS = ("ssm:DescribeInstanceInformation", "ssm:GetCommandInvoca
 def build_statements(stack: cdk.Stack, log_group: logs.LogGroup) -> list[iam.PolicyStatement]:
     """What a build or test instance is allowed: the whole of the build instance's role."""
     return [
-        # The agent's channels, which AWS grants only on every resource.
+        # The agent's channels, on every resource as every instance role of the project holds them
+        # (`rhi.pools.role`): an instance has no ID before it starts, and the four actions of the
+        # channels can name no resource.
         iam.PolicyStatement(actions=list(SESSION_ACTIONS), resources=["*"]),
         iam.PolicyStatement(actions=[TOOLING_READ_ACTION], resources=[f"arn:{stack.partition}:s3:::{TOOLING_OBJECTS}"]),
         iam.PolicyStatement(actions=list(LOG_ACTIONS), resources=[log_group.log_group_arn]),
@@ -121,6 +134,7 @@ def execution_statements(stack: cdk.Stack, build_role: iam.Role, log_group: logs
     snapshots = ec2("snapshot/*", account="")
     tagged_in_the_request = {"StringEquals": {f"aws:RequestTag/{CREATED_BY}": IMAGE_BUILDER}}
     carries_the_tag = {"StringEquals": {f"aws:ResourceTag/{CREATED_BY}": IMAGE_BUILDER}}
+    in_this_region = {"StringEquals": {"aws:RequestedRegion": stack.region}}
     return [
         # The start of a build or test instance: what the call reads and creates beside the
         # instance. No launch template, no subnet and no security group.
@@ -137,14 +151,15 @@ def execution_statements(stack: cdk.Stack, build_role: iam.Role, log_group: logs
         ),
         iam.PolicyStatement(actions=list(STATE_ACTIONS), resources=[instances], conditions=carries_the_tag),
         iam.PolicyStatement(actions=["ec2:DescribeInstanceAttribute"], resources=[instances]),
-        iam.PolicyStatement(actions=list(DESCRIBE_ACTIONS), resources=["*"]),
+        iam.PolicyStatement(actions=list(DESCRIBE_ACTIONS), resources=["*"], conditions=in_this_region),
         # The image and its snapshots, tagged as Image Builder's, from an instance that is.
         iam.PolicyStatement(
             actions=["ec2:CreateImage"], resources=[images, snapshots], conditions=tagged_in_the_request
         ),
         iam.PolicyStatement(actions=["ec2:CreateImage"], resources=[instances], conditions=carries_the_tag),
-        # The image a new one replaces, which the deletion settings remove.
+        # The image a new one replaces and its snapshots, which the deletion settings remove.
         iam.PolicyStatement(actions=["ec2:DeregisterImage"], resources=[images], conditions=carries_the_tag),
+        iam.PolicyStatement(actions=["ec2:DeleteSnapshot"], resources=[snapshots], conditions=carries_the_tag),
         # Tags: in a start or in the creation of an image, Image Builder's own tag among them.
         iam.PolicyStatement(
             actions=["ec2:CreateTags"],
@@ -156,9 +171,19 @@ def execution_statements(stack: cdk.Stack, build_role: iam.Role, log_group: logs
                 }
             },
         ),
-        # The tags the image resource gives its image, and Image Builder's own on the snapshots.
-        iam.PolicyStatement(actions=["ec2:CreateTags"], resources=[images]),
-        iam.PolicyStatement(actions=["ec2:CreateTags"], resources=[snapshots], conditions=tagged_in_the_request),
+        # Afterwards, only on what a build created: the tags the image resource gives its image,
+        # and Image Builder's own on the snapshots.
+        iam.PolicyStatement(actions=["ec2:CreateTags"], resources=[images], conditions=carries_the_tag),
+        iam.PolicyStatement(
+            actions=["ec2:CreateTags"],
+            resources=[snapshots],
+            conditions={
+                "StringEquals": {
+                    f"aws:RequestTag/{CREATED_BY}": IMAGE_BUILDER,
+                    f"aws:ResourceTag/{CREATED_BY}": IMAGE_BUILDER,
+                }
+            },
+        ),
         # Run Command, in two statements (evidence E43): AWS's document, whose ARN holds no
         # account, and the instances that carry Image Builder's tag.
         iam.PolicyStatement(
@@ -166,7 +191,7 @@ def execution_statements(stack: cdk.Stack, build_role: iam.Role, log_group: logs
             resources=[f"arn:{stack.partition}:ssm:{stack.region}::document/{RUN_SHELL_SCRIPT}"],
         ),
         iam.PolicyStatement(actions=["ssm:SendCommand"], resources=[instances], conditions=carries_the_tag),
-        iam.PolicyStatement(actions=list(COMMAND_READ_ACTIONS), resources=["*"]),
+        iam.PolicyStatement(actions=list(COMMAND_READ_ACTIONS), resources=["*"], conditions=in_this_region),
         iam.PolicyStatement(actions=list(LOG_ACTIONS), resources=[log_group.log_group_arn]),
     ]
 

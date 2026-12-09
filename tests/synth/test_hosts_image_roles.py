@@ -45,6 +45,8 @@ LOG_GROUP = "AWS::Logs::LogGroup"
 OWNED = "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:"
 OF_THE_REGION = "arn:${AWS::Partition}:ec2:${AWS::Region}::"
 TAGGED_IN_THE_REQUEST = {"StringEquals": {"aws:RequestTag/CreatedBy": "EC2 Image Builder"}}
+CARRIES_THE_TAG = {"StringEquals": {"aws:ResourceTag/CreatedBy": "EC2 Image Builder"}}
+IN_THIS_REGION = {"StringEquals": {"aws:RequestedRegion": {"Ref": "AWS::Region"}}}
 
 
 def of_type(template: dict[str, Any], kind: str) -> dict[str, dict[str, Any]]:
@@ -194,7 +196,7 @@ def test_what_a_build_creates_is_named_by_pattern_here_and_acted_on_by_its_tag(
     hosts: dict[str, Any], execution_role: str, log_group: str
 ) -> None:
     statements = statements_of(hosts, execution_role)
-    instances = on(OWNED + "instance/*", under={"StringEquals": {"aws:ResourceTag/CreatedBy": "EC2 Image Builder"}})
+    instances = on(OWNED + "instance/*", under=CARRIES_THE_TAG)
     images = OF_THE_REGION + "image/*"
     for action in ("ec2:StartInstances", "ec2:StopInstances", "ec2:TerminateInstances"):
         assert named_by(statements, action) == {instances}, action
@@ -202,9 +204,9 @@ def test_what_a_build_creates_is_named_by_pattern_here_and_acted_on_by_its_tag(
         on(images, OF_THE_REGION + "snapshot/*", under=TAGGED_IN_THE_REQUEST),
         instances,
     }
-    assert named_by(statements, "ec2:DeregisterImage") == {
-        on(images, under={"StringEquals": {"aws:ResourceTag/CreatedBy": "EC2 Image Builder"}})
-    }
+    # The image a new one replaces, and its snapshots: the deletion settings remove both.
+    assert named_by(statements, "ec2:DeregisterImage") == {on(images, under=CARRIES_THE_TAG)}
+    assert named_by(statements, "ec2:DeleteSnapshot") == {on(OF_THE_REGION + "snapshot/*", under=CARRIES_THE_TAG)}
     # Run Command in two statements: AWS's document by its ARN, and the instances by their tag.
     assert named_by(statements, "ssm:SendCommand") == {
         on("arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWS-RunShellScript"),
@@ -218,6 +220,42 @@ def test_what_a_build_creates_is_named_by_pattern_here_and_acted_on_by_its_tag(
             name = text(resource)
             assert name == "*" or name.endswith(".Arn}") or "${AWS::Region}" in name, name
             assert ":*:" not in name, name
+
+
+def test_a_tag_is_written_when_its_resource_is_created_or_on_what_a_build_created(
+    hosts: dict[str, Any], execution_role: str
+) -> None:
+    images, snapshots = OF_THE_REGION + "image/*", OF_THE_REGION + "snapshot/*"
+    created_by = "EC2 Image Builder"
+    assert named_by(statements_of(hosts, execution_role), "ec2:CreateTags") == {
+        on(
+            OWNED + "instance/*",
+            OWNED + "volume/*",
+            OWNED + "network-interface/*",
+            images,
+            snapshots,
+            under={
+                "StringEquals": {
+                    "aws:RequestTag/CreatedBy": created_by,
+                    "ec2:CreateAction": ["CreateImage", "RunInstances"],
+                }
+            },
+        ),
+        # Afterwards, no image and no snapshot but one that carries Image Builder's tag.
+        on(images, under=CARRIES_THE_TAG),
+        on(
+            snapshots,
+            under={"StringEquals": {"aws:RequestTag/CreatedBy": created_by, "aws:ResourceTag/CreatedBy": created_by}},
+        ),
+    }
+
+
+def test_what_the_execution_role_holds_on_every_resource_holds_in_the_deploying_region_alone(
+    hosts: dict[str, Any], execution_role: str
+) -> None:
+    on_every_resource = [s for s in statements_of(hosts, execution_role) if "*" in as_list(s["Resource"])]
+    assert {action.split(":")[0] for s in on_every_resource for action in as_list(s["Action"])} == {"ec2", "ssm"}
+    assert all(s["Effect"] == "Allow" and s.get("Condition") == IN_THIS_REGION for s in on_every_resource)
 
 
 def test_the_modules_file_lists_exactly_the_actions_the_two_roles_hold_on_every_resource(
