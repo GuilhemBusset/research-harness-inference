@@ -127,17 +127,31 @@ def save_key(key: str) -> str:
             keyring.delete_password(SERVICE, USERNAME)
         except keyring.errors.KeyringError:
             pass
-    return str(save_key_file(key))
+    _write_private(_private_folder() / KEY_FILE, key)
+    return str(path)
 
 
-def save_key_file(key: str) -> Path:
-    """Store the key in the file, whatever keychain there is, and give the file's path.
+def create_key_file(key: str) -> bool:
+    """Store the key in the file unless the file is there, whatever keychain there is; whether it was stored.
 
-    For a machine whose key must be in the file: an agent host, where `rhi-host-enrol` makes it.
+    For a machine that makes its own key and keeps it in the file: an agent host, where
+    `rhi-host-enrol` runs. A file that is there is never replaced, so of two runs at once one
+    stores its key and the other is told that a key is kept already.
     """
     path = _private_folder() / KEY_FILE
-    _write_private(path, key)
-    return path
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        return False
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, key.encode("utf-8"))
+    except BaseException:
+        path.unlink(missing_ok=True)  # this call made the file, and it holds no key: none is left
+        raise
+    finally:
+        os.close(fd)
+    return True
 
 
 def load_key_file() -> str | None:

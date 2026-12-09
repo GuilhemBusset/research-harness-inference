@@ -289,6 +289,16 @@ def test_a_file_the_login_cannot_change_is_left_as_it_is_and_named(home: Path) -
     assert claude_code(home)["apiKeyHelper"] == "rhi token"
 
 
+def test_settings_that_cannot_be_written_again_are_left_as_they_are(home: Path) -> None:
+    path = home / ".claude" / "settings.json"
+    # Valid JSON whose text is half of a character: no UTF-8 file holds what it reads as.
+    path.write_bytes(b'{"theme": "dark", "copy": "\\ud800"}\n')
+    before = path.read_bytes()
+    with pytest.raises(harness.HarnessError, match="left as it is"):
+        harness.configure_claude_code(ENDPOINT)
+    assert path.read_bytes() == before
+
+
 def test_token_prints_the_stored_key_and_nothing_else(capsys: pytest.CaptureFixture[str]) -> None:
     assert main.main(["token"]) == 1
     without = capsys.readouterr()

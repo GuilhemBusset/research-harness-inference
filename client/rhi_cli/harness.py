@@ -106,9 +106,15 @@ def _read(path: Path) -> str:
 
 def _write(path: Path, text: str) -> None:
     # In place, so that a file a student keeps as a link, or with a mode of their own, stays so.
+    # Opening the file empties it, so the text is made into the file's bytes first: JSON can
+    # hold half of a character's escape, which is no text that UTF-8 writes.
+    try:
+        data = text.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise HarnessError(f"{path} holds text that cannot be written again: it is left as it is.") from error
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        path.write_bytes(data)
     except OSError as error:
         raise HarnessError(f"{path} cannot be written.") from error
 

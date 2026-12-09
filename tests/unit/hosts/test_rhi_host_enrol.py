@@ -12,6 +12,7 @@ import ast
 import base64
 import importlib.util
 import json
+import os
 import re
 import secrets
 import stat
@@ -32,8 +33,8 @@ from rhi_common.keys import generate_key, is_valid_key, key_hash
 REPO = Path(__file__).resolve().parents[3]
 PROGRAM = REPO / "services" / "hosts" / "image" / "rhi_host_enrol.py"
 ADDRESS = "https://example.com"
-# The comment that ends the file of a host key names the machine.
-COMMENT = "root@host.example.com"
+# The comment that ends the file of a host key names the machine, in whatever letters it likes.
+COMMENT = "root@hôte.example.com"
 
 
 def load() -> Any:
@@ -96,7 +97,7 @@ def host_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
     """The host's SSH public host key, in the file the script reads: its type and body."""
     key = public_key()
     file = tmp_path / "ssh_host_ed25519_key.pub"
-    file.write_text(f"{key} {COMMENT}\n", encoding="ascii")
+    file.write_text(f"{key} {COMMENT}\n", encoding="utf-8")
     monkeypatch.setattr(enrol, "HOST_KEY_FILE", file)
     return key
 
@@ -215,6 +216,25 @@ def test_a_second_run_writes_no_file_and_prints_the_same(home: Path, capfd: pyte
     assert held(home) == files
 
 
+def test_of_two_runs_at_once_the_first_key_stored_is_kept_and_both_print_its_hash(
+    home: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    file, opened, others = home / ".config" / "rhi" / "key", os.open, []
+
+    def open_after_another_run(path: Any, flags: int, *rest: Any, **named: Any) -> int:
+        # Another run does all of its work between this run's look at the key file and its making of it.
+        if Path(path) == file and flags & os.O_CREAT and not others:
+            others.append(None)
+            others.append(enrol.main([ADDRESS]))
+        return opened(path, flags, *rest, **named)
+
+    monkeypatch.setattr(os, "open", open_after_another_run)
+    assert enrol.main([ADDRESS]) == 0
+    assert others == [None, 0]
+    other, this = capfd.readouterr().out.splitlines(keepends=True)[::2]
+    assert this == other == key_hash(file.read_text(encoding="utf-8")) + "\n"
+
+
 # The host key file's content, for a refused run: a good key unless the case is about it.
 GOOD = "good"
 
@@ -227,14 +247,22 @@ GOOD = "good"
         pytest.param((ADDRESS, ADDRESS), GOOD, "{key}", None, id="two arguments"),
         pytest.param(("http://example.com",), GOOD, "{key}", None, id="an address that is not https"),
         pytest.param((ADDRESS + "/?pool=other",), GOOD, None, None, id="an address with a query"),
+        pytest.param(
+            ("https://[{key}]",), GOOD, "{key}", None, id="an address that cannot be split, with the key in it"
+        ),
         pytest.param((ADDRESS,), None, "{key}", None, id="no host key"),
         pytest.param((ADDRESS,), None, None, None, id="no host key, and no key yet"),
         pytest.param((ADDRESS,), public_key("ssh-rsa", 256), "{key}", None, id="a host key of another type"),
         pytest.param((ADDRESS,), "ssh-ed25519 AAAA", None, None, id="a host key cut short"),
+        pytest.param((ADDRESS,), public_key().replace(" ", "\n"), None, None, id="a host key on two lines"),
+        pytest.param((ADDRESS,), public_key() + "\n" + public_key(), None, None, id="two host keys"),
         pytest.param((ADDRESS,), GOOD, "not a key", None, id="a key file that holds no key"),
         pytest.param((ADDRESS,), GOOD, "{key}\n", None, id="a key file that holds a key and a line end"),
         pytest.param((ADDRESS,), GOOD, "{key}", "{", id="settings of Claude Code that are not JSON"),
         pytest.param((ADDRESS,), GOOD, None, "{", id="settings of Claude Code that are not JSON, and no key yet"),
+        pytest.param(
+            (ADDRESS,), GOOD, None, '{"theme": "dark", "copy": "\\ud800"}', id="settings that cannot be written again"
+        ),
     ],
 )
 def test_a_refused_run_prints_nothing_and_leaves_the_key_file_as_it_was(
@@ -248,7 +276,7 @@ def test_a_refused_run_prints_nothing_and_leaves_the_key_file_as_it_was(
     if host_key_text is None:
         enrol.HOST_KEY_FILE.unlink()
     elif host_key_text != GOOD:
-        enrol.HOST_KEY_FILE.write_text(f"{host_key_text} {COMMENT}\n", encoding="ascii")
+        enrol.HOST_KEY_FILE.write_text(f"{host_key_text} {COMMENT}\n", encoding="utf-8")
     key, file = generate_key(), home / ".config" / "rhi" / "key"
     if key_file is not None:
         file.parent.mkdir(parents=True, mode=0o700)
@@ -259,7 +287,7 @@ def test_a_refused_run_prints_nothing_and_leaves_the_key_file_as_it_was(
         harness.claude_code_settings().write_text(settings, encoding="utf-8")
     before = held(home)
 
-    assert enrol.main(list(arguments)) != 0
+    assert enrol.main([argument.format(key=key) for argument in arguments]) != 0
     printed = capfd.readouterr()
     assert printed.out == ""
     # The key the file held, whole or with something after it, is in neither stream.

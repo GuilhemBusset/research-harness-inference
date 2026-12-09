@@ -15,10 +15,12 @@ host. The script:
   the type and base64 body of the host's ed25519 SSH public host key, without the file's comment,
   which names the host.
 
-Run again with the same address, it writes nothing and prints the same two lines. Everything is
-checked before anything is written. A run that cannot do all of it prints nothing on standard
-output, says why in one fixed sentence on standard error and exits 1. The key is never printed, and
-no sentence quotes a file's content: what Run Command records is a hash and a public key.
+Run again with the same address, it writes nothing and prints the same two lines. A key file that
+is there is never replaced: of two runs at once, one stores its key and both print the hash of
+that one. Everything is checked before anything is written. A run that cannot do all of it prints
+nothing on standard output, says why in one fixed sentence on standard error and exits 1. The key
+is never printed, and no sentence quotes the address or a file's content, a failure nobody foresaw
+included: what Run Command records is a hash and a public key.
 
 A host holds the standard library and the CLI's package, not `rhi_common`. So the form of a key and
 its hash, which `services/common/rhi_common/keys.py` decides for the issuer and the gateway, are
@@ -31,7 +33,6 @@ which runs it on that environment's interpreter.
 from __future__ import annotations
 
 import base64
-import binascii
 import hashlib
 import re
 import secrets
@@ -45,10 +46,10 @@ from rhi_cli import harness, login, store
 
 # The host's SSH public host key, which cloud-init makes at the host's first boot.
 HOST_KEY_FILE = Path("/etc/ssh/ssh_host_ed25519_key.pub")
-HOST_KEY_TYPE = "ssh-ed25519"
+HOST_KEY_TYPE = b"ssh-ed25519"
 # What the base64 body of such a key holds: the type's name, then the 32 bytes of the key, each
 # after its length.
-_HOST_KEY_START = len(HOST_KEY_TYPE).to_bytes(4) + HOST_KEY_TYPE.encode() + (32).to_bytes(4)
+_HOST_KEY_START = len(HOST_KEY_TYPE).to_bytes(4) + HOST_KEY_TYPE + (32).to_bytes(4)
 
 # A key's form, as rhi_common.keys writes it: the prefix, 40 random characters, and the CRC-32 of
 # both as 6 digits in base 62.
@@ -95,7 +96,7 @@ def _address(arguments: Sequence[str]) -> str:
         raise Refusal("give one argument, the endpoint's address.")
     try:
         address = login.address_of(arguments[0], store.Config())
-    except login.LoginError as error:
+    except (login.LoginError, ValueError) as error:  # ValueError: an address that cannot be split
         raise Refusal("the endpoint must be an https:// address.") from error
     if address is None:  # not with an address given: address_of then gives it or refuses it
         raise Refusal("the endpoint must be an https:// address.")
@@ -105,17 +106,24 @@ def _address(arguments: Sequence[str]) -> str:
 def _host_key() -> str:
     """The type and the base64 body of the host's SSH public host key, without the comment after them."""
     try:
-        fields = HOST_KEY_FILE.read_text(encoding="ascii").split()
-    except (OSError, ValueError) as error:
+        records = [line for line in HOST_KEY_FILE.read_bytes().splitlines() if line.strip()]
+    except OSError as error:
         raise Refusal(f"{HOST_KEY_FILE} cannot be read: the host has no ed25519 SSH host key.") from error
+    refusal = Refusal(f"{HOST_KEY_FILE} is not an ed25519 SSH public key.")
+    # One record on one line: the type, the body, and a comment that is not read, whatever it holds.
+    fields = records[0].split(None, 2) if len(records) == 1 else []
+    if len(fields) < 2 or fields[0] != HOST_KEY_TYPE:
+        raise refusal
+    body = fields[1]
     try:
-        kind, body = fields[0], fields[1]
         blob = base64.b64decode(body, validate=True)
-    except (IndexError, binascii.Error) as error:
-        raise Refusal(f"{HOST_KEY_FILE} is not an ed25519 SSH public key.") from error
-    if kind != HOST_KEY_TYPE or len(blob) != len(_HOST_KEY_START) + 32 or not blob.startswith(_HOST_KEY_START):
-        raise Refusal(f"{HOST_KEY_FILE} is not an ed25519 SSH public key.")
-    return f"{kind} {body}"
+    except ValueError as error:
+        raise refusal from error
+    if len(blob) != len(_HOST_KEY_START) + 32 or not blob.startswith(_HOST_KEY_START):
+        raise refusal
+    if base64.b64encode(blob) != body:  # the body as OpenSSH writes it, which is ASCII
+        raise refusal
+    return f"{HOST_KEY_TYPE.decode('ascii')} {body.decode('ascii')}"
 
 
 def _stored_key() -> str | None:
@@ -156,7 +164,9 @@ def enrol(arguments: Sequence[str]) -> tuple[str, str]:
             folder = store.config_dir()
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
             folder.chmod(0o700)
-            store.save_key_file(make_key())
+            # Made only if no file is there: a run that stored its key meanwhile keeps it, and
+            # this run prints the hash of that one.
+            store.create_key_file(make_key())
         if config.endpoint != address:
             store.save_config(store.Config(endpoint=address, installation=config.installation))
     except OSError as error:
@@ -174,6 +184,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         digest, host_key = enrol(sys.argv[1:] if argv is None else argv)
     except Refusal as refusal:
         print(f"rhi-host-enrol: {refusal}", file=sys.stderr)
+        return 1
+    except Exception as error:  # noqa: BLE001 - a traceback quotes what failed, which may be the address or a file's content
+        print(f"rhi-host-enrol: the run failed ({type(error).__name__}).", file=sys.stderr)
         return 1
     sys.stdout.write(f"{digest}\n{host_key}\n")
     return 0
