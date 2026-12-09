@@ -148,7 +148,7 @@ class Host:
 @pytest.fixture
 def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Host]:
     metadata = Metadata()
-    threading.Thread(target=metadata.serve_forever, daemon=True).start()
+    threading.Thread(target=metadata.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
     yield Host(tmp_path, metadata)
     metadata.shutdown()
