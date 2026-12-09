@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import json
 import logging
 import os
 import subprocess
@@ -23,6 +24,7 @@ import botocore.session
 import pytest
 from botocore import xform_name
 from botocore.exceptions import ClientError
+from botocore.parsers import ResponseParserError
 from botocore.validate import validate_parameters
 
 import s15_image_build as s15
@@ -58,6 +60,10 @@ def image_arn(build: int) -> str:
     return arn("imagebuilder", f"image/{s15.RECIPE}-{hashlib.sha256(str(build).encode()).hexdigest()}/1.0.0/1")
 
 
+def recipe_arn(build: int) -> str:
+    return arn("imagebuilder", f"image-recipe/{s15.RECIPE}-{hashlib.sha256(str(build).encode()).hexdigest()}/1.0.0")
+
+
 def ami(build: int, *, tagged: bool = True) -> dict[str, Any]:
     return {
         "ImageId": an_id("ami", build),
@@ -73,15 +79,30 @@ def snapshot(build: int) -> dict[str, Any]:
     return {"SnapshotId": an_id("snap", build), "Description": identifying("name", made_for)}
 
 
-def event(status: str, physical: str, seconds: float, kind: str = s15.IMAGE_TYPE) -> dict[str, Any]:
-    return {
-        "LogicalResourceId": identifying("name", "ImageA1B2C3D4"),
+STACK_ID = arn("cloudformation", "stack/Rhi-Hosts/1")
+
+
+def event(
+    status: str, physical: str, seconds: float, kind: str = s15.IMAGE_TYPE, *, build: int | None = None
+) -> dict[str, Any]:
+    """An event of the stack, as CloudFormation gives it: of the image built from a build's recipe,
+    of another resource, or of the stack itself."""
+    entry = {
+        "StackId": STACK_ID,
+        "LogicalResourceId": "Rhi-Hosts" if kind == s15.STACK_TYPE else identifying("name", "ImageA1B2C3D4"),
         "ResourceType": kind,
         "ResourceStatus": status,
         "PhysicalResourceId": physical,
         "ResourceStatusReason": identifying("reason", f"Resource handler returned message: {status} of {physical}"),
         "Timestamp": STARTED + timedelta(seconds=seconds),
     }
+    if build is not None:
+        entry["ResourceProperties"] = json.dumps({"ImageRecipeArn": recipe_arn(build), "Tags": {"build": str(build)}})
+    return entry
+
+
+def of_the_stack(status: str, seconds: float) -> dict[str, Any]:
+    return event(status, STACK_ID, seconds, s15.STACK_TYPE)
 
 
 BUILD_ROLE = identifying("name", "Rhi-Hosts-ImageRolesBuildRole1A2B3C4D-EXAMPLE")
@@ -91,6 +112,17 @@ DENIED = identifying("reason", f"User: {arn('iam', 'user/owner', region='')} is 
 MANAGED = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
 
 
+def refused(operation: str) -> Exception:
+    """AWS refuses the call: the SDK's error of a service."""
+    return ClientError({"Error": {"Code": "AccessDenied", "Message": DENIED}}, operation)
+
+
+def unreadable(_: str) -> Exception:
+    """The SDK cannot read the answer: an error of its own that is neither of its two families,
+    and whose message is the answer."""
+    return ResponseParserError(DENIED)
+
+
 @dataclass
 class Left:
     """What a deployment left in the account, which the stand-ins answer from, and every call
@@ -98,56 +130,69 @@ class Left:
 
     stack_status: str
     events: list[dict[str, Any]]  # oldest first
-    images: list[dict[str, Any]]
+    images: list[dict[str, Any]]  # the account's own
     snapshots: list[dict[str, Any]]
     launched: str  # the AMI of the launch template's default version
+    shared: list[dict[str, Any]] = field(default_factory=list)  # the AMIs of others the account may launch
     roles: dict[str, list[str]] = field(default_factory=lambda: {BUILD_ROLE: []})  # each role's managed policies
-    fails: str | None = None  # the operation that AWS refuses
+    fails: str | None = None  # the operation that fails
+    fails_with: Callable[[str], Exception] = refused
     calls: list[tuple[str, str, dict[str, Any]]] = field(default_factory=list)
     answered: list[object] = field(default_factory=list)
     paged: set[tuple[str, str]] = field(default_factory=set)  # the operations read through a paginator
 
 
-def _creation(status: str, had: str, new: str, start: float, seconds: float) -> list[dict[str, Any]]:
-    """The events of one creation of the image resource, as CloudFormation writes them, among the
-    events of another resource and of the stack, which the script must not read as the image's."""
-    action = status.partition("_")[0]
+def _built(
+    build: int, had: str, start: float, seconds: float, outcome: str = "COMPLETE", *, new_id: bool = True
+) -> list[dict[str, Any]]:
+    """The start of an update of the stack and the creation of a build's image in it, as
+    CloudFormation writes them, among the events of another resource. `had` is the image the
+    resource held. With `new_id` false the creation never shows an ID of its own."""
+    action = "UPDATE" if had else "CREATE"
+    new = image_arn(build) if new_id else had
     return [
-        event(
-            f"{action}_IN_PROGRESS",
-            arn("cloudformation", "stack/Rhi-Hosts/1"),
-            start - 20,
-            "AWS::CloudFormation::Stack",
-        ),
+        of_the_stack("UPDATE_IN_PROGRESS", start - 20),
         event("CREATE_IN_PROGRESS", "", start - 10, "AWS::ImageBuilder::ImageRecipe"),
-        event(
-            "CREATE_COMPLETE", arn("imagebuilder", f"image-recipe/{start}"), start - 5, "AWS::ImageBuilder::ImageRecipe"
-        ),
-        event(f"{action}_IN_PROGRESS", had, start),
-        event(f"{action}_IN_PROGRESS", new, start + 4),
-        event(status, new, start + seconds),
+        event("CREATE_COMPLETE", recipe_arn(build), start - 5, "AWS::ImageBuilder::ImageRecipe"),
+        event(f"{action}_IN_PROGRESS", had, start, build=build),
+        *([event(f"{action}_IN_PROGRESS", new, start + 4, build=build)] if new_id else []),
+        event(f"{action}_{outcome}", new, start + seconds, build=build),
     ]
+
+
+def _completed(at: float, *gone: int) -> list[dict[str, Any]]:
+    """The end of an update that succeeded: its cleanup deletes the images of the builds it replaced
+    or removed."""
+    deleted = [event(f"DELETE_{state}", image_arn(build), at + 10, build=build) for build in gone for state in STATES]
+    return [of_the_stack(s15.CLEANUP, at), *deleted, of_the_stack("UPDATE_COMPLETE", at + 60)]
+
+
+STATES = ("IN_PROGRESS", "COMPLETE")
 
 
 def first_build() -> Left:
     """The deployment that first builds the image."""
-    events = _creation("CREATE_COMPLETE", "", image_arn(1), 0, BUILD_SECONDS)
+    events = [*_built(1, "", 0, BUILD_SECONDS), *_completed(BUILD_SECONDS + 30)]
     return Left("UPDATE_COMPLETE", events, [ami(1)], [snapshot(1)], an_id("ami", 1))
 
 
-def failed_test(*, image_failed: bool = True) -> Left:
+def failed_test(*, image_failed: bool = True, new_id: bool = True) -> Left:
     """After the first build, an update whose new image failed its test, rolled back: the stack
     returns to the first image, and removes what the failed build left. With `image_failed` false
-    the image was built and the update failed elsewhere."""
+    the image was built and the update failed elsewhere. With `new_id` false the failed image
+    never showed an ID: only its recipe tells it from the first."""
     left, start = first_build(), 86400.0
-    outcome, seconds = ("UPDATE_FAILED", FAILED_AFTER_SECONDS) if image_failed else ("UPDATE_COMPLETE", BUILD_SECONDS)
+    outcome, seconds = ("FAILED", FAILED_AFTER_SECONDS) if image_failed else ("COMPLETE", BUILD_SECONDS)
+    end = start + seconds
     left.stack_status = "UPDATE_ROLLBACK_COMPLETE"
     left.events += [
-        *_creation(outcome, image_arn(1), image_arn(2), start, seconds),
-        event("UPDATE_IN_PROGRESS", image_arn(2), start + seconds + 30),
-        event("UPDATE_COMPLETE", image_arn(1), start + seconds + 40),
-        event("DELETE_IN_PROGRESS", image_arn(2), start + seconds + 60),
-        event("DELETE_COMPLETE", image_arn(2), start + seconds + 90),
+        *_built(2, image_arn(1), start, seconds, outcome, new_id=new_id),
+        of_the_stack("UPDATE_ROLLBACK_IN_PROGRESS", end + 20),
+        event("UPDATE_IN_PROGRESS", image_arn(2) if new_id else image_arn(1), end + 30, build=1),
+        event("UPDATE_COMPLETE", image_arn(1), end + 40, build=1),
+        of_the_stack("UPDATE_ROLLBACK_COMPLETE_CLEANUP_IN_PROGRESS", end + 50),
+        *([event(f"DELETE_{state}", image_arn(2), end + 60, build=2) for state in STATES] if new_id else []),
+        of_the_stack("UPDATE_ROLLBACK_COMPLETE", end + 100),
     ]
     return left
 
@@ -157,13 +202,20 @@ def replacement() -> Left:
     replaced the image and removed the first one with its snapshot."""
     left, start = failed_test(), 172800.0
     left.stack_status = "UPDATE_COMPLETE"
-    left.events += [
-        *_creation("UPDATE_COMPLETE", image_arn(1), image_arn(3), start, BUILD_SECONDS),
-        event("DELETE_IN_PROGRESS", image_arn(1), start + BUILD_SECONDS + 60),
-        event("DELETE_COMPLETE", image_arn(1), start + BUILD_SECONDS + 90),
-    ]
+    left.events += [*_built(3, image_arn(1), start, BUILD_SECONDS), *_completed(start + BUILD_SECONDS + 30, 1)]
     left.images, left.snapshots, left.launched = [ami(3)], [snapshot(3)], an_id("ami", 3)
     return left
+
+
+def _describe_images(left: Left, **arguments: Any) -> dict[str, Any]:
+    """The account's own AMIs, or, asked by ID, those among every AMI it may launch."""
+    if "ImageIds" not in arguments:
+        return {"Images": left.images if arguments.get("Owners") == ["self"] else [*left.images, *left.shared]}
+    found = [image for image in [*left.images, *left.shared] if image["ImageId"] in arguments["ImageIds"]]
+    if not found:
+        message = identifying("reason", f"The image id '[{arguments['ImageIds'][0]}]' does not exist")
+        raise ClientError({"Error": {"Code": "InvalidAMIID.NotFound", "Message": message}}, "DescribeImages")
+    return {"Images": found}
 
 
 def _get_role(left: Left, *, RoleName: str) -> dict[str, Any]:
@@ -180,7 +232,7 @@ ANSWERS: dict[str, dict[str, Callable[..., dict[str, Any]]]] = {
             "Stacks": [
                 {
                     "StackName": s15.STACK,
-                    "StackId": arn("cloudformation", "stack/Rhi-Hosts/1"),
+                    "StackId": STACK_ID,
                     "StackStatus": left.stack_status,
                     "StackStatusReason": identifying("reason", "The following resource(s) failed to update: [Image]."),
                 }
@@ -200,7 +252,7 @@ ANSWERS: dict[str, dict[str, Callable[..., dict[str, Any]]]] = {
         },
     },
     "ec2": {
-        "describe_images": lambda left, **_: {"Images": left.images},
+        "describe_images": _describe_images,
         "describe_snapshots": lambda left, **_: {"Snapshots": left.snapshots},
         "describe_launch_template_versions": lambda left, **_: {
             "LaunchTemplateVersions": [
@@ -227,9 +279,13 @@ ANSWERS: dict[str, dict[str, Callable[..., dict[str, Any]]]] = {
 }
 
 
+SDK_LOG = logging.getLogger("botocore.stand-in")
+
+
 class Client:
     """Stands for the SDK's client of one service: it answers the operations of `ANSWERS` from
-    what was left, in one page, and has no other."""
+    what was left, in one page, and has no other. As the SDK does, it logs each answer it reads,
+    and each failure with its text."""
 
     def __init__(self, service: str, left: Left) -> None:
         self.service, self.left = service, left
@@ -240,9 +296,14 @@ class Client:
 
         def call(**arguments: Any) -> dict[str, Any]:
             self.left.calls.append((self.service, operation, arguments))
-            if operation == self.left.fails:
-                raise ClientError({"Error": {"Code": "AccessDenied", "Message": DENIED}}, operation)
-            answer = ANSWERS[self.service][operation](self.left, **arguments)
+            try:
+                if operation == self.left.fails:
+                    raise self.left.fails_with(operation)
+                answer = ANSWERS[self.service][operation](self.left, **arguments)
+            except Exception:
+                SDK_LOG.warning("The call failed.", exc_info=True)
+                raise
+            SDK_LOG.debug("Response body: %r", answer)
             self.left.answered.append(answer)
             return answer
 
@@ -339,11 +400,22 @@ COMMON = {"images": 1, "snapshots": 1, "launch_template_image_available": True, 
             },
         ),
         (
+            # The failed image never had an ID of its own: its recipe is what shows the creation.
+            lambda: failed_test(new_id=False),
+            ("failed-test",),
+            {
+                "stack_update_rolled_back": True,
+                "image_creation_failed": True,
+                "image_creation_seconds": FAILED_AFTER_SECONDS,
+            },
+        ),
+        (
             replacement,
             ("replacement",),
             {"image_creation_failed": False, "image_creation_seconds": BUILD_SECONDS, "image_replaced": True},
         ),
     ],
+    ids=["first-build", "failed-test", "failed-test-with-no-new-id", "replacement"],
 )
 def test_a_run_passes_with_the_rows_its_column_gives(
     take: Callable[..., Taken], left: Callable[[], Left], arguments: tuple[str, ...], rows: dict[str, Any]
@@ -380,6 +452,12 @@ def _managed_policy() -> Left:
     return left
 
 
+def _launches_a_deleted_image() -> Left:
+    left = replacement()
+    left.launched = an_id("ami", 1)
+    return left
+
+
 @pytest.mark.parametrize(
     ("left", "arguments", "not_held"),
     [
@@ -388,8 +466,16 @@ def _managed_policy() -> Left:
         (lambda: failed_test(image_failed=False), ("failed-test",), {"image_creation_failed": False}),
         (_role_appeared, ABSENT, {"service_linked_role": True}),
         (_managed_policy, ABSENT, {"build_role_managed_policies": 1}),
+        (_launches_a_deleted_image, ("replacement",), {"launch_template_image_available": False}),
     ],
-    ids=["two-images", "snapshot-of-a-deleted-image", "image-creation-did-not-fail", "role-appeared", "managed-policy"],
+    ids=[
+        "two-images",
+        "snapshot-of-a-deleted-image",
+        "image-creation-did-not-fail",
+        "role-appeared",
+        "managed-policy",
+        "launch-template-image-deleted",
+    ],
 )
 def test_a_run_fails_on_the_rows_that_do_not_hold(
     take: Callable[..., Taken], left: Callable[[], Left], arguments: tuple[str, ...], not_held: dict[str, object]
@@ -411,36 +497,73 @@ def _not_tagged() -> Left:
     return left
 
 
+def _of_another_account() -> Left:
+    """The launch template names an AMI that another account shares with this one, which still
+    owns the hosts' image."""
+    left = first_build()
+    left.shared, left.launched = [ami(9)], an_id("ami", 9)
+    return left
+
+
+def _deleted_by_a_later_update() -> Left:
+    """An update built a new image, failed elsewhere and returned to the first image. A later
+    update takes the image out of the stack and deletes the first one: it replaced nothing."""
+    left, start = failed_test(image_failed=False), 172800.0
+    left.stack_status = "UPDATE_COMPLETE"
+    left.events += [of_the_stack("UPDATE_IN_PROGRESS", start), *_completed(start + 30, 1)]
+    left.images, left.snapshots = [], []
+    return left
+
+
 @pytest.mark.parametrize(
-    ("left", "arguments", "reason"),
+    ("left", "arguments", "reason", "rows"),
     [
-        (first_build, ("first-build", "--role-before-first-build", "present"), s15.ROLE_WAS_THERE),
+        (first_build, ("first-build", "--role-before-first-build", "present"), s15.ROLE_WAS_THERE, {}),
         # The stack as the failed test left it: its last creation of the image replaced none.
-        (failed_test, ("replacement",), s15.NOT_REPLACED),
-        (_not_tagged, ABSENT, s15.NOT_COUNTED),
+        (failed_test, ("replacement",), s15.NOT_REPLACED, {"image_replaced": False}),
+        (lambda: failed_test(image_failed=False), ("replacement",), s15.NOT_REPLACED, {"image_replaced": False}),
+        (_deleted_by_a_later_update, ("replacement",), s15.NOT_REPLACED, {"image_replaced": False}),
+        (_not_tagged, ABSENT, s15.NOT_COUNTED, {"launch_template_image_available": True, "images": 0}),
+        (_of_another_account, ABSENT, s15.NOT_COUNTED, {"launch_template_image_available": True, "images": 1}),
     ],
-    ids=["role-present-before", "no-image-replaced", "launch-template-image-not-counted"],
+    ids=[
+        "role-present-before",
+        "no-image-replaced",
+        "new-image-rolled-back",
+        "old-image-deleted-by-a-later-update",
+        "launch-template-image-not-counted",
+        "launch-template-image-of-another-account",
+    ],
 )
 def test_a_run_is_pending_when_it_proves_nothing(
-    take: Callable[..., Taken], left: Callable[[], Left], arguments: tuple[str, ...], reason: str
+    take: Callable[..., Taken],
+    left: Callable[[], Left],
+    arguments: tuple[str, ...],
+    reason: str,
+    rows: dict[str, object],
 ) -> None:
     taken = take(left(), *arguments)
     assert taken.status == 1
     run = taken.run(arguments[0])
     assert (run["verdict"], run["reason"]) == ("pending", reason)
     # The reading is whole: its rows are recorded.
-    assert set(taken.rows(arguments[0])) == set(s15.EXPECTED[arguments[0]])
+    read = taken.rows(arguments[0])
+    assert set(read) == set(s15.EXPECTED[arguments[0]])
+    assert {name: read[name] for name in rows} == rows
 
 
-def test_a_failed_call_is_pending_and_printed_as_its_class(take: Callable[..., Taken]) -> None:
+@pytest.mark.parametrize("error", [refused, unreadable])
+def test_a_failed_call_is_pending_and_printed_as_its_class(
+    take: Callable[..., Taken], error: Callable[[str], Exception]
+) -> None:
     left = replacement()
-    left.fails = "describe_snapshots"
+    left.fails, left.fails_with = "describe_snapshots", error
     taken = take(left, "replacement")
     assert taken.status == 1
     run = taken.run("replacement")
     assert (run["verdict"], run["reason"]) == ("pending", s15.CALL_FAILED)
     assert taken.rows("replacement") == {}
-    assert "a call to AWS failed: ClientError\n" in taken.printed
+    assert f"a call to AWS failed: {type(error('')).__name__}\n" in taken.printed
     assert DENIED not in taken.printed and "AccessDenied" not in taken.printed
 
 
@@ -450,9 +573,14 @@ def test_events_that_show_no_creation_of_the_image_are_pending(take: Callable[..
     run = take(left, *ABSENT).run("first-build")
     assert (run["verdict"], run["reason"]) == ("pending", s15.NOT_READ)
 
-    # An update of the image that failed with no new image is not known to be a creation.
+    # An update of the image that failed with no new image and no other recipe is not known to be
+    # a creation.
     left = first_build()
-    left.events += [event("UPDATE_IN_PROGRESS", image_arn(1), 86400), event("UPDATE_FAILED", image_arn(1), 86460)]
+    left.events += [
+        of_the_stack("UPDATE_IN_PROGRESS", 86380),
+        event("UPDATE_IN_PROGRESS", image_arn(1), 86400, build=1),
+        event("UPDATE_FAILED", image_arn(1), 86460, build=1),
+    ]
     left.stack_status = "UPDATE_ROLLBACK_COMPLETE"
     run = take(left, "failed-test").run("failed-test")
     assert (run["verdict"], run["reason"]) == ("pending", s15.NOT_READ)
@@ -498,6 +626,9 @@ def test_every_call_is_a_read_the_sdk_has(take: Callable[..., Taken]) -> None:
         assert take(left, *arguments).status == 0
         calls += left.calls
         paged |= left.paged
+    another = _of_another_account()  # the one reading that asks for an AMI by its ID
+    take(another, *ABSENT)
+    calls += another.calls
     assert {service for service, _, _ in calls} == {"cloudformation", "imagebuilder", "ec2", "iam"}
 
     # botocore's own description of each service, which it holds as files: no client is made.
@@ -513,6 +644,10 @@ def test_every_call_is_a_read_the_sdk_has(take: Callable[..., Taken]) -> None:
     # Each is asked of the hosts stack, and of the launch template by its fixed name.
     assert {arguments["StackName"] for service, _, arguments in calls if service == "cloudformation"} == {"Rhi-Hosts"}
     assert {"LaunchTemplateName": "rhi-host", "Versions": ["$Default"]} in [arguments for _, _, arguments in calls]
+    # AMIs are the account's own, or the one the launch template names: never every AMI there is.
+    asked_for = [arguments for _, operation, arguments in calls if operation == "describe_images"]
+    assert {"ImageIds": [another.launched]} in asked_for
+    assert all(arguments.get("Owners") == ["self"] or "ImageIds" in arguments for arguments in asked_for)
 
     # Only the run that needs the build role reads it, and only `failed-test` reads the stack's status.
     def asked(left: Left) -> set[str]:
@@ -527,15 +662,19 @@ def test_nothing_identifying_is_printed(
     take: Callable[..., Taken], checkout: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.DEBUG)
-    refused = replacement()
-    refused.fails = "describe_stack_events"
-    two = _two_images()
-    lefts = [first_build(), _role_appeared(), failed_test(), replacement(), two, refused]
-    runs = [ABSENT, ABSENT, ("failed-test",), ("replacement",), ("replacement",), ("replacement",)]
+    failing = [replacement(), replacement(), _launches_a_deleted_image()]
+    failing[0].fails = "describe_stack_events"
+    failing[1].fails, failing[1].fails_with = "describe_launch_template_versions", unreadable
+    lefts = [first_build(), _role_appeared(), failed_test(), replacement(), _two_images(), *failing]
+    runs = [ABSENT, ABSENT, ("failed-test",), *[("replacement",)] * 5]
     written = ""
     for left, arguments in zip(lefts, runs, strict=True):
         written += take(left, *arguments).printed
         written += (checkout / RECORD).read_text(encoding="utf-8")
+    # The SDK logs what it reads and what it fails on: none of it is logged while the script
+    # reads, and logging is as it was once the script is done.
+    SDK_LOG.warning("logged after the runs")
+    assert caplog.messages == ["logged after the runs"]
     written += caplog.text
 
     # The stand-ins did hold something of each kind, and gave it to the script.

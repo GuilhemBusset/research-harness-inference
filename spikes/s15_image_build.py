@@ -34,15 +34,20 @@ It does not start while a file under `spikes/` holds an uncommitted change
 - `image_creation_failed`, `image_creation_seconds`, `image_replaced`: from the stack's events of
   the image resource, found by its type (`creations`). A creation is what the events show between
   the resource's first `CREATE_IN_PROGRESS` or `UPDATE_IN_PROGRESS` and the `COMPLETE` or `FAILED`
-  that ends it, when the resource is created or a physical ID that no earlier event carried
-  appears: an update in place and a rollback's return to the previous image carry none, and are
-  no creation. An update that failed and carried none is not told apart from a creation refused
-  before it had an ID: when it is the last thing the events show of the image, the reading is not
-  measured. The seconds are from the first of those events to the last: the build, or the wait
-  until it failed. The image was replaced when the most recent creation completed while the
-  resource held an earlier image, and an event after it shows that image deleted. CloudFormation
-  deletes what an update replaced in the cleanup of that same update, and nowhere else. The shape
-  of these events is from memory, as the tag is: the owner's runs are its first test.
+  that ends it, when the resource is created, when a physical ID that no earlier event carried
+  appears, or when it failed and its events' properties name another recipe than the one the
+  resource holds: the recipe is fixed at creation, so another recipe is another image, and one
+  that is refused may never have had an ID. An update in place and a rollback's return to the
+  previous image are no creation: neither is anything of the image's that begins while the stack
+  rolls back. An update that failed with no new ID and no other recipe in its events is not told
+  apart from a creation: when it is the last thing the events show of the image, the reading is
+  not measured. The seconds are from the first of those events to the last: the build, or the
+  wait until it failed. The image was replaced when the most recent creation completed while the
+  resource held an earlier image, and that image was deleted in the same update: in the cleanup
+  the stack's own events open with `CLEANUP`, before any other event of the stack's. A rollback,
+  the update's end or a later update is such an event, so what a later update deletes replaces
+  nothing. The shape of these events is from memory, as the tag is: the owner's runs are its
+  first test.
 - `images`: the AMIs the account owns whose tag `TAG` names an image of the hosts' recipe, by the
   start of the recipe's name (`RECIPE`). The tag is the one Image Builder gives the AMIs it makes;
   its key is from memory, so a reading in which the launch template's AMI is available and is not
@@ -51,7 +56,8 @@ It does not start while a file under `spikes/` holds an uncommitted change
   description, as EC2 writes it for an image's snapshot (`SNAPSHOT_OF`), names an AMI that the
   account does not hold.
 - `launch_template_image_available`: the AMI that the default version of the launch template
-  `LAUNCH_TEMPLATE` names is one of the account's, and is available.
+  `LAUNCH_TEMPLATE` names is available, whether it is one of the account's or another account's
+  that the account may launch: the first is read among the account's own, the second by its ID.
 - `service_linked_role_before_first_build`: the owner's reading, as it was given.
 - `service_linked_role`: IAM holds the role `SERVICE_LINKED_ROLE`.
 - `build_role_managed_policies`: the managed policies attached to the roles of the instance
@@ -59,7 +65,8 @@ It does not start while a file under `spikes/` holds an uncommitted change
 
 **The verdict** of a run, in this order:
 
-1. `pending` when a call failed, when the reading is not measured as above, or when the stack's
+1. `pending` when a call failed, which is anything the reading raised, the SDK's errors and an
+   answer it could not read alike; when the reading is not measured as above; or when the stack's
    resources or events do not hold what a row is read from (`NotMeasured`);
 2. `pending` when the role was present before the first build: an account that held it proves
    nothing (section 4.2);
@@ -71,26 +78,31 @@ The run is written to the record with `hosts_record.record_run`, and takes the p
 run of its label. A reading that is not whole, the first case, is written with no row.
 
 **What is printed** (section 10): the sentences of this file, counts, seconds and outcomes. No ID,
-ARN, name or status reason, and no other text of AWS's, reaches the terminal or the record: an
-error of the SDK is printed as the name of its class, and the record holds one of `REASONS`.
+ARN, name or status reason, and no other text of AWS's, reaches the terminal, a log or the record:
+whatever the reading raises is printed as the name of its class, with no message and no traceback,
+and the record holds one of `REASONS`. The SDK writes what it sends, receives and fails on to
+Python's logging, so logging is off while the script reads (`_no_log`).
 """
 
 from __future__ import annotations
 
 import argparse
+import json
+import logging
 import re
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import boto3
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import ClientError
 
 import hosts_record
 from hosts_record import Refused, Row, Spike
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Generator, Iterator, Mapping, Sequence
     from datetime import datetime
     from pathlib import Path
 
@@ -101,7 +113,13 @@ PRESENT, ABSENT = "present", "absent"
 STACK = "Rhi-Hosts"
 # The status of a stack whose last update failed and was rolled back.
 ROLLED_BACK = "UPDATE_ROLLBACK_COMPLETE"
+STACK_TYPE = "AWS::CloudFormation::Stack"
+# The stack's status while a successful update deletes what it replaced. The stack's next event
+# ends the update.
+CLEANUP = "UPDATE_COMPLETE_CLEANUP_IN_PROGRESS"
 IMAGE_TYPE = "AWS::ImageBuilder::Image"
+# The property of the image resource that names its recipe, in the properties an event carries.
+RECIPE_PROPERTY = "ImageRecipeArn"
 INFRASTRUCTURE_TYPE = "AWS::ImageBuilder::InfrastructureConfiguration"
 # The launch template's fixed name (`rhi.hosts.launch_template.LAUNCH_TEMPLATE_NAME`).
 LAUNCH_TEMPLATE = "rhi-host"
@@ -116,6 +134,8 @@ SNAPSHOT_OF = re.compile(r"Created by CreateImage\(i-[0-9a-f]+\) for (ami-[0-9a-
 SERVICE_LINKED_ROLE = "AWSServiceRoleForImageBuilder"
 # The code of IAM's error for a role it does not hold.
 NO_SUCH_ROLE = "NoSuchEntity"
+# The codes of EC2's error for an AMI that is not there, or no longer.
+NO_SUCH_IMAGE = ("InvalidAMIID.NotFound", "InvalidAMIID.Unavailable")
 
 # What each run's pass needs of each row it reads. `None` is a row that is recorded, whatever it is.
 EXPECTED: Mapping[str, Mapping[str, bool | int | None]] = {
@@ -186,40 +206,80 @@ def _pages(client: Any, operation: str, key: str, **arguments: Any) -> Iterator[
         yield from page.get(key, [])
 
 
+def _of_the_stack(event: Mapping[str, Any]) -> bool:
+    """Whether an event is the stack's own, which says where an update starts, rolls back and ends."""
+    return event.get("ResourceType") == STACK_TYPE and event.get("LogicalResourceId") == STACK
+
+
+def _recipe(event: Mapping[str, Any]) -> str | None:
+    """The recipe that the properties of an event of the image name, when it carries them."""
+    try:
+        properties = json.loads(event.get("ResourceProperties") or "{}")
+    except ValueError:
+        return None
+    named = properties.get(RECIPE_PROPERTY) if isinstance(properties, dict) else None
+    return named if isinstance(named, str) and named else None
+
+
+def _deleted_in_the_update(later: Sequence[Mapping[str, Any]], image: str) -> bool:
+    """Whether the events after a creation show the image it replaced deleted in the same update:
+    in its cleanup, before any other event of the stack's own."""
+    for event in later:
+        status = event.get("ResourceStatus")
+        if _of_the_stack(event):
+            if status != CLEANUP:
+                return False
+        elif (
+            event.get("ResourceType") == IMAGE_TYPE
+            and status == "DELETE_COMPLETE"
+            and event.get("PhysicalResourceId") == image
+        ):
+            return True
+    return False
+
+
 def creations(events: Sequence[Mapping[str, Any]]) -> list[Creation | None]:
     """The creations of the image resource that ended, oldest first, from the stack's events,
-    oldest first. `None` stands for an update that failed with no new physical ID, which may be a
-    creation and may not."""
+    oldest first. `None` stands for an update that failed with no new physical ID and no other
+    recipe in its events, which may be a creation and may not."""
     found: list[Creation | None] = []
     known: set[str] = set()  # the physical IDs the events have carried so far
     current = ""  # the image the resource holds: the one its last completed creation or update left
+    recipe: str | None = None  # the recipe of that image, when the events gave it
     start: datetime | None = None
-    new = False  # a physical ID appeared in the attempt
+    fresh: set[str] = set()  # the physical IDs that the attempt was the first to show
+    other_recipe = False  # the attempt's events named another recipe than the image's
+    rolling_back = undoing = False  # the stack is undoing an update, and was when the attempt began
     for index, event in enumerate(events):
+        status = event.get("ResourceStatus", "")
+        if _of_the_stack(event):
+            rolling_back = "ROLLBACK_IN_PROGRESS" in status
+            continue
         if event.get("ResourceType") != IMAGE_TYPE:
             continue
-        status, physical, at = event.get("ResourceStatus", ""), event.get("PhysicalResourceId", ""), event["Timestamp"]
+        physical, at, named = event.get("PhysicalResourceId", ""), event["Timestamp"], _recipe(event)
         action, _, outcome = status.partition("_")
         if action in ("CREATE", "UPDATE"):
             if outcome == "IN_PROGRESS" and start is None:
-                start, new = at, False
+                start, fresh, other_recipe, undoing = at, set(), False, rolling_back
             if physical and physical not in known:
-                new = True
+                fresh.add(physical)
+            other_recipe = other_recipe or (named is not None and recipe is not None and named != recipe)
             if outcome in ("COMPLETE", "FAILED") and start is not None:
                 failed = outcome == "FAILED"
-                if action == "CREATE" or new:
-                    deleted = bool(current) and any(
-                        later.get("ResourceType") == IMAGE_TYPE
-                        and later.get("ResourceStatus") == "DELETE_COMPLETE"
-                        and later.get("PhysicalResourceId") == current
-                        for later in events[index + 1 :]
-                    )
-                    found.append(Creation(failed, (at - start).total_seconds(), not failed and deleted))
-                elif failed:
+                # A creation that completed left an image of its own. One that failed may have shown
+                # no more than its recipe. What began while the stack rolled back is neither.
+                made = bool(fresh or other_recipe) if failed else physical in fresh
+                if action == "CREATE" or (made and not undoing):
+                    replaced = not failed and bool(current) and _deleted_in_the_update(events[index + 1 :], current)
+                    found.append(Creation(failed, (at - start).total_seconds(), replaced))
+                elif failed and not undoing:
                     found.append(None)
                 start = None
             if outcome == "COMPLETE":
-                current = physical
+                current, recipe = physical, named
+        elif status == "DELETE_COMPLETE" and physical == current:
+            current, recipe = "", None
         if physical:
             known.add(physical)
     return found
@@ -261,6 +321,22 @@ def _service_linked_role(iam: Any) -> bool:
     return True
 
 
+def _available(ec2: Any, image: str | None, owned: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether an AMI is available: one of the account's own, as it was read with them, or, by its
+    ID, another account's that the account may launch."""
+    if not image:
+        return False
+    held = [entry for entry in owned if entry.get("ImageId") == image]
+    if not held:
+        try:
+            held = ec2.describe_images(ImageIds=[image])["Images"]
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") in NO_SUCH_IMAGE:
+                return False
+            raise
+    return any(entry.get("ImageId") == image and entry.get("State") == "available" for entry in held)
+
+
 def read(run: str, session: Any, role_before: bool | None) -> tuple[dict[str, bool | float], bool]:
     """The rows of a run, by their names, and whether the reading is measured: false when the
     launch template's AMI is available and is not among the counted ones."""
@@ -289,7 +365,9 @@ def read(run: str, session: Any, role_before: bool | None) -> tuple[dict[str, bo
     rows["images"] = len(counted)
 
     behind = {
-        mapping.get("Ebs", {}).get("SnapshotId") for image in counted for mapping in image.get("BlockDeviceMappings", [])
+        mapping.get("Ebs", {}).get("SnapshotId")
+        for image in counted
+        for mapping in image.get("BlockDeviceMappings", [])
     }
     held = {image["ImageId"] for image in owned}
     rows["snapshots"] = 0
@@ -302,7 +380,7 @@ def read(run: str, session: Any, role_before: bool | None) -> tuple[dict[str, bo
     if len(versions["LaunchTemplateVersions"]) != 1:
         raise NotMeasured
     launched = versions["LaunchTemplateVersions"][0]["LaunchTemplateData"].get("ImageId")
-    available = any(image["ImageId"] == launched and image.get("State") == "available" for image in owned)
+    available = _available(ec2, launched, owned)
     rows["launch_template_image_available"] = available
     measured = not available or any(image["ImageId"] == launched for image in counted)
 
@@ -334,6 +412,18 @@ def _shown(value: bool | float) -> str:
     return str(value) if isinstance(value, int) else f"{value:.1f}"
 
 
+@contextmanager
+def _no_log() -> Generator[None]:
+    """Turns Python's logging off, whatever its configuration, and back to what it was: the SDK
+    logs what it sends and receives, and the errors it meets with their text."""
+    was = logging.root.manager.disable
+    logging.disable(logging.CRITICAL)
+    try:
+        yield
+    finally:
+        logging.disable(was)
+
+
 def main(arguments: Sequence[str] | None = None, *, checkout: Path = hosts_record.REPO) -> int:
     """Reads one run and records it: 0 when it passed, 1 when it failed or is pending, 2 when the
     script did not start or the record refused the run."""
@@ -363,12 +453,15 @@ def main(arguments: Sequence[str] | None = None, *, checkout: Path = hosts_recor
     rows: dict[str, bool | float] = {}
     reason: str | None
     try:
-        rows, measured = read(run, boto3.Session(), None if before is None else before == PRESENT)
-    except (BotoCoreError, ClientError) as error:
-        print(f"a call to AWS failed: {type(error).__name__}")
-        verdict, reason = "pending", CALL_FAILED
+        with _no_log():
+            rows, measured = read(run, boto3.Session(), None if before is None else before == PRESENT)
     except NotMeasured:
         verdict, reason = "pending", NOT_READ
+    # Whatever the reading raises: the SDK's errors are not of one class (the error of an answer it
+    # cannot read is a plain `Exception`), and a traceback would show the message of any of them.
+    except Exception as error:  # noqa: BLE001 - see above; only the name of the class is printed
+        print(f"a call to AWS failed: {type(error).__name__}")
+        verdict, reason = "pending", CALL_FAILED
     else:
         verdict, reason = verdict_of(run, rows, measured)
 
