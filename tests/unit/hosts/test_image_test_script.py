@@ -64,6 +64,7 @@ CHECKS = [
     "sshd-authentication-methods",
     "sshd-password-authentication",
     "sshd-kbd-interactive-authentication",
+    "sshd-no-match-block",
     "host-key-ed25519",
     "host-keys-after-boot",
     "no-authorized-key",
@@ -79,8 +80,11 @@ EIC = ["-o", "AuthorizedKeysCommand /usr/share/ec2-instance-connect/eic_run_auth
 EIC_USER = ["-o", "AuthorizedKeysCommandUser ec2-instance-connect"]
 UNIT = [*SSHD, *EIC, *EIC_USER, "$SSHD_OPTS"]
 
-# The file of the machine's options for sshd, which sshd's unit reads its variables from, and the
+# sshd's configuration, as Ubuntu's begins and with the example it holds of a block for one user;
+# the file of the machine's options for sshd, which sshd's unit reads its variables from; and the
 # ed25519 host key.
+CONFIG = "etc/ssh/sshd_config"
+UBUNTU = "Include /etc/ssh/sshd_config.d/*.conf\nUsePAM yes\n#Match User anoncvs\n#\tPermitTTY no\n"
 OPTIONS = "etc/default/ssh"
 ED25519 = "etc/ssh/ssh_host_ed25519_key"
 
@@ -90,6 +94,7 @@ TOOLS = ["bash", "python3", "awk", "sed", "grep", "cat", "dirname", "stat", "tim
 STAND_IN = '''#!@python@
 """Each program of an instance that test.sh calls, by the name it is called under."""
 import argparse
+import glob
 import json
 import os
 import re
@@ -149,36 +154,31 @@ elif name == "busctl" and arguments == [
     for kind, data in (("a(sasbttttuii)", [command]), ("as", instance["environment"]), ("a(sb)", files)):
         print(json.dumps({"type": kind, "data": data}, separators=(",", ":")))
 elif name == "sshd":
-    # As sshd reads its settings: the options of its command line, then the files of
-    # sshd_config.d in their order, and the first value read for a keyword is the one kept. A
-    # `Match` block lasts to the end of its file, and what it sets comes before the rest for a
-    # login that is all the block names, among what `-C` says of the login.
+    # As sshd reads its settings when it is asked for those of no connection in particular: the
+    # options of its command line, then its configuration, with each file an `Include` names
+    # where the `Include` stands, and the first value read for a keyword is the one kept. A
+    # `Match` block lasts to the end of its file, and what it sets is not among the settings.
     parser = argparse.ArgumentParser()
     parser.add_argument("-T", action="store_true", required=True)
     parser.add_argument("-D", action="store_true")
     parser.add_argument("-o", action="append", default=[])
-    parser.add_argument("-C", action="append", default=[])
+    parser.add_argument("-f", default="/etc/ssh/sshd_config")
     given = parser.parse_args(arguments)
     if not (root / "run/sshd").is_dir():
         refuse(255)
-    login = dict(part.split("=", 1) for spec in given.C for part in spec.split(","))
-    named = {"User": "user", "Address": "addr", "Host": "host", "LocalAddress": "laddr", "LocalPort": "lport"}
-    if not set(login) <= set(named.values()):
-        refuse(255)
-    general, matched = list(given.o), []
-    for file in sorted((root / "etc/ssh/sshd_config.d").glob("*.conf")):
-        block = general
-        for line in file.read_text(encoding="utf-8").splitlines():
-            words = line.split()
-            if words[:1] == ["Match"]:
-                criteria = dict(zip(words[1::2], words[2::2]))
-                if "LocalPort" in criteria and "lport" not in login:
-                    # sshd does not say whether a block for a port holds when it is told no port.
-                    refuse(255)
-                met = all(login.get(named[what]) in values.split(",") for what, values in criteria.items())
-                block = matched if met else []
-            else:
-                block.append(line)
+
+    def lines(file):
+        for line in Path(file).read_text(encoding="utf-8").splitlines():
+            keyword, *names = line.split() or [""]
+            if keyword.lower() == "match":
+                return
+            if keyword.lower() != "include":
+                yield line
+                continue
+            for name in names:
+                for included in sorted(glob.glob(f"{root}{'' if name.startswith('/') else '/etc/ssh/'}{name}")):
+                    yield from lines(included)
+
     defaults = {
         "authorizedkeyscommand": ["none"],
         "authenticationmethods": ["any"],
@@ -186,12 +186,9 @@ elif name == "sshd":
         "kbdinteractiveauthentication": ["yes"],
         "authorizedkeysfile": [".ssh/authorized_keys .ssh/authorized_keys2"],
         "hostkey": [f"/etc/ssh/ssh_host_{kind}_key" for kind in ("rsa", "ecdsa", "ed25519")],
-        "port": ["22"],
-        "listenaddress": [identity["address"] + ":22"],
-        "usedns": ["no"],
     }
-    for keyword, values in (defaults | read(general) | read(matched)).items():
-        for value in values if keyword in ("hostkey", "listenaddress") else values[:1]:
+    for keyword, values in (defaults | read([*given.o, *lines(str(root) + given.f)])).items():
+        for value in values if keyword == "hostkey" else values[:1]:
             print(keyword, value)
     print("versionaddendum", said)
 elif name == "dpkg-query" and arguments == ["--show", "--showformat=${db:Status-Status}", "ec2-instance-connect"]:
@@ -315,7 +312,9 @@ class Instance:
         key = (self.root / (ED25519 + ".pub")).read_text(encoding="utf-8").split()[1]
         digest = hashlib.sha256(base64.b64decode(key)).digest()
         self.identity |= {"key": key, "fingerprint": "SHA256:" + base64.b64encode(digest).decode().rstrip("=")}
-        # sshd's settings: the image's file, then cloud-init's of this boot, and no option of the machine's.
+        # sshd's settings: Ubuntu's configuration, which reads the image's file, then cloud-init's of
+        # this boot, before its own, and no option of the machine's.
+        self.write(CONFIG, UBUNTU)
         self.write("etc/ssh/sshd_config.d/00-rhi.conf", (FOLDER / "sshd_config").read_text(encoding="utf-8"))
         self.write("etc/ssh/sshd_config.d/50-cloud-init.conf", "PasswordAuthentication yes\n")
         self.write("etc/default/ssh", "# Options to pass to sshd\nSSHD_OPTS=\n")
@@ -368,7 +367,7 @@ def harness(command: str, printed: str | None) -> Callable[[Instance], None]:
 
 
 def file(path: str, text: str) -> Callable[[Instance], None]:
-    """A fault that is one file of the root; `{key}` in its text is the key made for the run."""
+    """A fault that is one file of the root; `{key}` in its text is the key made for the run, and so on."""
     return lambda instance: instance.write(path, text.format(**instance.identity))
 
 
@@ -412,6 +411,8 @@ LAST = "etc/ssh/sshd_config.d/99-last.conf"
 A_KEY = "ssh-ed25519 {key} someone\n"
 ANOTHER_KEY = "ssh-ed25519 " + base64.b64encode(secrets.token_bytes(51)).decode() + " root\n"
 
+MATCH = "sshd-no-match-block"
+
 # Each fault: the one check it fails, and what it changes of the instance. A version one digit
 # longer than its pin begins with the pin.
 FAULTS: dict[str, tuple[str, Callable[[Instance], None]]] = {
@@ -449,22 +450,6 @@ FAULTS: dict[str, tuple[str, Callable[[Instance], None]]] = {
         "sshd-password-authentication",
         every(answers(environment=["SSHD_OPTS=-oPasswordAuthentication=yes"]), file(OPTIONS, "# nothing set\n")),
     ),
-    "a password login admitted to ubuntu alone": (
-        "sshd-password-authentication",
-        file(LAST, "Match User ubuntu\n    PasswordAuthentication yes\n"),
-    ),
-    "a login by another method admitted to root alone": (
-        "sshd-authentication-methods",
-        file(LAST, "Match User root\n    AuthenticationMethods any\n"),
-    ),
-    "a password login admitted to a connection from the host itself": (
-        "sshd-password-authentication",
-        file(LAST, "Match Address 127.0.0.1,::1\n    PasswordAuthentication yes\n"),
-    ),
-    "a login by another method admitted from the host itself over IPv6": (
-        "sshd-authentication-methods",
-        file(LAST, "Match Address ::1\n    AuthenticationMethods password\n"),
-    ),
     "a keyboard-interactive login admitted": (
         "sshd-kbd-interactive-authentication",
         file(FIRST, "KbdInteractiveAuthentication yes\n"),
@@ -472,6 +457,31 @@ FAULTS: dict[str, tuple[str, Callable[[Instance], None]]] = {
     "a login by another method than a public key": (
         "sshd-authentication-methods",
         file(FIRST, "AuthenticationMethods publickey password\n"),
+    ),
+    # What a `Match` block sets is for some connections only: the block itself is the fault, and
+    # the settings sshd gives to no connection in particular are those of a good image.
+    "a Match block in a file sshd reads": (
+        MATCH,
+        file(LAST, "Match User ubuntu Address {address}\n    PasswordAuthentication yes\n"),
+    ),
+    "a Match block in sshd's configuration itself": (
+        MATCH,
+        file(CONFIG, UBUNTU + "match host {host}\n    AuthenticationMethods any\n"),
+    ),
+    "a Match block in a file that an included file includes, by a name under sshd's folder": (
+        MATCH,
+        every(
+            file(LAST, "Include more/*.conf\n"),
+            file("etc/ssh/more/keys.conf", "Match User ubuntu\n    AuthorizedKeysFile .ssh/more\n"),
+            file("home/ubuntu/.ssh/more", A_KEY),
+        ),
+    ),
+    "a Match block in the configuration sshd's command line names": (
+        MATCH,
+        every(
+            answers(unit=[*SSHD, "-f", "/etc/ssh/other_config", *EIC, *EIC_USER, "$SSHD_OPTS"]),
+            file("etc/ssh/other_config", UBUNTU + "Match all\n    KbdInteractiveAuthentication yes\n"),
+        ),
     ),
     "a host key older than the boot": ("host-keys-after-boot", written("ssh_host_rsa_key.pub", -86400)),
     "a host key written in the second of the boot": ("host-keys-after-boot", written("ssh_host_ecdsa_key", 0)),
@@ -509,13 +519,6 @@ FAULTS: dict[str, tuple[str, Callable[[Instance], None]]] = {
     "an authorized key of root in a folder for every user's": (
         "no-authorized-key",
         every(file(FIRST, "AuthorizedKeysFile /etc/ssh/keys/%u\n"), file("etc/ssh/keys/root", A_KEY)),
-    ),
-    "an authorized key of ubuntu in a file sshd reads for a login from the host itself": (
-        "no-authorized-key",
-        every(
-            file(LAST, "Match User ubuntu Address 127.0.0.1\n    AuthorizedKeysFile .ssh/local\n"),
-            file("home/ubuntu/.ssh/local", A_KEY),
-        ),
     ),
     "a key file of the CLI for ubuntu": ("no-inference-key", file("home/ubuntu/.config/rhi/key", "{key}\n")),
     "a key file of the CLI for root": ("no-inference-key", file("root/.config/rhi/key", "{key}\n")),
@@ -582,7 +585,8 @@ def test_sshd_is_asked_with_its_options_as_systemd_gives_them(tmp_path: Path, un
     assert ended.status == 0
 
 
-# What sshd's settings decide: with none read, each of these checks fails.
+# What sshd's settings decide: with none read, each of these checks fails. Its command line is
+# read first, and names its configuration: without it, the check of a `Match` block fails too.
 SSHD_CHECKS = {
     "sshd-authorized-keys-command",
     "sshd-authentication-methods",
@@ -592,20 +596,6 @@ SSHD_CHECKS = {
     "host-keys-after-boot",
     "no-authorized-key",
 }
-
-
-@pytest.mark.parametrize("unfollowed", ["UseDNS yes\n", "Match LocalPort 22\n    PasswordAuthentication yes\n"])
-def test_settings_of_sshd_the_script_cannot_follow_pass_none_of_its_checks(tmp_path: Path, unfollowed: str) -> None:
-    # The script asks sshd for a login from the host's own address. Where sshd looks names up, it
-    # cannot say under which name sshd finds that address, and a `Match Host` block could hold for
-    # a login it has not seen. Where a block is for a port, sshd answers no question without one.
-    instance = Instance(tmp_path)
-    instance.write(LAST, unfollowed)
-
-    ended = instance.run()
-
-    assert ended.failed() == SSHD_CHECKS
-    assert ended.status != 0
 
 
 def test_one_run_names_every_failure(outcome: Callable[..., Outcome]) -> None:
@@ -623,8 +613,8 @@ def test_one_run_names_every_failure(outcome: Callable[..., Outcome]) -> None:
         ("docker", {"docker-daemon"}),
         ("amazon-ssm-agent", {"agent-version"}),
         ("dpkg-query", {"instance-connect-installed"}),
-        ("systemctl", {"agent-active"} | SSHD_CHECKS),
-        ("busctl", SSHD_CHECKS),
+        ("systemctl", {"agent-active", MATCH} | SSHD_CHECKS),
+        ("busctl", {MATCH} | SSHD_CHECKS),
         ("sshd", SSHD_CHECKS),
         ("codex", {"harness-codex"}),
     ],
@@ -651,7 +641,8 @@ def test_a_program_that_does_not_end_fails_its_checks_and_the_others_still_run(
         ("home/ubuntu/.ssh/authorized_keys", {"no-authorized-key"}),
         (ED25519, {"host-key-ed25519"}),
         (ED25519 + ".pub", {"host-key-ed25519"}),
-        (OPTIONS, SSHD_CHECKS),
+        (OPTIONS, {MATCH} | SSHD_CHECKS),
+        (CONFIG, {MATCH} | SSHD_CHECKS),
         ("proc/stat", {"host-keys-after-boot"}),
     ],
 )

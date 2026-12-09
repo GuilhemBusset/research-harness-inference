@@ -14,6 +14,10 @@
 # that cannot be read fails the checks that need it, and so do settings of sshd that cannot be
 # read.
 #
+# sshd's settings must hold for every connection. They are read from sshd once, as it gives them
+# to no connection in particular, and a `Match` block is what would make one differ for some
+# users or addresses: a check of its own fails when any file sshd reads holds one.
+#
 # Nothing of the instance is waited for without end. A program that has not ended in its time is
 # ended, whatever it has printed by then, and a file is read by a program held to the same time.
 # The check that needed it fails, and the checks after it still run.
@@ -273,56 +277,83 @@ sshd_arguments() {   # the arguments systemd starts sshd with, in `arguments`: t
   arguments=("${arguments[@]#=}")
 }
 
-setting() {   # setting <login or nothing> <keyword>: each value sshd gives the keyword, one on a line
-  sed -n "s/^$2 //p" <<<"${settings[login:$1]-}"
+# What looks for a `Match` block in the files sshd reads: its configuration, the one the last
+# `-f` of its command line names or else /etc/ssh/sshd_config, and every file an `Include` in one
+# of them names, as sshd finds them: a name that is not a path from the root is one under
+# /etc/ssh, a name may be a pattern, and one that no file answers to is no error. A keyword is
+# read as sshd reads one: in either case, after blanks or a `=`, and through quotes. It fails
+# when a file holds a `Match` block, when a file cannot be read, and when an `Include` is
+# written in a way this script does not follow, with a quote, a backslash or a `~`.
+IFS= read -r -d '' match_blocks <<'PY'
+import glob
+import re
+import sys
+
+root, arguments = sys.argv[1], sys.argv[2:]
+config, at = "/etc/ssh/sshd_config", 0
+while at < len(arguments) and arguments[at].startswith("-") and arguments[at] not in ("-", "--"):
+    word, at = arguments[at], at + 1
+    for place, letter in enumerate(word[1:], 2):
+        # An option of sshd that takes a value: the rest of the word, or the next word.
+        if letter in "CEbcfghkopu":
+            value = word[place:]
+            if not value:
+                value, at = arguments[at], at + 1
+            if letter == "f":
+                config = value
+            break
+if not config.startswith("/"):
+    sys.exit(1)
+pending, read = [root + config], set()
+while pending:
+    path = pending.pop()
+    if path in read:
+        continue
+    read.add(path)
+    with open(path, encoding="latin-1") as file:
+        lines = file.read().split("\n")
+    for line in lines:
+        plain = line.replace('"', "")
+        if re.match(r"[\s=]*match(?:[\s=]|$)", plain, re.IGNORECASE):
+            sys.exit(1)
+        included = re.match(r"[\s=]*include(?:[\s=]+|$)(.*)", plain, re.IGNORECASE)
+        if included is None:
+            continue
+        if re.search(r"""["'\\]""", line):
+            sys.exit(1)
+        for name in included[1].split():
+            if name.startswith("#"):
+                break
+            if name.startswith("~"):
+                sys.exit(1)
+            pending += glob.glob(glob.escape(root) + (name if name.startswith("/") else "/etc/ssh/" + name))
+PY
+
+sshd_settings() {   # the settings of the sshd that runs, as `sshd -T` prints them, in `settings`
+  # As sshd gives them to no connection in particular: what a `Match` block sets is not among
+  # them, and a `Match` block fails a check of its own.
+  settings=""
+  [ "${#arguments[@]}" -gt 0 ] || return 1
+  answer 30 sshd -T "${arguments[@]:1}" || return 1
+  settings="$answered"
 }
 
-ask() {   # ask <login or nothing>: sshd's settings for that login, as `sshd -T` prints them, kept among `settings`
-  # A login is what sshd's `-C` takes: the user, and where the connection comes from and arrives.
-  # A `Match` block counts for a login that is all it names.
-  answer 30 sshd -T ${1:+-C "$1"} "${arguments[@]:1}" || return 1
-  [ -n "$answered" ] || return 1
-  settings["login:$1"]="$answered"
-  logins+=("$1")
+setting() {   # setting <keyword>: each value sshd gives the keyword, one on a line
+  sed -n "s/^$1 //p" <<<"$settings"
 }
 
-sshd_settings() {   # the settings of the sshd that runs, for a login of no one named and for every login of each user
-  local user address port
-  local -A ports=()
-  sshd_arguments || return 1
-  # Where a `Match` block names a port, sshd gives no settings to a question that names none, as
-  # this one and each user's first: no settings are then kept.
-  ask "" || return 1
-  # Each port sshd listens on, by itself or with an address.
-  while IFS= read -r port; do
-    [[ "$port" =~ ^[0-9]+$ ]] && ports["$port"]=1
-  done < <(
-    setting "" port
-    setting "" listenaddress | sed -n 's/.*:\([0-9]*\)$/\1/p'
-  )
-  [ "${#ports[@]}" -gt 0 ] || return 1
-  # sshd names where a connection comes from by its address when it looks no name up, which is
-  # its default. Where it does look names up, this script cannot say which name it finds.
-  [ "$(setting "" usedns)" = no ] || return 1
-  for user in "${users[@]}"; do
-    # From anywhere, and then as every login reaches a host: Session Manager's agent, on the
-    # host, connects to sshd over the host's own loopback address, of either family.
-    ask "user=$user" || return 1
-    for address in 127.0.0.1 ::1; do
-      for port in "${!ports[@]}"; do
-        ask "user=$user,addr=$address,host=$address,laddr=$address,lport=$port" || return 1
-      done
-    done
-  done
+sshd_setting() {   # sshd_setting <keyword> <value>: exactly that value
+  local words
+  # With one space between its words.
+  read -r -a words <<<"$(setting "$1")"
+  [ "${words[*]}" = "$2" ]
 }
 
-sshd_setting() {   # sshd_setting <keyword> <value>: exactly that value, for every login
-  local login words
-  for login in "${logins[@]}"; do
-    # With one space between its words.
-    read -r -a words <<<"$(setting "$login" "$1")"
-    [ "${words[*]}" = "$2" ] || return 1
-  done
+sshd_no_match_block() {   # no file sshd reads holds a `Match` block
+  # Without sshd's command line, its configuration is not known. Held to a time: it reads files
+  # of the instance.
+  [ "${#arguments[@]}" -gt 0 ] || return 1
+  bounded 30 python3 -c "$match_blocks" "$root" "${arguments[@]:1}"
 }
 
 # --- What the image must not hold: an SSH host key, an authorized key, an inference key.
@@ -330,7 +361,7 @@ sshd_setting() {   # sshd_setting <keyword> <value>: exactly that value, for eve
 host_key_ed25519() {   # the key the enrolment prints: sshd presents it, it is an ed25519 key, and its public half is its own
   local key=/etc/ssh/ssh_host_ed25519_key
   local -a made=() held=()
-  setting "" hostkey | grep --quiet --line-regexp --fixed-strings "$key" || return 1
+  setting hostkey | grep --quiet --line-regexp --fixed-strings "$key" || return 1
   # The public half, made again from the private one: its type, then the key.
   answer 30 ssh-keygen -y -f "$root$key" || return 1
   read -r -a made <<<"$answered"
@@ -350,7 +381,7 @@ host_keys_after_boot() {   # each host key was written later than the second the
   # named, sshd's settings could not be read, and this check cannot say.
   while IFS= read -r key; do
     files+=("$root$key" "$root$key.pub")
-  done < <(setting "" hostkey)
+  done < <(setting hostkey)
   [ "${#files[@]}" -gt 0 ] || return 1
   # And every file under the names cloud-init makes host keys at, whether sshd presents it or not.
   for file in "${files[@]}" "$root"/etc/ssh/ssh_host_*; do
@@ -378,25 +409,20 @@ keys_file() {   # keys_file <user> <name>: the file a name of sshd's AuthorizedK
 }
 
 no_authorized_key() {   # a file of authorized keys may be there, as cloud-init leaves one: it holds no key
-  local user login name file asked
+  local user name file
   local -a names files
+  # The files sshd reads a user's keys from. With none named, sshd's settings could not be read,
+  # and this check cannot say.
+  read -r -a names <<<"$(setting authorizedkeysfile)"
+  [ "${#names[@]}" -gt 0 ] || return 1
   for user in "${users[@]}"; do
-    # The usual files, whatever sshd reads, and the files sshd reads that user's keys from, at
-    # each login of that user.
+    # The usual files, whatever sshd reads, and the files sshd reads that user's keys from.
     files=("$root${home[$user]}"/.ssh/authorized_keys*)
-    asked=0
-    for login in "${logins[@]}"; do
-      [[ "$login" == "user=$user" || "$login" == "user=$user,"* ]] || continue
-      read -r -a names <<<"$(setting "$login" authorizedkeysfile)"
-      [ "${#names[@]}" -gt 0 ] || return 1
-      asked=1
-      for name in "${names[@]}"; do
-        [ "$name" != none ] || continue
-        file="$(keys_file "$user" "$name")" || return 1
-        files+=("$root$file")
-      done
+    for name in "${names[@]}"; do
+      [ "$name" != none ] || continue
+      file="$(keys_file "$user" "$name")" || return 1
+      files+=("$root$file")
     done
-    [ "$asked" -eq 1 ] || return 1
     for file in "${files[@]}"; do
       [ -e "$file" ] || [ -L "$file" ] || continue
       # grep ends with 1 when every line is empty or a comment, and not when the file cannot be
@@ -439,14 +465,12 @@ harness() {   # harness <command> <its name in versions.toml>: as a student star
 
 failed=0
 
-# sshd's settings, read once, for each login asked. When one cannot be read, none is kept, and
-# each check that needs them fails.
-declare -A settings=()
-logins=()
-sshd_settings || {
-  settings=()
-  logins=("")
-}
+# sshd's command line and its settings, each read once. When one cannot be read, it is kept
+# empty, and each check that needs it fails.
+arguments=()
+settings=""
+sshd_arguments || arguments=()
+sshd_settings || settings=""
 
 check() {   # check <name> <command>...: the check's line. Nothing the command prints is printed.
   local name="$1"
@@ -468,6 +492,7 @@ check sshd-authorized-keys-command sshd_setting authorizedkeyscommand "$eic_comm
 check sshd-authentication-methods sshd_setting authenticationmethods publickey
 check sshd-password-authentication sshd_setting passwordauthentication no
 check sshd-kbd-interactive-authentication sshd_setting kbdinteractiveauthentication no
+check sshd-no-match-block sshd_no_match_block
 check host-key-ed25519 host_key_ed25519
 check host-keys-after-boot host_keys_after_boot
 check no-authorized-key no_authorized_key
