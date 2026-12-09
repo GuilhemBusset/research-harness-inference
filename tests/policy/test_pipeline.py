@@ -132,7 +132,9 @@ Rules hold those two, and every action:
   the app's managed policies it names, and those of every policy of any template
   (`AWS::IAM::Policy`, `AWS::IAM::ManagedPolicy`, `AWS::IAM::RolePolicy`) that names the role, by
   a reference, by an import or by the name the role is given; a name that deployment chooses may
-  be any role's, and so may an action that is not written out be a start. One other role is
+  be any role's, and an action or a resource that is not written out, which deployment chooses
+  (a parameter of the template, a condition, a dynamic reference), may be the write or the start,
+  and the parameter or the instance. One other role is
   admitted, the execution role of the hosts' image, only for a build (agent hosts design,
   sections 4.2 and 8.4): a role that the service imagebuilder.amazonaws.com alone may assume,
   whatever its tags, each of whose statements that may start an instance, on any resource, names
@@ -1442,24 +1444,25 @@ def held_by(
     return statements
 
 
-def names_a_start(statement: Mapping[str, Any]) -> bool:
-    """Whether a statement names an action that may start an instance, read as IAM reads it.
+def may_name(statement: Mapping[str, Any], actions: tuple[str, ...]) -> bool:
+    """Whether a statement names an action that may be one of `actions`, read as IAM reads it.
     `NotAction` may name one, and so may an action that is not written out, which deployment
-    chooses."""
+    chooses: a parameter of the template, a condition, a dynamic reference."""
     if "Action" not in statement:
         return True
     return any(
-        not isinstance(action, str) or DYNAMIC in action or fnmatch.fnmatchcase(start.lower(), action.lower())
+        not isinstance(action, str) or DYNAMIC in action or fnmatch.fnmatchcase(wanted.lower(), action.lower())
         for action in as_list(statement["Action"])
-        for start in INSTANCE_STARTS
+        for wanted in actions
     )
 
 
-def may_start_an_instance(statement: Mapping[str, Any]) -> bool:
-    """Whether a statement that does not deny may start an instance: it names an action that may
-    start one, and a resource that may be an instance, read as `reaches` reads one. `NotResource`
-    may name one, and so may a resource that deployment chooses."""
-    if not names_a_start(statement):
+def may_reach(statement: Mapping[str, Any], actions: tuple[str, ...], arn: str) -> bool:
+    """Whether a statement that does not deny may reach one of `actions` on a resource of an ARN
+    the pattern `arn` matches: it names an action that may be one of them, as `may_name` reads
+    it, and a resource that may be such a one, read as `reaches` reads one. `NotResource` may
+    name one, and so may a resource that deployment chooses."""
+    if not may_name(statement, actions):
         return False
     if "Resource" not in statement:
         return True
@@ -1467,16 +1470,27 @@ def may_start_an_instance(statement: Mapping[str, Any]) -> bool:
         text = arn_text(resource)
         if text is None or DYNAMIC in text:
             return True
-        if overlaps(INSTANCE_ARN, re.sub(r"\$\{[^}]*\}", "*", PSEUDO_FIELD.sub(FIELD, text))):
+        if overlaps(arn, re.sub(r"\$\{[^}]*\}", "*", PSEUDO_FIELD.sub(FIELD, text))):
             return True
     return False
 
 
+def names_a_start(statement: Mapping[str, Any]) -> bool:
+    """Whether a statement names an action that may start an instance."""
+    return may_name(statement, INSTANCE_STARTS)
+
+
+def may_start_an_instance(statement: Mapping[str, Any]) -> bool:
+    """Whether a statement that does not deny may start an instance."""
+    return may_reach(statement, INSTANCE_STARTS, INSTANCE_ARN)
+
+
 def writes_an_image_parameter(templates: Templates, path: str, role: str) -> bool:
     """Whether a role may write a pool's image parameter: by a statement it holds anywhere in the
-    app, or by a policy the test cannot read."""
+    app, an action or a resource that is not written out being one that may, or by a policy the
+    test cannot read."""
     held = held_by(templates, path, role)
-    return held is None or any(reaches(statement, PARAMETER_WRITES, IMAGE_PARAMETER_ARN) for statement, _ in held)
+    return held is None or any(may_reach(statement, PARAMETER_WRITES, IMAGE_PARAMETER_ARN) for statement, _ in held)
 
 
 def starts_an_instance(templates: Templates, path: str, role: str) -> bool:
@@ -3626,7 +3640,9 @@ A_GROUP_BY_ITS_OWN_NAME = "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::Accou
         pytest.param(
             a_build(of_ec2("security-group/{{resolve:ssm:/example/group}}")), False, id="a group read from the account"
         ),
-        pytest.param(a_build(BUILD_ID, action={"Ref": "Chosen"}), True, id="an action chosen at deployment"),
+        pytest.param(
+            a_build(a_group_s_arn(BUILD_ID), action={"Ref": "Chosen"}), True, id="an action chosen at deployment"
+        ),
         pytest.param(
             a_build(of_ec2("launch-template/*"), action={"Ref": "Chosen"}),
             False,
@@ -3661,6 +3677,13 @@ def test_admits_the_image_execution_role_only_for_a_build(given: dict[str, dict[
     # write an image parameter too.
     assert (("build.template.json", "Role", STARTS_INSTANCES) in promotion_breaches(given)) is not admitted
     assert not admitted or promotion_breaches(given) == []
+
+
+def test_an_action_chosen_at_deployment_on_a_group_s_id_alone_may_write_an_image_parameter() -> None:
+    # The start is a build's. The action may be the write of a parameter too, and a group's ID
+    # alone, which is no ARN of EC2, is read as any resource for the rule on the image parameters.
+    given = a_build(BUILD_ID, action={"Ref": "Chosen"})
+    assert promotion_breaches(given) == [("build.template.json", "Role", WRITES_IMAGES)]
 
 
 def a_group_tagged(key: Any) -> dict[str, dict[str, Any]]:
@@ -3734,6 +3757,50 @@ def test_reads_a_write_of_an_image_parameter_in_every_policy_that_names_the_role
         "Resource": {"Fn::Sub": image},
     }
     assert promotion_breaches(given) == [("build.template.json", "Role", WRITES_IMAGES)], form
+
+
+def an_image_parameter_write(form: str, **statement: Any) -> dict[str, dict[str, Any]]:
+    """A build whose role holds, by a policy attached in `form`, a statement on the mock pool's
+    image parameter, with `statement` in place of what it names."""
+    given = attached_as(form, BUILD_ID)
+    home, other = given["build.template.json"], given["other.template.json"]
+    for template in (home, other):
+        # A parameter of each template that only a write of a parameter may fill.
+        template.setdefault("Parameters", {})["Operation"] = {"Type": "String", "AllowedValues": ["ssm:PutParameter"]}
+    policy = next(held["Policy"] for held in (home["Resources"], other["Resources"]) if "Policy" in held)
+    image = {"Fn::Sub": "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/rhi/images/mock"}
+    written_out = {"Effect": "Allow", "Action": "ssm:PutParameter", "Resource": image}
+    policy["Properties"]["PolicyDocument"]["Statement"] = [
+        {key: value for key, value in (written_out | statement).items() if value is not None}
+    ]
+    return given
+
+
+@pytest.mark.parametrize("form", FORMS)
+@pytest.mark.parametrize(
+    "statement",
+    [
+        pytest.param({"Action": {"Ref": "Operation"}}, id="an action chosen at deployment"),
+        pytest.param({"Action": ["ssm:GetParameter", {"Ref": "Operation"}]}, id="one action of several chosen so"),
+        pytest.param({"Action": {"Fn::If": ["Writes", "ssm:PutParameter", "ssm:GetParameter"]}}, id="a condition"),
+        pytest.param({"Action": "{{resolve:ssm:/example/operation}}"}, id="an action read from the account"),
+        pytest.param({"Action": "ssm:Put*"}, id="a wildcard action"),
+        pytest.param({"Action": None, "NotAction": "iam:*"}, id="every action but some"),
+        pytest.param({"Resource": {"Ref": "Operation"}}, id="a resource chosen at deployment"),
+        pytest.param({"Resource": "{{resolve:ssm:/example/parameter}}"}, id="a resource read from the account"),
+        pytest.param({"Resource": None, "NotResource": "arn:aws:s3:::example"}, id="every resource but some"),
+    ],
+)
+def test_a_write_of_an_image_parameter_that_is_not_written_out_is_one(form: str, statement: dict[str, Any]) -> None:
+    # What deployment chooses may be the write: only the promotion job may hold it. The role may
+    # be refused for its start too, where the statement may be one.
+    given = an_image_parameter_write(form, **statement)
+    assert ("build.template.json", "Role", WRITES_IMAGES) in promotion_breaches(given)
+
+
+@pytest.mark.parametrize("form", FORMS)
+def test_a_read_of_an_image_parameter_is_no_write(form: str) -> None:
+    assert promotion_breaches(an_image_parameter_write(form, Action=["ssm:GetParameter", "ssm:GetParameters"])) == []
 
 
 @pytest.mark.parametrize("form", FORMS)
