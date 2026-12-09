@@ -6,7 +6,9 @@ spike S13 runs against, a connect role and an SSH document with its port fixed
 (`rhi.hosts.connect`), the enrolment document, the one command that makes a host ready
 (`rhi.hosts.enrolment`), and the image with what it is built from: its archive, its two Image
 Builder components and its recipe, and the infrastructure configuration its build runs in
-(`rhi.hosts.image`). Each later construct of the fixture is added beside them.
+(`rhi.hosts.image`), and the launch template of a host, which names that image and the hosts'
+instance profile (`rhi.hosts.launch_template`). Each later construct of the fixture is added
+beside them. Nothing in the stack launches a host.
 
 **The image is built in the stack's deployment.** The deployment that creates the image, or
 replaces it because a file of `services/hosts/image/` or of the CLI changed, starts a build and
@@ -34,7 +36,8 @@ would unparked. The connect role and the SSH document go too: no host runs in a 
 nothing would use them, and a parked stage may keep roles and not documents. The enrolment
 document goes for the same reason: a parked stage has no host to enrol. Nothing of `rhi.hosts.image`
 is built: a parked stage holds no archive, no component and no recipe, and no infrastructure
-configuration, build's security group or image. Unparking builds the image again.
+configuration, build's security group or image. Unparking builds the image again. The launch
+template goes with the image and the profile it names: a parked stage holds no launch template.
 """
 
 from __future__ import annotations
@@ -47,6 +50,7 @@ from rhi.hosts.connect import Connect
 from rhi.hosts.enrolment import HostEnrolment
 from rhi.hosts.image import Image, ImageRecipe
 from rhi.hosts.image_roles import ImageRoles
+from rhi.hosts.launch_template import HostLaunchTemplate
 from rhi.hosts.role import HostRole
 from rhi.hosts.seats import Seats
 
@@ -66,10 +70,11 @@ class HostsStack(cdk.Stack):
     role with its instance profile, as `host_role`, the roles and the log group of the image's
     build, as `image_roles`, the connect role with the SSH document, as `connect`, the enrolment
     document, as `enrolment`, the image's recipe with its two components and its archive, as
-    `image_recipe`, and the image with where its build runs, as `image`. Of `config`, `parked` and
-    `domain` are read, the domain for the address the enrolment document carries: parked, the seats
-    and the build's log group are the same, `host_role`, `connect`, `enrolment`, `image_recipe` and
-    `image` are None and `image_roles` holds no role."""
+    `image_recipe`, the image with where its build runs, as `image`, and the launch template of a
+    host, as `launch_template`. Of `config`, `parked` and `domain` are read, the domain for the
+    address the enrolment document carries: parked, the seats and the build's log group are the
+    same, `host_role`, `connect`, `enrolment`, `image_recipe`, `image` and `launch_template` are
+    None and `image_roles` holds no role."""
 
     def __init__(self, scope: Construct, construct_id: str, *, config: Config, network: NetworkStack) -> None:
         super().__init__(scope, construct_id)
@@ -93,4 +98,11 @@ class HostsStack(cdk.Stack):
             None
             if self.image_recipe is None
             else Image(self, "HostImage", vpc=network.vpc, recipe=self.image_recipe, roles=self.image_roles)
+        )
+        # The one launch template, after the image it names, with the hosts' profile. None while
+        # parked: neither exists then.
+        self.launch_template = (
+            None
+            if self.image is None or self.host_role is None
+            else HostLaunchTemplate(self, "LaunchTemplate", image=self.image, role=self.host_role)
         )

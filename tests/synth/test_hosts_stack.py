@@ -92,11 +92,13 @@ def test_two_seats_each_admit_only_themselves(hosts: dict[str, Any]) -> None:
         }, name
         (egress,) = group["SecurityGroupEgress"]
         assert {k: v for k, v in egress.items() if k != "Description"} == {"CidrIp": "0.0.0.0/0", "IpProtocol": "-1"}
-    # No other resource of EC2 but the one group of the image's builds: no rule beside each
-    # seat's own, so no inbound rule on that group.
+    # No other resource of EC2 but the one group of the image's builds and the one launch template
+    # of a host (`test_hosts_launch_template.py`): no rule beside each seat's own, so no inbound
+    # rule on that group.
     of_ec2 = {name for name, resource in hosts["Resources"].items() if resource["Type"].startswith("AWS::EC2::")}
     (build_group,) = of_type(hosts, GROUP).keys() - groups.keys()
-    assert of_ec2 == groups.keys() | rules.keys() | {build_group}
+    (launch_template,) = of_type(hosts, "AWS::EC2::LaunchTemplate")
+    assert of_ec2 == groups.keys() | rules.keys() | {build_group, launch_template}
 
 
 def test_the_stack_imports_the_vpc_id_and_the_builds_subnet_and_nothing_else(
