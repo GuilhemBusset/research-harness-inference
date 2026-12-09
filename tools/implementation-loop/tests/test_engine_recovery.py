@@ -759,6 +759,43 @@ class ResumeTests(RecoveryCase):
         self.assertEqual(len(self.events("merge_found_on_resume")), 1)
         self.assertEqual(len([c for c in self.gh.calls if c[0] == "merge_pr"]), 1, "never merged twice")
 
+    def test_a_commit_made_after_the_certificate_is_verified_before_it_is_pushed(self):
+        """A certified head goes straight to land. If the run stopped there and the branch gained a
+        commit meanwhile, the resumed land step pushes nothing until that new head is verified."""
+        self.add_work(2, "docs/a.txt", "alpha")
+        self.epic(2)
+
+        def stop_at_land(engine, n):
+            (self.store_dir() / "STOP").write_text("stop\n")
+
+        with mock.patch.object(Engine, "_step_land", stop_at_land):
+            self.run_engine()
+        (self.store_dir() / "STOP").unlink()
+        st = self.store.issue(2)
+        self.assertEqual(st.phase, Phase.LAND)
+        certified = present(st.certified_sha)
+        wt = Path(present(st.worktree))
+        (wt / "docs/b.txt").write_text("added while the run was stopped\n")
+        git("add", "docs/b.txt", cwd=wt)
+        git("commit", "-qm", "an edit made while the run was stopped", cwd=wt)
+        later = git("rev-parse", "HEAD", cwd=wt).strip()
+
+        real_push, pushed = Workspace.push, []
+
+        def push(ws, path):
+            head = ws.head(path)
+            verified = [e["head"] for e in self.events("verified") if e["ok"]]
+            pushed.append((head, head in verified))
+            return real_push(ws, path)
+
+        with mock.patch.object(Workspace, "push", push):
+            self.run_engine(agents=FakeAgents(self.scripts))
+        self.assertEqual(self.phase(2), Phase.DONE)
+        changed = self.events("head_changed_after_certificate")
+        self.assertEqual([(e["certified"], e["head"]) for e in changed], [(certified, later)])
+        self.assertTrue(pushed)
+        self.assertEqual([ok for _, ok in pushed], [True] * len(pushed), "nothing pushed before it was verified")
+
     def test_a_branch_lost_after_shipping_rebased_it_is_restored_at_the_verified_tip(self):
         """Shipping rebases an unpublished branch when main moved, so the recorded examined and
         certified heads are no longer in the verified tip's history; they must not block
