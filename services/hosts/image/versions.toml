@@ -1,0 +1,87 @@
+# The pins of the agent hosts' image (docs/design/agent-hosts.md, section 4.2): one full version
+# for each package and tool install.sh installs, and the moment of Ubuntu's archive it reads.
+# install.sh names no version itself, and the image's test reads its pins here too. Raising one is
+# a pull request that changes this file.
+#
+# The file keeps to one form, `key = "value"` under a `[table]`, because install.sh reads it with
+# awk on a machine that has no TOML parser yet (tests/unit/hosts/test_image_files.py holds it to
+# that form).
+#
+# `read` is the day a version was read. A tool that its project publishes is pinned at its newest
+# release that had been published for at least 7 days on that day, the cooling-off of the system
+# design's section 17: the newest of all when that one is old enough, and otherwise the one before
+# it, with the newer one named beside the pin. Every download is for x86-64, the hosts'
+# architecture.
+
+# Ubuntu's archive as it was at one moment, in the notation of Ubuntu's snapshot service
+# (snapshot.ubuntu.com). The apt of 24.04 reads the snapshot of the moment `APT::Snapshot` names
+# in place of an archive whose snapshots it knows where to find, Ubuntu's own mirrors among them
+# (apt-get(8), sources.list(5) and apt.conf(5), `Acquire::Snapshots::URI`), so every package of
+# the archive, with what it depends on, is installed at the version the archive held at that
+# moment. The image a build starts from must not be newer than the moment: apt does not take a
+# package back to an older version, and a package of the snapshot that needs one would not
+# install. Moving the moment moves the pins of [ubuntu.packages] with it.
+[ubuntu]
+snapshot = "20261209T000000Z"
+read = "2026-12-09"
+
+# The packages of Ubuntu's archive, each at the full version the snapshot's indices give it: the
+# newest of the pockets noble, noble-updates and noble-security at that moment. python3 is the
+# hosts' Python, build-essential the compiler toolchain, openssh-server the SSH server;
+# ca-certificates and curl are what install.sh downloads the rest with.
+[ubuntu.packages]
+ca-certificates = "20261130ubuntu0.24.04.1"
+curl = "8.5.0-2ubuntu10.16"
+python3 = "3.12.3-0ubuntu2.1"
+git = "1:2.43.0-1ubuntu7.5"
+tmux = "3.4-1ubuntu0.2"
+build-essential = "12.10ubuntu1"
+openssh-server = "1:9.6p1-3ubuntu13.20"
+
+# Docker Engine with its Compose plugin, as Docker's packages for Ubuntu 24.04, downloaded from
+# the pool of download.docker.com: the engine and its command of release 29.10.1 (2026-11-24),
+# Buildx 0.39.1 (2026-11-19), Compose 5.8.1 (2026-11-27) and Docker's package of containerd 2.4.2
+# (its file dated 2026-11-12). Each is the newest version Docker's index for noble lists, and the
+# last of the five files reached the pool on 2026-12-02. containerd 2.4.3, published 2026-12-03,
+# was not 7 days old and Docker had not packaged it.
+[docker]
+read = "2026-12-09"
+
+[docker.packages]
+"containerd.io" = "2.4.2-4~ubuntu.24.04~noble"
+docker-ce = "5:29.10.1-1~ubuntu.24.04~noble"
+docker-ce-cli = "5:29.10.1-1~ubuntu.24.04~noble"
+docker-buildx-plugin = "0.39.1-1~ubuntu.24.04~noble"
+docker-compose-plugin = "5.8.1-1~ubuntu.24.04~noble"
+
+# The GitHub CLI, as the package of its release on GitHub (cli/cli), published 2026-11-25: the
+# newest but one, 2.106.1 of 2026-12-04 being not 7 days old. The project's apt repository lists
+# its newest release only, so a pin there would stop installing at the next release.
+[gh]
+version = "2.106.0"
+read = "2026-12-09"
+
+# uv, as the archive of its release on GitHub (astral-sh/uv), published 2026-12-01: the newest
+# but one, 0.13.13 of 2026-12-04 being not 7 days old.
+[uv]
+version = "0.13.12"
+read = "2026-12-09"
+
+# The Systems Manager agent, as AWS's Debian package of its release (aws/amazon-ssm-agent),
+# published 2026-11-09, the newest. install.sh puts it in the place of the snap Ubuntu's image
+# carries.
+[amazon-ssm-agent]
+version = "3.3.5828.0"
+read = "2026-12-09"
+
+# Node.js and the four harnesses are pinned in spikes/harnesses.py, which records the day each was
+# read: these are that module's NODE_VERSION and the versions of its HARNESSES under their names,
+# and tests/unit/hosts/test_image_files.py holds them to it. A bump moves both.
+[node]
+version = "24.22.3"
+
+[harnesses]
+claude_code = "2.1.323"
+codex = "0.169.0"
+opencode = "1.19.5"
+pi = "1.5.2"
