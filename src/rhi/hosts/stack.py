@@ -1,7 +1,8 @@
 """The hosts stack: what the agent hosts subsystem adds to the stage (agent hosts design, sections
 8.1 and 8.2). In phase H0 it holds the fixture of section 12: here its two seats
-(`rhi.hosts.seats`) and the hosts' instance role with its instance profile (`rhi.hosts.role`),
-and each later construct of the fixture is added beside them.
+(`rhi.hosts.seats`), the hosts' instance role with its instance profile (`rhi.hosts.role`), and
+the two roles of the image's build with the build's log group (`rhi.hosts.image_roles`), and each
+later construct of the fixture is added beside them.
 
 **It reads the VPC, and nothing reads it.** The stack takes the network stack's VPC, by its ID
 alone, and reads nothing else of another stack. It declares no output and exports nothing, so no
@@ -11,8 +12,11 @@ stack reads from it, and the stage deploys it last (`rhi.stage`).
 stack builds the same seats both ways, under the same logical IDs. Parking keeps the VPC under its
 logical ID and its export, so the stack's one import holds both ways and the stage's parked order
 has no entry for it. The instance role and its profile go: the profile is for the launch template,
-which parking removes, and nothing uses the role while parked. A parked stage holds no instance
-profile (`tests/synth/test_parked.py`).
+which parking removes, and nothing uses the role while parked. The two roles of the image's build
+and the build instance's profile go with them, for the same reason: parking removes the image. A
+parked stage holds no instance profile (`tests/synth/test_parked.py`). The build's log group
+stays, under the same logical ID: it has a fixed name, and what a build wrote there expires as it
+would unparked.
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ from typing import TYPE_CHECKING
 
 import aws_cdk as cdk
 
+from rhi.hosts.image_roles import ImageRoles
 from rhi.hosts.role import HostRole
 from rhi.hosts.seats import Seats
 
@@ -36,9 +41,10 @@ SEATS = 2
 
 
 class HostsStack(cdk.Stack):
-    """Holds the seats, as `seats` (`seats.groups`), in the VPC of `network`, and the hosts'
-    instance role with its instance profile, as `host_role`. Of `config` only `parked` is read:
-    parked, the seats are the same and `host_role` is None."""
+    """Holds the seats, as `seats` (`seats.groups`), in the VPC of `network`, the hosts' instance
+    role with its instance profile, as `host_role`, and the roles and the log group of the image's
+    build, as `image_roles`. Of `config` only `parked` is read: parked, the seats and the build's
+    log group are the same, `host_role` is None and `image_roles` holds no role."""
 
     def __init__(self, scope: Construct, construct_id: str, *, config: Config, network: NetworkStack) -> None:
         super().__init__(scope, construct_id)
@@ -49,3 +55,5 @@ class HostsStack(cdk.Stack):
         self.seats = Seats(self, "Seats", vpc=network.vpc, count=SEATS)
         # Neither the role nor its profile while parked: nothing launches a host then.
         self.host_role = None if config.parked else HostRole(self, "InstanceRole")
+        # The build's log group both ways, at one path; its two roles and its profile unless parked.
+        self.image_roles = ImageRoles(self, "Image", parked=config.parked)

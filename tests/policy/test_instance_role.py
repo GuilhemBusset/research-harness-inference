@@ -13,15 +13,20 @@ this test cannot read, and the statements it does carry are held to these rules:
   app tagged `rhi-pool` with the pool's name or named under `/rhi/pools/<own pool>/`, or the ARN
   of a secret named so.
 
-The statements are those of the role's inline policies and of every policy that names the role,
-by reference or by its name, in any template of the app. An action is read as IAM reads it, wildcards included, and
+The statements are those of the role's inline policies and of every policy that names the role
+(`AWS::IAM::Policy`, `AWS::IAM::ManagedPolicy`, `AWS::IAM::RolePolicy`), by reference or by its
+name, in any template of the app. A role's name is read as IAM reads it, without regard to case,
+and a name that deployment chooses may be any role's. An action is read as IAM reads it, wildcards
+included, and
 `NotAction` may be any action. A resource the test cannot resolve, `NotResource`, and a policy it
 cannot read count against the role: the rules fail closed.
 
 **The hosts' role allows exactly its five actions** (agent hosts design, sections 4.3 and 8.3). A
 student has `sudo` on a host and can read its role's credentials, so that role may let the Systems
 Manager agent register and open its channels, and nothing else. The hosts' role is the role tagged
-`rhi-instance-role` with the value `hosts`. Its statements, read as above, are held to these rules:
+`rhi-instance-role` with the value `hosts`: IAM reads the key of a role's tag without regard to case,
+and so does this test, and it reads the value as it is written. Its statements, read as above, are
+held to these rules:
 
 - a statement that allows names only the five actions, each by its name: a wildcard, `NotAction`
   and an action that is not written out may each be another action;
@@ -31,7 +36,22 @@ Manager agent register and open its channels, and nothing else. The hosts' role 
   condition, and its wildcard, its `NotAction` that leaves the action out and its action that is
   not written out may each deny it;
 - the app holds one such role, and no more: without the tag a role is not bound, so an app with no
-  role so tagged is refused.
+  role so tagged is refused. A role whose tags are not written out, or one of whose tags has a key
+  or a value that deployment chooses, may carry the tag: it is counted among several, and bound,
+  and it is not the one role the app must hold, whose tag is written out.
+
+**The build instance's role calls no action of DynamoDB and none of EC2** (agent hosts design,
+sections 8.3 and 8.4). A build or test instance of the hosts' image runs what the recipe installs,
+and its role may do nothing of the hosts table or of the keys, which are DynamoDB tables, nor of
+the seats, which are EC2 security groups. AWS's instance profile policies for a build are not
+attached, as no AWS managed policy is, so the role holds what its module writes out. The build
+instance's role is the role tagged `rhi-instance-role` with the value `image-build`. Beside the
+rules for every instance role, its statements, read as above, are held to these:
+
+- no statement that allows names an action that may be one of DynamoDB or of EC2, read as IAM reads
+  it, wildcards included, on any resource and under any condition: `NotAction` and an action that
+  is not written out may each be one;
+- the app holds one such role, and no more, as for the hosts' role, and its tag is read the same.
 """
 
 from __future__ import annotations
@@ -81,6 +101,8 @@ SESSION_MANAGER_POLICIES = (
     "AmazonSSMManagedEC2InstanceDefaultPolicy",
 )
 AWS_MANAGED = re.compile(r"arn:[^:]+:iam::aws:policy/(.+/)?(?P<name>[^/]+)")
+# The policies of a template that give a role its statements.
+ROLE_POLICIES = ("AWS::IAM::Policy", "AWS::IAM::ManagedPolicy", "AWS::IAM::RolePolicy")
 
 OTHER_PARAMETER = "may read a parameter other than its own pool's"
 CONFIGURATION = "may read the configuration's parameters"
@@ -91,6 +113,12 @@ NOT_READ = "holds a policy the test cannot read"
 OTHER_ACTION = "is the hosts' role, and allows an action other than its five"
 NO_HOSTS_ROLE = "no role is tagged as the hosts' role"
 SEVERAL_HOSTS_ROLES = "is one of several roles tagged as the hosts' role"
+# The value of the build instance's role, and the services it may call no action of.
+IMAGE_BUILD = "image-build"
+BUILD_CALLS_NONE_OF = ("dynamodb", "ec2")
+BUILD_ACTION = "is the build instance's role, and may call an action of DynamoDB or of EC2"
+NO_BUILD_ROLE = "no role is tagged as the build instance's role"
+SEVERAL_BUILD_ROLES = "is one of several roles tagged as the build instance's role"
 
 
 def lacks(action: str) -> str:
@@ -98,6 +126,8 @@ def lacks(action: str) -> str:
 
 
 SUBSTITUTION = re.compile(r"\$\{[^}]*\}")
+# What begins a value that CloudFormation reads from the account when it deploys.
+DYNAMIC = "{{resolve:"
 
 
 class Finding(NamedTuple):
@@ -295,20 +325,21 @@ def instance_roles(templates: Templates) -> list[tuple[str, str]]:
 
 def names(name: Any, path: str, role: tuple[str, str], templates: Templates, exports: Exports) -> bool:
     """Whether an entry of a policy's `Roles`, read in the template at `path`, may name the role:
-    by reference, or by the physical name the role is given. A name chosen at deployment, or one
-    set against a role name the test cannot read, may be any role's."""
+    by reference, or by the physical name the role is given, which IAM reads without regard to
+    case. A name chosen at deployment or read from the account, or one set against a role name the
+    test cannot read, may be any role's."""
     found = target(name, path, templates, exports)
     if found is not None:
         return found == role
     text = written(name, path, templates, exports)
-    if text is None:
+    if text is None or DYNAMIC in text:
         return True
     properties = templates[role[0]]["Resources"][role[1]].get("Properties", {})
     if "RoleName" not in properties:
         # CloudFormation makes the name up when the role is created: no text written before may name it.
         return False
     role_name = written(properties["RoleName"], role[0], templates, exports)
-    return role_name is None or overlaps(text, role_name)
+    return role_name is None or DYNAMIC in role_name or overlaps(text.lower(), role_name.lower())
 
 
 def exports_of(templates: Templates) -> Exports:
@@ -321,7 +352,13 @@ def exports_of(templates: Templates) -> Exports:
 
 
 def tags_of(properties: Mapping[str, Any]) -> dict[Any, Any]:
-    return {tag.get("Key"): tag.get("Value") for tag in properties.get("Tags", []) if isinstance(tag, dict)}
+    """The tags whose key is written out: a key that deployment chooses names no pool."""
+    tags = properties.get("Tags", [])
+    return {
+        tag["Key"]: tag.get("Value")
+        for tag in (tags if isinstance(tags, list) else [])
+        if isinstance(tag, dict) and isinstance(tag.get("Key"), str)
+    }
 
 
 def held(role: tuple[str, str], templates: Templates, exports: Exports) -> tuple[list[tuple[Any, str]], list[str]]:
@@ -349,12 +386,14 @@ def held(role: tuple[str, str], templates: Templates, exports: Exports) -> tuple
             not_read.append(NOT_READ)
     for other, template in templates.items():
         for policy_id, resource in template.get("Resources", {}).items():
-            if resource.get("Type") not in ("AWS::IAM::Policy", "AWS::IAM::ManagedPolicy"):
+            if resource.get("Type") not in ROLE_POLICIES:
                 continue
             policy_properties = resource.get("Properties", {})
-            named = any(
-                names(name, other, role, templates, exports) for name in as_list(policy_properties.get("Roles", []))
+            # The roles of a policy, and the one role of a role policy.
+            given = as_list(policy_properties.get("Roles", [])) + (
+                [policy_properties["RoleName"]] if "RoleName" in policy_properties else []
             )
+            named = any(names(name, other, role, templates, exports) for name in given)
             attached = [
                 target(arn, path, templates, exports) for arn in as_list(properties.get("ManagedPolicyArns", []))
             ]
@@ -416,24 +455,69 @@ def denies(statement: Mapping[str, Any], action: str) -> bool:
     )
 
 
-def hosts_roles(templates: Templates) -> list[tuple[str, str]]:
-    """Every role tagged as the hosts' role, as `(template path, logical ID)`."""
+def chosen_later(value: Any) -> bool:
+    """Whether deployment chooses a tag's key or value: one that is not written out, or that
+    CloudFormation reads from the account."""
+    return not isinstance(value, str) or DYNAMIC in value
+
+
+def is_the_key(key: str) -> bool:
+    """Whether a key written out is `rhi-instance-role`, as IAM reads the key of a role's tag:
+    without regard to case."""
+    return key.lower() == ROLE_TAG.lower()
+
+
+def may_be_tagged(properties: Mapping[str, Any], kind: str) -> bool:
+    """Whether a role carries the tag `rhi-instance-role` with the value `kind`, or may."""
+    tags = properties.get("Tags", [])
+    return not isinstance(tags, list) or any(
+        not isinstance(tag, dict)
+        or (
+            (chosen_later(tag.get("Key")) or is_the_key(tag["Key"]))
+            and (chosen_later(tag.get("Value")) or tag["Value"] == kind)
+        )
+        for tag in tags
+    )
+
+
+def is_tagged(properties: Mapping[str, Any], kind: str) -> bool:
+    """Whether a role is shown to carry the tag `rhi-instance-role` with the value `kind`: its
+    key and its value are written out."""
+    tags = properties.get("Tags", [])
+    return isinstance(tags, list) and any(
+        isinstance(tag, dict)
+        and not chosen_later(tag.get("Key"))
+        and is_the_key(tag["Key"])
+        and tag.get("Value") == kind
+        for tag in tags
+    )
+
+
+def roles_tagged(templates: Templates, kind: str) -> list[tuple[str, str]]:
+    """Every role that is or may be tagged `rhi-instance-role` with the value `kind`, as
+    `(template path, logical ID)`."""
     return [
         (path, logical_id)
         for path, template in templates.items()
         for logical_id, resource in template.get("Resources", {}).items()
-        if resource.get("Type") == "AWS::IAM::Role" and tags_of(resource.get("Properties", {})).get(ROLE_TAG) == HOSTS
+        if resource.get("Type") == "AWS::IAM::Role" and may_be_tagged(resource.get("Properties", {}), kind)
     ]
+
+
+def none_shown(templates: Templates, roles: list[tuple[str, str]], kind: str) -> bool:
+    """Whether none of the roles is shown to carry the tag with the value `kind`: a role that only
+    may carry it does not show the app holds the role the rule binds."""
+    return not any(
+        is_tagged(templates[path]["Resources"][logical_id].get("Properties", {}), kind) for path, logical_id in roles
+    )
 
 
 def hosts_violations(templates: Templates) -> list[Finding]:
     """Every way the templates do not hold one hosts' role that allows exactly its five actions."""
     exports = exports_of(templates)
-    roles = hosts_roles(templates)
-    if not roles:
-        return [Finding("", "", NO_HOSTS_ROLE)]
+    roles = roles_tagged(templates, HOSTS)
     five = {action.lower() for action in HOSTS_ACTIONS}
-    found = []
+    found = [Finding("", "", NO_HOSTS_ROLE)] if none_shown(templates, roles, HOSTS) else []
     for role in roles:
         documents, wrong = held(role, templates, exports)
         if len(roles) > 1:
@@ -462,6 +546,36 @@ def hosts_violations(templates: Templates) -> list[Finding]:
     return list(dict.fromkeys(found))
 
 
+def may_be_of(action: Any, service: str) -> bool:
+    """Whether an action a statement names may be one of the service, read as IAM reads it: one
+    that is not written out, or that CloudFormation reads from the account, may be."""
+    return not isinstance(action, str) or DYNAMIC in action or overlaps(action.lower(), f"{service}:*")
+
+
+def build_violations(templates: Templates) -> list[Finding]:
+    """Every way the templates do not hold one build instance's role that calls no action of
+    DynamoDB and none of EC2."""
+    exports = exports_of(templates)
+    roles = roles_tagged(templates, IMAGE_BUILD)
+    found = [Finding("", "", NO_BUILD_ROLE)] if none_shown(templates, roles, IMAGE_BUILD) else []
+    for role in roles:
+        documents, wrong = held(role, templates, exports)
+        if len(roles) > 1:
+            wrong.append(SEVERAL_BUILD_ROLES)
+        for document, _ in documents:
+            for statement in statements_of(document):
+                if not isinstance(statement, dict) or "Effect" not in statement:
+                    wrong.append(NOT_READ)
+                elif statement["Effect"] != "Deny" and any(
+                    may_be_of(action, service)
+                    for action in as_list(statement.get("Action", [None]))
+                    for service in BUILD_CALLS_NONE_OF
+                ):
+                    wrong.append(BUILD_ACTION)
+        found.extend(Finding(*role, problem) for problem in wrong)
+    return list(dict.fromkeys(found))
+
+
 def test_the_apps_instance_roles_read_only_their_own_pools(templates: Templates) -> None:
     assert instance_roles(templates), "the app has no instance role"
     assert violations(templates) == []
@@ -469,6 +583,12 @@ def test_the_apps_instance_roles_read_only_their_own_pools(templates: Templates)
 
 def test_the_hosts_role_allows_exactly_its_five_actions(templates: Templates) -> None:
     assert hosts_violations(templates) == []
+
+
+def test_the_build_instance_role_calls_no_action_of_dynamodb_or_ec2(templates: Templates) -> None:
+    assert build_violations(templates) == []
+    # The role the rule binds is one the rules for every instance role read too.
+    assert set(roles_tagged(templates, IMAGE_BUILD)) <= set(instance_roles(templates))
 
 
 def built(cdk: ModuleType, build: Any) -> Templates:
@@ -645,6 +765,13 @@ def hosts_template(*roles: list[dict[str, Any]], tag: str = HOSTS) -> Templates:
     return {"built.template.json": {"Resources": resources}}
 
 
+def tagged_only(statements: list[dict[str, Any]], key: Any, value: Any) -> Templates:
+    """One role with the statements, its one tag `key` and `value`."""
+    given = hosts_template(statements)
+    given["built.template.json"]["Resources"]["Role0"]["Properties"]["Tags"] = [{"Key": key, "Value": value}]
+    return given
+
+
 def allow(*actions: str) -> dict[str, Any]:
     return {"Effect": "Allow", "Action": list(actions), "Resource": "*"}
 
@@ -730,7 +857,143 @@ CHANNEL = "ssmmessages:OpenDataChannel"
         pytest.param(
             hosts_template([five()], [five()]), [SEVERAL_HOSTS_ROLES, SEVERAL_HOSTS_ROLES], id="two hosts' roles"
         ),
+        # A role that only may carry the tag does not show the app holds the hosts' role.
+        pytest.param(
+            tagged_only([five()], ROLE_TAG, {"Ref": "Kind"}), [NO_HOSTS_ROLE], id="only a value deployment chooses"
+        ),
     ],
 )
 def test_detects_each_breach_of_the_hosts_role(given: Templates, expected: list[str]) -> None:
     assert [finding.problem for finding in hosts_violations(given)] == expected
+
+
+TABLE = "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/Hosts"
+# What the build instance's role holds: the agent's channels, Image Builder's tooling and its log.
+A_BUILD = [
+    five(),
+    allow("s3:GetObject") | {"Resource": "arn:aws:s3:::ec2imagebuilder*"},
+    allow("logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents") | {"Resource": {"Ref": "Chosen"}},
+]
+
+
+def build_template(*also: dict[str, Any]) -> Templates:
+    return hosts_template([*A_BUILD, *also], tag=IMAGE_BUILD)
+
+
+def as_a_role_policy(given: Templates) -> Templates:
+    """The same templates, the first role's policy written as a role policy."""
+    policy = given["built.template.json"]["Resources"]["Policy0"]
+    policy["Type"] = "AWS::IAM::RolePolicy"
+    (policy["Properties"]["RoleName"],) = policy["Properties"].pop("Roles")
+    return given
+
+
+def with_a_second_tag(key: Any, value: Any) -> Templates:
+    """Two roles, the first the build instance's and the second tagged with `key` and `value`."""
+    given = hosts_template(A_BUILD, A_BUILD, tag=IMAGE_BUILD)
+    given["built.template.json"]["Resources"]["Role1"]["Properties"]["Tags"] = [{"Key": key, "Value": value}]
+    return given
+
+
+def named_by(name: Any) -> Templates:
+    """The build instance's role, named `BuildRole` and allowed an action of EC2 by a role policy
+    that gives `name` as its role's."""
+    given = as_a_role_policy(build_template(allow("ec2:DescribeImages")))
+    held = given["built.template.json"]["Resources"]
+    held["Role0"]["Properties"]["RoleName"] = "BuildRole"
+    held["Policy0"]["Properties"]["RoleName"] = name
+    return given
+
+
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    [
+        pytest.param(build_template(), [], id="its channels, the tooling and its log"),
+        pytest.param(
+            build_template(allow("dynamodb:GetItem") | {"Resource": {"Fn::Sub": TABLE}}),
+            [BUILD_ACTION],
+            id="dynamodb:GetItem on a table",
+        ),
+        pytest.param(
+            build_template(allow("ec2:AuthorizeSecurityGroupIngress")),
+            [BUILD_ACTION],
+            id="ec2:AuthorizeSecurityGroupIngress",
+        ),
+        pytest.param(build_template(allow("dynamodb:*")), [BUILD_ACTION], id="dynamodb:* on every resource"),
+        pytest.param(
+            build_template(allow("ec2:DescribeInstances") | {"Condition": {"Bool": {"aws:SecureTransport": "true"}}}),
+            [BUILD_ACTION],
+            id="an action of EC2 under a condition",
+        ),
+        pytest.param(build_template(allow("e*:Describe*")), [BUILD_ACTION], id="a wildcard that may be of EC2"),
+        pytest.param(
+            build_template({"Effect": "Allow", "NotAction": "iam:*", "Resource": "*"}), [BUILD_ACTION], id="NotAction"
+        ),
+        pytest.param(
+            as_a_role_policy(build_template(allow("dynamodb:GetItem"))),
+            [BUILD_ACTION],
+            id="dynamodb:GetItem in a role policy",
+        ),
+        pytest.param(as_a_role_policy(build_template()), [], id="what it holds, in a role policy"),
+        pytest.param(
+            build_template(allow("{{resolve:ssm:/example/action}}")),
+            [BUILD_ACTION],
+            id="an action read from the account",
+        ),
+        pytest.param(build_template(deny(Action="dynamodb:*")), [], id="an action of DynamoDB denied"),
+        pytest.param(build_template(allow("ecr:GetAuthorizationToken")), [], id="an action of another service"),
+        # A role marked under the same key with another value is not the build instance's role.
+        pytest.param(hosts_template(A_BUILD), [NO_BUILD_ROLE], id="no build instance's role"),
+        pytest.param(
+            hosts_template(A_BUILD, A_BUILD, tag=IMAGE_BUILD),
+            [SEVERAL_BUILD_ROLES, SEVERAL_BUILD_ROLES],
+            id="two build instance's roles",
+        ),
+        pytest.param(
+            with_a_second_tag(ROLE_TAG, {"Ref": "Kind"}),
+            [SEVERAL_BUILD_ROLES, SEVERAL_BUILD_ROLES],
+            id="a second role whose value deployment chooses",
+        ),
+        pytest.param(
+            with_a_second_tag({"Ref": "Key"}, IMAGE_BUILD),
+            [SEVERAL_BUILD_ROLES, SEVERAL_BUILD_ROLES],
+            id="a second role whose key deployment chooses",
+        ),
+        pytest.param(
+            with_a_second_tag(ROLE_TAG.upper(), IMAGE_BUILD),
+            [SEVERAL_BUILD_ROLES, SEVERAL_BUILD_ROLES],
+            id="a second role whose key is written in another case",
+        ),
+        pytest.param(with_a_second_tag(ROLE_TAG, HOSTS), [], id="a second role of another kind"),
+        pytest.param(with_a_second_tag("Name", IMAGE_BUILD), [], id="a second role with the value under another key"),
+        pytest.param(
+            with_a_second_tag(ROLE_TAG, IMAGE_BUILD.upper()), [], id="a second role with the value in another case"
+        ),
+        # A role that only may carry the tag is bound, and does not show the app holds its role.
+        pytest.param(
+            tagged_only(A_BUILD, ROLE_TAG, {"Ref": "Kind"}), [NO_BUILD_ROLE], id="only a value deployment chooses"
+        ),
+        pytest.param(
+            tagged_only(A_BUILD, "{{resolve:ssm:/example/key}}", IMAGE_BUILD),
+            [NO_BUILD_ROLE],
+            id="only a key read from the account",
+        ),
+        pytest.param(
+            tagged_only([*A_BUILD, allow("ec2:DescribeImages")], ROLE_TAG, {"Ref": "Kind"}),
+            [NO_BUILD_ROLE, BUILD_ACTION],
+            id="only a value deployment chooses, and an action of EC2",
+        ),
+        pytest.param(tagged_only(A_BUILD, ROLE_TAG.upper(), IMAGE_BUILD), [], id="its key written in another case"),
+        # A role policy names its role as IAM reads a name.
+        pytest.param(named_by("BuildRole"), [BUILD_ACTION], id="a role policy that names it by its name"),
+        pytest.param(named_by("buildrole"), [BUILD_ACTION], id="a role policy that names it in another case"),
+        pytest.param(
+            named_by("{{resolve:ssm:/example/role-name}}"),
+            [BUILD_ACTION],
+            id="a role policy whose role's name is read from the account",
+        ),
+        pytest.param(named_by("another-role"), [], id="a role policy of another role"),
+    ],
+)
+def test_detects_each_breach_of_the_build_instance_role(given: Templates, expected: list[str]) -> None:
+    assert [finding.problem for finding in build_violations(given)] == expected
