@@ -1,0 +1,23 @@
+# What the role of `src/rhi/hosts/role.py` may do, each action on each resource, with its reason.
+# The file's tables hold only what cdk-nag and the wildcard check read, so the inventory is
+# written here as comments.
+#
+# The hosts' instance role, trusted by EC2, tagged rhi-instance-role with the value hosts, and
+# holding no AWS managed policy (tests/policy/test_instance_role.py):
+# - in its one policy, the five actions of the Systems Manager agent on every resource, which is
+#   the only way AWS grants them: ssm:UpdateInstanceInformation, ssmmessages:CreateControlChannel,
+#   ssmmessages:CreateDataChannel, ssmmessages:OpenControlChannel and
+#   ssmmessages:OpenDataChannel.
+# The five actions are the whole role: a student has sudo on a host and can read the role's
+# credentials, so no later issue grants this role anything
+# (tests/policy/test_instance_role.py holds it to exactly these five).
+
+[nag]
+"AwsSolutions-IAM5[Resource::*]" = "AWS grants the five actions of the Systems Manager agent only on every resource, and the role's one policy holds those five actions alone."
+
+[wildcard_actions]
+"ssm:UpdateInstanceInformation" = "AWS grants this action only on every resource, and the Systems Manager agent of a host registers and reports its status with it."
+"ssmmessages:CreateControlChannel" = "AWS grants this action only on every resource, and the Systems Manager agent of a host opens with it the channel that receives sessions and commands."
+"ssmmessages:CreateDataChannel" = "AWS grants this action only on every resource, and the Systems Manager agent of a host opens with it the channel that carries a session."
+"ssmmessages:OpenControlChannel" = "AWS grants this action only on every resource, and the Systems Manager agent of a host connects with it to its control channel."
+"ssmmessages:OpenDataChannel" = "AWS grants this action only on every resource, and the Systems Manager agent of a host connects with it to a session's data channel."

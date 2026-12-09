@@ -81,7 +81,9 @@ def test_two_seats_each_admit_only_themselves(hosts: dict[str, Any]) -> None:
         }, name
         (egress,) = group["SecurityGroupEgress"]
         assert {k: v for k, v in egress.items() if k != "Description"} == {"CidrIp": "0.0.0.0/0", "IpProtocol": "-1"}
-    assert set(hosts["Resources"]) == groups.keys() | rules.keys()
+    # The seats bring no other resource of EC2: no rule beside each seat's own.
+    of_ec2 = {name for name, resource in hosts["Resources"].items() if resource["Type"].startswith("AWS::EC2::")}
+    assert of_ec2 == groups.keys() | rules.keys()
 
 
 def test_the_stack_imports_the_vpc_id_and_nothing_else(hosts: dict[str, Any], vpc_export: str) -> None:
