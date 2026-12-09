@@ -21,9 +21,10 @@ stage fixed: the launch template by its name, `LAUNCH_TEMPLATE_NAME`; the seats,
 groups that carry the tag `SEAT_TAG`, whose value is the seat's number, and the fixture has `SEATS`
 of them, numbered from 1; the enrolment document by its name, `DOCUMENT_NAME`; the private subnets,
 the subnets of the seats' VPC whose tag `SUBNET_GROUP_TAG` is `PRIVATE`, in the order of their
-zones, and the VPC has one in each of its zones, `ZONES` at least. The modules that hold those
-names import the CDK, which a spike does not need: `tests/unit/spikes/test_hosts_fixture.py` holds
-the copies here equal to them. A parked stage has no launch template and no document.
+zones, and the VPC has one in each zone that holds a subnet of it, `ZONES` at least. The modules
+that hold those names import the CDK, which a spike does not need:
+`tests/unit/spikes/test_hosts_fixture.py` holds the copies here equal to them. A parked stage has
+no launch template and no document.
 
 **The refusals.** Before any launch a script refuses with one sentence of `Refusal`: no credentials
 or no region; a part of the fixture missing; the plugin missing or too old; `ssh` or `ssh-keygen`
@@ -72,10 +73,14 @@ that a termination.
 the sentences of this module: never an instance ID, an address, a launch ID, the region or a line of
 AWS's. An error of the SDK is printed as its class name, on the line of the step it failed: the
 SDK's errors have no one base class, so whatever a call of the SDK raises is one (`CALL_ERRORS`).
-The SDK also writes of its errors, their messages included, to the loggers of `SDK_LOGGERS`, which
-reach whatever handler the script has set: inside the `with` block they are silent. The exceptions
-raised here carry a refusal or a cause, and no text of AWS's either. The command takes no argument,
-and one it is given is refused with a sentence that does not repeat it.
+The SDK also writes what it sends, signed with the session's credentials, what it receives and the
+errors it meets, with their text, to Python's logging, on loggers of its own that a handler can be
+set on at any depth, and Python prints a warning with the path of the file that gave it. So inside
+the `with` block logging and warnings are off, the whole process's and whatever their
+configuration, as `spikes/s15_image_build.py` has them while it reads: a script says what it has to
+with `print`. The exceptions raised here carry a refusal or a cause, and no text of AWS's either.
+The command takes no argument, and one it is given is refused with a sentence that does not repeat
+it.
 
 **Run alone**, it is the owner's first check that the fixture and the machine are ready:
 
@@ -111,6 +116,7 @@ import signal
 import subprocess
 import sys
 import time
+import warnings
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, NoReturn, Self
@@ -203,9 +209,6 @@ _VERSION = re.compile(r"\d+(\.\d+){3}")
 # a `ClientError`, most others a `BotoCoreError`, an answer it cannot read neither. So any exception
 # of a call is the SDK's, and is printed as its class name. A signal is not one: `Interrupted`.
 CALL_ERRORS = (Exception,)
-# The loggers the SDK writes to, with the text of its errors: silent while a script runs.
-SDK_LOGGERS = ("boto3", "botocore", "urllib3")
-SILENT = logging.CRITICAL + 1
 
 
 class Refusal(StrEnum):
@@ -401,19 +404,17 @@ def find_fixture(clients: Clients) -> Fixture:
     if len(seats) != len(groups) or not set(range(1, SEATS + 1)) <= set(seats):
         raise Refused(Refusal.NO_FIXTURE)
     (network,) = networks
+    # Every subnet of the seats' VPC, of whatever group: they show the zones the VPC spans.
+    every = list(pages(clients.ec2.describe_subnets, "Subnets", Filters=[{"Name": "vpc-id", "Values": [network]}]))
     subnets = sorted(
-        pages(
-            clients.ec2.describe_subnets,
-            "Subnets",
-            Filters=[
-                {"Name": "vpc-id", "Values": [network]},
-                {"Name": f"tag:{SUBNET_GROUP_TAG}", "Values": [PRIVATE]},
-            ],
-        ),
+        (subnet for subnet in every if tag_of(subnet, SUBNET_GROUP_TAG) == PRIVATE),
         key=lambda subnet: (subnet.get("AvailabilityZone", ""), subnet["SubnetId"]),
     )
-    # The VPC has a private subnet in each of its zones: fewer zones than it spans is a part missing.
-    if len({subnet.get("AvailabilityZone") for subnet in subnets} - {None}) < ZONES:
+    # The VPC has a private subnet in each of its zones, `ZONES` at least: a zone of the VPC with
+    # none, or fewer zones than that, is a part missing.
+    zones = {subnet.get("AvailabilityZone") for subnet in every} - {None}
+    private = {subnet.get("AvailabilityZone") for subnet in subnets} - {None}
+    if len(private) < ZONES or private != zones:
         raise Refused(Refusal.NO_FIXTURE)
     return Fixture(seats=seats, subnets=[subnet["SubnetId"] for subnet in subnets])
 
@@ -552,7 +553,9 @@ class Script:
         self._unsettled: dict[str, float | None] = {}
         self._ending = False
         self._handlers: dict[signal.Signals, Any] = {}
-        self._loggers: dict[str, tuple[int, bool]] = {}
+        # What logging and warnings were before the block turned them off.
+        self._logging: int | None = None
+        self._warnings: warnings.catch_warnings[None] | None = None
 
     @property
     def clients(self) -> Clients:
@@ -598,20 +601,23 @@ class Script:
             raise Interrupted(number)
 
     def _silence(self) -> None:
-        """Silence the SDK's loggers until the block ends: what they write of an error holds its
-        message, and reaches any handler the script has set."""
-        for name in SDK_LOGGERS:
-            logger = logging.getLogger(name)
-            self._loggers[name] = (logger.level, logger.propagate)
-            logger.setLevel(SILENT)
-            logger.propagate = False
+        """Turn Python's logging and its warnings off until the block ends, whatever their
+        configuration. The SDK logs each request it sends, with the session's credentials, each
+        answer, and its errors with their text, on loggers that may each have a handler and a level
+        of their own: turning off the process's logging reaches them all, those made later too."""
+        self._logging = logging.root.manager.disable
+        logging.disable(logging.CRITICAL)
+        self._warnings = warnings.catch_warnings()
+        self._warnings.__enter__()
+        warnings.simplefilter("ignore")
 
     def _restore(self) -> None:
-        for name, (level, propagate) in self._loggers.items():
-            logger = logging.getLogger(name)
-            logger.setLevel(level)
-            logger.propagate = propagate
-        self._loggers = {}
+        if self._warnings is not None:
+            self._warnings.__exit__(None, None, None)
+            self._warnings = None
+        if self._logging is not None:
+            logging.disable(self._logging)
+            self._logging = None
         for number, handler in self._handlers.items():
             signal.signal(number, handler)
         self._handlers = {}

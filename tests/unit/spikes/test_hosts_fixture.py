@@ -21,8 +21,9 @@ import signal
 import subprocess
 import sys
 import time
+import warnings
 from fnmatch import fnmatchcase
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from typing import Any, NoReturn
 from urllib.parse import parse_qs
@@ -73,6 +74,8 @@ PUBLIC_ADDRESS = "198.51.100.23"
 # What the service says with an error: a sentence of its own, which names an instance and an address.
 NAMED = an_id("i", "an instance the service names")
 MESSAGE = f"The request was refused by the service, which said so at length: {NAMED} at {PUBLIC_ADDRESS}."
+# What stands for the session token of the owner's credentials, which the SDK sends with each call.
+TOKEN = "a-stand-in-for-the-token-of-a-session"
 
 
 def tags(**values: str) -> list[dict[str, str]]:
@@ -275,14 +278,20 @@ class Wired(Ec2):
     handling of an answer, its retries included, is then part of what a test sees. The stand-in
     answers each request the SDK sends, in place of the network. `wire` holds the subnet and the
     client token of each request, and `garbled` what an answer the SDK cannot read holds in place
-    of the instance EC2 started."""
+    of the instance EC2 started. With a `token`, the client signs each request as a session whose
+    token it is, and `tokens` holds the one each request carried."""
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, token: str | None = None) -> None:
         super().__init__()
         self.wire: list[tuple[str, str]] = []
+        self.tokens: list[str] = []
         self.garbled: str | None = None
         self.asked: dict[str, Any] = {}
-        self.sdk = Session().create_client("ec2", region_name=REGION, config=Config(signature_version=UNSIGNED))
+        session = Session()
+        if token is not None:
+            session.set_credentials("a-stand-in-key", "a-stand-in-for-what-signs", token)
+        unsigned = None if token else Config(signature_version=UNSIGNED)
+        self.sdk = session.create_client("ec2", region_name=REGION, config=unsigned)
         self.meta = self.sdk.meta
         monkeypatch.setattr(URLLib3Session, "send", lambda _transport, request: self.answer(request))
 
@@ -295,6 +304,8 @@ class Wired(Ec2):
         sent = {key: value for key, (value,) in parse_qs(body).items()}
         assert sent["Action"] == "RunInstances"
         self.wire.append((sent["NetworkInterface.1.SubnetId"], sent["ClientToken"]))
+        carried = request.headers.get("X-Amz-Security-Token", b"")
+        self.tokens.append(carried.decode() if isinstance(carried, bytes) else carried)
         try:
             (instance,) = super().run_instances(**self.asked)["Instances"]
         except ClientError as error:
@@ -513,6 +524,11 @@ def test_the_launch_call(programs: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     def far_seat(world: World) -> None:
         world.ec2.groups[1]["VpcId"] = ELSEWHERE
 
+    def fourth_zone(world: World, *groups: str) -> None:
+        for group in groups:
+            subnet = {"SubnetId": an_id("subnet", f"{group} d"), "VpcId": NETWORK, "AvailabilityZone": "d"}
+            world.ec2.subnets.append(subnet | {"Tags": tags(**{"aws-cdk:subnet-name": group})})
+
     assert missing(lambda world: world.ec2.templates.clear()) is Refusal.NO_FIXTURE
     assert missing(lambda world: world.ssm.documents.remove(DOCUMENT_NAME)) is Refusal.NO_FIXTURE
     assert missing(lambda world: world.ec2.groups.__delitem__(slice(1, None))) is Refusal.NO_FIXTURE
@@ -522,6 +538,8 @@ def test_the_launch_call(programs: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     assert missing(lambda world: world.ec2.subnets.__delitem__(slice(2, None))) is Refusal.NO_FIXTURE
     # The VPC has a private subnet in each of its three zones: two of them are a part missing.
     assert missing(lambda world: world.ec2.subnets.pop()) is Refusal.NO_FIXTURE
+    # So is a fourth zone of the VPC, which a public subnet shows, with no private subnet.
+    assert missing(lambda world: fourth_zone(world, "Public")) is Refusal.NO_FIXTURE
     assert missing(far_seat) is Refusal.NO_FIXTURE
     assert missing(plugin=None) is Refusal.NO_PLUGIN
     assert missing(plugin="1.2.763.9") is Refusal.NO_PLUGIN
@@ -533,6 +551,11 @@ def test_the_launch_call(programs: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     # A later plugin is compared number by number, and is not missing.
     with World(programs, plugin="1.10.0.0").script():
         pass
+    # A VPC of four zones with a private subnet in each is whole: a launch has four subnets to try.
+    world = World(programs)
+    fourth_zone(world, "Public", "Private")
+    with world.script() as script:
+        assert script.fixture.subnets == [*SUBNETS, an_id("subnet", "Private d")]
 
 
 def test_every_launched_instance_is_terminated(programs: Path) -> None:
@@ -779,7 +802,7 @@ def test_nothing_identifying_is_printed(
     session.get_component("credential_provider").insert_before("env", Stale())
     world = World(programs)
     world.ec2.run_instances = session.create_client("ec2", region_name=REGION).run_instances
-    levels = [logging.getLogger(name).getEffectiveLevel() for name in hosts_fixture.SDK_LOGGERS]
+    logging_was = logging.root.manager.disable
     handler = logging.StreamHandler()
     logging.getLogger().addHandler(handler)
     try:
@@ -788,8 +811,33 @@ def test_nothing_identifying_is_printed(
         logging.getLogger().removeHandler(handler)
     assert "launch: launch_failed in 0.0 s (CredentialRetrievalError)" in printed(world)
     assert not sent, "a call that cannot be signed is not sent"
-    # Afterwards the loggers are as the script had them.
-    assert [logging.getLogger(name).getEffectiveLevel() for name in hosts_fixture.SDK_LOGGERS] == levels
+
+    # The SDK also logs each request it sends, with the session's token, on a logger of its own
+    # that may have its own handler and level, whatever its parents have: nothing reaches it, nor
+    # the recorder of a warning given during a call. Afterwards both are as the script had them.
+    wired = Wired(monkeypatch, token=TOKEN)
+    wired.during["describe_instances"] = lambda: warnings.warn(MESSAGE, stacklevel=1)
+    world = World(programs, ec2=wired)
+    logged = StringIO()
+    handler = logging.StreamHandler(logged)
+    endpoint = logging.getLogger("botocore.endpoint")
+    level = endpoint.level
+    endpoint.setLevel(logging.DEBUG)
+    endpoint.addHandler(handler)
+    try:
+        with warnings.catch_warnings(record=True) as warned:
+            warnings.simplefilter("always")
+            assert world.main() == 0
+            warnings.warn("a warning of the script's own, after the run", stacklevel=1)
+        endpoint.debug("a line of the script's own, after the run")
+    finally:
+        endpoint.removeHandler(handler)
+        endpoint.setLevel(level)
+    assert wired.tokens == [TOKEN], "the request was signed as the session"
+    assert logged.getvalue().splitlines() == ["a line of the script's own, after the run"]
+    assert [str(warning.message) for warning in warned] == ["a warning of the script's own, after the run"]
+    assert logging.root.manager.disable == logging_was
+    printed(world)
 
     world = World(programs)
     world.ec2.reported = lambda instance: instance | {"PublicIpAddress": PUBLIC_ADDRESS}
