@@ -684,45 +684,77 @@ your terminal, then write the outcome yourself.
 ### Hosts step 1. Raise the quota of standard instances
 
 **Needs.** The account's Service Quotas, with the right to ask for an increase, and read access to
-CloudWatch for what the account has in use. The quota is per region.
+CloudWatch for what the account has in use. The class cap the hosts are configured with, and the
+instance type of their image's builds. The quota is per region.
 
 The hosts' family runs under another quota than the GPU pools of step 1: "Running On-Demand Standard
 (A, C, D, H, I, M, R, T, Z) instances", counted in vCPUs. A new account may run 5
 ([evidence](../design/evidence.md), E40). The request is 112 vCPUs at the defaults:
 
-- 96 for the class cap, the most vCPUs the hosts of the class may hold at once (agent hosts
-  design, section 5.5);
-- 16 for what else runs under the same quota: the mock pool's instances, and an image's build and
-  test instances.
+- the class cap, the most vCPUs the hosts of the class may hold at once: 96 at the defaults;
+- what else runs under the same quota, 16 at the defaults for the two together: the mock pool's
+  instances, and an image's build instance and test instance.
 
-The 16 is a round number, and neither a floor nor a ceiling: set that part from what the account
-shows in use. This prints the most vCPUs the account ran under this quota on any of the last
-fourteen days, or `None` when it ran nothing. Read it after a session on the mock pool, so that
-the pool's instances are in the number:
+Neither number is copied from this page: each part is set as follows.
+
+**The class cap.** It is `max_vcpus` (agent hosts design, sections 5.5 and 17). Take the value the
+hosts are configured with: 96 is its default, and a class of another size has another cap. When
+the cap changes later, the request changes by as much, and this step is done again.
+
+**What else runs under the quota.** The 16 is a round number, and neither a floor nor a ceiling:
+it is set from what the account shows in use. The account seldom shows its two parts at once, so
+each is worked out on its own and the two are added.
+
+**The mock pool's instances.** This prints a line for each of the last fourteen days (UTC) on
+which the account ran anything under this quota: the day, then the most vCPUs it had in use at
+once that day.
 
 ```sh
 aws cloudwatch get-metric-statistics --namespace AWS/Usage --metric-name ResourceCount \
   --dimensions Name=Service,Value=EC2 Name=Type,Value=Resource Name=Resource,Value=vCPU \
     Name=Class,Value=Standard/OnDemand \
-  --start-time "$(date -u -d '14 days ago' +%FT%TZ)" --end-time "$(date -u +%FT%TZ)" \
-  --period 86400 --statistics Maximum --query 'max(Datapoints[].Maximum)' --output text
+  --start-time "$(date -u -d '14 days ago' +%F)T00:00:00Z" --end-time "$(date -u +%FT%TZ)" \
+  --period 86400 --statistics Maximum \
+  --query 'sort_by(Datapoints,&Timestamp)[].[Timestamp,Maximum]' --output text
 ```
 
-An image's build and test instances are in that number only once an image has been built. Before
-that, add the vCPUs of one build instance and of one test instance, of the type the hosts stack
-builds its image on (E10-12). The request is 96 plus that sum, whatever it comes to: 112 when the
-sum is 16, less when it is less, more when it is more. Do not round it up, and ask no higher than
-needed. The quota is the bound on number of the trust boundary (agent hosts design, section 8.4):
-it holds whatever the hosts' functions do, a hosts API that was taken over included.
+The reading is the highest number among the days that count. A day counts when:
 
-**Command.** Look the quota's code up by its name, then ask, as step 1 does for the G family. The
-value shown is the request at the defaults; give the one worked out above:
+- a session ran the mock pool with as many instances as it is ever booked for. The pipeline's
+  verification books one, and the pool's `max_instances` allows more: a day that only saw a
+  deployment shows less than the pool can run;
+- no image of the hosts stack was built on it. No day holds a build until the change that adds
+  the image (E10-12) is merged; after that, a deployment that changes the image builds one;
+- no host ran on it. There is none before a first host, and hosts are the class cap's part.
+
+When no day counts, book a session on the mock pool for its `max_instances`, stop it, and read
+again. The reading holds whatever else the account runs under this quota as well, which is right:
+it all counts against the quota.
+
+**An image's build and test instances.** They are added to the reading in every case, and never
+taken as being in it. A build lasts minutes, in a deployment, and the account shows it only while
+it runs: a day's highest number holds it only if the build ran at the moment the pool was at its
+most, which is why a day with a build does not count above. Add the vCPUs of one build instance
+and of one test instance, of the instance type the hosts stack gives its image's builds. That type
+is in the change that adds the image (E10-12), from its pull request on, so the sum does not wait
+for the merge. Count both instances, though the test instance starts after the build instance has
+ended: an instance that was just terminated still counts against the quota for a while (evidence
+E40).
+
+**The request** is the class cap, plus the reading, plus the build instance's vCPUs and the test
+instance's. At the defaults that is 96 and 16, so 112. Ask for the sum, whatever it comes to: less
+than 112 when it is less, more when it is more. Do not round it up, and ask no higher than needed.
+The quota is the bound on number of the trust boundary (agent hosts design, section 8.4): it holds
+whatever the hosts' functions do, a hosts API that was taken over included.
+
+**Command.** Look the quota's code up by its name, then ask, as step 1 does for the G family, with
+the sum worked out above as the value: 112 at the defaults.
 
 ```sh
 aws service-quotas list-service-quotas --service-code ec2 \
   --query "Quotas[?QuotaName=='Running On-Demand Standard (A, C, D, H, I, M, R, T, Z) instances'].[QuotaCode,Value]" --output text
 aws service-quotas request-service-quota-increase --service-code ec2 \
-  --quota-code <quota code> --desired-value 112
+  --quota-code <quota code> --desired-value <vCPUs>
 ```
 
 **Check.** While the request is open, its status, with the first check of step 1 and this quota's
