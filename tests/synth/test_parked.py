@@ -389,10 +389,17 @@ def test_parked_keeps_the_budget_under_its_logical_id(stages: dict[bool, Stage])
 def test_parked_keeps_every_log_group_of_a_fixed_name(stages: dict[bool, Stage]) -> None:
     from rhi.access import issuer
     from rhi.gateway import service
+    from rhi.hosts import image_roles
     from rhi.pools import role, scaler
 
     unparked, parked = fixed_log_groups(stages[False]), fixed_log_groups(stages[True])
-    named = {service.LOG_GROUP_NAME, scaler.LOG_GROUP_NAME, issuer.LOG_GROUP_NAME, role.log_group_name("mock")}
+    named = {
+        service.LOG_GROUP_NAME,
+        scaler.LOG_GROUP_NAME,
+        issuer.LOG_GROUP_NAME,
+        role.log_group_name("mock"),
+        image_roles.LOG_GROUP_NAME,
+    }
     assert named <= unparked.keys()
     assert {name: parked.get(name) for name in unparked} == unparked
 

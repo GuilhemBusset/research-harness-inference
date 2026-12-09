@@ -122,12 +122,33 @@ Rules hold those two, and every action:
   writes one when one of its actions matches `ssm:PutParameter` and one of its resources may name
   a parameter under /rhi/images/, in any partition, region and account, read as above. The job
   writes it only after a canary start on the image passed, so no other path changes the driver
-  under a pinned engine;
+  under a pinned engine. A role's statements are read across the app for this rule, as for the
+  next;
 - no role of any template but the promotion job's may start an instance: a statement starts one
   when one of its actions matches `ec2:RunInstances` or `ec2:StartInstances` and one of its
   resources may name an instance, read as above. Auto Scaling starts a pool's instances with its
   own service-linked role, which no template holds, at the size the scaler alone sets
-  (section 5.1);
+  (section 5.1). For these two rules a role's statements are read across the app: its own, those of
+  the app's managed policies it names, and those of every policy of any template
+  (`AWS::IAM::Policy`, `AWS::IAM::ManagedPolicy`, `AWS::IAM::RolePolicy`) that names the role, by
+  a reference, by an import or by the name the role is given; a name that deployment chooses may
+  be any role's, and an action or a resource that is not written out, which deployment chooses
+  (a parameter of the template, a condition, a dynamic reference), may be the write or the start,
+  and the parameter or the instance. One other role is
+  admitted, the execution role of the hosts' image, only for a build (agent hosts design,
+  sections 4.2 and 8.4): a role that the service imagebuilder.amazonaws.com alone may assume,
+  whatever its tags, each of whose statements that may start an instance, on any resource, names
+  no launch template, and names a security group only by a reference to a group of the app's
+  templates that carries no tag `rhi-seat`. So it starts nothing from the hosts' launch template
+  and nothing in a seat. Here a resource built from a reference to a resource of the app, or
+  from an import of one, is read as that resource, in the template that writes the statement: a
+  group's ID alone, or the ARN of a security group written around it by `Fn::Join` or `Fn::Sub`.
+  A resource the test cannot read, one that deployment chooses, `*`, a pattern of every group or
+  of every launch template, `NotAction`, `NotResource` and a managed policy no template holds,
+  any of AWS's own included, count as naming every one; a group whose tags are not written out,
+  or whose tag's key deployment chooses, is a seat's, and a key written out is read as EC2 reads
+  it, case and all; and a role that Image Builder shares with another principal is a role like
+  any other;
 - a spike job, a CodeBuild project whose build specification runs a script under `spikes/`
   (sections 8.4 and 12), is started by the owner and by nothing else, as the promotion job is: it
   has no webhook, no action of any pipeline runs it, and no EventBridge rule or schedule of any
@@ -457,7 +478,25 @@ INSTANCE_STARTS = ("ec2:RunInstances", "ec2:StartInstances")
 INSTANCE_ARN = f"arn:{FIELD}:ec2:{FIELD}:{FIELD}:instance/*"
 PROMOTION_STARTED = "a promotion job that something other than the owner may start"
 WRITES_IMAGES = "a role other than the promotion job's that may write an image parameter"
-STARTS_INSTANCES = "a role other than the promotion job's that may start an instance"
+STARTS_INSTANCES = (
+    "a role that may start an instance and is neither the promotion job's nor an image's execution role that"
+    " starts one only for a build"
+)
+# The image's execution role: the one service that may assume it, every ARN of a launch template
+# and of a security group, the tag of a seat's group, and what stands for the ID of a security
+# group of the app in a resource read for the admission, which no ARN holds.
+IMAGE_BUILDER_SERVICE = "imagebuilder.amazonaws.com"
+LAUNCH_TEMPLATE_ARN = f"arn:{FIELD}:ec2:{FIELD}:{FIELD}:launch-template/*"
+SECURITY_GROUP_ARN = f"arn:{FIELD}:ec2:{FIELD}:{FIELD}:security-group/*"
+SEAT_TAG = "rhi-seat"
+GROUP = "\x02"
+# A resource that names one group of the app and nothing else: its ID alone, or the ARN of a
+# security group around it, each field of the ARN written out or a pseudo parameter.
+ONE_GROUP = re.compile(rf"(arn:[^:*?]+:ec2:[^:*?]*:[^:*?]*:security-group/)?{GROUP}")
+# The policies that give a role its statements, each with the property that names the role, and
+# what begins a value that CloudFormation reads from the account when it deploys.
+ROLE_POLICIES = {"AWS::IAM::Policy": "Roles", "AWS::IAM::ManagedPolicy": "Roles", "AWS::IAM::RolePolicy": "RoleName"}
+DYNAMIC = "{{resolve:"
 # A spike job: a command of its project's build specification runs a script under `spikes/`. The
 # spikes' one secret, the construct ID of the pool-state table, which its logical ID begins with
 # after its parents' (`src/rhi/pools/tables.py`), and the actions a spike job's role may be allowed,
@@ -1326,9 +1365,268 @@ def names_the_job(value: Any) -> bool:
     return isinstance(value, str) and (value == PROMOTION_PROJECT or f"project/{PROMOTION_PROJECT}" in value)
 
 
+def exported(templates: Templates) -> dict[str, tuple[Any, str]]:
+    """The value each template exports under a name, with the path of the template that exports it."""
+    return {
+        output["Export"]["Name"]: (output.get("Value"), path)
+        for path, template in templates.items()
+        for output in template.get("Outputs", {}).values()
+        if isinstance(output, dict) and isinstance(output.get("Export", {}).get("Name"), str)
+    }
+
+
+def referred_to(value: Any, path: str, templates: Templates) -> tuple[str, str] | None:
+    """The resource of the app that a value of the template at `path` names by `Ref`, there or
+    through an import, as `(template path, logical ID)`."""
+    if isinstance(value, dict) and len(value) == 1:
+        ((function, argument),) = value.items()
+        if function == "Ref" and isinstance(argument, str) and argument in templates[path].get("Resources", {}):
+            return path, argument
+        if function == "Fn::ImportValue" and isinstance(argument, str) and argument in (exports := exported(templates)):
+            return referred_to(*exports[argument], templates)
+    return None
+
+
+def may_name_the_role(name: Any, where: str, templates: Templates, role: tuple[str, str]) -> bool:
+    """Whether what a policy of the template at `where` gives as a role's name may name the role:
+    by a reference to it, there or through an import, or by the name the role is given. A name
+    that is not written out, which deployment chooses, may be any role's, and so may a name
+    written out against a role whose own is not."""
+    found = referred_to(name, where, templates)
+    if found is not None:
+        return found == role
+    if not isinstance(name, str) or DYNAMIC in name:
+        return True
+    properties = templates[role[0]]["Resources"][role[1]].get("Properties", {})
+    if "RoleName" not in properties:
+        # CloudFormation makes the name up when the role is created: no text written before names it.
+        return False
+    given = properties["RoleName"]
+    return not isinstance(given, str) or DYNAMIC in given or given.lower() == name.lower()
+
+
+def held_by(
+    templates: Templates, path: str, role: str, *, known: re.Pattern[str] | None = WRITES_LOGS_ONLY
+) -> list[tuple[Mapping[str, Any], str]] | None:
+    """Every statement a role holds that does not deny, across the app, each with the path of the
+    template that writes it, where its references are read: those of the role's own policies, of
+    the managed policies of the app that the role names, and of every policy of any template, of
+    one of `ROLE_POLICIES`, that may name the role. None when one cannot be read: a managed policy
+    that no template of the app holds, other than those whose ARN `known` matches, whose
+    statements the caller knows, or a document or a statement that is not written out."""
+    properties = templates[path]["Resources"][role].get("Properties", {})
+    inline, managed = properties.get("Policies", []), properties.get("ManagedPolicyArns", [])
+    if not isinstance(inline, list) or not isinstance(managed, list):
+        return None
+    documents = [(policy.get("PolicyDocument") if isinstance(policy, dict) else None, path) for policy in inline]
+    for arn in managed:
+        if known is not None and known.fullmatch(written(arn) or ""):
+            continue
+        found = referred_to(arn, path, templates)
+        policy = templates[found[0]]["Resources"][found[1]] if found is not None else {}
+        if found is None or policy.get("Type") != "AWS::IAM::ManagedPolicy":
+            return None
+        documents.append((policy.get("Properties", {}).get("PolicyDocument"), found[0]))
+    for kind, key in ROLE_POLICIES.items():
+        for where, _, policy, _ in resources(templates, kind):
+            named = as_list(policy[key]) if key in policy else []
+            if any(may_name_the_role(name, where, templates, (path, role)) for name in named):
+                documents.append((policy.get("PolicyDocument"), where))
+    statements = []
+    for document, where in documents:
+        if not isinstance(document, dict) or not isinstance(document.get("Statement"), (dict, list)):
+            return None
+        for statement in as_list(document["Statement"]):
+            if not isinstance(statement, dict):
+                return None
+            if statement.get("Effect") != "Deny":
+                statements.append((statement, where))
+    return statements
+
+
+def may_name(statement: Mapping[str, Any], actions: tuple[str, ...]) -> bool:
+    """Whether a statement names an action that may be one of `actions`, read as IAM reads it.
+    `NotAction` may name one, and so may an action that is not written out, which deployment
+    chooses: a parameter of the template, a condition, a dynamic reference."""
+    if "Action" not in statement:
+        return True
+    return any(
+        not isinstance(action, str) or DYNAMIC in action or fnmatch.fnmatchcase(wanted.lower(), action.lower())
+        for action in as_list(statement["Action"])
+        for wanted in actions
+    )
+
+
+def may_reach(statement: Mapping[str, Any], actions: tuple[str, ...], arn: str) -> bool:
+    """Whether a statement that does not deny may reach one of `actions` on a resource of an ARN
+    the pattern `arn` matches: it names an action that may be one of them, as `may_name` reads
+    it, and a resource that may be such a one, read as `reaches` reads one. `NotResource` may
+    name one, and so may a resource that deployment chooses."""
+    if not may_name(statement, actions):
+        return False
+    if "Resource" not in statement:
+        return True
+    for resource in as_list(statement["Resource"]):
+        text = arn_text(resource)
+        if text is None or DYNAMIC in text:
+            return True
+        if overlaps(arn, re.sub(r"\$\{[^}]*\}", "*", PSEUDO_FIELD.sub(FIELD, text))):
+            return True
+    return False
+
+
+def names_a_start(statement: Mapping[str, Any]) -> bool:
+    """Whether a statement names an action that may start an instance."""
+    return may_name(statement, INSTANCE_STARTS)
+
+
+def may_start_an_instance(statement: Mapping[str, Any]) -> bool:
+    """Whether a statement that does not deny may start an instance."""
+    return may_reach(statement, INSTANCE_STARTS, INSTANCE_ARN)
+
+
+def writes_an_image_parameter(templates: Templates, path: str, role: str) -> bool:
+    """Whether a role may write a pool's image parameter: by a statement it holds anywhere in the
+    app, an action or a resource that is not written out being one that may, or by a policy the
+    test cannot read."""
+    held = held_by(templates, path, role)
+    return held is None or any(may_reach(statement, PARAMETER_WRITES, IMAGE_PARAMETER_ARN) for statement, _ in held)
+
+
+def starts_an_instance(templates: Templates, path: str, role: str) -> bool:
+    """Whether a role may start an instance: by a statement it holds anywhere in the app, or by a
+    policy the test cannot read."""
+    held = held_by(templates, path, role)
+    return (
+        held is None
+        or may(templates[path], role, INSTANCE_STARTS, INSTANCE_ARN)
+        or any(may_start_an_instance(statement) for statement, _ in held)
+    )
+
+
+def named_in_a_start(value: Any, path: str, templates: Templates, groups: list[tuple[str, str]]) -> str | None:
+    """A resource of a statement of the template at `path`, as a pattern `overlaps` reads, for the
+    admission of an image's execution role. A pseudo parameter of an ARN's field is `FIELD`. A
+    reference to a security group of the app, or to its ID, in the template or through an import, is
+    `GROUP`, and the group is added to `groups` as `(template path, logical ID)`. Any other value
+    of a template, which deployment chooses, is `*`. None when the resource cannot be read: a
+    function other than these, an import of what no template of the app exports, or text that IAM
+    or CloudFormation fills in, a policy variable or a dynamic reference."""
+    if isinstance(value, str):
+        return None if "$" in value or GROUP in value else value
+    if not isinstance(value, dict) or len(value) != 1:
+        return None
+    ((function, argument),) = value.items()
+
+    def referred(name: str, attribute: str | None) -> str:
+        if name.startswith("AWS::"):
+            return FIELD if PSEUDO_FIELD.fullmatch("${" + name + "}") else "*"
+        resource = templates[path].get("Resources", {}).get(name, {})
+        if resource.get("Type") == "AWS::EC2::SecurityGroup" and attribute in (None, "GroupId"):
+            groups.append((path, name))
+            return GROUP
+        return "*"
+
+    if function == "Ref" and isinstance(argument, str):
+        return referred(argument, None)
+    if function == "Fn::GetAtt" and isinstance(argument, list) and len(argument) == 2:
+        return referred(*argument) if all(isinstance(part, str) for part in argument) else None
+    if function == "Fn::ImportValue" and isinstance(argument, str) and argument in (exports := exported(templates)):
+        value, exporter = exports[argument]
+        return named_in_a_start(value, exporter, templates, groups)
+    if function == "Fn::Sub":
+        # The text alone, or the text and the values it gives its own names.
+        written_as = [argument, {}] if isinstance(argument, str) else argument
+        if not (isinstance(written_as, list) and len(written_as) == 2):
+            return None
+        text, own = written_as
+        if not isinstance(text, str) or not isinstance(own, dict):
+            return None
+        pieces = re.split(r"\$\{([^}]*)\}", text)
+        # Text and names in turn: `${!Name}` is the text `${Name}`, which no ARN holds.
+        if any("$" in piece or GROUP in piece for piece in pieces[::2]):
+            return None
+        read = pieces[0]
+        for name, piece in zip(pieces[1::2], pieces[2::2], strict=True):
+            if name.startswith("!"):
+                return None
+            if name in own:
+                named = named_in_a_start(own[name], path, templates, groups)
+            else:
+                named = referred(name.partition(".")[0], name.partition(".")[2] or None)
+            if named is None:
+                return None
+            read += named + piece
+        return read
+    if function == "Fn::Join" and isinstance(argument, list) and len(argument) == 2 and isinstance(argument[1], list):
+        parts = [named_in_a_start(part, path, templates, groups) for part in argument[1]]
+        if isinstance(argument[0], str) and "$" not in argument[0] and all(isinstance(part, str) for part in parts):
+            return argument[0].join(part for part in parts if part is not None)
+    return None
+
+
+def is_a_seat(templates: Templates, group: tuple[str, str]) -> bool:
+    """Whether a security group of the app carries the tag of a seat, or may: tags that are not
+    written out, or a key that deployment chooses."""
+    tags = templates[group[0]]["Resources"][group[1]].get("Properties", {}).get("Tags", [])
+    return not isinstance(tags, list) or any(
+        not isinstance(tag, dict)
+        or not isinstance(tag.get("Key"), str)
+        or DYNAMIC in tag["Key"]
+        # EC2 reads the key of a tag case and all: another spelling is another tag.
+        or tag["Key"] == SEAT_TAG
+        for tag in tags
+    )
+
+
+def image_builder_alone(role: Mapping[str, Any]) -> bool:
+    """Whether the service imagebuilder.amazonaws.com may assume a role, by its properties, and no
+    other principal may: every statement of its trust allows that one service and names nothing
+    else."""
+    trust = role.get("AssumeRolePolicyDocument", {})
+    statements = as_list(trust.get("Statement", [])) if isinstance(trust, dict) else []
+    return bool(statements) and all(
+        isinstance(statement, dict)
+        and statement.get("Effect") == "Allow"
+        and isinstance(statement.get("Principal"), dict)
+        and list(statement["Principal"]) == ["Service"]
+        and as_list(statement["Principal"]["Service"]) == [IMAGE_BUILDER_SERVICE]
+        for statement in statements
+    )
+
+
+def starts_only_for_a_build(templates: Templates, path: str, role: str) -> bool:
+    """Whether a role is an image's execution role whose every start of an instance is for a build:
+    Image Builder alone may assume it, and each statement it holds across the app that may start
+    an instance names no launch template, and names a security group only by a reference to a
+    group of the app that is no seat, read in the template that writes the statement. Every
+    managed policy that no template of the app holds counts as naming every one: none is known."""
+    if not image_builder_alone(templates[path]["Resources"][role].get("Properties", {})):
+        return False
+    held = held_by(templates, path, role, known=None)
+    if held is None:
+        return False
+    for statement, where in held:
+        if "NotAction" in statement or "NotResource" in statement or "Resource" not in statement:
+            return False
+        if not names_a_start(statement):
+            continue
+        for resource in as_list(statement["Resource"]):
+            groups: list[tuple[str, str]] = []
+            text = named_in_a_start(resource, where, templates, groups)
+            if text is None or DYNAMIC in text or overlaps(LAUNCH_TEMPLATE_ARN, text):
+                return False
+            if not groups and not overlaps(SECURITY_GROUP_ARN, text):
+                continue
+            if ONE_GROUP.fullmatch(text) is None or any(is_a_seat(templates, group) for group in groups):
+                return False
+    return True
+
+
 def promotion_breaches(templates: Templates) -> list[tuple[str, str, str]]:
     """What the rules on the promotion job refuse: something that starts it, and another role that
-    may write an image parameter or start an instance."""
+    may write an image parameter or start an instance, but an image's execution role that starts
+    one only for a build."""
     found = []
     jobs = [(path, project) for path, template in sorted(templates.items()) for project, _ in promotions(template)]
     exports = [
@@ -1365,9 +1663,9 @@ def promotion_breaches(templates: Templates) -> list[tuple[str, str, str]]:
         for _, role, _, _ in resources({"": template}, "AWS::IAM::Role"):
             if role in promoters:
                 continue
-            if may(template, role, PARAMETER_WRITES, IMAGE_PARAMETER_ARN):
+            if writes_an_image_parameter(templates, path, role):
                 found.append((path, role, WRITES_IMAGES))
-            if may(template, role, INSTANCE_STARTS, INSTANCE_ARN):
+            if starts_an_instance(templates, path, role) and not starts_only_for_a_build(templates, path, role):
                 found.append((path, role, STARTS_INSTANCES))
     return found
 
@@ -3229,6 +3527,311 @@ def test_refuses_another_writer_of_the_images_and_a_trigger_of_the_job(
 ) -> None:
     assert refused(built(cdk, tmp_path / "kept", change=a_promotion())) == set()
     assert refused(built(cdk, tmp_path / "breached", change=a_promotion(change))) == expected
+
+
+def test_the_image_execution_role_is_the_one_admitted(templates: dict[str, dict[str, Any]]) -> None:
+    # The rules admit a role only once they find it: the app holds one role that Image Builder
+    # alone may assume, which the rules read as starting an instance, and only for a build.
+    ((path, role),) = [
+        (path, role) for path, role, properties, _ in resources(templates, "AWS::IAM::Role") if image_builder_alone(properties)
+    ]
+    assert may(templates[path], role, INSTANCE_STARTS, INSTANCE_ARN)
+    assert starts_an_instance(templates, path, role)
+    assert starts_only_for_a_build(templates, path, role)
+
+
+def of_ec2(resource: str) -> dict[str, str]:
+    """The ARN of a resource of EC2 in the deploying account and region."""
+    return {"Fn::Sub": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:" + resource}
+
+
+def a_group_s_arn(group: Any) -> dict[str, Any]:
+    """The ARN of a security group, written around its ID as the CDK writes it."""
+    parts = ["arn:", {"Ref": "AWS::Partition"}, ":ec2:", {"Ref": "AWS::Region"}, ":", {"Ref": "AWS::AccountId"}]
+    return {"Fn::Join": ["", [*parts, ":security-group/", group]]}
+
+
+def a_build(
+    *named: Any, action: Any = "ec2:RunInstances", service: Any = IMAGE_BUILDER_SERVICE, **more: Any
+) -> dict[str, dict[str, Any]]:
+    """The templates of two stacks. The first holds a role that `service` may assume, allowed
+    `action` on instances by pattern and on `named`, with `more` among the role's properties, a
+    seat's group, `Seat`, and a group that is no seat, `Build`. The second exports the ID of a
+    seat's group as `Other:Seat`, and of a group that is no seat as `Other:Build`."""
+    trust = {"Effect": "Allow", "Action": "sts:AssumeRole", "Principal": {"Service": service}}
+    statement = {"Effect": "Allow", "Action": action, "Resource": [of_ec2("instance/*"), *named]}
+    seat = {"Type": "AWS::EC2::SecurityGroup", "Properties": {"Tags": [{"Key": SEAT_TAG, "Value": "1"}]}}
+    build = {"Type": "AWS::EC2::SecurityGroup", "Properties": {"Tags": [{"Key": "Name", "Value": "build"}]}}
+    held = {
+        "Role": {"Type": "AWS::IAM::Role", "Properties": {"AssumeRolePolicyDocument": {"Statement": [trust]}} | more},
+        "Policy": {
+            "Type": "AWS::IAM::Policy",
+            "Properties": {"Roles": [{"Ref": "Role"}], "PolicyDocument": {"Statement": [statement]}},
+        },
+        "Seat": seat,
+        "Build": build,
+    }
+    outputs = {
+        name: {"Value": {"Fn::GetAtt": [name, "GroupId"]}, "Export": {"Name": f"Other:{name}"}}
+        for name in ("Seat", "Build")
+    }
+    return {
+        "build.template.json": {"Parameters": {"Chosen": {"Type": "String"}}, "Resources": held},
+        "other.template.json": {"Resources": {"Seat": seat, "Build": build}, "Outputs": outputs},
+    }
+
+
+BY_PATTERN = [
+    of_ec2("volume/*"),
+    of_ec2("network-interface/*"),
+    {"Fn::Sub": "arn:${AWS::Partition}:ec2:${AWS::Region}::image/*"},
+]
+BUILD_ID = {"Fn::GetAtt": ["Build", "GroupId"]}
+SEAT_ID = {"Fn::GetAtt": ["Seat", "GroupId"]}
+A_GROUP_BY_ITS_OWN_NAME = "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${Id}"
+
+
+@pytest.mark.parametrize(
+    ("given", "admitted"),
+    [
+        pytest.param(
+            a_build(*BY_PATTERN, BUILD_ID), True, id="instances, volumes, interfaces and images, and a group by its ID"
+        ),
+        pytest.param(a_build(*BY_PATTERN, a_group_s_arn(BUILD_ID)), True, id="a group by the ARN around its ID"),
+        pytest.param(a_build(of_ec2("security-group/${Build.GroupId}")), True, id="a group by a substitution of its ID"),
+        pytest.param(
+            a_build(a_group_s_arn({"Fn::ImportValue": "Other:Build"}), of_ec2("subnet/${Chosen}")),
+            True,
+            id="a group of another stack by an import, and a subnet",
+        ),
+        pytest.param(
+            a_build({"Fn::Sub": [A_GROUP_BY_ITS_OWN_NAME, {"Id": BUILD_ID}]}),
+            True,
+            id="a group by a substitution that names its ID",
+        ),
+        pytest.param(
+            a_build({"Fn::Sub": [A_GROUP_BY_ITS_OWN_NAME, {"Id": SEAT_ID}]}),
+            False,
+            id="a seat's group by a substitution that names its ID",
+        ),
+        pytest.param(
+            a_build({"Fn::Sub": [A_GROUP_BY_ITS_OWN_NAME, {"Id": {"Ref": "Chosen"}}]}),
+            False,
+            id="a group chosen at deployment by a substitution",
+        ),
+        pytest.param(a_build(action="ec2:StartInstances"), True, id="the start of a stopped instance of its own"),
+        pytest.param(a_build("*"), False, id="every resource"),
+        pytest.param(a_build(of_ec2("launch-template/*")), False, id="every launch template"),
+        pytest.param(a_build(of_ec2("launch-template/one")), False, id="one launch template"),
+        pytest.param(a_build(of_ec2("security-group/*")), False, id="every security group"),
+        pytest.param(a_build(of_ec2("security-group/one")), False, id="a group by an ID written out"),
+        pytest.param(a_build(SEAT_ID), False, id="a seat's group by its ID"),
+        pytest.param(a_build(a_group_s_arn(SEAT_ID)), False, id="a seat's group by the ARN around its ID"),
+        pytest.param(
+            a_build(a_group_s_arn({"Fn::ImportValue": "Other:Seat"})), False, id="a seat's group by an import"
+        ),
+        pytest.param(a_build(of_ec2("security-group/${Build.GroupId}*")), False, id="a pattern after a group's ID"),
+        pytest.param(a_build(a_group_s_arn({"Ref": "Chosen"})), False, id="a group chosen at deployment"),
+        pytest.param(a_build({"Fn::ImportValue": "Elsewhere"}), False, id="an import of no stack of the app"),
+        pytest.param(a_build({"Fn::Select": [0, [BUILD_ID]]}), False, id="a resource the test cannot read"),
+        pytest.param(
+            a_build("{{resolve:ssm:/example/build-resource}}"), False, id="a resource read from the account"
+        ),
+        pytest.param(
+            a_build(of_ec2("security-group/{{resolve:ssm:/example/group}}")), False, id="a group read from the account"
+        ),
+        pytest.param(
+            a_build(a_group_s_arn(BUILD_ID), action={"Ref": "Chosen"}), True, id="an action chosen at deployment"
+        ),
+        pytest.param(
+            a_build(of_ec2("launch-template/*"), action={"Ref": "Chosen"}),
+            False,
+            id="an action chosen at deployment on every launch template",
+        ),
+        pytest.param(
+            a_build(action={"Ref": "Chosen"}, service="codebuild.amazonaws.com"),
+            False,
+            id="another service's role with an action chosen at deployment",
+        ),
+        pytest.param(a_build(of_ec2("launch-template/*"), action="ec2:Run*"), False, id="a wildcard action"),
+        pytest.param(
+            a_build(ManagedPolicyArns=["arn:aws:iam::aws:policy/EC2ImageBuilderExecutionPolicy"]),
+            False,
+            id="a managed policy the template does not hold",
+        ),
+        pytest.param(
+            a_build(BUILD_ID, ManagedPolicyArns=["arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"]),
+            False,
+            id="the managed policy that writes a function's logs, which no template holds",
+        ),
+        pytest.param(
+            a_build(BUILD_ID, service=[IMAGE_BUILDER_SERVICE, "ec2.amazonaws.com"]),
+            False,
+            id="a role Image Builder and another service may assume",
+        ),
+        pytest.param(a_build(BUILD_ID, service="codebuild.amazonaws.com"), False, id="another service's role"),
+    ],
+)
+def test_admits_the_image_execution_role_only_for_a_build(given: dict[str, dict[str, Any]], admitted: bool) -> None:
+    # A role that is refused for its start may be refused for more: a policy that is not read may
+    # write an image parameter too.
+    assert (("build.template.json", "Role", STARTS_INSTANCES) in promotion_breaches(given)) is not admitted
+    assert not admitted or promotion_breaches(given) == []
+
+
+def test_an_action_chosen_at_deployment_on_a_group_s_id_alone_may_write_an_image_parameter() -> None:
+    # The start is a build's. The action may be the write of a parameter too, and a group's ID
+    # alone, which is no ARN of EC2, is read as any resource for the rule on the image parameters.
+    given = a_build(BUILD_ID, action={"Ref": "Chosen"})
+    assert promotion_breaches(given) == [("build.template.json", "Role", WRITES_IMAGES)]
+
+
+def a_group_tagged(key: Any) -> dict[str, dict[str, Any]]:
+    """A build whose role names by reference a group whose one tag has `key`."""
+    given = a_build(a_group_s_arn(BUILD_ID))
+    given["build.template.json"]["Resources"]["Build"]["Properties"]["Tags"] = [{"Key": key, "Value": "1"}]
+    return given
+
+
+@pytest.mark.parametrize(
+    ("key", "admitted"),
+    [
+        pytest.param("Name", True, id="another tag"),
+        pytest.param(SEAT_TAG.upper(), True, id="another tag, which EC2 tells from a seat's by its case"),
+        pytest.param(SEAT_TAG, False, id="the tag of a seat"),
+        pytest.param({"Ref": "Chosen"}, False, id="a key chosen at deployment"),
+        pytest.param("{{resolve:ssm:/example/key}}", False, id="a key read from the account"),
+    ],
+)
+def test_a_group_whose_tags_may_be_a_seat_s_is_a_seat(key: Any, admitted: bool) -> None:
+    assert (promotion_breaches(a_group_tagged(key)) == []) is admitted
+
+
+def attached_as(form: str, group: Any) -> dict[str, dict[str, Any]]:
+    """A build whose role is given its start on `group` by a policy attached in one of the forms."""
+    given = a_build(a_group_s_arn(group))
+    home, other = given["build.template.json"], given["other.template.json"]
+    policy = home["Resources"]["Policy"]
+    properties = policy["Properties"]
+    if form == "a role policy":
+        policy["Type"] = "AWS::IAM::RolePolicy"
+        (properties["RoleName"],) = properties.pop("Roles")
+    elif form == "the role's name, imported by another stack":
+        home["Outputs"] = {"RoleName": {"Value": {"Ref": "Role"}, "Export": {"Name": "Build:Role"}}}
+        properties["Roles"] = [{"Fn::ImportValue": "Build:Role"}]
+        other["Resources"]["Policy"] = home["Resources"].pop("Policy")
+    elif form == "the role's name, written out in another stack":
+        home["Resources"]["Role"]["Properties"]["RoleName"] = "BuildRole"
+        properties["Roles"] = ["BuildRole"]
+        other["Resources"]["Policy"] = home["Resources"].pop("Policy")
+    elif form == "a name chosen at deployment":
+        other["Parameters"] = {"Named": {"Type": "String"}}
+        properties["Roles"] = [{"Ref": "Named"}]
+        other["Resources"]["Policy"] = home["Resources"].pop("Policy")
+    else:
+        assert form == "a managed policy of another stack, which the role names"
+        policy["Type"] = "AWS::IAM::ManagedPolicy"
+        del properties["Roles"]
+        other["Resources"]["Policy"] = home["Resources"].pop("Policy")
+        other["Outputs"]["Policy"] = {"Value": {"Ref": "Policy"}, "Export": {"Name": "Other:Policy"}}
+        home["Resources"]["Role"]["Properties"]["ManagedPolicyArns"] = [{"Fn::ImportValue": "Other:Policy"}]
+    return given
+
+
+FORMS = [
+    "a role policy",
+    "the role's name, imported by another stack",
+    "the role's name, written out in another stack",
+    "a name chosen at deployment",
+    "a managed policy of another stack, which the role names",
+]
+
+
+@pytest.mark.parametrize("form", FORMS)
+def test_reads_a_write_of_an_image_parameter_in_every_policy_that_names_the_role_across_the_app(form: str) -> None:
+    given = attached_as(form, BUILD_ID)
+    policy = next(held["Policy"] for held in (t["Resources"] for t in given.values()) if "Policy" in held)
+    image = "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/rhi/images/mock"
+    policy["Properties"]["PolicyDocument"]["Statement"][0] |= {
+        "Action": "ssm:PutParameter",
+        "Resource": {"Fn::Sub": image},
+    }
+    assert promotion_breaches(given) == [("build.template.json", "Role", WRITES_IMAGES)], form
+
+
+def an_image_parameter_write(form: str, **statement: Any) -> dict[str, dict[str, Any]]:
+    """A build whose role holds, by a policy attached in `form`, a statement on the mock pool's
+    image parameter, with `statement` in place of what it names."""
+    given = attached_as(form, BUILD_ID)
+    home, other = given["build.template.json"], given["other.template.json"]
+    for template in (home, other):
+        # A parameter of each template that only a write of a parameter may fill.
+        template.setdefault("Parameters", {})["Operation"] = {"Type": "String", "AllowedValues": ["ssm:PutParameter"]}
+    policy = next(held["Policy"] for held in (home["Resources"], other["Resources"]) if "Policy" in held)
+    image = {"Fn::Sub": "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/rhi/images/mock"}
+    written_out = {"Effect": "Allow", "Action": "ssm:PutParameter", "Resource": image}
+    policy["Properties"]["PolicyDocument"]["Statement"] = [
+        {key: value for key, value in (written_out | statement).items() if value is not None}
+    ]
+    return given
+
+
+@pytest.mark.parametrize("form", FORMS)
+@pytest.mark.parametrize(
+    "statement",
+    [
+        pytest.param({"Action": {"Ref": "Operation"}}, id="an action chosen at deployment"),
+        pytest.param({"Action": ["ssm:GetParameter", {"Ref": "Operation"}]}, id="one action of several chosen so"),
+        pytest.param({"Action": {"Fn::If": ["Writes", "ssm:PutParameter", "ssm:GetParameter"]}}, id="a condition"),
+        pytest.param({"Action": "{{resolve:ssm:/example/operation}}"}, id="an action read from the account"),
+        pytest.param({"Action": "ssm:Put*"}, id="a wildcard action"),
+        pytest.param({"Action": None, "NotAction": "iam:*"}, id="every action but some"),
+        pytest.param({"Resource": {"Ref": "Operation"}}, id="a resource chosen at deployment"),
+        pytest.param({"Resource": "{{resolve:ssm:/example/parameter}}"}, id="a resource read from the account"),
+        pytest.param({"Resource": None, "NotResource": "arn:aws:s3:::example"}, id="every resource but some"),
+    ],
+)
+def test_a_write_of_an_image_parameter_that_is_not_written_out_is_one(form: str, statement: dict[str, Any]) -> None:
+    # What deployment chooses may be the write: only the promotion job may hold it. The role may
+    # be refused for its start too, where the statement may be one.
+    given = an_image_parameter_write(form, **statement)
+    assert ("build.template.json", "Role", WRITES_IMAGES) in promotion_breaches(given)
+
+
+@pytest.mark.parametrize("form", FORMS)
+def test_a_read_of_an_image_parameter_is_no_write(form: str) -> None:
+    assert promotion_breaches(an_image_parameter_write(form, Action=["ssm:GetParameter", "ssm:GetParameters"])) == []
+
+
+@pytest.mark.parametrize("form", FORMS)
+def test_reads_a_start_in_every_policy_that_names_the_role_across_the_app(form: str) -> None:
+    # The same grant in each form: a seat's group is refused and a build's admitted, read in the
+    # template that writes the policy, and another service's role is refused either way. The rule
+    # on the image parameters reads the same statements, and finds no write in them.
+    refused_for_its_start = ("build.template.json", "Role", STARTS_INSTANCES)
+    assert refused_for_its_start in promotion_breaches(attached_as(form, SEAT_ID)), form
+    assert promotion_breaches(attached_as(form, BUILD_ID)) == [], form
+    codebuild = attached_as(form, BUILD_ID)
+    trust = codebuild["build.template.json"]["Resources"]["Role"]["Properties"]["AssumeRolePolicyDocument"]
+    trust["Statement"][0]["Principal"] = {"Service": "codebuild.amazonaws.com"}
+    assert refused_for_its_start in promotion_breaches(codebuild), form
+
+
+def test_a_policy_that_names_another_role_gives_this_one_nothing() -> None:
+    given = a_build(a_group_s_arn(SEAT_ID), service="codebuild.amazonaws.com")
+    home = given["build.template.json"]["Resources"]
+    home["Other"] = {"Type": "AWS::IAM::Role", "Properties": {"AssumeRolePolicyDocument": {"Statement": []}}}
+    home["Policy"]["Properties"]["Roles"] = [{"Ref": "Other"}, "a-role-of-another-name"]
+    assert promotion_breaches(given) == [("build.template.json", "Other", STARTS_INSTANCES)]
+
+
+def test_refuses_an_image_execution_role_that_starts_with_notaction_or_notresource() -> None:
+    for key, value in (("NotAction", "iam:*"), ("NotResource", of_ec2("launch-template/*"))):
+        given = a_build(BUILD_ID)
+        statement = given["build.template.json"]["Resources"]["Policy"]["Properties"]["PolicyDocument"]["Statement"][0]
+        del statement[key.removeprefix("Not")]
+        statement[key] = value
+        assert ("build.template.json", "Role", STARTS_INSTANCES) in promotion_breaches(given), key
 
 
 # Two spike jobs, as their issues add them to the list of `src/rhi/pipeline/spikes.py`.
