@@ -300,31 +300,74 @@ def test_a_run_admitted_in_the_operator_s_session_never_measures_in_another_afte
     assert fake.events.count("book") == 0
 
 
+@pytest.mark.parametrize("wait", [0, 0.1], ids=["no-wait", "a-wait-the-run-outlasts"])
 def test_a_driver_closed_while_its_run_measures_keeps_the_runs_until_it_ends_and_its_result_stands(
-    host: Host,
+    host: Host, monkeypatch: pytest.MonkeyPatch, wait: float
 ) -> None:
-    reached, release = threading.Event(), threading.Event()
+    reached, release, handing_over = threading.Event(), threading.Event(), threading.Event()
+    close = os.close
 
     def pause(_cell: int) -> None:
         if not reached.is_set():
             reached.set()
             release.wait(10)
 
+    def slow_handover(descriptor: int) -> None:
+        if threading.current_thread().name == "evaluate-driver-handover":
+            handing_over.set()
+            time.sleep(0.5)
+        close(descriptor)
+
+    monkeypatch.setattr(served.os, "close", slow_handover)
     host.services.fake.script.before_cell = pause
     old = host.start()
     sid = submission()
     assert host.call(op="submit", submission=sid, run=RUN)["ok"]
     assert reached.wait(10)
-    old.close(wait=0)
+    old.close(wait=wait)
     # Its run still writes its journal: no other driver takes the runs meanwhile.
     with pytest.raises(served.InUse):
         host.start()
     release.set()
+    # The driver closed before its run ended gives the runs up by itself once it has, and a close
+    # that finds it doing so returns only once they are given up.
+    assert handing_over.wait(10)
     old.close()
 
     host.start()
     assert host.settled(sid)["exit"] == controller.Exit.PASS
     assert host.counts() == (1, 1, 1)
+
+
+class Connection(threading.Thread):
+    """A connection of the driver that begins where it is made, and stays open until the thread
+    that made it waits for its end: `then` runs at that moment, before it ends."""
+
+    def __init__(self, of: served.Driver, then: Callable[[], object] = lambda: None) -> None:
+        super().__init__(target=lambda: self.awaited.wait(30), daemon=True)
+        self.maker, self.then, self.awaited = threading.current_thread(), then, threading.Event()
+        with of._guard:
+            of._handlers.add(self)
+        self.start()
+
+    def join(self, timeout: float | None = None) -> None:
+        if threading.current_thread() is self.maker and not self.awaited.is_set():
+            self.then()
+            self.awaited.set()
+        super().join(timeout)
+
+
+def test_a_connection_that_begins_after_close_listed_the_busy_ones_has_ended_and_the_root_is_free_when_close_returns(
+    host: Host,
+) -> None:
+    old = host.start()
+    late: list[Connection] = []
+    # The second connection begins while `close` waits for the first, the only one it listed.
+    Connection(old, then=lambda: late.append(Connection(old)))
+    old.close()
+
+    assert [one.is_alive() for one in late] == [False]
+    host.start()
 
 
 def test_the_issue_a_later_publication_confirmed_is_shown(host: Host) -> None:
