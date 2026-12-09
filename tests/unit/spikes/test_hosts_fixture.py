@@ -16,10 +16,14 @@ import ast
 import hashlib
 import logging
 import os
+import pty
 import re
+import select
 import signal
 import subprocess
 import sys
+import termios
+import threading
 import time
 import warnings
 from fnmatch import fnmatchcase
@@ -888,6 +892,82 @@ def test_nothing_identifying_is_printed(
     assert world.main() == 128 + signal.SIGINT
     assert not world.ec2.alive()
     assert printed(world)[-2:] == ["hosts: 1 ended in 0.0 s", hosts_fixture.INTERRUPTED]
+
+
+def test_an_mfa_code_is_asked_hidden_or_not_at_all(
+    programs: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The SDK's default chain, on a profile whose role asks for an MFA code, and a terminal."""
+    device = "arn:aws:iam::123456789012:mfa/example"
+    code = "135790"
+    config = tmp_path / "config"
+    config.write_text(
+        f"[profile owner]\nregion = {REGION}\nrole_arn = arn:aws:iam::123456789012:role/example\n"
+        f"mfa_serial = {device}\nsource_profile = example\n"
+        "[profile example]\naws_access_key_id = example\naws_secret_access_key = example\n"
+    )
+    for name in [name for name in os.environ if name.startswith("AWS_")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", os.devnull)
+    monkeypatch.setenv("AWS_PROFILE", "owner")
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    World(programs)
+
+    # The service refuses the role, at length, in place of the network.
+    sent: list[dict[str, str]] = []
+
+    def answer(_transport: object, request: Any) -> AWSResponse:
+        sent.append({key: value for key, (value,) in parse_qs(request.body).items()})
+        refused = f"<ErrorResponse><Error><Code>AccessDenied</Code><Message>{MESSAGE}</Message></Error></ErrorResponse>"
+        return AWSResponse(request.url, 403, {}, Body(refused.encode()))
+
+    monkeypatch.setattr(URLLib3Session, "send", answer)
+    terminal, slave = pty.openpty()
+    monkeypatch.setattr(hosts_fixture, "TERMINAL", os.ttyname(slave))
+
+    def run() -> tuple[str, list[str]]:
+        """What a run alone wrote to the terminal, and what it printed."""
+        assert hosts_fixture.main([], clock=lambda: 0.0) == 1
+        shown = b""
+        while select.select([terminal], [], [], 0)[0]:
+            shown += os.read(terminal, 1024)
+        captured = capsys.readouterr()
+        text = captured.out + captured.err
+        assert not [secret for secret in (device, code, MESSAGE, REGION) if secret in text + shown.decode()]
+        return shown.decode(), text.splitlines()
+
+    def typing() -> None:
+        asked.append(os.read(terminal, 1024).decode())
+        os.write(terminal, f"{code}\n".encode())
+
+    try:
+        # The code is asked with the module's own prompt, read with the echo off, and given to the
+        # SDK alone: the terminal shows nothing of it, and nothing of the device.
+        asked: list[str] = []
+        typist = threading.Thread(target=typing, daemon=True)
+        typist.start()
+        shown, lines = run()
+        typist.join(timeout=10)
+        assert asked == [hosts_fixture.MFA_PROMPT]
+        assert shown == "\r\n"
+        assert [(call["Action"], call["SerialNumber"], call["TokenCode"]) for call in sent] == [
+            ("AssumeRole", device, code)
+        ]
+        assert lines[-2:] == ["fixture: refused in 0.0 s (ClientError)", Refusal.UNREAD]
+        assert termios.tcgetattr(slave)[3] & termios.ECHO, "the terminal is left as it was"
+
+        # A terminal whose echo cannot be turned off, and no terminal: nothing is asked, read or sent.
+        del sent[:]
+        with monkeypatch.context() as patch:
+            patch.setattr(termios, "tcsetattr", lambda *_: (_ for _ in ()).throw(termios.error(25, MESSAGE)))
+            assert run() == ("", ["machine: ok in 0.0 s", "fixture: refused in 0.0 s", Refusal.NO_HIDDEN_ENTRY])
+        monkeypatch.setattr(hosts_fixture, "TERMINAL", str(tmp_path / "no terminal"))
+        assert run() == ("", ["machine: ok in 0.0 s", "fixture: refused in 0.0 s", Refusal.NO_HIDDEN_ENTRY])
+        assert not sent
+    finally:
+        os.close(terminal)
+        os.close(slave)
 
 
 def test_help_needs_no_credentials() -> None:

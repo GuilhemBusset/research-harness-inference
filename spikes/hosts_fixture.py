@@ -28,7 +28,8 @@ no launch template and no document.
 
 **The refusals.** Before any launch a script refuses with one sentence of `Refusal`: no credentials
 or no region; a part of the fixture missing; the plugin missing or too old; `ssh` or `ssh-keygen`
-missing; a fixture that cannot be read; a host of an earlier run that cannot be ended.
+missing; a fixture that cannot be read; a host of an earlier run that cannot be ended; an MFA code
+that the terminal cannot hide.
 
 **The launch** (section 5.1, step 3) is `Script.launch`: one `RunInstances` call per attempt, with
 the launch template at its latest version, the size's instance type (`SIZES`), the tags `HOST_TAG`,
@@ -82,6 +83,13 @@ with `print`. The exceptions raised here carry a refusal or a cause, and no text
 The command takes no argument, and one it is given is refused with a sentence that does not repeat
 it.
 
+**An MFA code.** The owner's profile may assume a role that asks for one. The SDK's chain would ask
+for it itself, at the first call it signs, with a prompt that names the device, an ARN with the
+account in it, and would read the code with the terminal's echo on when it cannot turn the echo
+off. So the session a script makes asks with `ask_code` instead: the fixed prompt `MFA_PROMPT`, on
+the terminal, once its echo is off. Without a terminal whose echo it has turned off, nothing is
+asked and the script refuses. What is typed goes to the SDK and nowhere else.
+
 **Run alone**, it is the owner's first check that the fixture and the machine are ready:
 
     uv run --locked python spikes/hosts_fixture.py
@@ -109,12 +117,14 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import re
 import secrets
 import shutil
 import signal
 import subprocess
 import sys
+import termios
 import time
 import warnings
 from dataclasses import dataclass, field
@@ -122,6 +132,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any, NoReturn, Self
 
 import boto3
+import botocore.session
 from botocore.exceptions import ClientError
 
 if TYPE_CHECKING:
@@ -203,6 +214,12 @@ UNSETTLED = (
 )
 NO_ARGUMENT = "hosts_fixture takes no argument: run it with none, or with --help."
 
+# The terminal an MFA code is asked on, and what it is asked with.
+TERMINAL = "/dev/tty"
+MFA_PROMPT = "MFA code: "
+# The provider of the SDK's chain that assumes a profile's role, and so asks for the code.
+ASSUME_ROLE = "assume-role"
+
 _SPIKE = re.compile(r"[A-Za-z0-9]+")
 _VERSION = re.compile(r"\d+(\.\d+){3}")
 # What a call of the SDK may raise. Its errors have no one base class: an answer of the service is
@@ -223,6 +240,11 @@ class Refusal(StrEnum):
     NO_SSH = "ssh or ssh-keygen is missing: install an OpenSSH client."
     UNREAD = "The fixture could not be read with these credentials in this region."
     NOT_SWEPT = "A host that an earlier run left could not be ended: nothing is launched."
+    # It names neither the thing asked for nor a prompt: a program that types at a prompt reads it.
+    NO_HIDDEN_ENTRY = (
+        "The profile asks for a second factor and this terminal cannot hide what is typed: nothing"
+        " is asked and nothing is launched."
+    )
 
 
 class Cause(StrEnum):
@@ -341,11 +363,62 @@ def require_programs() -> None:
 # The fixture.
 
 
+def ask_code(_asked: object = None) -> str:
+    """Ask for an MFA code on the terminal, with `MFA_PROMPT` and with what is typed hidden. It
+    stands in for the SDK's own prompt, which it is given and does not use: that one names the
+    device. Refuses, before it asks, without a terminal whose echo it has turned off."""
+    try:
+        terminal = os.open(TERMINAL, os.O_RDWR | os.O_NOCTTY)
+    except OSError:
+        raise Refused(Refusal.NO_HIDDEN_ENTRY) from None
+    try:
+        try:
+            shown = termios.tcgetattr(terminal)
+        except termios.error:
+            raise Refused(Refusal.NO_HIDDEN_ENTRY) from None
+        hidden = [*shown]
+        hidden[3] &= ~termios.ECHO
+        try:
+            try:
+                # What was typed before the question is dropped with it: it was typed in the open.
+                termios.tcsetattr(terminal, termios.TCSAFLUSH, hidden)
+                off = not termios.tcgetattr(terminal)[3] & termios.ECHO
+            except termios.error:
+                off = False
+            if not off:
+                raise Refused(Refusal.NO_HIDDEN_ENTRY)
+            os.write(terminal, MFA_PROMPT.encode())
+            typed = b""
+            while not typed.endswith(b"\n"):
+                read = os.read(terminal, 1024)
+                if not read:
+                    break
+                typed += read
+            os.write(terminal, b"\n")
+        finally:
+            try:
+                termios.tcsetattr(terminal, termios.TCSAFLUSH, shown)
+            except termios.error:
+                pass
+    finally:
+        os.close(terminal)
+    return typed.decode(errors="replace").strip()
+
+
+def default_session() -> Any:
+    """The SDK's session of its default chain, which asks for an MFA code with `ask_code`."""
+    core = botocore.session.get_session()
+    provider = core.get_component("credential_provider").get_provider(ASSUME_ROLE)
+    # The SDK offers no other way to set what its chain asks with: the test holds that this one works.
+    provider._prompter = ask_code
+    return boto3.Session(botocore_session=core)
+
+
 def connect(session: Any = None) -> Clients:
     """The clients of `session`, by default the SDK's own: its default chain gives the credentials
     and the region. Refuses when it gives no credentials or no region."""
     try:
-        session = boto3.Session() if session is None else session
+        session = default_session() if session is None else session
         signed_in = session.get_credentials() is not None and bool(session.region_name)
         clients = Clients(ec2=session.client("ec2"), ssm=session.client("ssm")) if signed_in else None
     except CALL_ERRORS as error:
