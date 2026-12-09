@@ -12,7 +12,9 @@ import ast
 import base64
 import importlib.util
 import json
+import os
 import re
+import resource
 import secrets
 import stat
 import subprocess
@@ -232,6 +234,42 @@ def test_of_two_runs_at_once_the_first_key_stored_is_kept_and_both_print_its_has
     assert others == [None, 0]
     other, this = capfd.readouterr().out.splitlines(keepends=True)[::2]
     assert this == other == key_hash(file.read_text(encoding="utf-8")) + "\n"
+
+
+def test_a_run_that_fails_leaves_the_settings_of_a_run_that_enrolled_meanwhile(
+    home: Path, host_key: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Settings kept under two names are written into, and a write into them that cannot finish
+    # puts back what it wrote over.
+    settings, other_name = harness.claude_code_settings(), home / "kept"
+    settings.parent.mkdir()
+    settings.write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+    os.link(settings, other_name)
+    write, (soft, hard), others = os.pwrite, resource.getrlimit(resource.RLIMIT_FSIZE), []
+
+    def write_after_another_run(fd: int, data: bytes, offset: int) -> int:
+        # Another run enrols between this run's reading of the settings and its write into them,
+        # and from then on no file takes more than 16 bytes, as on a disk that fills.
+        if not others:
+            others.append(None)
+            others.append(enrol.main([ADDRESS]))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (16, hard))
+        return write(fd, data, offset)
+
+    monkeypatch.setattr(os, "pwrite", write_after_another_run)
+    try:
+        ended = enrol.main([ADDRESS])
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+    assert ended != 0
+    assert others == [None, 0]
+    # The run that enrolled printed its two lines, and its settings are the ones kept.
+    key = (home / ".config" / "rhi" / "key").read_text(encoding="utf-8")
+    assert capsys.readouterr().out == f"{key_hash(key)}\n{host_key}\n"
+    written = json.loads(settings.read_text(encoding="utf-8"))
+    assert (written["theme"], written["env"]["ANTHROPIC_BASE_URL"]) == ("dark", ADDRESS)
+    assert harness.configure_claude_code(ADDRESS) is None
+    assert settings.samefile(other_name)
 
 
 # The script as a process that may write 16 bytes to a file and no more, as on a disk that fills:

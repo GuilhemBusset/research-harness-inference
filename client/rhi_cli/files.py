@@ -9,7 +9,8 @@ file whose access list says who reads it, and another user's file that this user
 stay what they were. That is also how a file is written where no new file can be made beside it,
 and where the system cannot tell a file's attributes. A file written into is never cut first: the
 content goes over what it holds, and a write that cannot finish puts back what it wrote over, so
-the file is left as it was there too.
+the file is left as it was there too. It puts back only while the file is as this write left it:
+what another write gave the file meanwhile, one that finished, is not undone.
 
 A link is never written through here: `write` refuses one and leaves it and what it leads to.
 Whoever wants a link followed gives the file it leads to.
@@ -79,7 +80,9 @@ def _over(file: Path, data: bytes, *, private: bool) -> None:
     """Write the content into a file that holds some: over it, and cut to its length once all of it is there.
 
     A write that cannot finish puts back what it wrote over, the file's length and its mode. A
-    file that cannot be read is not written: what it holds could not be put back.
+    file that cannot be read is not written: what it holds could not be put back. Nothing is put
+    back into a file that another write has changed since this one read it: what this one read
+    is no longer what the file should hold.
     """
     fd = os.open(file, os.O_RDWR | os.O_NOFOLLOW)
     try:
@@ -93,14 +96,17 @@ def _over(file: Path, data: bytes, *, private: bool) -> None:
                 written += os.pwrite(fd, data[written:], written)
             os.ftruncate(fd, len(data))
         except BaseException:
-            # Only what was written over goes back: the bytes the file kept need no room.
-            over, back = before[:written], 0
-            while back < len(over):
-                back += os.pwrite(fd, over[back:], back)
-            if os.fstat(fd).st_size != len(before):
-                os.ftruncate(fd, len(before))
-            if private:
-                os.fchmod(fd, stat.S_IMODE(held.st_mode))
+            # Alone, this write left its own bytes and then the ones the file held. Anything else
+            # is another write's, and stays.
+            if _content(fd) == data[:written] + before[written:]:
+                # Only what was written over goes back: the bytes the file kept need no room.
+                over, back = before[:written], 0
+                while back < len(over):
+                    back += os.pwrite(fd, over[back:], back)
+                if os.fstat(fd).st_size != len(before):
+                    os.ftruncate(fd, len(before))
+                if private:
+                    os.fchmod(fd, stat.S_IMODE(held.st_mode))
             raise
     finally:
         os.close(fd)
