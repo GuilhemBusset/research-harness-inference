@@ -10,6 +10,8 @@ A container runs no systemd and no snapd, and has no cloud-init and no EC2 Insta
 stand-in is on the PATH for `snap`, the one program of snapd the script runs: it answers as on
 Ubuntu's image for EC2, where the agent is a snap, and records what it is asked. The agent that
 runs, the Docker daemon and the sshd that runs are checked on the image's test instance.
+`systemctl` is the real one, which Ubuntu's packages bring with the SSH server: with no systemd
+running it enables a unit by writing the unit's link, and can start nothing.
 
 A host makes its SSH host keys at its first boot, and the enrolment command then runs
 `rhi-host-enrol` as `ubuntu`. Here `ssh-keygen` makes the container's host keys for that one
@@ -23,6 +25,8 @@ runtime and the network, so CI's job `container-tests` runs it and the local gat
 
 from __future__ import annotations
 
+import runpy
+import shlex
 import shutil
 import subprocess
 import tomllib
@@ -215,3 +219,28 @@ def test_rhi_host_enrol_makes_the_hosts_key_and_prints_its_hash_and_the_host_key
     finally:
         # The image as install.sh left it: no host key, and none of the files the script wrote.
         run(host, "sh", "-c", "rm -rf /etc/ssh/ssh_host_* /home/ubuntu/.config/rhi /home/ubuntu/.claude/settings.json")
+
+
+def test_the_hosts_power_off_is_enabled_and_has_not_run(host: str) -> None:
+    # Enabled for multi-user.target: the link systemd follows at every boot leads to the unit.
+    unit = "/etc/systemd/system/rhi-host-expiry.service"
+    link = "/etc/systemd/system/multi-user.target.wants/rhi-host-expiry.service"
+    linked = run(host, "readlink", "--canonicalize-existing", link)
+    assert linked.returncode == 0, linked.stderr
+    assert linked.stdout.strip() == unit
+
+    # What the unit runs is there: the interpreter, and the program at the path the unit names.
+    printed = run(host, "cat", unit)
+    assert printed.returncode == 0, printed.stderr
+    starts = [line.removeprefix("ExecStart=") for line in printed.stdout.splitlines() if line.startswith("ExecStart=")]
+    assert len(starts) == 1, printed.stdout
+    interpreter, program = shlex.split(starts[0])
+    assert run(host, "test", "-x", interpreter).returncode == 0, interpreter
+    assert run(host, "test", "-s", program).returncode == 0, program
+
+    # The program has not run: neither its file nor the folder it keeps it in has been written.
+    state = runpy.run_path(str(FOLDER / "rhi_host_expiry.py"), run_name="rhi_host_expiry")["STATE"]
+    assert state.is_relative_to("/var/lib")
+    found = run(host, "find", "/", "-xdev", "-path", f"{state.parent}*")
+    assert found.returncode == 0, found.stderr
+    assert found.stdout == ""
