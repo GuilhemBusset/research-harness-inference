@@ -17,7 +17,10 @@ host. The script:
 
 Run again with the same address, it writes nothing and prints the same two lines. A key file that
 is there is never replaced: of two runs at once, one stores its key and both print the hash of
-that one. Everything is checked before anything is written. A run that cannot do all of it prints
+that one. Everything is checked before anything is written, and each file is written whole or not
+at all: a write that cannot finish, on a full disk say, leaves the settings and the configuration
+as they were and no part of a key, so the next run can do what this one could not. The two lines
+are printed once the files hold the key and the address. A run that cannot do all of it prints
 nothing on standard output, says why in one fixed sentence on standard error and exits 1. The key
 is never printed, and no sentence quotes the address or a file's content, a failure nobody foresaw
 included: what Run Command records is a hash and a public key.
@@ -171,10 +174,12 @@ def enrol(arguments: Sequence[str]) -> tuple[str, str]:
             store.save_config(store.Config(endpoint=address, installation=config.installation))
     except OSError as error:
         raise Refusal("the key or the rhi CLI's configuration cannot be written.") from error
-    # The hash is of what the file holds now, which is what `rhi token` prints.
+    # What the files hold now is what the CLI reads: the hash is of the key `rhi token` prints.
     stored = _stored_key()
     if stored is None:
         raise Refusal("the key file is not there after it was written.")
+    if _stored_config().endpoint != address:
+        raise Refusal("the rhi CLI's configuration does not hold the address after it was written.")
     return hash_of(stored), host_key
 
 

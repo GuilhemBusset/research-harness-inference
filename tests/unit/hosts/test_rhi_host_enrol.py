@@ -12,7 +12,6 @@ import ast
 import base64
 import importlib.util
 import json
-import os
 import re
 import secrets
 import stat
@@ -219,20 +218,77 @@ def test_a_second_run_writes_no_file_and_prints_the_same(home: Path, capfd: pyte
 def test_of_two_runs_at_once_the_first_key_stored_is_kept_and_both_print_its_hash(
     home: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
-    file, opened, others = home / ".config" / "rhi" / "key", os.open, []
+    file, create, others = home / ".config" / "rhi" / "key", store.create_key_file, []
 
-    def open_after_another_run(path: Any, flags: int, *rest: Any, **named: Any) -> int:
+    def create_after_another_run(key: str) -> bool:
         # Another run does all of its work between this run's look at the key file and its making of it.
-        if Path(path) == file and flags & os.O_CREAT and not others:
+        if not others:
             others.append(None)
             others.append(enrol.main([ADDRESS]))
-        return opened(path, flags, *rest, **named)
+        return create(key)
 
-    monkeypatch.setattr(os, "open", open_after_another_run)
+    monkeypatch.setattr(store, "create_key_file", create_after_another_run)
     assert enrol.main([ADDRESS]) == 0
     assert others == [None, 0]
     other, this = capfd.readouterr().out.splitlines(keepends=True)[::2]
     assert this == other == key_hash(file.read_text(encoding="utf-8")) + "\n"
+
+
+# The script as a process that may write 16 bytes to a file and no more, as on a disk that fills:
+# every write of a key, of the configuration or of the settings stops short.
+CUT_SHORT = """
+import resource, runpy, sys
+from pathlib import Path
+main = runpy.run_path(sys.argv[1])["main"]
+main.__globals__["HOST_KEY_FILE"] = Path(sys.argv[2])
+resource.setrlimit(resource.RLIMIT_FSIZE, (16, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))
+sys.exit(main(sys.argv[3:]))
+"""
+
+
+@pytest.mark.parametrize("unwritten", ["the key", "the configuration", "the settings"])
+def test_a_write_that_cannot_finish_leaves_what_was_kept_and_the_next_run_enrols(
+    unwritten: str, home: Path, host_key: str, capfd: pytest.CaptureFixture[str]
+) -> None:
+    # A host that is enrolled but for one file, which the run has to write.
+    folder, settings = home / ".config" / "rhi", harness.claude_code_settings()
+    settings.parent.mkdir()
+    settings.write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+    if unwritten != "the settings":
+        harness.configure_claude_code(ADDRESS)
+    installation = secrets.token_urlsafe(32)
+    address = "https://other.example.com" if unwritten == "the configuration" else ADDRESS
+    store.save_config(store.Config(endpoint=address, installation=installation))
+    key = generate_key()
+    if unwritten != "the key":
+        assert store.create_key_file(key)
+
+    def kept() -> dict[str, bytes | None]:
+        return {name: entry[0] for name, entry in held(home).items()}
+
+    before = kept()
+    environment = {"HOME": str(home), "PYTHONPATH": str(REPO / "client"), "PYTHONDONTWRITEBYTECODE": "1"}
+    ended = subprocess.run(
+        [sys.executable, "-c", CUT_SHORT, str(PROGRAM), str(enrol.HOST_KEY_FILE), ADDRESS],
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    # No success is told, and no part of a file is left: not of a key, which would refuse every later run.
+    assert ended.returncode != 0
+    assert ended.stdout == ""
+    assert kept() == before
+
+    assert enrol.main([ADDRESS]) == 0
+    stored = (folder / "key").read_text(encoding="utf-8")
+    assert is_valid_key(stored)
+    assert unwritten == "the key" or stored == key
+    assert capfd.readouterr().out == f"{key_hash(stored)}\n{host_key}\n"
+    assert store.load_config() == store.Config(endpoint=ADDRESS, installation=installation)
+    written = json.loads(settings.read_text(encoding="utf-8"))
+    assert (written["theme"], written["env"]["ANTHROPIC_BASE_URL"]) == ("dark", ADDRESS)
 
 
 # The host key file's content, for a refused run: a good key unless the case is about it.

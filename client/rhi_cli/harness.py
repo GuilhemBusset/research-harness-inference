@@ -47,9 +47,12 @@ are right, the withdrawn one is gone and every other setting is what it was.
 from __future__ import annotations
 
 import copy
+import errno
 import json
 import os
 import re
+import secrets
+import stat
 import tomllib
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -105,18 +108,47 @@ def _read(path: Path) -> str:
 
 
 def _write(path: Path, text: str) -> None:
-    # In place, so that a file a student keeps as a link, or with a mode of their own, stays so.
-    # Opening the file empties it, so the text is made into the file's bytes first: JSON can
-    # hold half of a character's escape, which is no text that UTF-8 writes.
+    # The text is made into the file's bytes first: JSON can hold half of a character's escape,
+    # which is no text that UTF-8 writes.
     try:
         data = text.encode("utf-8")
     except UnicodeEncodeError as error:
         raise HarnessError(f"{path} holds text that cannot be written again: it is left as it is.") from error
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
+        _replace(Path(os.path.realpath(path)), data)
     except OSError as error:
-        raise HarnessError(f"{path} cannot be written.") from error
+        raise HarnessError(f"{path} cannot be written: it is left as it is.") from error
+
+
+def _replace(file: Path, data: bytes) -> None:
+    """Give a file its new content, whole or not at all.
+
+    The content is written beside the file and put in its place once it is whole, so a write that
+    cannot finish, on a full disk say, leaves the settings the file held. `file` is what a link
+    leads to, so a file a student keeps as a link stays one; a mode of their own stays too, and a
+    file they made read-only is not written.
+    """
+    try:
+        mode = stat.S_IMODE(file.stat().st_mode)
+    except FileNotFoundError:
+        mode = None
+    if mode is not None and not os.access(file, os.W_OK):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(file))
+    whole = file.with_name(f".{file.name}.{secrets.token_hex(8)}")
+    # A new file gets the mode the user's umask gives any new file.
+    fd = os.open(whole, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600 if mode is not None else 0o666)
+    try:
+        with os.fdopen(fd, "wb") as written:
+            if mode is not None:
+                os.fchmod(fd, mode)
+            written.write(data)
+            written.flush()
+            os.fsync(fd)
+        os.replace(whole, file)
+    except BaseException:
+        whole.unlink(missing_ok=True)
+        raise
 
 
 def configure_claude_code(endpoint: str) -> Path | None:

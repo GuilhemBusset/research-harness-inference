@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -44,14 +45,37 @@ def _private_folder() -> Path:
     return folder
 
 
-def _write_private(path: Path, text: str) -> None:
-    """Write a file that only its owner can read or write, whatever the umask or an older mode."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+def _whole(path: Path, text: str) -> Path:
+    """A new file beside `path` that holds the whole text, and that only its owner can read or write.
+
+    What is kept is written there first and put at `path` once it is whole. So a write that cannot
+    finish, on a full disk say, leaves what `path` held, or no file: never a part of the text.
+    """
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
-        os.fchmod(fd, 0o600)
-        os.write(fd, text.encode("utf-8"))
-    finally:
-        os.close(fd)
+        with os.fdopen(fd, "wb") as file:
+            os.fchmod(fd, 0o600)  # whatever the umask
+            file.write(text.encode("utf-8"))
+            file.flush()
+            os.fsync(fd)
+    except BaseException:
+        os.unlink(name)
+        raise
+    return Path(name)
+
+
+def _write_private(path: Path, text: str) -> None:
+    """Write a file that only its owner can read or write, whatever the umask or an older mode.
+
+    The file is replaced, never written into: a link at `path` is not followed, and a write that
+    fails leaves what the file held.
+    """
+    whole = _whole(path, text)
+    try:
+        os.replace(whole, path)
+    except BaseException:
+        whole.unlink(missing_ok=True)
+        raise
 
 
 def _read_private(path: Path) -> str | None:
@@ -136,21 +160,17 @@ def create_key_file(key: str) -> bool:
 
     For a machine that makes its own key and keeps it in the file: an agent host, where
     `rhi-host-enrol` runs. A file that is there is never replaced, so of two runs at once one
-    stores its key and the other is told that a key is kept already.
+    stores its key and the other is told that a key is kept already. The file is there only once
+    it holds the whole key: a call that fails leaves none, and the next one can store its key.
     """
     path = _private_folder() / KEY_FILE
+    whole = _whole(path, key)
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        os.link(whole, path)  # refused when anything is at `path`; what it puts there is the whole key
     except FileExistsError:
         return False
-    try:
-        os.fchmod(fd, 0o600)
-        os.write(fd, key.encode("utf-8"))
-    except BaseException:
-        path.unlink(missing_ok=True)  # this call made the file, and it holds no key: none is left
-        raise
     finally:
-        os.close(fd)
+        whole.unlink(missing_ok=True)
     return True
 
 
