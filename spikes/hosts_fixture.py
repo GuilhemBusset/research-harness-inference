@@ -1,0 +1,761 @@
+"""What the spikes run by hand share: the fixture found, a host launched by hand, and every host
+ended (agent hosts design, sections 5.1, 5.4, 10 and 12).
+
+Spikes S12 to S16 try on the fixture of phase H0 what the three functions of phase H1 will do. They
+run on the owner's machine, from a checkout, with the owner's own credentials taken from the
+environment by the AWS SDK's default chain, the region included. No job runs them and no role of
+the stage or of the pipeline holds what they do. This module is the part they share. The folder is
+on the import path, so a script imports it as `hosts_fixture`:
+
+    with hosts_fixture.Script("S12") as script:
+        host = script.launch("small")
+        script.wait_running(host)
+
+**The machine.** Two programs that nothing here installs (`setup/README.md`): AWS's Session Manager
+plugin, `session-manager-plugin`, at `MINIMUM_PLUGIN` or later, and an OpenSSH client, `ssh` and
+`ssh-keygen`. A script refuses to start without them, so that a spike fails before its first launch
+rather than after it.
+
+**The fixture.** A script cannot refer to a resource of the stage, so it finds each by what the
+stage fixed: the launch template by its name, `LAUNCH_TEMPLATE_NAME`; the seats, the security
+groups that carry the tag `SEAT_TAG`, whose value is the seat's number; the enrolment document by
+its name, `DOCUMENT_NAME`; the private subnets, the subnets of the seats' VPC whose tag
+`SUBNET_GROUP_TAG` is `PRIVATE`, in the order of their zones. The modules that hold those names
+import the CDK, which a spike does not need: `tests/unit/spikes/test_hosts_fixture.py` holds the
+copies here equal to them. A parked stage has no launch template and no document.
+
+**The refusals.** Before any launch a script refuses with one sentence of `Refusal`: no credentials
+or no region; a part of the fixture missing; the plugin missing or too old; `ssh` or `ssh-keygen`
+missing; a fixture that cannot be read; a host of an earlier run that cannot be ended.
+
+**The launch** (section 5.1, step 3) is `Script.launch`: one `RunInstances` call per attempt, with
+the launch template at its latest version, the size's instance type (`SIZES`), the tags `HOST_TAG`,
+with the launch ID, and `SEAT_TAG`, with the seat's number, a client token made of the launch ID and
+the attempt's ordinal, one instance, and nothing else. The template holds one network interface
+that names no subnet and no group, so the call gives both in its own network interface of device
+index 0, which asks for no public address. A launch ID is `spike-`, the spike's id in lower case, a
+hyphen and 32 random hexadecimal digits: the prefix is how a script finds what it launched.
+
+What EC2 answers decides the rest (section 5.4). No capacity of the type in the zone
+(`NO_CAPACITY`): the next private subnet, with the next ordinal and so a new token. Every subnet
+refused, or the account's quota reached (`QUOTA`): the launch ends with the cause
+`capacity_unavailable`. Anything else ends it with `launch_failed`, and no other zone is tried: a
+call whose result is unknown may have started an instance. So does a request EC2 calls unsupported:
+that answer does not say the zone lacks capacity.
+
+**The wait** is `Script.wait_running`, apart from the launch so that a spike can act between the
+two. It reads the instance's state every second until EC2 reports it running, then checks that EC2
+reports it in the subnet asked, in the seat's security group alone and with no public address.
+Otherwise it terminates the instance and ends the launch with the cause `placement_wrong`. An
+instance that ends, or is not running after `RUNNING_TIMEOUT` seconds, is terminated as
+`launch_failed`.
+
+**Ending.** Every instance a script launched is terminated when its `with` block ends: after
+success, after an error, and on SIGINT, SIGTERM and SIGHUP, which raise `Interrupted` in the block.
+Once the ending has begun, a further signal does not stop it. A launch whose call never answered
+(a timeout, an error of the service, a signal during the call) may have started an instance the
+script holds no ID of: the ending looks for an instance that carries that launch ID, every second
+for `UNSETTLED_SECONDS`, since EC2 may not show at once what it started, and terminates it. A
+script killed with SIGKILL ends nothing, so before its first launch a script terminates every
+instance that is not terminated and whose tag `HOST_TAG` begins with its own prefix: what an
+earlier run left. One run of a script at a time. Behind both, a host powers itself off eight hours
+and five minutes after its launch, and the launch template makes that a termination.
+
+**What is printed** (section 10). Each step as a line of its name, its outcome and its seconds, and
+the sentences of this module: never an instance ID, an address, a launch ID, the region or a line of
+AWS's. An error of the SDK is printed as its class name. The exceptions raised here carry a refusal
+or a cause, and no text of AWS's either.
+
+**Run alone**, it is the owner's first check that the fixture and the machine are ready:
+
+    uv run --locked python spikes/hosts_fixture.py
+
+It launches one small host, waits until it runs and terminates it, and exits 0 only if every step
+passed. Only that run shows that the fixture answers as the tests' stand-ins do, the form of the
+network interface on the deployed template included. Afterwards no host is pending or running:
+
+    aws ec2 describe-instances --filters Name=tag-key,Values=rhi-host \\
+        Name=instance-state-name,Values=pending,running --query 'Reservations[].Instances[].InstanceId'
+
+The same holds after Ctrl-C while the host starts. After a run killed with SIGKILL while its host
+runs, that command names the host left: a listing of what runs does not show that the next run ends
+it before it launches. The next run prints `earlier hosts: 1 ended` before its own `launch` line,
+and EC2 then holds the order, for the host left and the next run's own:
+
+    aws ec2 describe-instances --filters 'Name=tag:rhi-host,Values=spike-fixture-*' \\
+        --query 'Reservations[].Instances[].[InstanceId,State.Name,LaunchTime,StateTransitionReason]'
+
+The host left is shutting down or terminated, and the time in its transition reason is no later
+than the launch time of the other.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import TYPE_CHECKING, Any, Self
+
+import boto3
+from botocore.exceptions import BotoCoreError, ClientError
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator, Sequence
+    from types import TracebackType
+
+NAME = "hosts_fixture"
+
+# The fixture's fixed names (`rhi.hosts.launch_template`, `rhi.hosts.enrolment`) and tags
+# (`rhi.hosts.seats`, `rhi.network.vpc`). Those modules import the CDK, which a spike does not
+# need: tests/unit/spikes/test_hosts_fixture.py holds the two names equal to theirs.
+LAUNCH_TEMPLATE_NAME = "rhi-host"
+DOCUMENT_NAME = "rhi-host-enrol"
+SEAT_TAG = "rhi-seat"
+SUBNET_GROUP_TAG = "aws-cdk:subnet-name"
+PRIVATE = "Private"
+# The tag a launcher gives a host: its launch ID.
+HOST_TAG = "rhi-host"
+# The template's version a launch names: what the last deployment wrote.
+LATEST = "$Latest"
+
+# The sizes and their instance types (design, sections 4.1 and 17).
+SIZES = {
+    "small": "m7i-flex.large",
+    "medium": "m7i-flex.xlarge",
+    "large": "m7i-flex.2xlarge",
+    "xlarge": "m7i-flex.4xlarge",
+}
+
+# The programs the owner's machine needs, and the oldest plugin AWS supports (evidence, E37).
+SSH_PROGRAMS = ("ssh", "ssh-keygen")
+PLUGIN = "session-manager-plugin"
+MINIMUM_PLUGIN = (1, 2, 764, 0)
+# Seconds: how long the plugin may take to print its version.
+PLUGIN_TIMEOUT = 10
+
+# What EC2 answers when a zone has no capacity of the type asked for: the next subnet is tried.
+NO_CAPACITY = frozenset({"InsufficientInstanceCapacity"})
+# What it answers when the account's quota is reached: no other zone would answer otherwise.
+QUOTA = frozenset({"InstanceLimitExceeded", "VcpuLimitExceeded"})
+
+# Seconds between two reads of an instance's state, and between two tries of anything else.
+POLL_SECONDS = 1.0
+# Seconds an instance may take to run before the launch is given up.
+RUNNING_TIMEOUT = 300.0
+# How often a termination is tried: EC2 may not know yet the instance it has just started.
+TERMINATE_TRIES = 5
+# Seconds the ending looks for the instance of a launch whose call never answered.
+UNSETTLED_SECONDS = 15.0
+# The states of an instance that is not terminated.
+NOT_TERMINATED = ("pending", "running", "shutting-down", "stopping", "stopped")
+
+# The signals that end a script, each after its hosts.
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+# The id under which the module, run alone, launches its one host.
+CHECK = "fixture"
+OK = "ok"
+REFUSED = "refused"
+
+READY = "The fixture and the machine are ready."
+INTERRUPTED = "Interrupted by a signal."
+NOT_ENDED = (
+    "A host could not be ended. The next run of this script ends it, and it powers itself off"
+    " eight hours and five minutes after its launch."
+)
+UNSETTLED = (
+    "A launch never answered and no host of it shows yet. The next run of this script ends what it may have left."
+)
+
+_SPIKE = re.compile(r"[A-Za-z0-9]+")
+_VERSION = re.compile(r"\d+(\.\d+){3}")
+SDK_ERRORS = (BotoCoreError, ClientError)
+
+
+class Refusal(StrEnum):
+    """Why a script launches nothing. The value is the sentence it prints."""
+
+    NO_CREDENTIALS = "No AWS credentials or no region: sign in, choose a region, and run again."
+    NO_FIXTURE = (
+        "A part of the fixture is missing: the launch template, the seats, the enrolment document"
+        " or the private subnets. A parked stage has no launch template and no document."
+    )
+    NO_PLUGIN = "session-manager-plugin is missing or older than 1.2.764.0."
+    NO_SSH = "ssh or ssh-keygen is missing: install an OpenSSH client."
+    UNREAD = "The fixture could not be read with these credentials in this region."
+    NOT_SWEPT = "A host that an earlier run left could not be ended: nothing is launched."
+
+
+class Cause(StrEnum):
+    """Why a launch ended with no host."""
+
+    CAPACITY_UNAVAILABLE = "capacity_unavailable"
+    LAUNCH_FAILED = "launch_failed"
+    PLACEMENT_WRONG = "placement_wrong"
+
+
+class Step(StrEnum):
+    """The steps a script prints, each with its outcome and its seconds."""
+
+    MACHINE = "machine"
+    FIXTURE = "fixture"
+    EARLIER = "earlier hosts"
+    LAUNCH = "launch"
+    RUNNING = "running"
+    HOSTS = "hosts"
+
+
+class Refused(Exception):
+    """A script that launches nothing, by its refusal. `error` is the class name of the SDK's
+    error behind it, if one was."""
+
+    def __init__(self, refusal: Refusal, error: BaseException | None = None) -> None:
+        super().__init__(refusal.value)
+        self.refusal = refusal
+        self.error = None if error is None else type(error).__name__
+
+
+class LaunchEnded(Exception):
+    """A launch that ended with no host, by its cause. `error` is the class name of the SDK's
+    error behind it, if one was."""
+
+    def __init__(self, cause: Cause, error: BaseException | None = None) -> None:
+        super().__init__(cause.value)
+        self.cause = cause
+        self.error = None if error is None else type(error).__name__
+
+
+class Interrupted(BaseException):
+    """One of `SIGNALS` reached a script: `signal` is its number."""
+
+    def __init__(self, number: int) -> None:
+        super().__init__(number)
+        self.signal = number
+
+
+@dataclass
+class Clients:
+    """The AWS SDK's clients a script calls: EC2 and Systems Manager."""
+
+    ec2: Any
+    ssm: Any
+
+
+@dataclass(frozen=True)
+class Fixture:
+    """What a script found of the fixture: each seat's security group by the seat's number, and
+    the private subnets of the seats' VPC, in the order a launch tries them."""
+
+    seats: dict[int, str]
+    subnets: list[str]
+
+
+@dataclass(frozen=True)
+class Host:
+    """A host a script launched. Only its size and its seat's number may be printed, and they are
+    all that its representation shows."""
+
+    size: str
+    seat: int
+    launch_id: str = field(repr=False)
+    instance: str = field(repr=False)
+    subnet: str = field(repr=False)
+    group: str = field(repr=False)
+
+
+def say(line: str) -> None:
+    """Print one line, at once: a script that is killed has still said what it did."""
+    print(line, flush=True)
+
+
+# The machine.
+
+
+def version_of(printed: str) -> tuple[int, ...]:
+    """The version the plugin printed, as its four numbers. Empty when it printed anything else."""
+    text = printed.strip()
+    return tuple(int(part) for part in text.split(".")) if _VERSION.fullmatch(text) else ()
+
+
+def require_programs() -> None:
+    """Refuse unless `ssh`, `ssh-keygen` and a plugin of `MINIMUM_PLUGIN` or later are on the `PATH`."""
+    if any(shutil.which(program) is None for program in SSH_PROGRAMS):
+        raise Refused(Refusal.NO_SSH)
+    plugin = shutil.which(PLUGIN)
+    if plugin is None:
+        raise Refused(Refusal.NO_PLUGIN)
+    try:
+        printed = subprocess.run(
+            [plugin, "--version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=PLUGIN_TIMEOUT,
+            check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise Refused(Refusal.NO_PLUGIN) from None
+    if version_of(printed) < MINIMUM_PLUGIN:
+        raise Refused(Refusal.NO_PLUGIN)
+
+
+# The fixture.
+
+
+def connect(session: Any = None) -> Clients:
+    """The clients of `session`, by default the SDK's own: its default chain gives the credentials
+    and the region. Refuses when it gives no credentials or no region."""
+    try:
+        session = boto3.Session() if session is None else session
+        if session.get_credentials() is None or not session.region_name:
+            raise Refused(Refusal.NO_CREDENTIALS)
+        return Clients(ec2=session.client("ec2"), ssm=session.client("ssm"))
+    except SDK_ERRORS as error:
+        raise Refused(Refusal.NO_CREDENTIALS, error) from None
+
+
+def pages(method: Callable[..., Any], key: str, **arguments: Any) -> Iterator[dict[str, Any]]:
+    """What every page of a listing call holds under `key`."""
+    token = None
+    while True:
+        answer = method(**arguments, **({"NextToken": token} if token else {}))
+        yield from answer.get(key, [])
+        token = answer.get("NextToken")
+        if not token:
+            return
+
+
+def tag_of(resource: dict[str, Any], key: str) -> str | None:
+    """The value of a resource's tag, or None."""
+    return next((tag.get("Value") for tag in resource.get("Tags", []) if tag.get("Key") == key), None)
+
+
+def find_fixture(clients: Clients) -> Fixture:
+    """Find the fixture, or refuse when a part of it is missing. An error of the SDK is the
+    caller's to turn into a refusal."""
+    templates = pages(
+        clients.ec2.describe_launch_templates,
+        "LaunchTemplates",
+        Filters=[{"Name": "launch-template-name", "Values": [LAUNCH_TEMPLATE_NAME]}],
+    )
+    if not any(template.get("LaunchTemplateName") == LAUNCH_TEMPLATE_NAME for template in templates):
+        raise Refused(Refusal.NO_FIXTURE)
+    documents = pages(
+        clients.ssm.list_documents,
+        "DocumentIdentifiers",
+        Filters=[{"Key": "Name", "Values": [DOCUMENT_NAME]}, {"Key": "Owner", "Values": ["Self"]}],
+    )
+    if not any(document.get("Name") == DOCUMENT_NAME for document in documents):
+        raise Refused(Refusal.NO_FIXTURE)
+    groups = list(
+        pages(
+            clients.ec2.describe_security_groups,
+            "SecurityGroups",
+            Filters=[{"Name": "tag-key", "Values": [SEAT_TAG]}],
+        )
+    )
+    numbers = [tag_of(group, SEAT_TAG) or "" for group in groups]
+    networks = {group.get("VpcId") for group in groups}
+    # Seats are numbered, each number once, and share one VPC.
+    if not groups or not all(number.isdecimal() for number in numbers) or len(networks) != 1:
+        raise Refused(Refusal.NO_FIXTURE)
+    seats = {int(number): group["GroupId"] for number, group in zip(numbers, groups, strict=True)}
+    if len(seats) != len(groups):
+        raise Refused(Refusal.NO_FIXTURE)
+    (network,) = networks
+    subnets = sorted(
+        pages(
+            clients.ec2.describe_subnets,
+            "Subnets",
+            Filters=[
+                {"Name": "vpc-id", "Values": [network]},
+                {"Name": f"tag:{SUBNET_GROUP_TAG}", "Values": [PRIVATE]},
+            ],
+        ),
+        key=lambda subnet: (subnet.get("AvailabilityZone", ""), subnet["SubnetId"]),
+    )
+    if not subnets:
+        raise Refused(Refusal.NO_FIXTURE)
+    return Fixture(seats=seats, subnets=[subnet["SubnetId"] for subnet in subnets])
+
+
+# The launch.
+
+
+def prefix_of(spike: str) -> str:
+    """What every launch ID of a spike begins with: `spike-s12-` for S12."""
+    if not _SPIKE.fullmatch(spike):
+        raise ValueError("a spike's id is letters and digits")
+    return f"spike-{spike.lower()}-"
+
+
+def launch_parameters(
+    *, launch_id: str, ordinal: int, instance_type: str, subnet: str, group: str, seat: int
+) -> dict[str, Any]:
+    """What one attempt of a launch gives `RunInstances`, and all it gives."""
+    return {
+        "LaunchTemplate": {"LaunchTemplateName": LAUNCH_TEMPLATE_NAME, "Version": LATEST},
+        "InstanceType": instance_type,
+        # The template's interface names no subnet and no group: the launch gives both, in the
+        # interface of the same device index, and asks as the template does for no public address.
+        "NetworkInterfaces": [
+            {"DeviceIndex": 0, "SubnetId": subnet, "Groups": [group], "AssociatePublicIpAddress": False}
+        ],
+        "TagSpecifications": [
+            {
+                "ResourceType": "instance",
+                "Tags": [{"Key": HOST_TAG, "Value": launch_id}, {"Key": SEAT_TAG, "Value": str(seat)}],
+            }
+        ],
+        "ClientToken": f"{launch_id}-{ordinal}",
+        "MinCount": 1,
+        "MaxCount": 1,
+    }
+
+
+def code_of(error: BaseException) -> str | None:
+    """The code of an error EC2 answered with, or None for an error that is no answer."""
+    return error.response.get("Error", {}).get("Code") if isinstance(error, ClientError) else None
+
+
+def is_refusal(error: BaseException) -> bool:
+    """Whether an error is EC2's refusal of the request, which then started nothing. An error of
+    the service itself, like a timeout, leaves the result unknown."""
+    if not isinstance(error, ClientError):
+        return False
+    status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+    return isinstance(status, int) and 400 <= status < 500
+
+
+def placed(instance: dict[str, Any], host: Host) -> bool:
+    """Whether EC2 reports an instance, and each of its network interfaces, in the subnet asked, in
+    the seat's security group alone and with no public address."""
+
+    def groups(holder: dict[str, Any], key: str) -> list[Any]:
+        return [group.get("GroupId") for group in holder.get(key, [])]
+
+    return (
+        instance.get("SubnetId") == host.subnet
+        and groups(instance, "SecurityGroups") == [host.group]
+        and not instance.get("PublicIpAddress")
+        and all(
+            interface.get("SubnetId") == host.subnet
+            and groups(interface, "Groups") == [host.group]
+            and not interface.get("Association", {}).get("PublicIp")
+            for interface in instance.get("NetworkInterfaces", [])
+        )
+    )
+
+
+def tagged(ec2: Any, prefix: str) -> list[tuple[str, str]]:
+    """Every instance that is not terminated and whose tag `HOST_TAG` begins with `prefix`: its ID
+    and the tag's value. What EC2 answers is checked again here, so that nothing is ended on the
+    word of a filter alone."""
+    reservations = pages(
+        ec2.describe_instances,
+        "Reservations",
+        Filters=[
+            {"Name": f"tag:{HOST_TAG}", "Values": [f"{prefix}*"]},
+            {"Name": "instance-state-name", "Values": list(NOT_TERMINATED)},
+        ],
+    )
+    found = []
+    for reservation in reservations:
+        for instance in reservation.get("Instances", []):
+            value = tag_of(instance, HOST_TAG) or ""
+            if value.startswith(prefix) and instance.get("State", {}).get("Name") in NOT_TERMINATED:
+                found.append((instance["InstanceId"], value))
+    return found
+
+
+class Script:
+    """One run of a spike's script, as the context its launches are made in.
+
+    Entering it checks the machine, finds the fixture and ends what an earlier run left, or raises
+    `Refused`. Leaving it, however that happens, ends every host the run launched. `left` then
+    counts the hosts that could not be ended. `out`, `clock` and `sleep` are arguments so that a
+    test reads what is printed and waits for nothing."""
+
+    def __init__(
+        self,
+        spike: str,
+        *,
+        session: Any = None,
+        out: Callable[[str], object] = say,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], object] = time.sleep,
+    ) -> None:
+        self.prefix = prefix_of(spike)
+        self.left = 0
+        self._session, self._out, self._clock, self._sleep = session, out, clock, sleep
+        self._clients: Clients | None = None
+        self._fixture: Fixture | None = None
+        # The instances the run holds the IDs of, those it ended, and the launch IDs whose call
+        # has not answered: each may be the tag of an instance the run holds no ID of.
+        self._launched: list[str] = []
+        self._ended: set[str] = set()
+        self._unsettled: set[str] = set()
+        self._ending = False
+        self._handlers: dict[signal.Signals, Any] = {}
+
+    @property
+    def clients(self) -> Clients:
+        if self._clients is None:
+            raise RuntimeError("a script calls AWS inside its `with` block")
+        return self._clients
+
+    @property
+    def fixture(self) -> Fixture:
+        if self._fixture is None:
+            raise RuntimeError("a script reads the fixture inside its `with` block")
+        return self._fixture
+
+    def __enter__(self) -> Self:
+        self._handlers = {number: signal.signal(number, self._interrupt) for number in SIGNALS}
+        try:
+            self._prepare()
+        except BaseException:
+            # Nothing was launched: `__exit__` will not run, and has nothing to end.
+            self._restore()
+            raise
+        return self
+
+    def __exit__(
+        self, kind: type[BaseException] | None, error: BaseException | None, trace: TracebackType | None
+    ) -> None:
+        # From its first statement on, a signal no longer interrupts the ending. One that arrived
+        # just before it raises here, once: the ending starts again.
+        try:
+            while True:
+                try:
+                    self._ending = True
+                    self._end()
+                    break
+                except Interrupted:
+                    continue
+        finally:
+            self._restore()
+
+    def _interrupt(self, number: int, _frame: object) -> None:
+        if not self._ending:
+            raise Interrupted(number)
+
+    def _restore(self) -> None:
+        for number, handler in self._handlers.items():
+            signal.signal(number, handler)
+        self._handlers = {}
+
+    def _step(self, step: Step, outcome: str, started: float, error: str | None = None) -> None:
+        """Print a step: its name, its outcome, its seconds and the class name of an error."""
+        line = f"{step.value}: {outcome} in {self._clock() - started:.1f} s"
+        self._out(line if error is None else f"{line} ({error})")
+
+    def _refuse(self, step: Step, started: float, refused: Refused) -> Refused:
+        self._step(step, REFUSED, started, refused.error)
+        self._out(refused.refusal.value)
+        return refused
+
+    def _prepare(self) -> None:
+        """The machine, the fixture and what an earlier run left, in that order."""
+        started = self._clock()
+        try:
+            require_programs()
+        except Refused as refused:
+            raise self._refuse(Step.MACHINE, started, refused) from None
+        self._step(Step.MACHINE, OK, started)
+
+        started = self._clock()
+        try:
+            self._clients = connect(self._session)
+            self._fixture = find_fixture(self._clients)
+        except Refused as refused:
+            raise self._refuse(Step.FIXTURE, started, refused) from None
+        except SDK_ERRORS as error:
+            raise self._refuse(Step.FIXTURE, started, Refused(Refusal.UNREAD, error)) from None
+        self._step(Step.FIXTURE, OK, started)
+
+        started = self._clock()
+        try:
+            earlier = [instance for instance, _ in tagged(self.clients.ec2, self.prefix)]
+        except SDK_ERRORS as error:
+            raise self._refuse(Step.EARLIER, started, Refused(Refusal.NOT_SWEPT, error)) from None
+        # Each is tried, whatever came of the one before it.
+        taken = [self.terminate(instance) for instance in earlier]
+        if not all(taken):
+            raise self._refuse(Step.EARLIER, started, Refused(Refusal.NOT_SWEPT)) from None
+        self._step(Step.EARLIER, f"{len(earlier)} ended", started)
+
+    def launch(self, size: str = "small", seat: int | None = None) -> Host:
+        """Launch one host of `size` in a seat, the first unless one is named: the `RunInstances`
+        call, once for each private subnet until one has capacity. The host, which is not running
+        yet, or `LaunchEnded` with its cause."""
+        instance_type = SIZES[size]
+        number = min(self.fixture.seats) if seat is None else seat
+        group = self.fixture.seats[number]
+        launch_id = f"{self.prefix}{secrets.token_hex(16)}"
+        started = self._clock()
+        # Until the call has answered, an instance may carry this launch ID unknown to the run.
+        self._unsettled.add(launch_id)
+        for ordinal, subnet in enumerate(self.fixture.subnets, start=1):
+            parameters = launch_parameters(
+                launch_id=launch_id,
+                ordinal=ordinal,
+                instance_type=instance_type,
+                subnet=subnet,
+                group=group,
+                seat=number,
+            )
+            try:
+                answer = self.clients.ec2.run_instances(**parameters)
+            except SDK_ERRORS as error:
+                code = code_of(error)
+                if code in NO_CAPACITY:
+                    # A definite refusal: this attempt's token started nothing.
+                    continue
+                if code in QUOTA or is_refusal(error):
+                    self._unsettled.discard(launch_id)
+                cause = Cause.CAPACITY_UNAVAILABLE if code in QUOTA else Cause.LAUNCH_FAILED
+                ended = LaunchEnded(cause, error)
+                self._step(Step.LAUNCH, cause.value, started, ended.error)
+                raise ended from None
+            instances = answer.get("Instances") or [{}]
+            instance = instances[0].get("InstanceId")
+            if not instance:
+                self._step(Step.LAUNCH, Cause.LAUNCH_FAILED.value, started)
+                raise LaunchEnded(Cause.LAUNCH_FAILED)
+            self._launched.append(instance)
+            self._unsettled.discard(launch_id)
+            self._step(Step.LAUNCH, OK, started)
+            return Host(size=size, seat=number, launch_id=launch_id, instance=instance, subnet=subnet, group=group)
+        self._unsettled.discard(launch_id)
+        self._step(Step.LAUNCH, Cause.CAPACITY_UNAVAILABLE.value, started)
+        raise LaunchEnded(Cause.CAPACITY_UNAVAILABLE)
+
+    def wait_running(self, host: Host) -> None:
+        """Wait until EC2 reports `host` running, where and as the launch asked. Otherwise the
+        instance is terminated and `LaunchEnded` raised: `placement_wrong` for an instance in
+        another subnet, in another group or with a public address, `launch_failed` for one that
+        ended or did not run in time."""
+        started = self._clock()
+        failure: str | None = None
+        while True:
+            instance: dict[str, Any] = {}
+            try:
+                found = self.clients.ec2.describe_instances(InstanceIds=[host.instance])
+                # EC2 may not show yet the instance it has just started: it is read again.
+                for reservation in found.get("Reservations", []):
+                    for reported in reservation.get("Instances", []):
+                        instance = reported
+                failure = None
+            except SDK_ERRORS as error:
+                failure = type(error).__name__
+            state = instance.get("State", {}).get("Name")
+            if state == "running":
+                break
+            if state not in (None, "pending") or self._clock() - started >= RUNNING_TIMEOUT:
+                self.terminate(host.instance)
+                self._step(Step.RUNNING, Cause.LAUNCH_FAILED.value, started, failure)
+                raise LaunchEnded(Cause.LAUNCH_FAILED)
+            self._sleep(POLL_SECONDS)
+        if not placed(instance, host):
+            self.terminate(host.instance)
+            self._step(Step.RUNNING, Cause.PLACEMENT_WRONG.value, started)
+            raise LaunchEnded(Cause.PLACEMENT_WRONG)
+        self._step(Step.RUNNING, OK, started)
+
+    def terminate(self, instance: str) -> bool:
+        """Terminate one instance, by its ID. Whether EC2 took the call, tried `TERMINATE_TRIES`
+        times: the call can be repeated, and EC2 may not know yet an instance it has just started."""
+        for attempt in range(TERMINATE_TRIES):
+            if attempt:
+                self._sleep(POLL_SECONDS)
+            try:
+                self.clients.ec2.terminate_instances(InstanceIds=[instance])
+            except SDK_ERRORS:
+                continue
+            self._ended.add(instance)
+            return True
+        return False
+
+    def _end(self) -> None:
+        """End every host of the run: those it holds the IDs of, then those a launch whose call
+        never answered may have started, found by the launch ID they carry."""
+        if self._clients is None:
+            return
+        started = self._clock()
+        for instance in self._launched:
+            if instance not in self._ended:
+                self.terminate(instance)
+        while self._unsettled:
+            try:
+                found = tagged(self.clients.ec2, self.prefix)
+            except SDK_ERRORS:
+                found = []
+            for instance, launch_id in found:
+                if launch_id in self._unsettled:
+                    if instance not in self._launched:
+                        self._launched.append(instance)
+                    self.terminate(instance)
+                    self._unsettled.discard(launch_id)
+            if self._clock() - started >= UNSETTLED_SECONDS:
+                break
+            if self._unsettled:
+                self._sleep(POLL_SECONDS)
+        ended = [instance for instance in self._launched if instance in self._ended]
+        self.left = len(self._launched) - len(ended)
+        self._step(Step.HOSTS, f"{len(ended)} ended", started)
+        if self.left:
+            self._out(NOT_ENDED)
+        if self._unsettled:
+            self._out(UNSETTLED)
+
+
+# Run alone.
+
+
+def arguments(argv: Sequence[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog=NAME,
+        description=(
+            "Check that the fixture and this machine are ready for spikes S12 to S16: launch one"
+            " small host with your own AWS credentials, wait until it runs, and terminate it."
+        ),
+    )
+    return parser.parse_args(argv)
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    session: Any = None,
+    out: Callable[[str], object] = say,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], object] = time.sleep,
+) -> int:
+    """Run the check. 0 once the host ran where it was asked and was ended, 1 otherwise, and 128
+    plus the signal's number for a run that was interrupted."""
+    arguments(sys.argv[1:] if argv is None else argv)
+    script = Script(CHECK, session=session, out=out, clock=clock, sleep=sleep)
+    try:
+        with script:
+            script.wait_running(script.launch("small"))
+    except (Refused, LaunchEnded):
+        return 1
+    except Interrupted as interrupted:
+        out(INTERRUPTED)
+        return 128 + interrupted.signal
+    if script.left:
+        return 1
+    out(READY)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

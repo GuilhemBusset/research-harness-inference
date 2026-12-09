@@ -1,0 +1,650 @@
+"""What the spikes run by hand share (`spikes/hosts_fixture.py`): the fixture found or refused, the
+launch call and its attempts, the wait that checks where the instance is, every launched instance
+ended on every path, and what is printed.
+
+Stand-ins answer for EC2, Systems Manager and the SDK's session, and three small programs on a
+temporary `PATH` for `ssh`, `ssh-keygen` and `session-manager-plugin`. The stand-ins have no method
+the module should not call, so such a call fails the test, and no request leaves the process. The
+clock and the sleep are the test's: nothing waits.
+"""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from fnmatch import fnmatchcase
+from pathlib import Path
+from typing import Any
+
+import pytest
+from botocore.exceptions import ClientError, ReadTimeoutError
+
+import hosts_fixture
+from hosts_fixture import Cause, Interrupted, LaunchEnded, Refusal, Refused
+
+REPO = Path(__file__).resolve().parents[3]
+REGION = "xx-nowhere-7"
+
+
+def constants(module: str) -> dict[str, Any]:
+    """The constants a module of the app assigns, read from its source: importing it starts the CDK."""
+    tree = ast.parse((REPO / module).read_text(encoding="utf-8"))
+    return {
+        target.id: node.value.value
+        for node in tree.body
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+
+
+LAUNCH_TEMPLATE_NAME = constants("src/rhi/hosts/launch_template.py")["LAUNCH_TEMPLATE_NAME"]
+DOCUMENT_NAME = constants("src/rhi/hosts/enrolment.py")["DOCUMENT_NAME"]
+
+
+def an_id(kind: str, name: str) -> str:
+    """A stand-in ID, made when the tests run: it has the shape of EC2's and names nothing."""
+    return f"{kind}-" + hashlib.sha256(name.encode()).hexdigest()[:17]
+
+
+NETWORK, ELSEWHERE = an_id("vpc", "the stage"), an_id("vpc", "another")
+SEATS = {1: an_id("sg", "seat 1"), 2: an_id("sg", "seat 2")}
+BUILD_GROUP = an_id("sg", "the image's build")
+# The private subnets, listed out of the order of their zones, which is the order of a launch.
+SUBNETS = [an_id("subnet", f"private {zone}") for zone in "abc"]
+PUBLIC_ADDRESS = "198.51.100.23"
+# What the service says with an error: a sentence of its own, which names an instance and an address.
+NAMED = an_id("i", "an instance the service names")
+MESSAGE = f"The request was refused by the service, which said so at length: {NAMED} at {PUBLIC_ADDRESS}."
+
+
+def tags(**values: str) -> list[dict[str, str]]:
+    return [{"Key": key.replace("_", "-"), "Value": value} for key, value in values.items()]
+
+
+def refusal(code: str, status: int = 400, message: str = MESSAGE) -> ClientError:
+    """An error EC2 answers with: its code, the HTTP status, and a message of its own."""
+    answer: Any = {"Error": {"Code": code, "Message": message}, "ResponseMetadata": {"HTTPStatusCode": status}}
+    return ClientError(answer, "RunInstances")
+
+
+def send(number: int) -> None:
+    """A real signal to this process, whose handler runs before this returns."""
+    os.kill(os.getpid(), number)
+    for _ in range(200):
+        time.sleep(0.01)
+    raise AssertionError("the signal interrupted nothing")
+
+
+class Lost:
+    """An attempt EC2 accepts while the SDK reports `error`: an instance starts, and no ID returns."""
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
+
+class Ec2:
+    """The stage's fixture and its instances. `answers` holds what the next launch calls answer
+    in place of an instance; `reported` changes what a read by ID says of an instance."""
+
+    def __init__(self) -> None:
+        self.log: list[tuple[str, dict[str, Any]]] = []
+        self.templates = [{"LaunchTemplateName": LAUNCH_TEMPLATE_NAME}]
+        self.groups = [
+            {"GroupId": BUILD_GROUP, "VpcId": NETWORK, "Tags": tags(Name="build")},
+            *({"GroupId": group, "VpcId": NETWORK, "Tags": tags(rhi_seat=str(seat))} for seat, group in SEATS.items()),
+        ]
+        private, public = {"aws-cdk:subnet-name": "Private"}, {"aws-cdk:subnet-name": "Public"}
+        self.subnets = [
+            {
+                "SubnetId": an_id("subnet", "public a"),
+                "VpcId": NETWORK,
+                "AvailabilityZone": "a",
+                "Tags": tags(**public),
+            },
+            {"SubnetId": an_id("subnet", "far"), "VpcId": ELSEWHERE, "AvailabilityZone": "a", "Tags": tags(**private)},
+            *(
+                {
+                    "SubnetId": SUBNETS[index],
+                    "VpcId": NETWORK,
+                    "AvailabilityZone": "abc"[index],
+                    "Tags": tags(**private),
+                }
+                for index in (2, 0, 1)
+            ),
+        ]
+        self.instances: dict[str, dict[str, Any]] = {}
+        self.answers: list[Any] = []
+        self.reported: Any = lambda instance: instance
+        self.reads_before_running = 2
+        # How many reads by tag do not show yet an instance that has just started.
+        self.reads_before_shown = 0
+        self.failing_terminations = 0
+        # Whether a read by tag answers with every instance, whatever the filters asked.
+        self.unfiltered = False
+        self.during: dict[str, Any] = {}
+
+    def _called(self, method: str, arguments: dict[str, Any]) -> None:
+        self.log.append((method, arguments))
+        if method in self.during:
+            self.during.pop(method)()
+
+    def calls(self, method: str) -> list[dict[str, Any]]:
+        return [arguments for name, arguments in self.log if name == method]
+
+    def alive(self) -> list[str]:
+        return [
+            name for name, instance in self.instances.items() if instance["State"]["Name"] in ("pending", "running")
+        ]
+
+    def hold(self, name: str, launch_id: str, state: str = "running") -> str:
+        """An instance that was there before the script started. Its ID."""
+        instance = an_id("i", name)
+        self.instances[instance] = {"InstanceId": instance, "State": {"Name": state}, "Tags": tags(rhi_host=launch_id)}
+        return instance
+
+    @staticmethod
+    def _matches(resource: dict[str, Any], filters: list[dict[str, Any]]) -> bool:
+        held = {tag["Key"]: tag["Value"] for tag in resource.get("Tags", [])}
+        for each in filters:
+            name, values = each["Name"], each["Values"]
+            if name == "tag-key":
+                matched = any(key in values for key in held)
+            elif name.startswith("tag:"):
+                matched = any(fnmatchcase(held.get(name[4:], ""), value) for value in values)
+            else:
+                value = {
+                    "vpc-id": resource.get("VpcId"),
+                    "launch-template-name": resource.get("LaunchTemplateName"),
+                    "instance-state-name": resource.get("State", {}).get("Name"),
+                }[name]
+                matched = value in values
+            if not matched:
+                return False
+        return True
+
+    def describe_launch_templates(self, *, Filters: list[dict[str, Any]]) -> dict[str, Any]:
+        self._called("describe_launch_templates", {"Filters": Filters})
+        return {"LaunchTemplates": [each for each in self.templates if self._matches(each, Filters)]}
+
+    def describe_security_groups(self, *, Filters: list[dict[str, Any]]) -> dict[str, Any]:
+        self._called("describe_security_groups", {"Filters": Filters})
+        return {"SecurityGroups": [each for each in self.groups if self._matches(each, Filters)]}
+
+    def describe_subnets(self, *, Filters: list[dict[str, Any]], NextToken: str | None = None) -> dict[str, Any]:
+        self._called("describe_subnets", {"Filters": Filters})
+        found = [each for each in self.subnets if self._matches(each, Filters)]
+        # Two pages: the module reads every one.
+        return {"Subnets": found[1:]} if NextToken else {"Subnets": found[:1], "NextToken": "more"}
+
+    def run_instances(self, **parameters: Any) -> dict[str, Any]:
+        self._called("run_instances", parameters)
+        answer = self.answers.pop(0) if self.answers else None
+        if isinstance(answer, Exception):
+            raise answer
+        (interface,) = parameters["NetworkInterfaces"]
+        name = an_id("i", f"host {len(self.instances)}")
+        self.instances[name] = instance = {
+            "InstanceId": name,
+            "State": {"Name": "pending"},
+            "SubnetId": interface["SubnetId"],
+            "SecurityGroups": [{"GroupId": group} for group in interface["Groups"]],
+            "PrivateIpAddress": f"10.0.{len(self.instances)}.77",
+            "NetworkInterfaces": [
+                {"SubnetId": interface["SubnetId"], "Groups": [{"GroupId": group} for group in interface["Groups"]]}
+            ],
+            "Tags": parameters["TagSpecifications"][0]["Tags"],
+        }
+        if "started" in self.during:
+            self.during.pop("started")()
+        if isinstance(answer, Lost):
+            raise answer.error
+        return {"Instances": [dict(instance)]}
+
+    def describe_instances(
+        self, *, InstanceIds: list[str] | None = None, Filters: list[dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
+        self._called("describe_instances", {"InstanceIds": InstanceIds, "Filters": Filters})
+        if InstanceIds is None:
+            assert Filters is not None
+            if self.reads_before_shown:
+                self.reads_before_shown -= 1
+                return {"Reservations": []}
+            found = [dict(each) for each in self.instances.values() if self.unfiltered or self._matches(each, Filters)]
+            return {"Reservations": [{"Instances": found}]}
+        (name,) = InstanceIds
+        instance = self.instances[name]
+        if instance["State"]["Name"] == "pending":
+            instance["reads"] = instance.get("reads", 0) + 1
+            if instance["reads"] > self.reads_before_running:
+                instance["State"] = {"Name": "running"}
+        return {"Reservations": [{"Instances": [self.reported(dict(instance))]}]}
+
+    def terminate_instances(self, *, InstanceIds: list[str]) -> dict[str, Any]:
+        self._called("terminate_instances", {"InstanceIds": InstanceIds})
+        if self.failing_terminations:
+            self.failing_terminations -= 1
+            raise refusal("InvalidInstanceID.NotFound", message=f"{MESSAGE} {InstanceIds[0]}")
+        for name in InstanceIds:
+            if self.instances[name]["State"]["Name"] != "terminated":
+                self.instances[name]["State"] = {"Name": "shutting-down"}
+        return {}
+
+
+class Ssm:
+    def __init__(self) -> None:
+        # The enrolment document, and the stage's other one.
+        self.documents = [DOCUMENT_NAME, "rhi-host-ssh"]
+
+    def list_documents(self, *, Filters: list[dict[str, Any]]) -> dict[str, Any]:
+        wanted = {each["Key"]: each["Values"] for each in Filters}
+        assert wanted["Owner"] == ["Self"]
+        return {"DocumentIdentifiers": [{"Name": name} for name in self.documents if name in wanted["Name"]]}
+
+
+class World:
+    """One account as a script sees it: the stand-ins, the SDK's session and the clock."""
+
+    def __init__(self, programs: Path, *, plugin: str | None = "1.2.764.0", without: str = "") -> None:
+        for program in programs.iterdir():
+            program.unlink()
+        lines = {"ssh": "exit 0", "ssh-keygen": "exit 0", hosts_fixture.PLUGIN: f"echo {plugin}"}
+        for name, line in lines.items():
+            if name != without and (name != hosts_fixture.PLUGIN or plugin is not None):
+                (programs / name).write_text(f"#!/bin/sh\n{line}\n")
+                (programs / name).chmod(0o755)
+        self.ec2, self.ssm = Ec2(), Ssm()
+        self.region: str | None = REGION
+        self.credentials: object | None = object()
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    # The SDK's session.
+
+    @property
+    def region_name(self) -> str | None:
+        return self.region
+
+    def get_credentials(self) -> object | None:
+        return self.credentials
+
+    def client(self, service: str) -> Any:
+        return {"ec2": self.ec2, "ssm": self.ssm}[service]
+
+    # The clock.
+
+    def clock(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+    def script(self, spike: str = "S12") -> hosts_fixture.Script:
+        return hosts_fixture.Script(spike, session=self, clock=self.clock, sleep=self.sleep)
+
+    def main(self) -> int:
+        return hosts_fixture.main([], session=self, clock=self.clock, sleep=self.sleep)
+
+    def launch_ids(self) -> list[str]:
+        """The launch ID of each launch call, read from the tag it asked for."""
+        return [call["TagSpecifications"][0]["Tags"][0]["Value"] for call in self.ec2.calls("run_instances")]
+
+
+@pytest.fixture
+def programs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The folder that is the whole `PATH`: a `World` puts the three programs in it."""
+    folder = tmp_path / "programs"
+    folder.mkdir()
+    monkeypatch.setenv("PATH", str(folder))
+    return folder
+
+
+def ended(world: World, size: str = "small") -> LaunchEnded:
+    """How a launch that is expected to end with no host ended."""
+    with pytest.raises(LaunchEnded) as caught, world.script() as script:
+        script.wait_running(script.launch(size))
+    return caught.value
+
+
+def test_the_launch_call(programs: Path) -> None:
+    # The names a script looks for are the stack's.
+    assert hosts_fixture.LAUNCH_TEMPLATE_NAME == LAUNCH_TEMPLATE_NAME
+    assert hosts_fixture.DOCUMENT_NAME == DOCUMENT_NAME
+    assert hosts_fixture.SEAT_TAG == constants("src/rhi/hosts/seats.py")["SEAT_TAG"]
+    assert hosts_fixture.HOST_TAG == constants("src/rhi/hosts/connect.py")["HOST_TAG"]
+    assert hosts_fixture.PRIVATE == constants("src/rhi/network/vpc.py")["PRIVATE"]
+
+    # One call, with exactly these parameters, then a read of the state every second.
+    world = World(programs)
+    with world.script() as script:
+        assert script.fixture == hosts_fixture.Fixture(seats=SEATS, subnets=SUBNETS)
+        host = script.launch("medium", seat=2)
+        assert world.ec2.calls("describe_instances")[-1]["InstanceIds"] is None, "the launch does not wait"
+        script.wait_running(host)
+        assert world.ec2.instances[host.instance]["State"]["Name"] == "running"
+    assert re.fullmatch(r"spike-s12-[0-9a-f]{32}", host.launch_id)
+    assert world.ec2.calls("run_instances") == [
+        {
+            "LaunchTemplate": {"LaunchTemplateName": "rhi-host", "Version": "$Latest"},
+            "InstanceType": "m7i-flex.xlarge",
+            "NetworkInterfaces": [
+                {"DeviceIndex": 0, "SubnetId": SUBNETS[0], "Groups": [SEATS[2]], "AssociatePublicIpAddress": False}
+            ],
+            "TagSpecifications": [{"ResourceType": "instance", "Tags": tags(rhi_host=host.launch_id, rhi_seat="2")}],
+            "ClientToken": f"{host.launch_id}-1",
+            "MinCount": 1,
+            "MaxCount": 1,
+        }
+    ]
+    assert world.sleeps == [1.0, 1.0]
+    assert hosts_fixture.SIZES == {
+        "small": "m7i-flex.large",
+        "medium": "m7i-flex.xlarge",
+        "large": "m7i-flex.2xlarge",
+        "xlarge": "m7i-flex.4xlarge",
+    }
+
+    # No capacity in a zone: the next subnet, with the next ordinal and so a new token.
+    world = World(programs)
+    world.ec2.answers = [refusal("InsufficientInstanceCapacity", 500)]
+    with world.script() as script:
+        host = script.launch()
+        script.wait_running(host)
+    first, second = world.ec2.calls("run_instances")
+    assert [call["NetworkInterfaces"][0]["SubnetId"] for call in (first, second)] == SUBNETS[:2]
+    assert [call["ClientToken"] for call in (first, second)] == [f"{host.launch_id}-1", f"{host.launch_id}-2"]
+    assert {key: value for key, value in first.items() if key not in ("NetworkInterfaces", "ClientToken")} == {
+        key: value for key, value in second.items() if key not in ("NetworkInterfaces", "ClientToken")
+    }
+    assert (host.subnet, first["InstanceType"]) == (SUBNETS[1], "m7i-flex.large")
+
+    # How a launch ends with no host: the answers, the cause, and the calls it took.
+    no_capacity = refusal("InsufficientInstanceCapacity", 500)
+    for answers, cause, calls in (
+        ([no_capacity, no_capacity, no_capacity], Cause.CAPACITY_UNAVAILABLE, 3),
+        ([refusal("VcpuLimitExceeded")], Cause.CAPACITY_UNAVAILABLE, 1),
+        ([refusal("InstanceLimitExceeded")], Cause.CAPACITY_UNAVAILABLE, 1),
+        ([refusal("InvalidParameterCombination")], Cause.LAUNCH_FAILED, 1),
+        # A request EC2 calls unsupported is not a zone without capacity.
+        ([refusal("Unsupported")], Cause.LAUNCH_FAILED, 1),
+        # A result that is unknown: no other zone is tried, where a second instance could start.
+        ([refusal("InternalError", 500)], Cause.LAUNCH_FAILED, 1),
+        ([ReadTimeoutError(endpoint_url="https://ec2.example.com")], Cause.LAUNCH_FAILED, 1),
+    ):
+        world = World(programs)
+        world.ec2.answers = list(answers)
+        assert ended(world).cause is cause, answers
+        assert len(world.ec2.calls("run_instances")) == calls, answers
+        assert not world.ec2.instances
+
+    # An instance EC2 reports elsewhere than asked is terminated.
+    for misplaced in (
+        {"SubnetId": SUBNETS[2]},
+        {"SecurityGroups": [{"GroupId": SEATS[2]}]},
+        {"SecurityGroups": [{"GroupId": SEATS[1]}, {"GroupId": BUILD_GROUP}]},
+        {"PublicIpAddress": PUBLIC_ADDRESS},
+        {"NetworkInterfaces": [{"SubnetId": SUBNETS[0], "Groups": [{"GroupId": SEATS[1]}, {"GroupId": SEATS[2]}]}]},
+    ):
+        world = World(programs)
+        world.ec2.reported = lambda instance, misplaced=misplaced: instance | misplaced
+        assert ended(world).cause is Cause.PLACEMENT_WRONG, misplaced
+        (instance,) = world.ec2.instances
+        assert world.ec2.calls("terminate_instances")[0] == {"InstanceIds": [instance]}, misplaced
+        assert not world.ec2.alive()
+
+    # So is one that never runs.
+    world = World(programs)
+    world.ec2.reads_before_running = 10**6
+    assert ended(world).cause is Cause.LAUNCH_FAILED
+    assert world.now >= hosts_fixture.RUNNING_TIMEOUT
+    assert not world.ec2.alive()
+
+    # No launch at all, and the refusal's sentence, when anything a script needs is missing.
+    def missing(change: Any = None, **machine: Any) -> Refusal:
+        world = World(programs, **machine)
+        if change is not None:
+            change(world)
+        with pytest.raises(Refused) as caught, world.script():
+            raise AssertionError("a script that was refused ran")
+        assert not world.ec2.calls("run_instances")
+        assert not world.ec2.calls("terminate_instances")
+        return caught.value.refusal
+
+    def far_seat(world: World) -> None:
+        world.ec2.groups[1]["VpcId"] = ELSEWHERE
+
+    assert missing(lambda world: world.ec2.templates.clear()) is Refusal.NO_FIXTURE
+    assert missing(lambda world: world.ssm.documents.remove(DOCUMENT_NAME)) is Refusal.NO_FIXTURE
+    assert missing(lambda world: world.ec2.groups.__delitem__(slice(1, None))) is Refusal.NO_FIXTURE
+    assert missing(lambda world: world.ec2.subnets.__delitem__(slice(2, None))) is Refusal.NO_FIXTURE
+    assert missing(far_seat) is Refusal.NO_FIXTURE
+    assert missing(plugin=None) is Refusal.NO_PLUGIN
+    assert missing(plugin="1.2.763.9") is Refusal.NO_PLUGIN
+    assert missing(plugin="no version") is Refusal.NO_PLUGIN
+    assert missing(without="ssh") is Refusal.NO_SSH
+    assert missing(without="ssh-keygen") is Refusal.NO_SSH
+    assert missing(lambda world: setattr(world, "credentials", None)) is Refusal.NO_CREDENTIALS
+    assert missing(lambda world: setattr(world, "region", None)) is Refusal.NO_CREDENTIALS
+    # A later plugin is compared number by number, and is not missing.
+    with World(programs, plugin="1.10.0.0").script():
+        pass
+
+
+def test_every_launched_instance_is_terminated(programs: Path) -> None:
+    # After a script that returns.
+    world = World(programs)
+    with world.script() as script:
+        script.wait_running(script.launch())
+        script.launch("large", seat=2)
+        assert len(world.ec2.alive()) == 2
+    assert len(world.ec2.instances) == 2
+    assert not world.ec2.alive()
+    assert script.left == 0
+
+    # After one that raises.
+    world = World(programs)
+    with pytest.raises(ZeroDivisionError), world.script() as script:
+        script.launch()
+        raise ZeroDivisionError
+    assert len(world.ec2.instances) == 1
+    assert not world.ec2.alive()
+
+    # After one that a signal interrupts: during the launch call, once EC2 has started the instance
+    # and before the script holds its ID, and during the wait. The handlers are then as before.
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        for moment in ("started", "describe_instances"):
+            world = World(programs)
+            before = signal.getsignal(number)
+            with pytest.raises(Interrupted) as interrupted, world.script() as script:
+                world.ec2.during[moment] = lambda number=number: send(number)
+                script.wait_running(script.launch())
+            assert interrupted.value.signal == number
+            assert len(world.ec2.instances) == 1, (number, moment)
+            assert not world.ec2.alive(), (number, moment)
+            assert signal.getsignal(number) is before
+
+    # A second signal, while the hosts are ended, does not stop the ending.
+    world = World(programs)
+    with pytest.raises(Interrupted), world.script() as script:
+        script.launch()
+        script.launch()
+        world.ec2.during["terminate_instances"] = lambda: os.kill(os.getpid(), signal.SIGINT)
+        send(signal.SIGTERM)
+    assert len(world.ec2.instances) == 2
+    assert not world.ec2.alive()
+
+    # A call EC2 accepted while the SDK reported a timeout: the script holds no ID, makes no other
+    # attempt, and still ends the instance, which EC2 does not show at its first reads.
+    world = World(programs)
+    world.ec2.answers = [Lost(ReadTimeoutError(endpoint_url="https://ec2.example.com"))]
+    world.ec2.reads_before_shown = 3
+    with pytest.raises(LaunchEnded) as lost, world.script() as script:
+        script.launch()
+    assert lost.value.cause is Cause.LAUNCH_FAILED
+    assert len(world.ec2.calls("run_instances")) == 1
+    assert len(world.ec2.instances) == 1
+    assert not world.ec2.alive()
+
+    # A termination EC2 refuses at first is tried again.
+    world = World(programs)
+    world.ec2.failing_terminations = 2
+    with world.script() as script:
+        script.launch()
+    assert not world.ec2.alive()
+    assert script.left == 0
+
+    # What an earlier run of the script left is terminated at the next start, before the launch.
+    # An instance of another prefix, a host with no prefix and a terminated one are left alone,
+    # even by a read that answers with more than its filters asked.
+    for unfiltered in (False, True):
+        world = World(programs)
+        world.ec2.unfiltered = unfiltered
+        leftover = world.ec2.hold("leftover", "spike-s12-" + "0" * 32)
+        others = [
+            world.ec2.hold("another spike", "spike-s13-" + "1" * 32),
+            world.ec2.hold("a longer id", "spike-s1-" + "2" * 32),
+            world.ec2.hold("a student's host", "3" * 32),
+            world.ec2.hold("gone", "spike-s12-" + "4" * 32, state="terminated"),
+        ]
+        with world.script("S12") as script:
+            assert world.ec2.calls("terminate_instances") == [{"InstanceIds": [leftover]}]
+            assert not world.ec2.calls("run_instances")
+            script.launch()
+        assert world.ec2.instances[leftover]["State"]["Name"] == "shutting-down"
+        assert [world.ec2.instances[other]["State"]["Name"] for other in others] == ["running"] * 3 + ["terminated"]
+        asked = {name for call in world.ec2.calls("terminate_instances") for name in call["InstanceIds"]}
+        assert not asked & set(others)
+
+    # A leftover that cannot be ended: nothing is launched.
+    world = World(programs)
+    world.ec2.hold("leftover", "spike-s12-" + "0" * 32)
+    world.ec2.failing_terminations = 10**6
+    with pytest.raises(Refused) as refused, world.script("S12"):
+        raise AssertionError("a script that was refused ran")
+    assert refused.value.refusal is Refusal.NOT_SWEPT
+    assert not world.ec2.calls("run_instances")
+
+
+def test_nothing_identifying_is_printed(programs: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    sentences = {
+        *Refusal,
+        *(getattr(hosts_fixture, name) for name in ("READY", "INTERRUPTED", "NOT_ENDED", "UNSETTLED")),
+    }
+    step = re.compile(
+        r"(machine|fixture|earlier hosts|launch|running|hosts): "
+        r"(ok|refused|capacity_unavailable|launch_failed|placement_wrong|\d+ ended) in \d+\.\d s( \([A-Za-z]+\))?"
+    )
+
+    def printed(world: World) -> list[str]:
+        """What a run printed, which holds nothing of what the stand-ins answered with."""
+        captured = capsys.readouterr()
+        text = captured.out + captured.err
+        secrets = {
+            REGION,
+            MESSAGE,
+            NAMED,
+            PUBLIC_ADDRESS,
+            NETWORK,
+            BUILD_GROUP,
+            *SEATS.values(),
+            *SUBNETS,
+            *world.launch_ids(),
+        }
+        for instance in world.ec2.instances.values():
+            secrets |= {instance["InstanceId"], instance.get("PrivateIpAddress", MESSAGE)}
+        assert not [secret for secret in secrets if secret in text]
+        lines = text.splitlines()
+        assert lines
+        assert not [line for line in lines if line not in sentences and not step.fullmatch(line)]
+        return lines
+
+    # A launch by a spike's script, with a leftover.
+    world = World(programs)
+    world.ec2.hold("leftover", "spike-s12-" + "0" * 32)
+    with world.script() as script:
+        host = script.launch()
+        script.wait_running(host)
+        assert host.instance not in repr(host)
+        assert host.launch_id not in repr(host)
+    lines = printed(world)
+    assert [line.partition(" in ")[0] for line in lines] == [
+        "machine: ok",
+        "fixture: ok",
+        "earlier hosts: 1 ended",
+        "launch: ok",
+        "running: ok",
+        "hosts: 1 ended",
+    ]
+
+    # Run alone: each step with its outcome and its seconds, the host terminated, exit 0.
+    world = World(programs)
+    assert world.main() == 0
+    assert len(world.ec2.instances) == 1
+    assert not world.ec2.alive()
+    assert world.ec2.calls("run_instances")[0]["InstanceType"] == "m7i-flex.large"
+    lines = printed(world)
+    assert "running: ok in 2.0 s" in lines
+    assert lines[-2:] == ["hosts: 1 ended in 0.0 s", hosts_fixture.READY]
+
+    # Failures, whose answers carry an instance's ID, an address, the launch ID and a message. An
+    # error of the SDK is printed as its class name.
+    world = World(programs)
+    world.ec2.during["run_instances"] = lambda: world.ec2.answers.append(
+        refusal("InvalidParameterCombination", message=f"{MESSAGE} {world.launch_ids()[0]}")
+    )
+    assert world.main() == 1
+    assert "launch: launch_failed in 0.0 s (ClientError)" in printed(world)
+
+    world = World(programs)
+    world.ec2.reported = lambda instance: instance | {"PublicIpAddress": PUBLIC_ADDRESS}
+    assert world.main() == 1
+    assert "running: placement_wrong in 2.0 s" in printed(world)
+
+    world = World(programs)
+    world.ec2.failing_terminations = 10**6
+    assert world.main() == 1
+    assert hosts_fixture.NOT_ENDED in printed(world)
+
+    world = World(programs)
+    world.ec2.answers = [Lost(ReadTimeoutError(endpoint_url="https://ec2.example.com"))]
+    world.ec2.reads_before_shown = 10**6
+    assert world.main() == 1
+    lines = printed(world)
+    assert "launch: launch_failed in 0.0 s (ReadTimeoutError)" in lines
+    assert hosts_fixture.UNSETTLED in lines
+
+    world = World(programs)
+    world.ec2.describe_launch_templates = lambda **_: (_ for _ in ()).throw(refusal("UnauthorizedOperation", 403))
+    assert world.main() == 1
+    assert printed(world)[-2:] == ["fixture: refused in 0.0 s (ClientError)", Refusal.UNREAD]
+
+    world = World(programs, plugin=None)
+    assert world.main() == 1
+    assert printed(world) == ["machine: refused in 0.0 s", Refusal.NO_PLUGIN]
+
+    world = World(programs)
+    world.ec2.during["started"] = lambda: send(signal.SIGINT)
+    assert world.main() == 128 + signal.SIGINT
+    assert not world.ec2.alive()
+    assert printed(world)[-2:] == ["hosts: 1 ended in 0.0 s", hosts_fixture.INTERRUPTED]
+
+
+def test_help_needs_no_credentials() -> None:
+    environment = {name: value for name, value in os.environ.items() if not name.startswith("AWS_")}
+    asked = subprocess.run(
+        [sys.executable, "spikes/hosts_fixture.py", "--help"],
+        cwd=REPO,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert asked.returncode == 0, asked.stderr
+    assert "S12" in asked.stdout
