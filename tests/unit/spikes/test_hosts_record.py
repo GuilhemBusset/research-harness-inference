@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import py_compile
 import resource
 import signal
 import subprocess
@@ -26,11 +27,14 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 REPO = Path(__file__).resolve().parents[3]
+NOT_FINISHED, NOT_AT_HAND = "The hour's wait was not finished.", "The Linux machine was not at hand."
 SPIKE = Spike(
     "S13",
-    "One form meets every condition of its row on the three systems",
+    # The separator ends a line for a reader of lines: the record holds it and still parses.
+    "One form meets every condition of its row\u2028on the three systems",
     enumerations={"system": ("macos", "linux", "windows"), "form": ("1", "2")},
     patterns={"plugin": r"\d+(\.\d+){3}", "openssh": r"\d+\.\d+p\d+", "build": r"[\w.-]+"},
+    reasons=(NOT_FINISHED, NOT_AT_HAND),
 )
 PROSE = b"\r\nThe run on Linux is the owner's second.\r\n\r\nIt took an hour.\r\n"
 
@@ -55,8 +59,8 @@ def git(checkout: Path, *arguments: str) -> str:
 @pytest.fixture
 def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A checkout with one commit: a script under `spikes/` and a file outside it, and the bytecode
-    Python leaves beside a script that ran, which stops nothing. No git variable of the caller (a
-    hook sets several) and no user or system git configuration reaches it."""
+    Python keeps of the script, which git ignores and which stops nothing. No git variable of the
+    caller (a hook sets several) and no user or system git configuration reaches it."""
     for name in [name for name in os.environ if name.startswith("GIT_")]:
         monkeypatch.delenv(name)
     for name in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):
@@ -68,11 +72,11 @@ def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (path / "spikes").mkdir(parents=True)
     (path / "spikes" / "s13.py").write_text("# the script\n", encoding="utf-8")
     (path / "notes.md").write_text("Notes.\n", encoding="utf-8")
+    (path / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
     git(path, "init", "--quiet", "--initial-branch=main")
     git(path, "add", ".")
     git(path, "commit", "--quiet", "--message=first")
-    (path / "spikes" / "__pycache__").mkdir()
-    (path / "spikes" / "__pycache__" / "s13.cpython-313.pyc").write_bytes(b"bytecode")
+    py_compile.compile(str(path / "spikes" / "s13.py"), doraise=True)
     return path
 
 
@@ -105,17 +109,16 @@ def test_a_record_meets_the_format(checkout: Path) -> None:
     assert path == checkout / "docs" / "measurements" / "s13.md"
     assert measurement_format().file_problems(path.read_text(encoding="utf-8"), path.name) == []
 
-    reason = "The hour's wait was not finished."
     # A number that an enumeration names is written as the number.
     waited = [Row("quiet_minutes", Wait.HOUR, "min", {"system": "linux"})]
-    record_run(SPIKE, "linux", "pending", waited, reason=reason, checkout=checkout)
+    record_run(SPIKE, "linux", "pending", waited, reason=NOT_FINISHED, checkout=checkout)
     days.append(today())
     assert measurement_format().file_problems(path.read_text(encoding="utf-8"), path.name) == []
     record = record_of(path)
     assert (record["id"], record["pass_condition"], record["verdict"]) == ("S13", SPIKE.pass_condition, "pending")
     macos, linux = record["runs"]
     assert macos == {"run": "macos", "date": macos["date"], "commit": head, "verdict": "pass"}
-    assert linux == {"run": "linux", "date": linux["date"], "commit": head, "verdict": "pending", "reason": reason}
+    assert linux == {"run": "linux", "date": linux["date"], "commit": head, "verdict": "pending", "reason": NOT_FINISHED}
     # Each run has the day of its own write, whichever side of midnight that was.
     assert macos["date"] in days[:2]
     assert linux["date"] in days[1:]
@@ -152,6 +155,11 @@ def test_what_a_record_refuses(checkout: Path) -> None:
         with pytest.raises(Refused):
             record_run(SPIKE, "linux", "pass", [Row("quiet_minutes", 60, "min"), row], checkout=checkout)
         assert path.read_bytes() == written, case
+    # A pending run's reason is one the spike declares, never a line the script read.
+    for reason in ("ssh: connect to host example.com port 22: Connection refused", NOT_AT_HAND[:-1], None):
+        with pytest.raises(Refused):
+            record_run(SPIKE, "linux", "pending", reason=reason, checkout=checkout)
+        assert path.read_bytes() == written, reason
     # A refused first run makes no record.
     absent = checkout / "docs" / "measurements" / "s14.md"
     with pytest.raises(Refused):
@@ -172,7 +180,7 @@ def test_a_run_is_replaced(checkout: Path) -> None:
 
     def replaced(verdict: str, rows: list[Row], reason: str | None = None) -> dict[str, Any]:
         """The record after another run `linux`, of a spike whose pass condition has changed."""
-        spike = Spike("S13", "Another condition")
+        spike = Spike("S13", "Another condition", reasons=[NOT_AT_HAND])
         record_run(spike, "linux", verdict, rows, reason=reason, checkout=checkout)
         assert path.read_bytes().endswith(b"+++\n" + PROSE)
         assert measurement_format().file_problems(path.read_text(encoding="utf-8"), path.name) == []
@@ -186,7 +194,7 @@ def test_a_run_is_replaced(checkout: Path) -> None:
         return record
 
     assert replaced("fail", [Row("scp", False)])["verdict"] == "fail"
-    assert replaced("pending", [], "the Linux machine was not at hand")["verdict"] == "pending"
+    assert replaced("pending", [], NOT_AT_HAND)["verdict"] == "pending"
     assert replaced("pass", [Row("copy_speed", 79, "MiB/s"), Row("port_forwarding", True)])["verdict"] == "pass"
 
     # Only the owner writes a waiver, and it stands whatever a later run gives.
@@ -196,7 +204,7 @@ def test_a_run_is_replaced(checkout: Path) -> None:
 
 
 @pytest.mark.parametrize("folder", ["spikes", "docs"])
-@pytest.mark.parametrize("change", ["modified", "staged", "untracked", "ignored", "unseen"])
+@pytest.mark.parametrize("change", ["modified", "staged", "untracked", "ignored", "unseen", "orphan", "other"])
 def test_uncommitted_spikes_are_refused(checkout: Path, folder: str, change: str) -> None:
     (checkout / "docs").mkdir()
     (checkout / "docs" / "guide.md").write_text("The guide.\n", encoding="utf-8")
@@ -207,15 +215,23 @@ def test_uncommitted_spikes_are_refused(checkout: Path, folder: str, change: str
     # An untracked file that git ignores, and a modified one that git was told not to look at,
     # are no more in `HEAD` than the others.
     name = "s13.py" if folder == "spikes" else "guide.md"
-    file = checkout / folder / ("new_" + name if change in ("untracked", "ignored") else name)
+    file = checkout / folder / ("new_" + name if change in ("untracked", "ignored", "orphan") else name)
     if change == "ignored":
         (checkout / ".git" / "info").mkdir(exist_ok=True)
         (checkout / ".git" / "info" / "exclude").write_text("new_*\n", encoding="utf-8")
     if change == "unseen":
         git(checkout, "update-index", "--assume-unchanged", f"{folder}/{name}")
-    file.write_text("# changed\n", encoding="utf-8")
+    file.write_text("changed = True\n", encoding="utf-8")
     if change == "staged":
         git(checkout, "add", ".")
+    # Nor is bytecode that Python can run: of a source the checkout holds no more, or, in the place
+    # of a tracked source's, of other code. The checkout's other files are then as in `HEAD`.
+    if change in ("orphan", "other"):
+        py_compile.compile(str(file), doraise=True)
+        if change == "orphan":
+            file.unlink()
+        else:
+            git(checkout, "checkout", "--", f"{folder}/{name}")
 
     record = checkout / "docs" / "measurements" / "s13.md"
     if folder == "spikes":

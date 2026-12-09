@@ -8,21 +8,24 @@ imports it as `hosts_record`.
 
 **What a spike declares.** A `Spike` is its id, its pass condition and, for each label its rows
 carry, what the label's value may be: an enumeration (its sizes, stages, cases or outcomes) or a
-pattern, for the version of a program.
+pattern, for the version of a program. It also declares the reasons a run of its may be pending for.
 
     S13 = Spike(
         "S13",
         "One of forms 1 and 2 meets every condition of its row on the three systems",
         enumerations={"system": ("macos", "linux", "windows"), "form": ("1", "2")},
         patterns={"plugin": r"\\d+(\\.\\d+){3}", "openssh": r"\\d+\\.\\d+p\\d+"},
+        reasons=("The machine was not at hand.",),
     )
 
 **The commit.** A run's commit is the checkout's `HEAD`, which names the code that ran only if no
 file under `spikes/` holds an uncommitted change. A script calls `require_committed()` at its start,
 and `record_run` calls it again once it holds all it was given, just before it records: both refuse
 while a file under `spikes/` is modified, staged or not yet tracked. A file that git was told to
-ignore or not to look at is no exception, for `HEAD` does not hold it either; only the bytecode
-Python keeps under `__pycache__` is, which runs for no source but its own. A change elsewhere in
+ignore or not to look at is no exception, for `HEAD` does not hold it either. Only the bytecode
+that the running Python keeps under `__pycache__` is, and only when it is what a tracked source
+compiles to: it then runs nothing that `HEAD` does not hold. Bytecode with no such source, of
+another Python or of other code is refused like any other file: remove it. A change elsewhere in
 the checkout stops neither, so a record written a moment ago does not stop the next.
 
 **A run.** `record_run(spike, run, verdict, rows)` writes one run: its label, the day in UTC, the
@@ -48,8 +51,8 @@ spike observed:
   is refused, and so is `run`, which the module writes;
 - the run's label and a row's and a label's name have the syntax the README gives them. The label
   is the script's or the owner's name for the run, as for the spikes that run as jobs;
-- the reason of a pending run is text, and the script's own words: a sentence the script holds,
-  never a line it read. No pattern can tell the two apart, so this one is up to the script.
+- the reason of a pending run is one of the reasons the spike declares, as an outcome is: a
+  sentence the script holds, never a line it read. A spike that declares none has no pending run.
 
 Anything else is refused with `Refused`, before the file is written: a refused run leaves the
 record as it was. No refusal repeats what git printed. As the design says, these checks are no
@@ -60,6 +63,7 @@ from __future__ import annotations
 
 import fcntl
 import importlib.util
+import marshal
 import math
 import os
 import re
@@ -124,12 +128,14 @@ _FORMAT = _measurements()
 @dataclass(frozen=True)
 class Spike:
     """A spike as it declares itself: its id, its pass condition, and what each label of its rows
-    may hold, as an enumeration of values or as the pattern of a program's version."""
+    may hold, as an enumeration of values or as the pattern of a program's version, and the
+    reasons a run of its may be pending for."""
 
     id: str
     pass_condition: str
     enumerations: Mapping[str, Collection[str]] = field(default_factory=dict)
     patterns: Mapping[str, str] = field(default_factory=dict)
+    reasons: Collection[str] = ()
 
 
 @dataclass(frozen=True)
@@ -158,24 +164,41 @@ def _git(checkout: Path, *arguments: str) -> str:
     return ran.stdout
 
 
-def _bytecode(path: str) -> bool:
-    """Whether an untracked file is bytecode that Python keeps beside a source: it runs only for
-    the source it was made from, which is itself held to `HEAD`."""
-    file = PurePosixPath(path)
-    return file.parent.name == "__pycache__" and file.suffix == ".pyc"
+def _cached(top: Path, path: str, tracked: Collection[str]) -> bool:
+    """Whether an untracked file is the bytecode that this Python keeps of a tracked source, and is
+    what that source compiles to: such a file runs nothing that `HEAD` does not hold."""
+    try:
+        source = importlib.util.source_from_cache(path)
+        if source not in tracked:
+            return False
+        tags = PurePosixPath(path).name.split(".")[2:-1]  # `opt-1` in `name.cpython-313.opt-1.pyc`
+        level = int(tags[0].removeprefix("opt-")) if tags else 0
+        code = compile((top / source).read_bytes(), source, "exec", dont_inherit=True, optimize=level)
+        held = (top / path).read_bytes()
+        return held[:4] == importlib.util.MAGIC_NUMBER and marshal.loads(held[16:]) == code
+    except (OSError, ValueError, EOFError, TypeError, SyntaxError, NotImplementedError):
+        return False
 
 
 def require_committed(checkout: Path = REPO) -> None:
     """Refuses while a file of the checkout under `spikes/` is modified, staged or not yet tracked:
     `HEAD` would not name the code that runs. A script calls it at its start."""
-    spikes = f":(top){SPIKES}"
-    changed = _git(checkout, "status", "--porcelain", "-z", "--untracked-files=no", "--", spikes)
+    top = Path(_git(checkout, "rev-parse", "--show-toplevel").removesuffix("\n"))
+    changed = _git(top, "status", "--porcelain", "-z", "--untracked-files=no", "--", SPIKES)
     # Every file git does not track, whatever an ignore rule says of it.
-    untracked = _git(checkout, "ls-files", "-z", "--others", "--", spikes).split("\0")
+    untracked = _git(top, "ls-files", "-z", "--others", "--", SPIKES).split("\0")
     # A file git was told not to look at (`H` is a file it does look at) shows no change it holds.
-    unseen = [entry for entry in _git(checkout, "ls-files", "-z", "-v", "--", spikes).split("\0") if entry[:2] != "H "]
-    if changed or any(unseen) or any(path and not _bytecode(path) for path in untracked):
-        raise Refused("a file under spikes/ holds an uncommitted change: commit it, then run again")
+    seen = [entry for entry in _git(top, "ls-files", "-z", "-v", "--", SPIKES).split("\0") if entry]
+    tracked = {entry[2:] for entry in seen}
+    if (
+        changed
+        or any(entry[:2] != "H " for entry in seen)
+        or any(path and not _cached(top, path, tracked) for path in untracked)
+    ):
+        raise Refused(
+            "a file under spikes/ is modified, staged or not tracked: commit it, or remove the "
+            "bytecode that is not of its source, then run again"
+        )
 
 
 def head_of(checkout: Path = REPO) -> str:
@@ -216,7 +239,7 @@ def admitted(spike: Spike, label: str, value: object) -> bool:
     return pattern is not None and _is(VERSION, value) and re.fullmatch(pattern, value) is not None
 
 
-def _run_table(run: str, verdict: str, reason: str | None) -> dict[str, Any]:
+def _run_table(spike: Spike, run: str, verdict: str, reason: str | None) -> dict[str, Any]:
     """A run's table but for its day and its commit, or the refusal of what a run does not hold."""
     if not _is(RUN_LABEL, run):
         raise Refused("the run's label is not lower-case letters, digits and hyphens")
@@ -228,8 +251,8 @@ def _run_table(run: str, verdict: str, reason: str | None) -> dict[str, Any]:
             raise Refused("only a pending run gives a reason")
         return table
     text = _text(reason)
-    if text is None:
-        raise Refused("a pending run gives its reason")
+    if text is None or isinstance(spike.reasons, str) or text not in spike.reasons:
+        raise Refused("a pending run gives one of the reasons its spike declares")
     return table | {"reason": text}
 
 
@@ -333,7 +356,7 @@ def record_run(
     for uncommitted spikes and for what the module's text lists."""
     if not _is(RECORD_ID, spike.id):
         raise Refused("the spike's id is not letters, digits and hyphens after a letter")
-    table = _run_table(run, verdict, reason)
+    table = _run_table(spike, run, verdict, reason)
     label = table["run"]
     new_rows = _row_tables(spike, label, list(rows))
     # Everything the script gives is held by now: none of its code runs between this check and the write.
