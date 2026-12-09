@@ -151,8 +151,8 @@ elif name == "busctl" and arguments == [
 elif name == "sshd":
     # As sshd reads its settings: the options of its command line, then the files of
     # sshd_config.d in their order, and the first value read for a keyword is the one kept. A
-    # `Match User` block lasts to the end of its file, and what it sets comes before the rest
-    # for a login of that user, the one `-C user=` names.
+    # `Match` block lasts to the end of its file, and what it sets comes before the rest for a
+    # login that is all the block names, among what `-C` says of the login.
     parser = argparse.ArgumentParser()
     parser.add_argument("-T", action="store_true", required=True)
     parser.add_argument("-D", action="store_true")
@@ -162,12 +162,21 @@ elif name == "sshd":
     if not (root / "run/sshd").is_dir():
         refuse(255)
     login = dict(part.split("=", 1) for spec in given.C for part in spec.split(","))
+    named = {"User": "user", "Address": "addr", "Host": "host", "LocalAddress": "laddr", "LocalPort": "lport"}
+    if not set(login) <= set(named.values()):
+        refuse(255)
     general, matched = list(given.o), []
     for file in sorted((root / "etc/ssh/sshd_config.d").glob("*.conf")):
         block = general
         for line in file.read_text(encoding="utf-8").splitlines():
-            if line.split()[:1] == ["Match"]:
-                block = matched if line.split()[1:] == ["User", login.get("user")] else []
+            words = line.split()
+            if words[:1] == ["Match"]:
+                criteria = dict(zip(words[1::2], words[2::2]))
+                if "LocalPort" in criteria and "lport" not in login:
+                    # sshd does not say whether a block for a port holds when it is told no port.
+                    refuse(255)
+                met = all(login.get(named[what]) in values.split(",") for what, values in criteria.items())
+                block = matched if met else []
             else:
                 block.append(line)
     defaults = {
@@ -177,11 +186,13 @@ elif name == "sshd":
         "kbdinteractiveauthentication": ["yes"],
         "authorizedkeysfile": [".ssh/authorized_keys .ssh/authorized_keys2"],
         "hostkey": [f"/etc/ssh/ssh_host_{kind}_key" for kind in ("rsa", "ecdsa", "ed25519")],
+        "port": ["22"],
+        "listenaddress": [identity["address"] + ":22"],
+        "usedns": ["no"],
     }
     for keyword, values in (defaults | read(general) | read(matched)).items():
-        for value in values if keyword == "hostkey" else values[:1]:
+        for value in values if keyword in ("hostkey", "listenaddress") else values[:1]:
             print(keyword, value)
-    print("listenaddress", identity["address"])
     print("versionaddendum", said)
 elif name == "dpkg-query" and arguments == ["--show", "--showformat=${db:Status-Status}", "ec2-instance-connect"]:
     if not instance["instance_connect"]:
@@ -446,6 +457,14 @@ FAULTS: dict[str, tuple[str, Callable[[Instance], None]]] = {
         "sshd-authentication-methods",
         file(LAST, "Match User root\n    AuthenticationMethods any\n"),
     ),
+    "a password login admitted to a connection from the host itself": (
+        "sshd-password-authentication",
+        file(LAST, "Match Address 127.0.0.1,::1\n    PasswordAuthentication yes\n"),
+    ),
+    "a login by another method admitted from the host itself over IPv6": (
+        "sshd-authentication-methods",
+        file(LAST, "Match Address ::1\n    AuthenticationMethods password\n"),
+    ),
     "a keyboard-interactive login admitted": (
         "sshd-kbd-interactive-authentication",
         file(FIRST, "KbdInteractiveAuthentication yes\n"),
@@ -490,6 +509,13 @@ FAULTS: dict[str, tuple[str, Callable[[Instance], None]]] = {
     "an authorized key of root in a folder for every user's": (
         "no-authorized-key",
         every(file(FIRST, "AuthorizedKeysFile /etc/ssh/keys/%u\n"), file("etc/ssh/keys/root", A_KEY)),
+    ),
+    "an authorized key of ubuntu in a file sshd reads for a login from the host itself": (
+        "no-authorized-key",
+        every(
+            file(LAST, "Match User ubuntu Address 127.0.0.1\n    AuthorizedKeysFile .ssh/local\n"),
+            file("home/ubuntu/.ssh/local", A_KEY),
+        ),
     ),
     "a key file of the CLI for ubuntu": ("no-inference-key", file("home/ubuntu/.config/rhi/key", "{key}\n")),
     "a key file of the CLI for root": ("no-inference-key", file("root/.config/rhi/key", "{key}\n")),
@@ -556,14 +582,6 @@ def test_sshd_is_asked_with_its_options_as_systemd_gives_them(tmp_path: Path, un
     assert ended.status == 0
 
 
-def test_one_run_names_every_failure(outcome: Callable[..., Outcome]) -> None:
-    # The first check, one in the middle and the last: none ends the run before the others.
-    ended = outcome("an agent that is not active", "no ed25519 host key", "pi fails")
-
-    assert ended.failed() == {"agent-active", "host-key-ed25519", "harness-pi"}
-    assert ended.status != 0
-
-
 # What sshd's settings decide: with none read, each of these checks fails.
 SSHD_CHECKS = {
     "sshd-authorized-keys-command",
@@ -574,6 +592,28 @@ SSHD_CHECKS = {
     "host-keys-after-boot",
     "no-authorized-key",
 }
+
+
+@pytest.mark.parametrize("unfollowed", ["UseDNS yes\n", "Match LocalPort 22\n    PasswordAuthentication yes\n"])
+def test_settings_of_sshd_the_script_cannot_follow_pass_none_of_its_checks(tmp_path: Path, unfollowed: str) -> None:
+    # The script asks sshd for a login from the host's own address. Where sshd looks names up, it
+    # cannot say under which name sshd finds that address, and a `Match Host` block could hold for
+    # a login it has not seen. Where a block is for a port, sshd answers no question without one.
+    instance = Instance(tmp_path)
+    instance.write(LAST, unfollowed)
+
+    ended = instance.run()
+
+    assert ended.failed() == SSHD_CHECKS
+    assert ended.status != 0
+
+
+def test_one_run_names_every_failure(outcome: Callable[..., Outcome]) -> None:
+    # The first check, one in the middle and the last: none ends the run before the others.
+    ended = outcome("an agent that is not active", "no ed25519 host key", "pi fails")
+
+    assert ended.failed() == {"agent-active", "host-key-ed25519", "harness-pi"}
+    assert ended.status != 0
 
 
 @pytest.mark.parametrize("answer", ["silent", "lingers"])
@@ -659,6 +699,28 @@ def test_a_pin_the_script_cannot_read_fails_the_checks_that_need_it(tmp_path: Pa
 
     assert ended.failed() == {"agent-version"}
     assert ended.status != 0
+
+
+def test_a_pin_whose_reader_does_not_end_fails_the_checks_that_need_it(tmp_path: Path) -> None:
+    # The reader of versions.toml prints the agent's pin and then does not end: the pin it
+    # printed before it was ended is not one the script read.
+    instance = Instance(tmp_path)
+    awk, sleep = (instance.bin / "awk").resolve(), shutil.which("sleep")
+    (instance.bin / "awk").unlink()
+    (instance.bin / "awk").write_text(
+        f"#!{instance.bin / 'bash'}\n"
+        f'if [[ "$*" != *amazon-ssm-agent* ]]; then exec {awk} "$@"; fi\n'
+        f'{awk} "$@"\n'
+        f"exec {sleep} 300\n",
+        encoding="utf-8",
+    )
+    (instance.bin / "awk").chmod(0o755)
+
+    ended = instance.run(wait=1)
+
+    assert ended.failed() == {"agent-version"}
+    assert ended.status != 0
+    assert ended.errors == ""
 
 
 def test_the_output_names_nothing_of_the_instance(outcome: Callable[..., Outcome]) -> None:

@@ -65,18 +65,17 @@ answer() {   # answer <seconds> <command>...: what the command printed, in `answ
   answered="${got%"${got##*[!$'\n']}"}"
 }
 
-pins() {   # pins <table>: every `name=version` of a table of versions.toml, as install.sh reads them
-  bounded 30 awk -v table="[$1]" '
+pin() {   # pin <table> <key>: one value of a table of versions.toml; fails when it is not there
+  local value
+  # Every `name=version` of the table, as install.sh reads them. The reader's own end decides:
+  # what a reader printed before it had to be ended names no pin.
+  answer 30 awk -v table="[$1]" '
     /^#/ { next }
     /^\[/ { inside = ($0 == table); next }
     inside && / = "/ { gsub(/"/, ""); print $1 "=" $3; found = 1 }
     END { exit !found }
-  ' "$versions"
-}
-
-pin() {   # pin <table> <key>: one value of a table of versions.toml; fails when it is not there
-  local value
-  value="$(pins "$1" | sed -n "s/^$2=//p")"
+  ' "$versions" || return 1
+  value="$(sed -n "s/^$2=//p" <<<"$answered")"
   [ -n "$value" ] && printf '%s\n' "$value"
 }
 
@@ -254,14 +253,12 @@ if any("\n" in argument for argument in arguments):
 sys.stdout.write("".join("=" + argument + "\n" for argument in arguments))
 PY
 
-sshd_settings() {   # sshd_settings [<user>]: the effective settings of the sshd that runs, as `sshd -T` prints them, in `answered`
+sshd_arguments() {   # the arguments systemd starts sshd with, in `arguments`: the first is sshd itself
   # Instance Connect gives sshd its command for a user's keys on sshd's command line, in the
   # unit systemd starts it from, and sshd keeps an option of its command line before any file's.
   # So sshd is asked for its settings with the arguments systemd gives it: they are then those of
-  # the sshd that runs, cloud-init's file of this boot included. With a user, they are the
-  # settings of a login of that user: a `Match` block for that user or one of its groups counts.
-  local arguments=()
-  answered=""
+  # the sshd that runs, cloud-init's file of this boot included.
+  arguments=()
   # sshd answers a connection only once its unit has started, and reads its settings only where
   # its unit's runtime folder exists. A start of a unit that runs changes nothing.
   bounded 30 systemctl start ssh.service >/dev/null || return 1
@@ -270,20 +267,58 @@ sshd_settings() {   # sshd_settings [<user>]: the effective settings of the sshd
     ExecStart Environment EnvironmentFiles || return 1
   # Held to a time as well: it reads files of the instance.
   answer 30 python3 -c "$sshd_command" "$root" "$answered" || return 1
-  # The first is sshd itself. With none, the command could not be read.
+  # With none, the command could not be read.
   [ -n "$answered" ] || return 1
   mapfile -t arguments <<<"$answered"
   arguments=("${arguments[@]#=}")
-  answer 30 sshd -T ${1:+-C "user=$1"} "${arguments[@]:1}"
 }
 
-setting() {   # setting <user or nothing> <keyword>: each value sshd gives the keyword, one on a line
-  sed -n "s/^$2 //p" <<<"${settings[login:$1]}"
+setting() {   # setting <login or nothing> <keyword>: each value sshd gives the keyword, one on a line
+  sed -n "s/^$2 //p" <<<"${settings[login:$1]-}"
 }
 
-sshd_setting() {   # sshd_setting <keyword> <value>: exactly that value, for a login of no one named and of each user
+ask() {   # ask <login or nothing>: sshd's settings for that login, as `sshd -T` prints them, kept among `settings`
+  # A login is what sshd's `-C` takes: the user, and where the connection comes from and arrives.
+  # A `Match` block counts for a login that is all it names.
+  answer 30 sshd -T ${1:+-C "$1"} "${arguments[@]:1}" || return 1
+  [ -n "$answered" ] || return 1
+  settings["login:$1"]="$answered"
+  logins+=("$1")
+}
+
+sshd_settings() {   # the settings of the sshd that runs, for a login of no one named and for every login of each user
+  local user address port
+  local -A ports=()
+  sshd_arguments || return 1
+  # Where a `Match` block names a port, sshd gives no settings to a question that names none, as
+  # this one and each user's first: no settings are then kept.
+  ask "" || return 1
+  # Each port sshd listens on, by itself or with an address.
+  while IFS= read -r port; do
+    [[ "$port" =~ ^[0-9]+$ ]] && ports["$port"]=1
+  done < <(
+    setting "" port
+    setting "" listenaddress | sed -n 's/.*:\([0-9]*\)$/\1/p'
+  )
+  [ "${#ports[@]}" -gt 0 ] || return 1
+  # sshd names where a connection comes from by its address when it looks no name up, which is
+  # its default. Where it does look names up, this script cannot say which name it finds.
+  [ "$(setting "" usedns)" = no ] || return 1
+  for user in "${users[@]}"; do
+    # From anywhere, and then as every login reaches a host: Session Manager's agent, on the
+    # host, connects to sshd over the host's own loopback address, of either family.
+    ask "user=$user" || return 1
+    for address in 127.0.0.1 ::1; do
+      for port in "${!ports[@]}"; do
+        ask "user=$user,addr=$address,host=$address,laddr=$address,lport=$port" || return 1
+      done
+    done
+  done
+}
+
+sshd_setting() {   # sshd_setting <keyword> <value>: exactly that value, for every login
   local login words
-  for login in "" "${users[@]}"; do
+  for login in "${logins[@]}"; do
     # With one space between its words.
     read -r -a words <<<"$(setting "$login" "$1")"
     [ "${words[*]}" = "$2" ] || return 1
@@ -343,18 +378,25 @@ keys_file() {   # keys_file <user> <name>: the file a name of sshd's AuthorizedK
 }
 
 no_authorized_key() {   # a file of authorized keys may be there, as cloud-init leaves one: it holds no key
-  local user name file
+  local user login name file asked
   local -a names files
   for user in "${users[@]}"; do
-    # The files sshd reads that user's keys from, and the usual ones whatever sshd reads.
+    # The usual files, whatever sshd reads, and the files sshd reads that user's keys from, at
+    # each login of that user.
     files=("$root${home[$user]}"/.ssh/authorized_keys*)
-    read -r -a names <<<"$(setting "$user" authorizedkeysfile)"
-    [ "${#names[@]}" -gt 0 ] || return 1
-    for name in "${names[@]}"; do
-      [ "$name" != none ] || continue
-      file="$(keys_file "$user" "$name")" || return 1
-      files+=("$root$file")
+    asked=0
+    for login in "${logins[@]}"; do
+      [[ "$login" == "user=$user" || "$login" == "user=$user,"* ]] || continue
+      read -r -a names <<<"$(setting "$login" authorizedkeysfile)"
+      [ "${#names[@]}" -gt 0 ] || return 1
+      asked=1
+      for name in "${names[@]}"; do
+        [ "$name" != none ] || continue
+        file="$(keys_file "$user" "$name")" || return 1
+        files+=("$root$file")
+      done
     done
+    [ "$asked" -eq 1 ] || return 1
     for file in "${files[@]}"; do
       [ -e "$file" ] || [ -L "$file" ] || continue
       # grep ends with 1 when every line is empty or a comment, and not when the file cannot be
@@ -397,13 +439,14 @@ harness() {   # harness <command> <its name in versions.toml>: as a student star
 
 failed=0
 
-# sshd's settings, read once: for a login of no one named, and of each user. With none, each check
-# that needs them fails.
+# sshd's settings, read once, for each login asked. When one cannot be read, none is kept, and
+# each check that needs them fails.
 declare -A settings=()
-for login in "" "${users[@]}"; do
-  settings["login:$login"]=""
-  sshd_settings ${login:+"$login"} && settings["login:$login"]="$answered"
-done
+logins=()
+sshd_settings || {
+  settings=()
+  logins=("")
+}
 
 check() {   # check <name> <command>...: the check's line. Nothing the command prints is printed.
   local name="$1"
