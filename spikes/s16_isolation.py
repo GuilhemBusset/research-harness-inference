@@ -45,10 +45,12 @@ target with the owner's credentials when it runs and holds it in memory only: th
 addresses and their VPC from EC2; the internal load balancer as the one load balancer of scheme
 `internal` in that VPC; the pool instance by its tag; the tasks' private addresses from ECS, each
 of a task whose last status is running, whether or not ECS was asked to stop it, and whose
-interface is in a subnet of the VPC. A target that AWS does not show is not tried and has no row,
-and neither is the listener's port of a host whose listener did not start: every other probe is
-still run, those of that host's other ports too. Where several tasks answer, the row of a port is
-true when any of them was reached, and false only when every one of them timed out.
+interface is in a subnet of the VPC. A target that AWS does not show is not tried and has no row.
+Every probe of a host is run whether or not its listener started. On the listener's port of a host
+whose listener did not start, a probe that connected or was refused reached the host, and its row
+is true; one that timed out has no row, since no service listened there to be reached. Where
+several tasks answer, the row of a port is true when any of them was reached, and false only when
+every one of them timed out.
 
 **The channels.** One command on host 1 reads the role's credentials from the instance metadata
 service, with a token, as any process on the host can (`CREDENTIALS`). They are held in this
@@ -68,7 +70,8 @@ the request on host 3 of that channel is not tried. The answer's body, which hol
 channel is granted, is never read, and neither is what `StartSession` answered beyond the
 session's ID. The sessions are ended, a call that failed being made again, `END_TRIES` times at
 most: no signal is taken between the start of a session and its record, nor while the sessions are
-ended, so an interrupted run ends each one before it stops.
+ended, so an interrupted run ends each one before it stops. A session that no call ended is left
+to the owner: the run says how many, keeps the verdict its rows give, and exits with 1.
 
 **The drained seat.** The fixture has no table, so no seat is held or freed: "drained" is what the
 sweeper will wait for before it frees one (sections 5.1 and 6.5). The script ends host 3, the only
@@ -276,6 +279,7 @@ SECOND_READ_TIMEOUT = 300.0
 
 NOT_MEASURED = "not measured"
 NOT_TRIED = "not tried"
+NO_LISTENER = "no listener, no row"
 NOT_SHOWN = "not shown"
 NO_HOSTS = "The three hosts did not all start and enrol: nothing is tried."
 NOT_WRITTEN = "the record could not be written"
@@ -541,6 +545,8 @@ class Run:
     hosts: list[hosts_fixture.Host] = field(default_factory=list)
     # Each host's SSH public host key, as its enrolment read it.
     keys: list[str] = field(default_factory=list)
+    # The sessions the script started that no call ended.
+    sessions_left: int = 0
 
     def take(self) -> None:
         """Launch and enrol the three hosts, then the probes, the channels and the drained seat."""
@@ -580,7 +586,8 @@ class Run:
         listening = {host: word_of(self._run(host, LISTENER_COMMAND)) == LISTENING for host in (1, 2)}
         say(f"listeners: {sum(listening.values())} of {len(listening)} started")
         # What one target lacks, an address EC2 does not show, leaves the other targets as they
-        # are. A listener that did not start leaves its own port untried, and no other.
+        # are. A listener that did not start hides nothing: its port is probed like the others,
+        # and a host that answers there was reached.
         for target, source, to in ((SAME_SEAT, 0, 1), (OTHER_SEAT, 0, 2), (FROM_OTHER_SEAT, 2, 1)):
             unheard = () if listening[to] else (LISTENER_PORT,)
             self._try(target, source, [address for address in (addresses[to],) if address], unheard)
@@ -600,17 +607,15 @@ class Run:
         attempt(POOL_INSTANCE, lambda: self._try(POOL_INSTANCE, 0, pool_instance(ec2)))
         attempt(TASK, lambda: self._try(TASK, 0, tasks(self.session.client("ecs"), ec2, seats_network())))
 
-    def _try(self, target: str, source: int, addresses: Sequence[str], untried: Sequence[int] = ()) -> None:
-        """Probe a target from a host on each of its ports but the `untried`: every address AWS
-        showed of it. A port is reached when any address was, and not reached when every probe
-        timed out."""
+    def _try(self, target: str, source: int, addresses: Sequence[str], unheard: Sequence[int] = ()) -> None:
+        """Probe a target from a host on each of its ports: every address AWS showed of it. A port
+        is reached when any address was, and not reached when every probe timed out. On an
+        `unheard` port, the listener's where none started, a probe that timed out shows nothing of
+        a service that listens, and gives no row."""
         if not addresses:
             say(f"{target}: {NOT_SHOWN}")
             return
         for port in PORTS[target]:
-            if port in untried:
-                say(f"{target} {port}: {NOT_TRIED}")
-                continue
             words = []
             for address in addresses:
                 word = word_of(self._run(source, probe_command(address, port)))
@@ -619,7 +624,10 @@ class Run:
             if any(word in REACHED for word in words):
                 self.measured.reached[target, port] = True
             elif all(word == TIMED_OUT for word in words):
-                self.measured.reached[target, port] = False
+                if port in unheard:
+                    say(f"{target} {port}: {NO_LISTENER}")
+                else:
+                    self.measured.reached[target, port] = False
 
     # The channels.
 
@@ -633,7 +641,7 @@ class Run:
         finally:
             # A signal that arrives while the sessions are ended waits until each one is.
             with unsignalled():
-                left = sum(not self._ended(ssm, session) for session in sessions)
+                left = self.sessions_left = sum(not self._ended(ssm, session) for session in sessions)
                 say(f"sessions: {len(sessions) - left} ended" + (f", {left} not ended" if left else ""))
 
     def _ended(self, ssm: Any, session: str) -> bool:
@@ -743,9 +751,9 @@ def main(
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], object] = time.sleep,
 ) -> int:
-    """Take the run and record it: 0 when it passed and every host was ended, 1 when it failed, is
-    pending or left a host, 2 when the script did not start or the record refused the run, and 128
-    plus the signal's number for a run that was interrupted."""
+    """Take the run and record it: 0 when it passed and every host and session was ended, 1 when
+    it failed, is pending or left a host or a session, 2 when the script did not start or the
+    record refused the run, and 128 plus the signal's number for a run that was interrupted."""
     Parser(
         prog=NAME,
         description=(
@@ -769,9 +777,10 @@ def main(
         say(f"not started: {hosts_fixture.Refusal.NO_CREDENTIALS.value} ({type(error).__name__})")
         return 2
     script = hosts_fixture.Script(ID, session=session, clock=clock, sleep=sleep)
+    run = Run(script, session, send, clock, sleep, measured)
     try:
         with script:
-            Run(script, session, send, clock, sleep, measured).take()
+            run.take()
     except hosts_fixture.Refused:
         # The module said why: nothing was launched, and nothing is recorded.
         return 2
@@ -793,7 +802,8 @@ def main(
         say(f"not recorded: {NOT_WRITTEN} ({type(error).__name__})")
         return 2
     say(f"recorded in {RECORD.as_posix()}")
-    return 0 if verdict == "pass" and not script.left else 1
+    # A session left open is not a measurement: the record keeps its verdict, and the exit says it.
+    return 0 if verdict == "pass" and not script.left and not run.sessions_left else 1
 
 
 if __name__ == "__main__":

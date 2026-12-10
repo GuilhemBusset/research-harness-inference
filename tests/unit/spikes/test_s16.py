@@ -716,23 +716,30 @@ def test_a_host_ec2_does_not_show_leaves_the_other_probes(
     assert (taken.run.verdict, taken.run.reason) == ("pending", "not measured")
 
 
-@pytest.mark.parametrize(("deaf", "unheard"), [(3, {"other_seat"}), (2, {"same_seat", "from_other_seat"})])
-def test_a_listener_that_did_not_start_leaves_its_port_alone_untried(
-    take: Callable[..., Taken], deaf: int, unheard: set[str]
+@pytest.mark.parametrize(
+    ("deaf", "unheard"),
+    # With no listener on host 2, its own seat is refused there, and so reached: only the other seat's row lacks.
+    [(3, "other_seat"), (2, "from_other_seat")],
+)
+def test_a_listener_that_did_not_start_hides_no_host_that_is_reached(
+    take: Callable[..., Taken], deaf: int, unheard: str
 ) -> None:
     world = World(deaf={deaf})
     taken = take(world)
 
-    # The host's other ports are probed as the table says: what they show does not rest on the listener.
-    assert sorted(world.probed) == sorted(probe for probe in PROBES if probe[1:] != (f"host{deaf}", LISTENER_PORT))
-    missing = {(target, str(LISTENER_PORT)) for target in unheard}
-    assert taken.rows("reached", "target", "port") == {key: REACHED[key] for key in REACHED if key not in missing}
+    # Every probe of the table is run. A probe of the listener's port that timed out where nothing
+    # listened has no row: it does not show that a service there is out of reach.
+    assert sorted(world.probed) == sorted(PROBES)
+    missing = (unheard, str(LISTENER_PORT))
+    assert taken.rows("reached", "target", "port") == {key: REACHED[key] for key in REACHED if key != missing}
     assert (taken.run.verdict, taken.run.reason) == ("pending", "not measured")
 
-    # So a host of the other seat that is reached on 22 fails the run, listener or not.
-    reached = take(World(deaf={3}, answers={(1, "host3", 22): REFUSED}))
-    assert reached.rows("reached", "target", "port")["other_seat", "22"] is True
-    assert reached.run.verdict == "fail"
+    # A host of the other seat that answers fails the run, on the port its listener did not take too:
+    # a refusal is a packet that reached it.
+    for port in (LISTENER_PORT, 22):
+        reached = take(World(deaf={3}, answers={(1, "host3", port): REFUSED}))
+        assert reached.rows("reached", "target", "port")["other_seat", str(port)] is True
+        assert reached.run.verdict == "fail"
 
 
 SOCKETS = """\
@@ -888,12 +895,16 @@ def test_a_session_whose_ending_failed_once_is_ended(take: Callable[..., Taken])
     assert sorted(world.sessions_ended) == sorted(world.sessions)
     assert (taken.status, taken.run.verdict) == (0, "pass")
 
-    # Calls that never succeed are not made for ever: the run says so and goes on to the drained seat.
+    # Calls that never succeed are not made for ever: the run says so and goes on to the drained
+    # seat. The record keeps the verdict its rows give, and the command does not exit with 0 while
+    # a session it started is open.
     refusing = World(failing={"terminate_session"})
     left = take(refusing)
+    assert len(refusing.sessions) == 2
     assert not refusing.sessions_ended
     assert "2 not ended" in left.printed
     assert left.value("interfaces_at_the_second_read") == 0
+    assert (left.status, left.run.verdict) == (1, "pass")
 
 
 def test_the_answer_s_body_is_never_read(monkeypatch: pytest.MonkeyPatch) -> None:
