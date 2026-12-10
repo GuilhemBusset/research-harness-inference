@@ -225,21 +225,24 @@ def _asks_for_information(config) -> bool:
     option a token that starts with one of its options (`-k --version` is a usage error). Before
     it parses, pytest's parser replaces every token that starts with `@` by the arguments of the
     file it names (`fromfile_prefix_chars`), which can make what follows a file (`--`) or a value:
-    such a token before the request is not read here, and that answer stays unfinished."""
+    such a token before the request is not read here, and that answer stays unfinished. So does a
+    request that pytest took for a file (it is in `file_or_dir`): the project's configuration and
+    PYTEST_ADDOPTS come before the invocation's own arguments, and a `--` there makes them files."""
     args = getattr(getattr(config, "invocation_params", None), "args", None)
     if args is None:
         return False
     optparser = getattr(getattr(config, "_parser", None), "optparser", None)
     actions = getattr(optparser, "_option_string_actions", None) or {}
+    files = [str(path) for path in getattr(getattr(config, "option", None), "file_or_dir", None) or ()]
     for arg in (str(arg) for arg in args):
         if arg == "--" or arg.startswith("@"):
             return False
         if arg in ("--version", "--help", "--markers"):
-            return True
+            return arg not in files
         if arg.startswith("-") and not arg.startswith("--"):
             for char in arg[1:]:
                 if char in "Vh":
-                    return True
+                    return arg not in files
                 if getattr(actions.get("-" + char), "nargs", None) != 0:
                     break   # takes the rest of the group as its value, or pytest knows no such option
     return False

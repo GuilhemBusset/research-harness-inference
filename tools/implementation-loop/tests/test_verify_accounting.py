@@ -540,7 +540,8 @@ class RunCheckTests(TempTree):
         finish, and so is an answer that raised, and one to an option that is no request for
         information: `-rV` and `-k-V`, where `V` and `-V` are the values of `-r` and `-k`,
         `--deselect=--version`, and `--version` after `--`, a file or directory, also when the `--`
-        comes from a file of arguments (`@args`) and the version from the configuration."""
+        comes from a file of arguments (`@args`), the configuration or PYTEST_ADDOPTS and the
+        version from the configuration."""
         self.write("tests/test_a.py", "def test_a():\n    pass\n")
         self.write("quiet/pytest.ini", "[pytest]\naddopts = --version\n")
         self.write("quiet/test_q.py", "def test_q():\n    assert False\n")
@@ -581,7 +582,11 @@ class RunCheckTests(TempTree):
                                            f"{PY} -m pytest --deselect=--version --answer answer")),
                                    ("A8", f"{PY} -m pytest -q tests/test_a.py && {PY} -m pytest --answer answer -- --version"),
                                    ("A9", (f"{PY} -m pytest -q tests/test_a.py && "
-                                           f"{PY} -m pytest -o addopts=--version @args --version"))):
+                                           f"{PY} -m pytest -o addopts=--version @args --version")),
+                                   ("A10", (f"{PY} -m pytest -q tests/test_a.py && "
+                                            f"{PY} -m pytest -o \"addopts=--version --\" --version")),
+                                   ("A11", (f"{PY} -m pytest -q tests/test_a.py && "
+                                            f"PYTEST_ADDOPTS=\"$PYTEST_ADDOPTS --version --\" {PY} -m pytest --version"))):
             with self.subTest(command=command):
                 ev, cases = self.check(command, criterion)
                 self.assertEqual(ev.exit_code, 0)
