@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from hosts_record import Refused, Row, Spike, record_run, require_committed
+from hosts_record import Refused, Row, Run, Spike, record_run, record_runs, require_committed
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -272,6 +272,41 @@ def test_a_run_of_another_commit_than_head_is_refused(checkout: Path) -> None:
     with pytest.raises(Refused):
         record_run(SPIKE, "linux", "pass", [Row("scp", True)], checkout=checkout, commit=started)
     assert path.read_bytes() == written
+
+
+def test_several_runs_are_written_together_or_not_at_all(checkout: Path) -> None:
+    path = record_run(SPIKE, "macos", "pass", [Row("scp", True)], checkout=checkout)
+    written = path.read_bytes()
+    started = git(checkout, "rev-parse", "HEAD").strip()
+    linux = Run("linux", "pass", [Row("copy_speed", 80, "MiB/s")])
+    windows = Run("windows", "fail", [Row("scp", False)])
+
+    # One run that a record does not hold, two of one label, none at all, or a `HEAD` that moved:
+    # the record keeps the verdict it had, and holds none of the runs given with it.
+    for runs in (
+        [linux, Run("windows", "pending", reason="A line the script read.")],
+        [linux, Run("linux", "fail")],
+        [],
+    ):
+        with pytest.raises(Refused):
+            record_runs(SPIKE, runs, checkout=checkout)
+        assert path.read_bytes() == written
+    git(checkout, "commit", "--quiet", "--allow-empty", "--message=second")
+    with pytest.raises(Refused):
+        record_runs(SPIKE, [linux, windows], checkout=checkout, commit=started)
+    assert path.read_bytes() == written
+
+    # Given together, they are in the record together, in the order given, and its verdict is theirs.
+    record_runs(SPIKE, [linux, windows], checkout=checkout)
+    record = record_of(path)
+    assert [(run["run"], run["verdict"]) for run in record["runs"]] == [
+        ("macos", "pass"),
+        ("linux", "pass"),
+        ("windows", "fail"),
+    ]
+    assert record["verdict"] == "fail"
+    assert [row["name"] for row in rows_of(record, "linux")] == ["copy_speed"]
+    assert [row["value"] for row in rows_of(record, "windows")] == [False]
 
 
 def test_spikes_changed_while_a_run_is_given_are_refused(checkout: Path) -> None:

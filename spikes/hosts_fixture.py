@@ -59,7 +59,8 @@ two. It reads the instance's state every second until EC2 reports it running, th
 reports it in the subnet asked, in the seat's security group alone and with no public address.
 Otherwise it terminates the instance and ends the launch with the cause `placement_wrong`. An
 instance that ends, or is not running after `RUNNING_TIMEOUT` seconds, is terminated as
-`launch_failed`.
+`launch_failed`. It returns the moment of the read that showed the instance running, a reading of
+the script's clock.
 
 **The enrolment** (section 5.1, steps 3 and 4) is `Script.enrol`, read as the host issuer will read
 it. One attempt is one command of the document `DOCUMENT_NAME`, sent to the instance by its ID
@@ -88,8 +89,11 @@ as its status details give it; `script_failed`, it ended `Failed` with the scrip
 details saying so or nothing;
 `malformed`, it ended `Success` and the output is not the two lines; `no_result`, no end within the
 wait; `other`, any other end. An attempt never raises for a failure: it returns an `Enrolment`,
-which also holds the moment the attempt was sent and the moment of the first read that showed the
-invocation delivered to the agent, in progress or ended, both readings of the script's clock. A
+which also holds the moment the attempt was sent, the moment of the first read that showed the
+invocation delivered to the agent, in progress or ended, and the moment of the read that showed it
+ended, all readings of the script's clock. A script that times a step takes these moments, and
+the one `wait_running` returns, not a reading of its own once the call has returned: the step's
+line is printed in between, and a line may take long to print. A
 read shows a delivery only by what it holds (`reached`): an invocation in progress, one that ended
 in `Success` or by an execution that timed out, and any other end that holds the moment an
 execution started or an exit code. An end that says the command never reached the agent,
@@ -137,10 +141,12 @@ when `sshd` refused the key (`KEY_SENTENCE`), and `not_connected` for anything e
 folder or a key that could not be made, a key that could not be pushed and a session that could not
 be opened included. The command's standard output goes to the caller, in the `Connection`. Its
 error stream is dropped with `ssh`'s own. The `Connection` also holds the moment the session was
-opened, the key pushed before it, as a reading of the script's clock: None when none was. A script
+opened, the key pushed before it, and the moment `ssh` ended, as readings of the script's clock:
+None when no session was opened, and when `ssh` did not run to its end. A script
 that has a deadline gives the connection the seconds it may take (`timeout`): `ssh` is given what
 is left of them once the session is opened and is killed when they have passed, which is
-`not_connected`, and a connection whose seconds are over before then starts no `ssh`.
+`not_connected`. A connection whose seconds are over starts nothing more: no key is pushed, no
+session is asked for and no `ssh` is started once they have passed.
 
 **The temporary folder.** The key pairs and the known-hosts files are in one folder that only the
 owner can read (mode 0700), made the first time a script connects and removed when its `with` block
@@ -547,7 +553,8 @@ class Host:
 class Enrolment:
     """One attempt of an enrolment: `sent`, the moment it was sent, and `delivered`, the moment of
     the first read that showed its invocation delivered to the agent, in progress or ended otherwise
-    than by a delivery that failed, None when no read did, both readings of the script's clock.
+    than by a delivery that failed, None when no read did, both readings of the script's clock, as
+    is `ended`, the moment of the read that showed the invocation ended, None when none did.
     Then either the two lines, `key_hash` and `host_key`, or the
     `cause` it failed with, and for `script_failed` the script's `exit_code`. The two lines are
     never printed, and its representation does not show them."""
@@ -558,6 +565,7 @@ class Enrolment:
     exit_code: int | None = None
     key_hash: str = field(default="", repr=False)
     host_key: str = field(default="", repr=False)
+    ended: float | None = None
 
     @property
     def ok(self) -> bool:
@@ -569,12 +577,14 @@ class Connection:
     """How a connection ended, and for one that `ran` the command's exit status and what it wrote to
     its standard output, which is the caller's alone: its representation does not show it. `opened`
     is the moment its session was opened, once its key was pushed, a reading of the script's clock:
-    None for a connection that ended before."""
+    None for a connection that ended before. `ended` is the moment `ssh` ended, on that clock: None
+    when `ssh` was not started or did not run to its end."""
 
     outcome: Outcome
     status: int | None = None
     output: bytes = field(default=b"", repr=False)
     opened: float | None = None
+    ended: float | None = None
 
 
 def say(line: str) -> None:
@@ -1214,12 +1224,13 @@ class Script:
         self._step(Step.LAUNCH, Cause.CAPACITY_UNAVAILABLE.value, started, ended.error)
         raise ended
 
-    def wait_running(self, host: Host) -> None:
-        """Wait until EC2 reports `host` running, where and as the launch asked. Otherwise the
+    def wait_running(self, host: Host) -> float:
+        """Wait until EC2 reports `host` running, where and as the launch asked: the moment of the
+        read that showed it, a reading of the script's clock. Otherwise the
         instance is terminated and `LaunchEnded` raised: `placement_wrong` for an instance in
         another subnet, in another group or with a public address, `launch_failed` for one that
         ended or did not run in time."""
-        started = self._clock()
+        started = read = self._clock()
         failure: str | None = None
         while True:
             instance: dict[str, Any] = {}
@@ -1232,6 +1243,7 @@ class Script:
                 failure = None
             except CALL_ERRORS as error:
                 failure = type(error).__name__
+            read = self._clock()
             state = instance.get("State", {}).get("Name")
             if state == "running":
                 break
@@ -1245,6 +1257,7 @@ class Script:
             self._step(Step.RUNNING, Cause.PLACEMENT_WRONG.value, started)
             raise LaunchEnded(Cause.PLACEMENT_WRONG)
         self._step(Step.RUNNING, OK, started)
+        return read
 
     def enrol(self, host: Host, wait: float) -> Enrolment:
         """One attempt of the enrolment of `host`: the document sent to its instance, once, and the
@@ -1291,12 +1304,12 @@ class Script:
         if status != SUCCESS:
             cause = cause_of(invocation)
             exit_code = invocation.get("ResponseCode") if cause is EnrolCause.SCRIPT_FAILED else None
-            return self._enrolled(Enrolment(sent, delivered, cause, exit_code))
+            return self._enrolled(Enrolment(sent, delivered, cause, exit_code, ended=now))
         # The standard output and nothing else: what the program wrote to its error stream is not read.
         lines = two_lines(invocation.get("StandardOutputContent"))
         if lines is None:
-            return self._enrolled(Enrolment(sent, delivered, EnrolCause.MALFORMED))
-        return self._enrolled(Enrolment(sent, delivered, key_hash=lines[0], host_key=lines[1]))
+            return self._enrolled(Enrolment(sent, delivered, EnrolCause.MALFORMED, ended=now))
+        return self._enrolled(Enrolment(sent, delivered, key_hash=lines[0], host_key=lines[1], ended=now))
 
     def _enrolled(self, enrolment: Enrolment, error: str | None = None) -> Enrolment:
         self._step(Step.ENROL, OK if enrolment.cause is None else enrolment.cause.value, enrolment.sent, error)
@@ -1319,7 +1332,8 @@ class Script:
         client unless given, with `document` and `parameters`, AWS's SSH document and port 22 unless
         given, and `ssh` starts with `environment`, the process's own unless given. The outcome,
         and the command's status and output. `timeout` is the seconds the connection may take, when
-        the script has a deadline: `ssh` is killed once they have passed, which is `not_connected`."""
+        the script has a deadline: once they have passed nothing more of it is started, and `ssh` is
+        killed, which is `not_connected`."""
         if not is_host_key(host_key):
             raise ValueError("a host's key is the one its enrolment read")
         started = self._clock()
@@ -1360,8 +1374,13 @@ class Script:
         until: float | None,
     ) -> tuple[Connection, str | None]:
         """The connection, and the class name of the SDK's error that ended it, if one did. `until`
-        is the reading of the script's clock after which `ssh` no longer runs."""
+        is the reading of the script's clock from which nothing more is started, the push of the
+        key, the request for the session and `ssh`, and after which `ssh` no longer runs."""
         nothing = Connection(Outcome.NOT_CONNECTED)
+
+        def over() -> bool:
+            return until is not None and self._clock() >= until
+
         self._connections += 1
         try:
             # A folder that cannot be made is a connection that cannot be: an outcome, not an error.
@@ -1374,10 +1393,12 @@ class Script:
         except (OSError, subprocess.SubprocessError, UnicodeError):
             return nothing, None
         try:
+            if over():
+                return nothing, None
             pushed = self.clients.instance_connect.send_ssh_public_key(
                 InstanceId=host.instance, InstanceOSUser=USER, SSHPublicKey=public
             )
-            if not pushed.get("Success"):
+            if not pushed.get("Success") or over():
                 return nothing, None
             # An empty set of parameters is none: a document that fixes its port takes none.
             given = {"Parameters": {name: list(values) for name, values in parameters.items()}} if parameters else {}
@@ -1390,7 +1411,7 @@ class Script:
         if until is not None and opened >= until:
             return Connection(Outcome.NOT_CONNECTED, opened=opened), None
         try:
-            ended = subprocess.run(
+            ran = subprocess.run(
                 ssh_command(identity=identity.name, known_hosts=known_hosts.name, proxy=proxy, command=command),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
@@ -1405,11 +1426,12 @@ class Script:
             # `ssh` could not be started, or not with this command or this environment, or it was
             # killed because it had not ended in the time the script gave it.
             return Connection(Outcome.NOT_CONNECTED, opened=opened), None
+        ended = self._clock()
         # The error stream, `ssh`'s and the plugin's, tells the outcome and goes no further.
-        outcome = outcome_of(ended.returncode, ended.stderr.decode(errors="replace"))
+        outcome = outcome_of(ran.returncode, ran.stderr.decode(errors="replace"))
         if outcome is not Outcome.RAN:
-            return Connection(outcome, opened=opened), None
-        return Connection(outcome, ended.returncode, ended.stdout, opened), None
+            return Connection(outcome, opened=opened, ended=ended), None
+        return Connection(outcome, ran.returncode, ran.stdout, opened, ended), None
 
     def terminate(self, instance: str) -> bool:
         """Terminate one instance, by its ID. Whether EC2 took the call."""

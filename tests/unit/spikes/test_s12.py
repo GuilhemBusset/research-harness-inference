@@ -3,7 +3,7 @@ run resumes from, the verdict of a size and the record.
 
 A stand-in takes the place of the shared module's `Script` and plays launches as they were recorded,
 a `Tape` each, on the test's own clock: nothing waits, no client of the SDK is made and nothing is
-connected to. One test drives the shared module itself, over the stand-ins of its own tests for the
+connected to. Two tests drive the shared module itself, over the stand-ins of its own tests for the
 account and for the three programs. The checkout is a temporary git repository and the state folder
 a temporary one. No number here is a measurement.
 """
@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -29,13 +30,18 @@ from typing import Any, Self
 import pytest
 
 import hosts_fixture
+import hosts_record
 import s12_launch_to_prompt as s12
 from common import percentile
 from hosts_fixture import Cause, Connection, EnrolCause, Enrolment, Interrupted, LaunchEnded, Outcome
 
 # The account and the three programs, as the shared module's own tests stand in for them.
+from test_hosts_fixture import (
+    TWO_LINES,
+    invocation,
+    programs,  # noqa: F401 - a fixture, which pytest finds by its name
+)
 from test_hosts_fixture import World as Account
-from test_hosts_fixture import programs  # noqa: F401 - a fixture, which pytest finds by its name
 
 REPO = Path(__file__).resolve().parents[3]
 RECORD = Path("docs") / "measurements" / "s12.md"
@@ -195,13 +201,14 @@ class Script:
         assert self.world.current is not None
         return self.world.current
 
-    def wait_running(self, host: hosts_fixture.Host) -> None:
+    def wait_running(self, host: hosts_fixture.Host) -> float:
         call = self._call()
         if self.world.cut == len(self.world.calls):
             raise Interrupted(signal.SIGINT)
         self.world.now = call.called + call.tape.running
         if call.tape.cause is not None:
             raise LaunchEnded(call.tape.cause)
+        return self.world.now
 
     def enrol(self, host: hosts_fixture.Host, wait: float) -> Enrolment:
         world, call = self.world, self._call()
@@ -213,7 +220,7 @@ class Script:
         delivered = sent + 0.5
         world.now = max(delivered, call.called + call.tape.read)
         assert world.now - sent <= wait
-        return Enrolment(sent, delivered, key_hash=HASH, host_key=HOST_KEY)
+        return Enrolment(sent, delivered, key_hash=HASH, host_key=HOST_KEY, ended=world.now)
 
     def ssh(self, host: hosts_fixture.Host, host_key: str, command: str, *, timeout: float) -> Connection:
         world, call = self.world, self._call()
@@ -235,7 +242,7 @@ class Script:
         # The socket unit has listened since the boot, and `sshd`'s own started at this connection.
         since = call.at + call.tape.sshd_up + world.ahead
         said = answer(since, EPOCH + opened + world.ahead) if call.tape.answer is None else call.tape.answer
-        return Connection(Outcome.RAN, 0, said, opened)
+        return Connection(Outcome.RAN, 0, said, opened, ends)
 
     def end_hosts(self) -> bool:
         world, call = self.world, self.world.current
@@ -426,10 +433,10 @@ def test_the_seconds_are_as_the_clocks_gave_them(checkout: Path, tmp_path: Path)
     value, unit = rows_of(record, "small")["seconds_from_launch_p95", "prompt"]
     assert unit == "s" and value == pytest.approx(at_95, rel=0, abs=1e-8) and value < 60.0
     # Nor is the start of a round rounded: the next one is no sooner than 48 minutes after it.
-    starts = [call.at for call in world.calls]
+    starts = [call.called for call in world.calls]
     assert min(later - earlier for earlier, later in pairwise(starts)) >= INTERVAL
     state = json.loads(state_file(tmp_path / "state").read_text())
-    assert state["last_round_started"] == starts[-1]
+    assert state["last_round_started"] == world.calls[-1].at
 
 
 def test_a_size_with_fewer_than_thirty_launches_is_pending(checkout: Path, tmp_path: Path) -> None:
@@ -521,6 +528,104 @@ def test_a_run_survives_an_interruption(checkout: Path, tmp_path: Path) -> None:
         assert rows_of(record, size)["launches", None] == (launches, "count")
     assert rows_of(record, "medium")["capacity_refusals", None] == (1, "count")
     assert rows_of(record, "large")["failed_starts", None] == (1, "count")
+
+
+def test_a_second_run_started_meanwhile_launches_nothing(
+    checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(s12, "ROUNDS", 2)
+    folder = tmp_path / "state"
+    second = World()
+    meanwhile: list[Ran] = []
+
+    def tapes(size: str, place: int) -> Tape:
+        # While the first run makes a launch, the same command is started again.
+        meanwhile.append(run(second, checkout, folder, "--sizes", "small"))
+        return Tape()
+
+    first = World(tapes)
+    first.cut = 2
+    assert run(first, checkout, folder, "--sizes", "small").status == 128 + signal.SIGINT
+    # It did not start: it ended no host of the first run's and wrote no state over the first one's.
+    assert [(ran.status, ran.printed) for ran in meanwhile] == [(2, [f"not started: {s12.ANOTHER_RUN}"])] * 2
+    assert second.blocks == 0 and not second.calls
+    state = json.loads(state_file(folder).read_text())
+    assert (state["rounds_done"], state["launches"]["small"]) == (1, [PLAYED])
+    assert [each.name for each in state_file(folder).parent.iterdir()] == ["s12.json"]
+
+    # Once the first run has ended, the same command continues from its state: one round is left.
+    again = run(second, checkout, folder, "--sizes", "small")
+    assert (again.status, len(second.calls)) == (0, 1)
+    state = json.loads(state_file(folder).read_text())
+    assert (state["rounds_done"], state["launches"]["small"]) == (2, [PLAYED, PLAYED])
+
+
+def test_a_correction_of_the_time_of_day_moves_no_round(
+    checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(s12, "ROUNDS", 3)
+
+    class Corrected(World):
+        """The machine's time of day is put twenty minutes forward while the script waits for its
+        second round, and an hour back while it waits for its third."""
+
+        correction = 0.0
+        corrections = {1: 1200.0, 2: -3600.0}  # noqa: RUF012 - never changed
+
+        def utc(self) -> float:
+            return super().utc() + self.correction
+
+        def sleep(self, seconds: float) -> None:
+            super().sleep(seconds)
+            if seconds == s12.WAIT_STEP:
+                self.correction = self.corrections[len(self.calls)]
+
+    world = Corrected()
+    assert run(world, checkout, tmp_path / "state", "--sizes", "small").status == 0
+    # The rounds are 48 minutes of elapsed time apart, neither sooner nor an hour later.
+    starts = [call.called for call in world.calls]
+    assert [later - earlier for earlier, later in pairwise(starts)] == [INTERVAL, INTERVAL]
+    assert world.correction == -3600.0
+    # The state holds the time of day each round started, as the clock then gave it.
+    state = json.loads(state_file(tmp_path / "state").read_text())
+    assert state["last_round_started"] == world.calls[-1].at == EPOCH + starts[-1] - 3600.0
+
+
+def test_the_record_holds_every_size_or_none(checkout: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The record as the repository holds it, pending, and a state whose rounds are done: small
+    # passes and large fails.
+    path = checkout / RECORD
+    path.parent.mkdir(parents=True)
+    shutil.copyfile(REPO / RECORD, path)
+    pending = path.read_bytes()
+    commit = git(checkout, "rev-parse", "HEAD").strip()
+    state = s12.new_state(commit, ("small", "large"))
+    for _ in range(ROUNDS):
+        state["launches"]["small"].append(PLAYED)
+        state["launches"]["large"].append(PLAYED | {"prompt": 61.0})
+    state["rounds_done"] = ROUNDS
+
+    # `HEAD` moves once the script has read it and before the writer does: no size is recorded, and
+    # the record keeps the verdict it had, not the pass of the one size.
+    head_of, read = hosts_record.head_of, []
+
+    def moving(where: Path) -> str:
+        head = head_of(where)
+        if not read:
+            git(checkout, "commit", "--quiet", "--allow-empty", "--message=second")
+        read.append(head)
+        return head
+
+    monkeypatch.setattr(hosts_record, "head_of", moving)
+    assert s12.record(state, checkout, lambda _: None) == 2
+    assert len(read) == 2 and path.read_bytes() == pending
+
+    # On that commit again, both sizes are recorded together, and the record fails.
+    git(checkout, "checkout", "--quiet", "--detach", commit)
+    assert s12.record(state, checkout, lambda _: None) == 1
+    record = record_of(checkout)
+    assert record["verdict"] == "fail"
+    assert [(each["run"], each["verdict"]) for each in record["runs"]] == [("small", "pass"), ("large", "fail")]
 
 
 def test_it_does_not_start_on_another_commit_or_with_its_state_in_the_working_tree(
@@ -702,13 +807,71 @@ def test_the_launches_go_through_the_shared_module(
     assert held["rounds_done"] == 1 and held["failed_starts"] == {"small": 0, "medium": 0}
 
 
+def test_a_stage_is_timed_when_it_is_reached_not_when_its_line_is_printed(
+    programs: Path,  # noqa: F811 - the fixture of that name
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def measured(slow: str | None = None, change: Any = None) -> tuple[str, dict[str, float] | None, Account]:
+        """One launch through the shared module, on an output that takes two seconds to take a
+        line that begins as `slow` does."""
+        account = Account(programs)
+        account.set(output=answer(EPOCH + 4.0, EPOCH + 9.0).decode())
+        if change is not None:
+            change(account)
+
+        def out(line: str) -> None:
+            if slow is not None and line.startswith(slow):
+                account.sleep(2.0)
+
+        with hosts_fixture.Script("S12", session=account, clock=account.clock, sleep=account.sleep, out=out) as script:
+            outcome, stages = s12.measure(
+                script, "small", 0, clock=account.clock, utc=lambda: EPOCH + account.now, sleep=account.sleep
+            )
+        return outcome, stages, account
+
+    outcome, quick, _ = measured()
+    assert outcome == s12.SAMPLE and quick is not None
+    assert (quick["running"], quick["agent_takes_command"], quick["enrolment_read"]) == (2.0, 4.0, 5.0)
+    # A line that is slow to print moves no stage that was reached before it was printed.
+    for line, reached in (("running:", 1), ("enrol:", 3), ("connect:", 5)):
+        outcome, slow, _ = measured(line)
+        assert outcome == s12.SAMPLE and slow is not None
+        stages = [stage for stage in s12.STAGES if stage != "sshd_up"][:reached]
+        assert {stage: slow[stage] for stage in stages} == {stage: quick[stage] for stage in stages}
+
+    # A command that ran a second before the ten minutes were over is a prompt, however long its
+    # line took to print.
+    def late_session(account: Account) -> None:
+        account.ssm.during["start_session"] = lambda: account.sleep(599.0 - account.now)
+
+    outcome, stages, _ = measured("connect:", late_session)
+    assert outcome == s12.SAMPLE and stages is not None and stages["prompt"] == 599.0
+
+    # A key whose push ends after them: the start has failed, and no session is asked for.
+    def late_push(account: Account) -> None:
+        push = account.connect.send_ssh_public_key
+
+        def slow_push(**asked: Any) -> dict[str, Any]:
+            account.sleep(601.0 - account.now)
+            return push(**asked)
+
+        monkeypatch.setattr(account.connect, "send_ssh_public_key", slow_push)
+        account.ssm.reads = [invocation("Success", code=0, output=TWO_LINES)]
+
+    outcome, stages, account = measured(change=late_push)
+    assert outcome == s12.FAILED_START and stages is not None
+    assert (stages["enrolment_read"], stages["session_started"], stages["prompt"]) == (2.0, 600.0, 600.0)
+    assert not account.ssm.calls("start_session") and not account.seen("ssh")
+
+
 def test_the_stand_in_has_the_shared_module_s_methods() -> None:
     # Each method the spike calls is one of the shared module's, with the arguments it is given.
     for name in ("launch", "wait_running", "enrol", "ssh", "end_hosts"):
         stood, real = (inspect.signature(getattr(script, name)).parameters for script in (Script, hosts_fixture.Script))
         assert set(stood) <= set(real), name
     assert {"clock", "sleep", "out"} <= set(inspect.signature(hosts_fixture.Script).parameters)
-    assert {field.name for field in fields(Connection)} >= {"outcome", "output", "opened"}
+    assert {field.name for field in fields(Connection)} >= {"outcome", "output", "opened", "ended"}
+    assert {field.name for field in fields(Enrolment)} >= {"sent", "delivered", "host_key", "ended"}
     # The answer of the fixed command, as the script reads it: the first unit that is active.
     assert s12.active_since(answer(1.5, 9.0)) == 1.5
     assert s12.active_since(answer(None, 9.0)) == 9.0

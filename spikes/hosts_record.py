@@ -38,6 +38,10 @@ names it; the other runs and their rows, the record's pass condition, a waiver a
 the front matter stay as they are. The record's verdict is then the one its runs give by the
 README's rule, unless the owner wrote `waived`, which stands.
 
+**Several runs.** A script whose record has one run for each of several things, its sizes say, gives
+them together, each a `Run`, to `record_runs`: they are written in the one step or not at all. A
+record never holds some of them, with a verdict that the others would have changed.
+
 The new record takes the old one's place in one step, so a write that fails leaves the record as
 it was, and one writer at a time holds a record's folder, so two scripts that write at once each
 keep the other's run.
@@ -148,6 +152,17 @@ class Row:
     value: float | bool
     unit: str | None = None
     labels: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Run:
+    """One run as a script gives it: its label, its verdict, its rows and, for a pending one, its
+    reason."""
+
+    label: str
+    verdict: str
+    rows: Iterable[Row] = ()
+    reason: str | None = None
 
 
 def _git(checkout: Path, *arguments: str) -> str:
@@ -376,14 +391,34 @@ def record_run(
     checkout unless another file is given, and returns the file. `Refused`, with nothing written,
     for uncommitted spikes, for what the module's text lists and, when the script gives the
     `commit` its run started on, for a checkout whose `HEAD` is another."""
+    return record_runs(spike, [Run(run, verdict, rows, reason)], checkout=checkout, record=record, commit=commit)
+
+
+def record_runs(
+    spike: Spike,
+    runs: Iterable[Run],
+    *,
+    checkout: Path = REPO,
+    record: Path | None = None,
+    commit: str | None = None,
+) -> Path:
+    """Writes the runs of a spike into its record in one step, as `record_run` writes one, and
+    returns the file. `Refused`, with nothing written, when any of them is, when two have one
+    label and when there is none."""
     identity, condition = _plain(spike.id), _text(spike.pass_condition)
     if identity is None or not RECORD_ID.fullmatch(identity):
         raise Refused("the spike's id is not letters, digits and hyphens after a letter")
     if condition is None:
         raise Refused("the spike has no pass condition")
-    table = _run_table(spike, run, verdict, reason)
-    label = table["run"]
-    new_rows = _row_tables(spike, label, list(rows))
+    new: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
+    for run in list(runs):
+        table = _run_table(spike, run.label, run.verdict, run.reason)
+        label = table["run"]
+        if label in new:
+            raise Refused("two runs have one label")
+        new[label] = (table, _row_tables(spike, label, list(run.rows)))
+    if not new:
+        raise Refused("no run is given")
     # Everything the script gives is held by now: none of its code runs between this check and the write.
     require_committed(checkout)
 
@@ -397,14 +432,15 @@ def record_run(
             head = head_of(checkout)
             if commit is not None and head != commit:
                 raise Refused("the checkout's HEAD is not the commit the run started on")
-            entry = table | {"date": datetime.now(UTC).date(), "commit": head}
-            runs, held_rows = held["runs"], held["rows"]
-            held["runs"] = _replaced(runs, [entry], [other.get("run") == label for other in runs])
-            held["rows"] = _replaced(
-                held_rows,
-                new_rows,
-                [isinstance(row.get("labels"), dict) and row["labels"].get("run") == label for row in held_rows],
-            )
+            stamp = {"date": datetime.now(UTC).date(), "commit": head}
+            for label, (table, new_rows) in new.items():
+                runs_held, rows_held = held["runs"], held["rows"]
+                held["runs"] = _replaced(runs_held, [table | stamp], [other.get("run") == label for other in runs_held])
+                held["rows"] = _replaced(
+                    rows_held,
+                    new_rows,
+                    [isinstance(row.get("labels"), dict) and row["labels"].get("run") == label for row in rows_held],
+                )
             if held.get("verdict") != "waived":  # only the owner writes a waiver, and it stands
                 held["verdict"] = _FORMAT.verdict_of([other.get("verdict") for other in held["runs"]])
             content = (_FORMAT.written(held) + prose).encode("utf-8")

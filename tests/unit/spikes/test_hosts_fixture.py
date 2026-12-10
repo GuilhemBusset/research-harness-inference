@@ -744,7 +744,8 @@ def test_the_launch_call(programs: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         assert script.fixture == hosts_fixture.Fixture(seats=SEATS, subnets=SUBNETS)
         host = script.launch("medium", seat=2)
         assert world.ec2.calls("describe_instances")[-1]["InstanceIds"] is None, "the launch does not wait"
-        script.wait_running(host)
+        # The wait gives the moment of the read that showed the instance running, the third.
+        assert script.wait_running(host) == 2.0
         assert world.ec2.instances[host.instance]["State"]["Name"] == "running"
     assert re.fullmatch(r"spike-s12-[0-9a-f]{32}", host.launch_id)
     assert world.ec2.calls("run_instances") == [
@@ -1345,8 +1346,9 @@ def test_the_two_lines(programs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert world.sleeps == [1.0, 1.0, 1.0]
     assert (enrolment.ok, enrolment.cause) == (True, None)
     assert (enrolment.key_hash, enrolment.host_key) == (HASH, HOST_KEY)
-    # The moment it was sent, and the moment of the first read that showed it in progress.
-    assert (enrolment.sent, enrolment.delivered) == (0.0, 2.0)
+    # The moment it was sent, the moment of the first read that showed it in progress, and the
+    # moment of the read that showed it ended.
+    assert (enrolment.sent, enrolment.delivered, enrolment.ended) == (0.0, 2.0, 3.0)
     # Only the standard output was read: the error stream holds anything, and is not looked at.
     assert "StandardOutputContent" in world.ssm.fields
     assert "StandardErrorContent" not in world.ssm.fields
@@ -1535,7 +1537,8 @@ def test_the_connection(programs: Path, tmp_path: Path, monkeypatch: pytest.Monk
         folder = script.folder
         assert folder is not None
     assert (connection.outcome, connection.status, connection.output) == (Outcome.RAN, 0, OUTPUT.encode())
-    assert connection.opened == 107.0
+    # `ssh` ended then, by the script's clock, which the stand-in for `ssh` does not move.
+    assert (connection.opened, connection.ended) == (107.0, 107.0)
 
     # The command line of `ssh`: no configuration file, batch mode, one identity, no shared
     # connection, and a known-hosts file of the folder that holds the enrolment's key and no other.
@@ -1675,6 +1678,7 @@ def test_the_connection(programs: Path, tmp_path: Path, monkeypatch: pytest.Monk
     assert started.exists()
     assert (connection.outcome, connection.status, connection.output) == (Outcome.NOT_CONNECTED, None, b"")
     assert connection.opened is not None and before <= connection.opened < before + 1.0
+    assert connection.ended is None
     # Seconds that are over before the session is opened start no `ssh`.
     world = World(programs)
     world.ssm.during["start_session"] = lambda: world.sleep(7.0)
@@ -1682,6 +1686,20 @@ def test_the_connection(programs: Path, tmp_path: Path, monkeypatch: pytest.Monk
         connection = script.ssh(script.launch(), HOST_KEY, "true", timeout=5.0)
     assert (connection.outcome, connection.opened) == (Outcome.NOT_CONNECTED, 7.0)
     assert not world.seen("ssh")
+    # Nor is a session asked for once they are over: here the push of the key took them.
+    world = World(programs)
+    push = world.connect.send_ssh_public_key
+
+    def slow_push(**asked: Any) -> dict[str, Any]:
+        world.sleep(7.0)
+        return push(**asked)
+
+    monkeypatch.setattr(world.connect, "send_ssh_public_key", slow_push)
+    with world.script() as script:
+        connection = script.ssh(script.launch(), HOST_KEY, "true", timeout=5.0)
+    assert (connection.outcome, connection.opened) == (Outcome.NOT_CONNECTED, None)
+    assert len(world.connect.pushed) == 1
+    assert not world.ssm.calls("start_session") and not world.seen("ssh")
 
     # Each connection has a pair and a known-hosts file of its own, in the one folder, and a key
     # that is not one an enrolment read is no host's.

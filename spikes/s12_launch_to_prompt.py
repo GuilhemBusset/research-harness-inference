@@ -23,7 +23,10 @@ raises its maximum (section 4.1). `--sizes` names others, xlarge among them.
 
 **The rounds.** `ROUNDS` rounds, each of one launch of each size, one after another. A round starts,
 with the launch call of its first launch, no sooner than `ROUND_SECONDS` after the previous one
-started, by the machine's UTC clock, so that thirty rounds span about a day. Every host is in the
+started, so that thirty rounds span about a day. While the script runs, those seconds are the
+machine's monotonic clock's, which no correction of the time of day moves. The UTC time a round
+started, which the state holds, is read once, when a run is started again, for the seconds the
+round has left. Every host is in the
 first seat. Each launch asks first for the private subnet after the one the launch before it asked
 for, the first launch of a round after the last of the round before: the place in the list is the
 count of the launches the state holds. With as many sizes as zones, as at the defaults in a region
@@ -35,7 +38,8 @@ instance running, the script sends an enrolment attempt, and the next one no soo
 two lines. An attempt's invocation is read for `ENROL_WAIT` seconds at most. Then it connects, again
 a second later if the command did not run, and runs one fixed command, `COMMAND`. A launch with no
 prompt within `READY_TIMEOUT` seconds of the launch call is a failed start: no attempt and no
-connection is given longer than what is left of them, and `ssh` is killed when they have passed. A
+connection is given longer than what is left of them, a connection pushes no key and asks for no
+session once they have passed, and `ssh` is killed then. A
 launch the module ends with `capacity_unavailable` is a capacity refusal, and one it ends with
 `launch_failed` or `placement_wrong` a launch error: neither gives a sample.
 
@@ -63,8 +67,11 @@ unless said:
   opened its session and ran nothing reached this stage, and the next one does not move it;
 - `prompt`: `ssh` authenticated and the fixed command ran.
 
-The seconds are kept as the clocks gave them, and nothing rounds them: not in the state, not before
-a percentile and not in a row.
+Each is the moment the shared module read it, the read that showed the instance running, the read
+that held the two lines, the end of `ssh`: not a reading after the call returned, which the module
+makes once it has printed the step's line, however long that took. The seconds are kept as the
+clocks gave them, and nothing rounds them: not in the state, not before a percentile and not in a
+row.
 
 A failed start counts as `READY_TIMEOUT` seconds at each stage it did not reach in that time. Only
 the command reads `sshd_up`, so a start that never ran it has 600 there too. A command that ran in
@@ -83,10 +90,15 @@ round started, in seconds since 1970: numbers, and no launch ID, instance ID, ad
 Started again, the script continues with the next launch the state lacks, at the round's interval.
 The launch an interruption cut is not counted, and its host is ended by the module, at the block's
 end or by the next run's first step. A state file of another commit, of other sizes or that cannot
-be read is refused with one sentence of this file: the owner removes it to start over.
+be read is refused with one sentence of this file: the owner removes it to start over. One run at
+a time: a run holds the state's folder, with a lock that ends with the process, from before it
+reads the state until it has recorded, and a second run started meanwhile launches nothing and says
+so (`ANOTHER_RUN`). It would otherwise end the first one's host, as what an earlier run left, and
+each would write its state over the other's.
 
 **The record.** When the rounds are done the script writes `docs/measurements/s12.md` with
-`hosts_record.record_run`: one run per size, labelled with the size's name. It passes when the size
+`hosts_record.record_runs`: one run per size, labelled with the size's name, all of them in the one
+step or none, so the record never holds the verdict of some sizes only. A run passes when the size
 has `ROUNDS` launches, failed starts among them, whose prompt is under `PASS_BELOW` seconds at the
 95th percentile, the row's own value, fails when it has that many and does not, and is pending with the reason
 `TOO_FEW` when capacity refusals or launch errors left it fewer. Its rows: for each stage,
@@ -101,6 +113,7 @@ size, how it ended and its seconds to the prompt. No ID, address or key, and no 
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import math
 import os
@@ -108,6 +121,7 @@ import re
 import secrets
 import sys
 import time
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
 
@@ -122,10 +136,10 @@ import hosts_fixture
 import hosts_record
 from common import median, percentile
 from hosts_fixture import Cause, Outcome
-from hosts_record import Row, Spike
+from hosts_record import Row, Run, Spike
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Generator, Mapping, Sequence
 
 NAME = "s12_launch_to_prompt"
 ID = "S12"
@@ -143,7 +157,7 @@ ENROL_WAIT = hosts_fixture.ENROL_WAIT
 READY_TIMEOUT = 600.0
 # Seconds to the prompt, at the 95th percentile, under which a size passes (section 12).
 PASS_BELOW = 60.0
-# The longest pause in the wait for a round: the UTC clock is read again after each.
+# The longest pause in the wait for a round: the clock is read again after each.
 WAIT_STEP = 60.0
 
 RUNNING, SSHD_UP, AGENT, ENROLMENT, SESSION, PROMPT = STAGES = (
@@ -186,6 +200,11 @@ OTHER_COMMIT = f"The state file is of a run on another commit. {START_OVER}"
 OTHER_SIZES = "The state file is of a run of other sizes: name the same sizes, or remove it to start over."
 NOT_A_STATE = f"The state file cannot be read as a state of this script. {START_OVER}"
 NOT_WRITTEN = "The state file could not be written: the run stops here."
+NO_FOLDER = "The state file's folder cannot be made or opened: nothing is launched."
+ANOTHER_RUN = (
+    "Another run of this script holds the state file's folder: nothing is launched. One run at a"
+    " time: wait until it has ended, or end it."
+)
 NOT_CLEAN = (
     "A host may be left or is not terminated yet, so nothing more is launched. Run the same command"
     " again: it first ends what an earlier run left, then continues."
@@ -306,6 +325,27 @@ def read_state(path: Path, commit: str, sizes: Sequence[str]) -> dict[str, Any] 
     return state
 
 
+@contextmanager
+def alone(path: Path) -> Generator[None]:
+    """One run at a time on a state file: the run holds the file's folder, which it makes, until it
+    ends, however it does. A second one is refused at once: it would end the first one's host and
+    write its own state over the first one's. The file itself is no thing to hold: each write
+    puts a new file in its place."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        held = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        raise Stopped(NO_FOLDER) from None
+    try:
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise Stopped(ANOTHER_RUN) from None
+        yield
+    finally:
+        os.close(held)
+
+
 def write_state(path: Path, state: Mapping[str, Any]) -> None:
     """Write the state as a new file, then rename it over the old one: a write that is cut leaves
     the state as it was."""
@@ -343,22 +383,20 @@ def measure(
     clock: Callable[[], float],
     utc: Callable[[], float],
     sleep: Callable[[float], object],
-    called_utc: float | None = None,
+    at: tuple[float, float] | None = None,
 ) -> tuple[str, dict[str, float] | None]:
     """One launch of `size`, its first attempt in the subnet at the place `first`: how it ended,
     and for a sample and for a failed start the seconds from the launch call to each stage. The
-    host is the caller's to end. `called_utc` is the UTC time of the launch call when the caller
-    has just read it, as for the launch a round starts with."""
-    called = clock()
-    if called_utc is None:
-        called_utc = utc()
+    host is the caller's to end. `at` is the launch call's moment, on the monotonic clock and in
+    UTC, when the caller has just read both, as for the launch a round starts with."""
+    called, called_utc = (clock(), utc()) if at is None else at
     deadline = called + READY_TIMEOUT
     try:
         host = script.launch(size, first=first)
-        script.wait_running(host)
+        # Each stage is the moment the module read it: its line is printed before the call returns.
+        reached = {RUNNING: script.wait_running(host) - called}
     except hosts_fixture.LaunchEnded as ended:
         return (CAPACITY_REFUSAL if ended.cause is Cause.CAPACITY_UNAVAILABLE else LAUNCH_ERROR), None
-    reached = {RUNNING: clock() - called}
 
     # The enrolment: an attempt, and the next no sooner than `ENROL_EVERY` after it was sent.
     host_key: str | None = None
@@ -371,8 +409,8 @@ def measure(
         enrolment = script.enrol(host, min(ENROL_WAIT, deadline - clock()))
         if enrolment.delivered is not None:
             reached.setdefault(AGENT, enrolment.delivered - called)
-        if enrolment.ok:
-            reached[ENROLMENT] = clock() - called
+        if enrolment.ok and enrolment.ended is not None:
+            reached[ENROLMENT] = enrolment.ended - called
             reached.setdefault(AGENT, reached[ENROLMENT])
             host_key = enrolment.host_key
             break
@@ -381,15 +419,14 @@ def measure(
     # The connection, again while the command did not run, for what is left of the ten minutes.
     while host_key is not None and (left := deadline - clock()) > 0:
         connection = script.ssh(host, host_key, COMMAND, timeout=left)
-        now = clock()
         if connection.opened is not None:
             reached.setdefault(SESSION, connection.opened - called)
-        if connection.outcome is Outcome.RAN:
+        if connection.outcome is Outcome.RAN and connection.ended is not None:
             since = active_since(connection.output)
             if since is not None:
                 reached[SSHD_UP] = since - called_utc
-            reached.setdefault(SESSION, now - called)
-            reached[PROMPT] = now - called
+            reached[PROMPT] = connection.ended - called
+            reached.setdefault(SESSION, reached[PROMPT])
             # A command that ended too late is a failed start, whatever it answered.
             if since is None and reached[PROMPT] <= READY_TIMEOUT:
                 raise Stopped(UNREAD)
@@ -420,24 +457,28 @@ def run(
     # What an earlier run left, which the block's start ended, is terminated before the first launch.
     if not script.end_hosts():
         raise Stopped(NOT_CLEAN)
+    # The reading of the monotonic clock at which the last round started. For a round of an earlier
+    # run it is this reading less the seconds since the UTC time the state holds, taken once: from
+    # here on a correction of the time of day moves no round.
+    last = state["last_round_started"]
+    began = None if last is None else clock() - (utc() - last)
     while (done := state["rounds_done"]) < ROUNDS:
         todo = [size for size in sizes if attempts(state, size) == done]
-        started: float | None = None
+        at: tuple[float, float] | None = None
         if len(todo) == len(sizes):
             # A new round, no sooner than the interval after the last one started: the seconds since
-            # then are what is compared, as the clock gave them.
-            last = state["last_round_started"]
-            if last is not None and (early := ROUND_SECONDS - (utc() - last)) > 0:
+            # then are what is compared, as the monotonic clock gave them.
+            if began is not None and (early := began + ROUND_SECONDS - clock()) > 0:
                 out(f"round {done + 1} of {ROUNDS} starts in {math.ceil(early / 60)} min")
-                while (early := ROUND_SECONDS - (utc() - last)) > 0:
+                while (early := began + ROUND_SECONDS - clock()) > 0:
                     sleep(min(early, WAIT_STEP))
-            # The round starts with its first launch call, at this reading.
-            state["last_round_started"] = started = utc()
+            # The round starts with its first launch call, at these readings of the two clocks.
+            began, state["last_round_started"] = at = clock(), utc()
         for size in todo:
             # The next subnet in turn: one further at each launch, from round to round too.
             turn = sum(attempts(state, each) for each in sizes)
-            outcome, stages = measure(script, size, turn, clock=clock, utc=utc, sleep=sleep, called_utc=started)
-            started = None
+            outcome, stages = measure(script, size, turn, clock=clock, utc=utc, sleep=sleep, at=at)
+            at = None
             clean = script.end_hosts()
             if stages is not None:
                 state["launches"][size].append(stages)
@@ -473,9 +514,9 @@ def verdict_of(state: Mapping[str, Any], size: str) -> tuple[str, str | None, li
 
 
 def record(state: Mapping[str, Any], checkout: Path, out: Callable[[str], object]) -> int:
-    """Write one run per size into the record, each with the commit the launches ran on: 0 when
-    every size passed, 1 when one failed or is pending, 2 when the checkout is at another commit or
-    the record refused a run."""
+    """Write one run per size into the record, each with the commit the launches ran on, all in the
+    one step: 0 when every size passed, 1 when one failed or is pending, 2 when the checkout is at
+    another commit or the record refused the runs, and then none of them is written."""
     commit = state["commit"]
     try:
         moved = hosts_record.head_of(checkout) != commit
@@ -484,19 +525,20 @@ def record(state: Mapping[str, Any], checkout: Path, out: Callable[[str], object
     if moved:
         out(MOVED)
         return 2
-    verdicts = []
+    runs = []
     for size in state["launches"]:
         verdict, reason, rows = verdict_of(state, size)
-        try:
-            # The writer reads `HEAD` again as it writes, and refuses a run of another commit.
-            hosts_record.record_run(SPIKE, size, verdict, rows, reason=reason, checkout=checkout, commit=commit)
-        except hosts_record.Refused as refusal:
-            out(f"not recorded: {refusal}")
-            return 2
-        out(f"{size}: {verdict}" + (f" ({reason})" if reason else ""))
-        verdicts.append(verdict)
+        runs.append(Run(size, verdict, rows, reason))
+    try:
+        # The writer reads `HEAD` again as it writes, and refuses the runs of another commit.
+        hosts_record.record_runs(SPIKE, runs, checkout=checkout, commit=commit)
+    except hosts_record.Refused as refusal:
+        out(f"not recorded: {refusal}")
+        return 2
+    for run in runs:
+        out(f"{run.label}: {run.verdict}" + (f" ({run.reason})" if run.reason else ""))
     out(f"recorded in {(hosts_record.FOLDER / f'{ID.lower()}.md').as_posix()}")
-    return 0 if all(verdict == "pass" for verdict in verdicts) else 1
+    return 0 if all(run.verdict == "pass" for run in runs) else 1
 
 
 # The command.
@@ -547,29 +589,32 @@ def main(
     one did not or the run stopped, 2 when it did not start or the record refused a run, and 128
     plus the signal's number for a run that was interrupted."""
     sizes = sizes_of(sys.argv[1:] if argv is None else argv)
-    try:
-        hosts_record.require_committed(checkout)
-        commit = hosts_record.head_of(checkout)
-        path = state_path(environ, checkout)
-        state = read_state(path, commit, sizes) or new_state(commit, sizes)
-    except (hosts_record.Refused, Stopped) as refusal:
-        out(f"not started: {refusal}")
-        return 2
-    if state["rounds_done"] < ROUNDS:
+    with ExitStack() as held:
         try:
-            with scripts(ID, clock=clock, sleep=sleep, out=out) as script:
-                run(script, state, path, clock=clock, utc=utc, sleep=sleep, out=out)
-        except hosts_fixture.Refused:
-            # The shared module has said why.
-            return 1
-        except Stopped as stopped:
-            out(str(stopped))
-            return 1
-        except hosts_fixture.Interrupted as interrupted:
-            out(hosts_fixture.INTERRUPTED)
-            out(RESUME)
-            return 128 + interrupted.signal
-    return record(state, checkout, out)
+            hosts_record.require_committed(checkout)
+            commit = hosts_record.head_of(checkout)
+            path = state_path(environ, checkout)
+            # From here until the run has recorded, no other run reads or writes this state.
+            held.enter_context(alone(path))
+            state = read_state(path, commit, sizes) or new_state(commit, sizes)
+        except (hosts_record.Refused, Stopped) as refusal:
+            out(f"not started: {refusal}")
+            return 2
+        if state["rounds_done"] < ROUNDS:
+            try:
+                with scripts(ID, clock=clock, sleep=sleep, out=out) as script:
+                    run(script, state, path, clock=clock, utc=utc, sleep=sleep, out=out)
+            except hosts_fixture.Refused:
+                # The shared module has said why.
+                return 1
+            except Stopped as stopped:
+                out(str(stopped))
+                return 1
+            except hosts_fixture.Interrupted as interrupted:
+                out(hosts_fixture.INTERRUPTED)
+                out(RESUME)
+                return 128 + interrupted.signal
+        return record(state, checkout, out)
 
 
 if __name__ == "__main__":
