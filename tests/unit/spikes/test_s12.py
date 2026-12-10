@@ -979,6 +979,44 @@ def test_the_host_of_the_last_launch_is_ended_before_the_record_is_written(
     assert run_of(record_of(checkout), "small")["verdict"] == "pass"
 
 
+def test_the_host_of_a_launch_a_signal_cut_is_terminated_before_the_next_launch(
+    account: Account, checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Ctrl-C during the launch call, which the module makes in a thread of its own, where it goes
+    # on: EC2 takes it 100 seconds later, and shows the instance it started 110 seconds after that.
+    account.ec2.shown_after = 110.0
+    released, others = threading.Event(), set(threading.enumerate())
+    launch, pause, found = account.ec2.run_instances, account.sleep, []
+
+    def cut(**parameters: Any) -> dict[str, Any]:
+        os.kill(os.getpid(), signal.SIGINT)
+        released.wait(30.0)
+        return launch(**parameters)
+
+    def sleep(seconds: float) -> None:
+        pause(seconds)
+        if account.now >= 100.0 and not released.is_set():
+            released.set()
+            for left in set(threading.enumerate()) - others:
+                left.join(30.0)
+
+    def run_instances(**parameters: Any) -> dict[str, Any]:
+        found.append([instance["State"]["Name"] for instance in account.ec2.instances.values()])
+        return launch(**parameters)
+
+    monkeypatch.setattr(account.ec2, "run_instances", cut)
+    monkeypatch.setattr(account, "sleep", sleep)
+    assert started(account, checkout, tmp_path / "state").status == 128 + signal.SIGINT
+    # The launch that was cut is not counted. Started again at once, the script launches when the
+    # host of that launch is terminated, and not while it is pending and not shown yet.
+    assert not state_file(tmp_path / "state").exists()
+    monkeypatch.setattr(account.ec2, "run_instances", run_instances)
+    account.ec2.shown_after = 0.0
+    assert started(account, checkout, tmp_path / "state").status == 0
+    assert found == [["terminated"]]
+    assert len(json.loads(state_file(tmp_path / "state").read_text())["launches"]["small"]) == 1
+
+
 def test_a_stage_is_timed_when_it_is_reached_not_when_its_line_is_printed(
     programs: Path,  # noqa: F811 - the fixture of that name
     monkeypatch: pytest.MonkeyPatch,

@@ -1736,6 +1736,23 @@ def test_the_instance_of_a_launch_call_that_was_left_is_looked_for_after_the_cal
         assert 210.0 <= world.now < 220.0
     assert len(world.ec2.instances) == 1 and not world.ec2.alive()
 
+    # A signal during such a call ends the script's wait, and the call goes on in its thread: EC2
+    # takes it as late and shows its instance as late, and the block's end still finds and ends it.
+    world, released, others = World(programs), threading.Event(), set(threading.enumerate())
+    world.ec2.shown_after = 110.0
+    launch = world.ec2.run_instances
+
+    def cut(**asked: Any) -> dict[str, Any]:
+        os.kill(os.getpid(), signal.SIGINT)
+        return hung(**asked)
+
+    monkeypatch.setattr(world.ec2, "run_instances", cut)
+    script = hosts_fixture.Script("S12", session=world, clock=world.clock, sleep=sleep)
+    with pytest.raises(Interrupted), script:
+        script.launch(within=600.0)
+    assert 210.0 <= world.now < 220.0 and script.left == 0
+    assert len(world.ec2.instances) == 1 and not world.ec2.alive()
+
     # A launch whose seconds are over makes no call: nothing was started, and nothing is looked for.
     world = World(programs)
     with world.script() as script:

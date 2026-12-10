@@ -213,7 +213,9 @@ that long. A launch whose call never answered (a timeout, an error of the servic
 the call) may have started an instance the script holds no ID of: the ending looks for an instance
 that carries that launch ID, every second until `LAUNCH_GRACE` seconds after the call ended,
 however long the call took, and terminates it. A call the script left before it answered (`within`)
-counts as ended when it was left, or when it did end, if the ending sees that it has since. A script
+counts as ended when it was left, or when it did end, if the ending sees that it has since. So does
+one a signal took the script from: a call that is given its seconds is made in a thread of its own,
+where the signal does not end it, and it may start its instance while the hosts are ended. A script
 killed with SIGKILL ends nothing, so before
 its first launch a script terminates every instance that is not terminated and whose tag `HOST_TAG`
 begins with its own prefix: what an earlier run left. One run of a script at a time. Behind both, a
@@ -1259,8 +1261,9 @@ class Script:
         # Those of the ended that EC2 has reported terminated.
         self._terminated: set[str] = set()
         self._unsettled: dict[str, float | None] = {}
-        # The launch calls the run left before they answered, each by its launch ID: one may end,
-        # and start its instance, after the run stopped waiting for it.
+        # The launch calls the run left before they answered, at their seconds' end or by a signal,
+        # each by its launch ID: one may end, and start its instance, after the run stopped waiting
+        # for it.
         self._left_calls: dict[str, Once] = {}
         self._ending = False
         # The first signal that came once the ending had begun: it is raised when the ending is done.
@@ -1446,6 +1449,15 @@ class Script:
                 ended = LaunchEnded(cause, error)
                 self._step(Step.LAUNCH, cause.value, started, ended.error)
                 raise ended from None
+            except BaseException:
+                # A signal took the script from its wait, not the call from its thread: one that
+                # was made goes on there, and the ending counts from its end, if it sees it. One
+                # that was not made is never made, and started nothing.
+                if call.leave() is None:
+                    self._unsettled.pop(launch_id, None)
+                else:
+                    self._left_calls[launch_id] = call
+                raise
             instances = answer.get("Instances") or [{}]
             instance = instances[0].get("InstanceId")
             if not instance:
