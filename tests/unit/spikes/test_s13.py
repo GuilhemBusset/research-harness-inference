@@ -1226,8 +1226,15 @@ def test_the_run_tries_the_cases_in_the_table_s_order(
     # The run `linux` in the record, written by the record writer, with the prose as it was.
     text = (checkout / s13_hand_off.RECORD).read_text(encoding="utf-8")
     record, kept = hosts_record._FORMAT.read(text)
-    (run,) = record["runs"]
-    assert (run["run"], run["verdict"], record["verdict"], kept) == ("linux", "pass", "pass", prose)
+    run, *others = record["runs"]
+    assert (run["run"], run["verdict"], kept) == ("linux", "pass", prose)
+    # S13's pass condition is about three systems: the record stays pending until the two others
+    # have their run, whatever the run `linux` gave.
+    assert [(other["run"], other["verdict"], other["reason"]) for other in others] == [
+        ("macos", "pending", "not taken yet"),
+        ("windows", "pending", "not taken yet"),
+    ]
+    assert record["verdict"] == "pending"
     rows = record["rows"]
 
     # Every row carries the run, the system and the two versions the programs report, and the
@@ -1636,6 +1643,59 @@ def test_a_connection_that_closed_before_its_host_was_ended_has_no_row(
         # The case did not ask for the host's end: nothing would be measured by it.
         assert world.account.ec2.alive() == [HOST_1, HOST_2]
     assert not {row.name for row in tried.rows} & {"seconds_until_closed_after_host_end", "closed_after_host_end"}
+
+
+class Late(Clock):
+    """The clock of a machine that sleeps: each sleep lasts `late` seconds longer than was asked."""
+
+    late = 0.0
+
+    def sleep(self, seconds: float) -> None:
+        super().sleep(seconds + self.late)
+
+
+def test_a_connection_first_seen_closed_after_the_wait_has_no_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    # The quiet connection ends a second after the hour and the other a second after the ten
+    # minutes, and the look that sees each comes later still: neither held to that look, and
+    # neither was seen closed in time.
+    world = World(tmp_path, monkeypatch)
+    clock = Late(world.state, [3601.0, 601.0])
+    with cases_of(world, clock) as tried:
+        tried.connects()
+        clock.late = 30.0
+        tried.attempt("quiet_minutes", tried.quiet_connection)
+        tried.attempt("closed_after_host_end", tried.host_end)
+        assert world.account.ec2.alive() == [HOST_2]
+    assert {row.name for row in tried.rows} == {"connects"}
+    printed = capfd.readouterr().out.splitlines()
+    assert "quiet_minutes: not tried" in printed and "closed_after_host_end: not tried" in printed
+
+
+def test_a_session_that_could_not_be_ended_is_tried_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    world = World(tmp_path, monkeypatch)
+    end, throttled = world.account.ssm.terminate_session, [True] * 4
+
+    def at_times(**asked: Any) -> dict[str, Any]:
+        if throttled:
+            throttled.pop()
+            raise refusal("ThrottlingException")
+        return end(**asked)
+
+    monkeypatch.setattr(world.account.ssm, "terminate_session", at_times)
+    with cases_of(world) as tried:
+        run = tried.run
+        session = run.open_session(tried.hosts[0])
+        # Every call of one end is throttled: the session is left, and not forgotten.
+        assert not run.end_sessions()
+        assert (run.sessions_ended, run.sessions_left) == (0, 1)
+        assert not world.log("end")
+        # The end after the next case tries it again, and counts it once.
+        assert run.end_sessions()
+        assert (run.sessions_ended, run.sessions_left) == (1, 0)
+    assert [line["session"] for line in world.log("end")] == [digest(session["SessionId"])]
+    assert (run.sessions_ended, run.sessions_left) == (1, 0)
 
 
 def test_it_does_not_start_while_a_spike_script_is_uncommitted(

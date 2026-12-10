@@ -137,8 +137,11 @@ The cases from `refuses_a_wrong_host_key` on connect as the first `connects` row
 that was true did: with none, they are not tried. `scp` runs with the options of `ssh` and the
 same proxy, and the seconds of the copy are those of `scp` alone, from its start to its end. A
 connection that is held is an `ssh` whose command writes one word and then sleeps: the hold counts
-from that word. The connection of the last case must still be open when the script asks for the
-host's end: one that closed before leaves the case not tried. A case not tried has no row and
+from that word. The script looks at it every `HOLD_EVERY` seconds: it ended within the hour, or
+the ten minutes, when a look before their end saw it ended, and it held when a look after their
+end saw it open. A look that came after their end and first saw it ended, as after a machine that
+slept, cannot tell which: the case is not tried. The connection of the last case must still be
+open when the script asks for the host's end: one that closed before leaves the case not tried. A case not tried has no row and
 prints `not tried`, with the class name of an error behind it.
 
 Each row is labelled `form`, `system`, `plugin`, `openssh` and, where its case varies them,
@@ -149,6 +152,12 @@ connection held an hour; `fail` when both forms fail their rows or one of those 
 otherwise `pending`, with the reason `not measured`. The run is written with
 `hosts_record.record_run`, and takes the place of an earlier one. A run that was interrupted, or
 that was refused before any launch, writes nothing.
+
+That verdict is the run's, not S13's: the pass condition is about three systems. The script
+declares the runs of the two others, `OTHER_RUNS`, as runs the spike waits for, so the record
+writer leaves each one the record does not hold yet as a pending run, with the reason
+`not taken yet`: the record's verdict stays pending after a run `linux` that passed, until those
+two are recorded.
 
 The run prints, besides what the mechanism prints, a line for each case: its row's name, its
 labels and its value, which are of fixed lists, and numbers. And fixed sentences of its own:
@@ -789,13 +798,21 @@ class Run(hosts_fixture.Script):
     def end_sessions(self) -> bool:
         """End every session the script started and has not ended, with the owner's credentials:
         a call that failed is made again, `END_TRIES` times at most. Whether each one was ended.
-        No signal is taken meanwhile, so an interrupted run ends each one before it stops."""
+        One that was not is kept, and tried again at each later call, the run's last included:
+        `sessions_left` counts those the last call left. No signal is taken meanwhile, so an
+        interrupted run ends each one before it stops."""
         with unsignalled():
             ended = [self._end_session(session) for session in self._sessions]
-            self._sessions = []
+            self._sessions = [session for session, gone in zip(self._sessions, ended, strict=True) if not gone]
         self.sessions_ended += sum(ended)
-        self.sessions_left += len(ended) - sum(ended)
+        self.sessions_left = len(self._sessions)
         return all(ended)
+
+    def ended(self, session: Mapping[str, str]) -> bool:
+        """End the sessions the script started (`end_sessions`): whether this one of them was
+        ended, whatever became of the others."""
+        self.end_sessions()
+        return session["SessionId"] not in self._sessions
 
     def _end_session(self, session: str) -> bool:
         for tried in range(END_TRIES):
@@ -956,6 +973,8 @@ class Run(hosts_fixture.Script):
 
 RUN = "linux"
 SYSTEM = "linux"
+# The runs of the two other systems of S13's pass condition, which this script does not take.
+OTHER_RUNS = ("macos", "windows")
 RECORD = hosts_record.FOLDER / "s13.md"
 # The pass condition of S13, in the words of the design's section 12.
 PASS_CONDITION = (
@@ -1094,6 +1113,7 @@ END_TRIES = 3
 END_EVERY = 2.0
 
 NOT_MEASURED = "not measured"
+NOT_TAKEN = "not taken yet"
 NOT_TRIED = "not tried"
 COPIED, NOT_COPIED = "copied", "not copied"
 NO_HOSTS = "The two hosts did not both start and enrol: no case is tried."
@@ -1115,7 +1135,8 @@ DECLARED = Spike(
         "action": ACTIONS,
     },
     patterns={"plugin": PLUGIN_VERSION, "openssh": OPENSSH_VERSION},
-    reasons=(NOT_MEASURED,),
+    reasons=(NOT_MEASURED, NOT_TAKEN),
+    awaited=dict.fromkeys(OTHER_RUNS, NOT_TAKEN),
 )
 
 # What each form's row of section 6.2 needs of the run: a row by its name and its labels, and
@@ -1384,13 +1405,22 @@ class Cases:
 
     def _watched(self, process: subprocess.Popen[bytes], started: float, seconds: float) -> tuple[bool, float]:
         """Look at a held connection every `HOLD_EVERY` seconds until its `ssh` has ended or
-        `seconds` have passed since `started`: whether it ended, and the seconds until that look."""
+        `seconds` have passed since `started`: whether it ended within them, and the seconds until
+        the look that saw it. A look says so only of its own moment: the connection ended in time
+        when a look before the `seconds` saw it ended, and it held when a look after them saw it
+        open. One that a look after them first saw ended may have ended on either side, whenever
+        that look came: the case is not tried."""
         while True:
-            elapsed = self.clock() - started
+            before = self.clock() - started
             ended = process.poll() is not None
-            if ended or elapsed >= seconds:
-                return ended, min(elapsed, seconds)
-            self.sleep(min(HOLD_EVERY, seconds - elapsed))
+            if not ended and before >= seconds:
+                return False, seconds
+            if ended:
+                elapsed = self.clock() - started
+                if elapsed >= seconds:
+                    raise NotTried
+                return True, elapsed
+            self.sleep(min(HOLD_EVERY, seconds - before))
 
     # The cases, in the table's order.
 
@@ -1432,7 +1462,7 @@ class Cases:
         signed_at = self.clock()
         session = self.run.open_session(self.hosts[0], sign=True)
         first = self._connection(self.keys[0], form=Form.SIGNED_ADDRESS, session=session)
-        if first.outcome is not Outcome.RAN or not self.run.end_sessions():
+        if first.outcome is not Outcome.RAN or not self.run.ended(session):
             raise NotTried
         again = self._connection(self.keys[0], opens=True, form=Form.SIGNED_ADDRESS, session=session).outcome
         if again is not Outcome.RAN:
