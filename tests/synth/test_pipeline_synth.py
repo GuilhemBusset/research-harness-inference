@@ -1,7 +1,7 @@
 """The pipeline's synth step (src/rhi/pipeline/synth.py; system design, section 8.2, step 2): its
 commands in order, the fetched configuration outside the source tree, the large host and the four
-workers of the tests, the import path the step sets when the build runs, and a role that reads the
-configuration's parameters and nothing else of SSM."""
+workers of the tests, the two folders whose tests it runs, the import path the step sets when the
+build runs, and a role that reads the configuration's parameters and nothing else of SSM."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import copy
 import json
 import os
 import re
+import shlex
 import subprocess
 import tomllib
 from pathlib import PurePosixPath
@@ -32,6 +33,11 @@ IN_ORDER = [
     ("a git work tree for the tests", r"git init( .*)?"),
     ("the tests", r"uv run --locked pytest( .*)?"),
 ]
+# The tests' command up to the paths it names: pytest with four workers, each test file on one.
+PYTEST_WITH_FOUR_WORKERS = ["uv", "run", "--locked", "pytest", "-n", "4", "--dist", "loadfile"]
+# The folders whose tests the step runs: the template assertions and the policy invariants. The
+# rest of the suite gates the merge in CI.
+TEST_FOLDERS = {"tests/synth", "tests/policy"}
 # Where CodeBuild checks the source out.
 CODEBUILD_SOURCES = PurePosixPath("/codebuild")
 
@@ -95,11 +101,27 @@ def test_the_synth_project_alone_runs_on_the_large_host(templates: dict[str, dic
     assert len(hosts) > 1
 
 
+def pytest_arguments(project: dict[str, Any]) -> list[str]:
+    """The words of the tests' command, the step's last, after pytest and its four workers."""
+    words = shlex.split(build_commands(project)[-1])
+    assert words[: len(PYTEST_WITH_FOUR_WORKERS)] == PYTEST_WITH_FOUR_WORKERS
+    return words[len(PYTEST_WITH_FOUR_WORKERS) :]
+
+
 def test_the_tests_run_with_four_workers(templates: dict[str, dict[str, Any]]) -> None:
     project = synth_project(templates)
-    assert build_commands(project)[-1] == "uv run --locked pytest -n 4 --dist loadfile"
+    # It refuses a command that does not start with pytest and its four workers.
+    pytest_arguments(project)
     # On the command line only: every pytest a test starts would inherit the variable.
     assert "PYTEST_ADDOPTS" not in json.dumps(project)
+
+
+def test_the_step_runs_the_template_and_policy_tests_only(templates: dict[str, dict[str, Any]]) -> None:
+    # Nothing but the two folders, each once: no other path, and no option that selects or leaves
+    # out tests.
+    named = pytest_arguments(synth_project(templates))
+    assert sorted(named) == sorted(TEST_FOLDERS)
+    assert all((config.REPO_ROOT / folder).is_dir() for folder in TEST_FOLDERS)
 
 
 def test_the_environment_holds_no_import_path(templates: dict[str, dict[str, Any]]) -> None:
