@@ -459,12 +459,87 @@ class RunCheckTests(TempTree):
         self.assertEqual((cases["passed"], cases["processes"]),
                          (["tests/test_runner.py::test_runner_reports_the_failure"], 1))
 
+    def test_overlapping_answers_give_back_the_claim_whichever_ends_last(self):
+        """After a passing session, a runner asks pytest for its version twice at once in its own
+        interpreter, then starts pytest as another process and ignores how it exits. The first
+        answer claimed the process, the second started while it was held; whichever ends first,
+        the last to end gives the claim back, so the later pytest records and its failing test
+        fails the check."""
+        self.write("tests/test_a.py", "def test_a():\n    pass\n")
+        self.write("tests/test_b.py", "def test_b():\n    assert False\n")
+        self.write("overlap.py", """
+            import subprocess
+            import sys
+            import threading
+
+            import pytest
+
+
+            class Gate:
+                # holds an answer in `pytest_cmdline_main` until it is let go
+                def __init__(self):
+                    self.entered, self.go = threading.Event(), threading.Event()
+
+                @pytest.hookimpl(tryfirst=True)
+                def pytest_cmdline_main(self, config):
+                    self.entered.set()
+                    self.go.wait()
+
+
+            assert pytest.main(["-q", "tests/test_a.py"]) == 0
+            gates, threads = [Gate(), Gate()], []
+            for gate in gates:
+                thread = threading.Thread(target=pytest.main, args=(["--version"],), kwargs={"plugins": [gate]})
+                thread.start()
+                gate.entered.wait()
+                threads.append(thread)
+            for i in ([0, 1] if sys.argv[1] == "claimant-first" else [1, 0]):
+                gates[i].go.set()
+                threads[i].join()
+            subprocess.run([sys.executable, "-m", "pytest", "-q", "tests/test_b.py"])
+        """)
+        for criterion, order in (("B1", "claimant-first"), ("B2", "claimant-last")):
+            with self.subTest(order=order):
+                ev, cases = self.check(f"{PY} overlap.py {order}", criterion)
+                self.assertEqual(ev.exit_code, 0)
+                self.assertFalse(ev.passed, ev.output_tail)
+                self.assertEqual(ev.note, "failed tests: ['tests/test_b.py::test_b']")
+                self.assertEqual((cases["passed"], cases["bad_exit"]), (["tests/test_a.py::test_a"], []))
+
+    def test_an_answer_needs_no_option_required_from_elsewhere(self):
+        """A plugin requires an option that PYTEST_ADDOPTS gives (`--profile=local`): an answer to
+        `--version` or `--markers` that the invocation's own arguments asked for finishes, although
+        those arguments alone lack the required option, and the tests decide."""
+        self.write("tests/test_a.py", "def test_a():\n    pass\n")
+        self.write("tests/test_b.py", "def test_b():\n    assert False\n")
+        self.write("needs_profile.py", "def pytest_addoption(parser):\n    parser.addoption('--profile', required=True)\n")
+        self.write("run.py", """
+            import sys
+
+            import pytest
+
+            if pytest.main([sys.argv[1]]) != 0:
+                sys.exit(9)
+            sys.exit(pytest.main(["-q", sys.argv[2]]))
+        """)
+        env = 'PYTEST_ADDOPTS="$PYTEST_ADDOPTS -p needs_profile --profile=local"'
+        for criterion, command in (("A1", f"{env} {PY} run.py --version tests/test_a.py"),
+                                   ("A2", f"{env} {PY} run.py --markers tests/test_a.py")):
+            with self.subTest(command=command):
+                ev, cases = self.check(command, criterion)
+                self.assertTrue(ev.passed, ev.note + ev.output_tail)
+                self.assertEqual((cases["passed"], cases["bad_exit"]), (["tests/test_a.py::test_a"], []))
+        ev, cases = self.check(f"{env} {PY} run.py --version tests/test_b.py; true", "B1")
+        self.assertFalse(ev.passed, ev.output_tail)
+        self.assertEqual(ev.note, "failed tests: ['tests/test_b.py::test_b']")
+
     def test_only_an_answer_the_invocation_asked_for_itself_counts_as_finished(self):
         """An invocation counts as answered only when its own arguments asked pytest for
         information and it returned 0: the project's configuration or PYTEST_ADDOPTS asking for the
         version (also grouped, `-qV`) keeps a suite from running and is a pytest that did not
         finish, and so is an answer that raised, and one to an option that is no request for
-        information (`-rV`, where `V` is the value of `-r`)."""
+        information: `-rV` and `-k-V`, where `V` and `-V` are the values of `-r` and `-k`,
+        `--deselect=--version`, and `--version` after `--`, a file or directory."""
         self.write("tests/test_a.py", "def test_a():\n    pass\n")
         self.write("quiet/pytest.ini", "[pytest]\naddopts = --version\n")
         self.write("quiet/test_q.py", "def test_q():\n    assert False\n")
@@ -472,7 +547,7 @@ class RunCheckTests(TempTree):
         self.write("grouped/test_g.py", "def test_g():\n    assert False\n")
         self.write("loud/test_l.py", "def test_l():\n    assert False\n")
         # A plugin's own command that answers without a session: `-rV` gives `-r` its value, and
-        # asks for no version.
+        # asks for no version; so do `-k-V`, `--deselect=--version` and `-- --version`.
         self.write("answer/conftest.py", """
             def pytest_addoption(parser):
                 parser.addoption("--answer", action="store_true")
@@ -498,7 +573,11 @@ class RunCheckTests(TempTree):
                                    ("A3", f"{PY} -m pytest -q tests/test_a.py && {PY} -m pytest grouped"),
                                    ("A4", (f"{PY} -m pytest -q tests/test_a.py && "
                                            f"PYTEST_ADDOPTS=\"$PYTEST_ADDOPTS -qV\" {PY} -m pytest loud/test_l.py")),
-                                   ("A5", f"{PY} -m pytest -q tests/test_a.py && {PY} -m pytest -rV --answer answer")):
+                                   ("A5", f"{PY} -m pytest -q tests/test_a.py && {PY} -m pytest -rV --answer answer"),
+                                   ("A6", f"{PY} -m pytest -q tests/test_a.py && {PY} -m pytest -k-V --answer answer"),
+                                   ("A7", (f"{PY} -m pytest -q tests/test_a.py && "
+                                           f"{PY} -m pytest --deselect=--version --answer answer")),
+                                   ("A8", f"{PY} -m pytest -q tests/test_a.py && {PY} -m pytest --answer answer -- --version")):
             with self.subTest(command=command):
                 ev, cases = self.check(command, criterion)
                 self.assertEqual(ev.exit_code, 0)

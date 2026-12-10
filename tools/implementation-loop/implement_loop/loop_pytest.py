@@ -49,27 +49,31 @@ OWNER = "LOOP_PYTEST_PID"   # the recording pytest process; its child processes 
 # is unfinished: from the moment the plugin is registered for it until its session records
 # itself, or it records the information its own arguments asked for (`pytest_cmdline_main`),
 # unless a test of a session recording now in the same thread runs it (that is the test's
-# business, not an invocation of the check); and, per thread, the sessions recording now.
+# business, not an invocation of the check); per thread, the sessions recording now; whether the
+# interpreter holds the claim on its process (OWNER), made by whichever of its invocations found
+# it unset and given back once none is unfinished, whichever ends last; and the lock that
+# registering an invocation and giving the claim back hold, so neither sees the other half done.
 # Every copy of this file the interpreter loads shares them, on `sys`; nothing outside the
 # interpreter (its environment, which a command can set and `exec` keeps) says an invocation
 # recorded.
 _KEY = "_implement_loop_pytest"
 _FIRST = not hasattr(sys, _KEY)   # this copy makes them, and registers the exit record: once per interpreter
 if _FIRST:
-    setattr(sys, _KEY, ({}, threading.local()))
-INVOCATIONS, _THREAD = getattr(sys, _KEY)
+    setattr(sys, _KEY, ({}, threading.local(), {"held": False}, threading.Lock()))
+INVOCATIONS, _THREAD, _CLAIM, _LOCK = getattr(sys, _KEY)
 
 
 def _recording() -> dict | None:
     """What an invocation that starts now records into: the verifier's directories, or None when
-    they are not both set or another process records this one (OWNER); and whether it claimed
-    this process (`claimed`: OWNER was not set yet)."""
+    they are not both set or another process records this one (OWNER). One that finds OWNER unset
+    claims this process for the interpreter (`_CLAIM`). Called with `_LOCK` held."""
     report_dir, repo_root = os.environ.get("LOOP_REPORT_DIR"), os.environ.get("LOOP_REPO_ROOT")
     if not (report_dir and repo_root) or os.environ.get(OWNER, str(os.getpid())) != str(os.getpid()):
         return None
-    claimed = OWNER not in os.environ
-    os.environ[OWNER] = str(os.getpid())
-    return {"report_dir": report_dir, "repo_root": repo_root, "claimed": claimed}
+    if OWNER not in os.environ:
+        os.environ[OWNER] = str(os.getpid())
+        _CLAIM["held"] = True
+    return {"report_dir": report_dir, "repo_root": repo_root}
 
 
 def _running() -> list:
@@ -200,25 +204,43 @@ class Recorder:
 def pytest_addoption(parser, pluginmanager) -> None:
     """Called as the plugin is registered for an invocation, before pytest reads its options:
     whether the invocation records is decided here, from the environment as it is now."""
-    if pluginmanager not in INVOCATIONS:
-        recording = _recording()
-        if recording is not None:
-            INVOCATIONS[pluginmanager] = {**recording, "cwd": os.getcwd(), "unfinished": not _running()}
+    with _LOCK:
+        if pluginmanager not in INVOCATIONS:
+            recording = _recording()
+            if recording is not None:
+                INVOCATIONS[pluginmanager] = {**recording, "cwd": os.getcwd(), "unfinished": not _running()}
 
 
 def _asks_for_information(config) -> bool:
     """Whether an invocation's own arguments (its command line, the list given `pytest.main`, not
-    the project's configuration) ask pytest for information instead of tests: its version, its
-    help or the markers. They are read by pytest's own parser, as pytest reads them: `-qV` asks for
-    the version, `-rV` does not (`V` is the value of `-r`)."""
+    the project's configuration or PYTEST_ADDOPTS) ask pytest for information instead of tests:
+    its version, its help or the markers. They are read token by token, not parsed again: pytest's
+    parser would check them alone against an option a plugin requires and PYTEST_ADDOPTS gives,
+    and run the project's own option actions. Up to `--` (what follows is files), a request is
+    `--version`, `--help` or `--markers` as a whole token (pytest takes no abbreviation), or `V` or
+    `h` in a group of short options (`-V`, `-qV`) before the first that takes a value: that one
+    takes the rest of the group (`-rV`, `-k-V`: `V` and `-V` are values). Which short options take
+    a value is read from the options pytest parsed with, and one it does not know ends the group.
+    An option's value as the next token is no request either: pytest's parser never gives an
+    option a token that starts with one of its options (`-k --version` is a usage error). An
+    argument read from a file (`@args`) is not read here, and such an answer stays unfinished."""
     args = getattr(getattr(config, "invocation_params", None), "args", None)
     if args is None:
         return False
-    try:
-        known = config._parser.parse_known_args([str(arg) for arg in args])
-    except Exception as e:  # noqa: BLE001 - any pytest's parser: it stops at a help option (PrintHelp); else no answer
-        return type(e).__name__ == "PrintHelp"
-    return bool(getattr(known, "version", 0) or getattr(known, "help", False) or getattr(known, "markers", False))
+    optparser = getattr(getattr(config, "_parser", None), "optparser", None)
+    actions = getattr(optparser, "_option_string_actions", None) or {}
+    for arg in (str(arg) for arg in args):
+        if arg == "--":
+            return False
+        if arg in ("--version", "--help", "--markers"):
+            return True
+        if arg.startswith("-") and not arg.startswith("--"):
+            for char in arg[1:]:
+                if char in "Vh":
+                    return True
+                if getattr(actions.get("-" + char), "nargs", None) != 0:
+                    break   # takes the rest of the group as its value, or pytest knows no such option
+    return False
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -228,10 +250,11 @@ def pytest_cmdline_main(config):
     finished and ran no test, rather than one that did not finish. One that raised or returned
     another status still leaves, at exit, the record of a pytest that did not finish.
 
-    An invocation that finished, its session recorded or its answer, gives back the claim on this
-    process it made (OWNER), unless another invocation is unfinished: a pytest the process starts
-    afterwards is one of the command's own runs, recorded, not a fixture of a test. A pytest that a
-    test starts as another process while the session runs records nothing."""
+    When an invocation ends and none of the interpreter's is unfinished, the interpreter gives
+    back its claim on this process (OWNER), whichever invocation made it, so the last of
+    overlapping invocations to end gives it back: a pytest the process starts afterwards is one
+    of the command's own runs, recorded, not a fixture of a test. A pytest that a test starts as
+    another process while the session runs records nothing."""
     outcome = yield
     invocation = INVOCATIONS.get(config.pluginmanager)
     if invocation is None:
@@ -241,8 +264,10 @@ def pytest_cmdline_main(config):
             and _write({"cwd": invocation["cwd"], "rootdir": None, "exitstatus": 0, "cases": [], "collected": []},
                        invocation["report_dir"])):
         invocation["unfinished"] = False
-    if invocation.get("claimed") and not any(other["unfinished"] for other in list(INVOCATIONS.values())):
-        os.environ.pop(OWNER, None)
+    with _LOCK:
+        if _CLAIM["held"] and not any(other["unfinished"] for other in list(INVOCATIONS.values())):
+            os.environ.pop(OWNER, None)
+            _CLAIM["held"] = False
 
 
 @pytest.hookimpl(tryfirst=True)
