@@ -26,9 +26,13 @@ The module's own connection writes the host's key before `ssh` starts, so it can
 that matters here: each connection of this script starts from a known-hosts file with no entry,
 checked strictly. A connection that runs its command therefore shows that `ssh` read the file after
 the proxy wrote it. A step that fails ends the proxy with the status 1 and nothing written, and
-`ssh` then reports a connection that closed. The proxy takes the owner's credentials as the script
-does, from its environment by the SDK's default chain, since `ssh` starts it with the script's
-environment: a profile that asks for an MFA code asks for it at each connection.
+`ssh` then reports a connection that closed. Before the first step the proxy looks, as the module's
+machine check did when the run began, for a logging configuration of the plugin
+(`hosts_fixture.plugin_logs`), and with one it does none of the four: a plugin that logs writes the
+address it opens, signed or not, to a file that outlives the run. The proxy takes the owner's
+credentials as the script does, from its environment by the SDK's default chain, since `ssh` starts
+it with the script's environment: a profile that asks for an MFA code asks for it at each
+connection.
 
 **`ssh`** runs as the module runs it (`hosts_fixture.ssh_command`): no configuration file, batch
 mode, one identity, no shared connection, strict checking under the alias, and with them a
@@ -51,9 +55,12 @@ attempts the opening unsigned.
 - `signed_address`, form 1. The session is started with the owner's credentials, which stand for
   the hosts API's. Its stream address is given a SigV4 query signature of a GET, for the service
   `SERVICE` and the session's region, with those same credentials, valid `ADDRESS_SECONDS` seconds,
-  the life of a pushed key (`signed`). The plugin is started as in the baseline, credentials
-  `none`, or with an access key and a secret made at random when the run starts, of no principal,
-  and without the switch: credentials `unrelated`, a machine that holds someone else's credentials.
+  the life of a pushed key (`signed`). Those same are one set, read once (`frozen`): the SDK may
+  renew the owner's credentials between two readings, so the proxy starts the session with a
+  client of the set it then signs the address with. The plugin is started as in the baseline,
+  credentials `none`, or with an access key and a secret made at random when the run starts, of no
+  principal, and without the switch: credentials `unrelated`, a machine that holds someone else's
+  credentials.
 - `session_credentials`, form 2. The script finds the one role under the IAM path `ROLE_PATH`
   (`src/rhi/hosts/connect.py`) and assumes it, with the owner's credentials, for `ROLE_SECONDS`
   seconds, under a session policy that allows `ssm:StartSession` on the one host and the one
@@ -72,7 +79,8 @@ or recorded: a session's ID, address and token, the signed address, the credenti
 the made-up ones. It lives in the memory of the script's processes, in the plugin's arguments and
 environment, and, between the script and its proxy, in the connection's hand-off file, which only
 the owner can read (mode 0600, in the module's temporary folder of mode 0700). The script removes
-that file when the connection has ended, and the folder when it ends. What the plugin writes
+that file when the connection has ended, and the folder when it ends. The plugin is given it only
+while it has no logging configuration, and so no log to write an address to. What the plugin writes
 reaches only `ssh`; the proxy points its own error stream, and so the plugin's, at the null device,
 since `ssh` would otherwise show it, and turns Python's logging and warnings off. What `ssh` writes
 is read by the script and never shown. Nothing is printed but what the shared module prints: the
@@ -104,6 +112,7 @@ from typing import TYPE_CHECKING, Any, NoReturn
 
 from botocore.auth import SigV4QueryAuth
 from botocore.awsrequest import AWSRequest
+from botocore.credentials import Credentials as SdkCredentials
 
 import hosts_fixture
 from hosts_fixture import ALIAS, CALL_ERRORS, Connection, Host, Outcome, Step
@@ -198,6 +207,10 @@ class NotPushed(Exception):
     """EC2 Instance Connect answered that it did not push the key."""
 
 
+class PluginLogs(Exception):
+    """The plugin has a logging configuration: it is handed no session."""
+
+
 # The three ways.
 
 
@@ -206,6 +219,15 @@ def made_up() -> dict[str, str]:
     key = KEY_START + "".join(secrets.choice(KEY_CHARACTERS) for _ in range(16))
     secret = "".join(secrets.choice(SECRET_CHARACTERS) for _ in range(40))
     return {ACCESS_KEY: key, SECRET_KEY: secret}
+
+
+def frozen(session: Any) -> dict[str, str]:
+    """The owner's credentials as they are at one moment, as the variables that hold them, the
+    token only if they have one. The SDK renews credentials that near their end, so two readings
+    may be two sets: what must be of one set takes it from one reading."""
+    owner = session.get_credentials().get_frozen_credentials()
+    keys = {ACCESS_KEY: owner.access_key, SECRET_KEY: owner.secret_key}
+    return keys | ({SESSION_TOKEN: owner.token} if owner.token else {})
 
 
 def signed(address: str, credentials: Any, region: str) -> str:
@@ -291,6 +313,9 @@ def hand(given: Mapping[str, Any], session: Any = None) -> tuple[list[str], dict
     session started as the form says, the host's key written. What the fourth starts: the plugin's
     command line and its environment. `session` is the SDK's session of the owner's credentials,
     the default chain's unless given."""
+    # Before anything of a session exists: the plugin would write its address to its log.
+    if hosts_fixture.plugin_logs():
+        raise PluginLogs
     session = hosts_fixture.default_session() if session is None else session
     clients = hosts_fixture.connect(session)
     form, credentials, keys = Form(given["form"]), Credentials(given["credentials"]), given["keys"]
@@ -302,16 +327,16 @@ def hand(given: Mapping[str, Any], session: Any = None) -> tuple[list[str], dict
     if not pushed.get("Success"):
         raise NotPushed
 
-    # Form 2 starts the session with the credentials it gives the plugin, the two others with the owner's.
-    opener = clients.ssm
-    if form is Form.SESSION_CREDENTIALS:
-        opener = session.client("ssm", **{SDK_NAMES[name]: value for name, value in keys.items()})
+    # Form 2 starts the session with the credentials it gives the plugin, the two others with the
+    # owner's, as one set: the client signs `StartSession` with it, and form 1 the address.
+    starter = keys if form is Form.SESSION_CREDENTIALS else frozen(session)
+    opener = session.client("ssm", **{SDK_NAMES[name]: value for name, value in starter.items()})
     # An empty set of parameters is none: a document that fixes its port takes none.
     parameters = {"Parameters": given["parameters"]} if given["parameters"] else {}
     answer = dict(opener.start_session(Target=given["instance"], DocumentName=given["document"], **parameters))
     region = opener.meta.region_name
     if form is Form.SIGNED_ADDRESS:
-        owner = session.get_credentials().get_frozen_credentials()
+        owner = SdkCredentials(starter[ACCESS_KEY], starter[SECRET_KEY], starter.get(SESSION_TOKEN))
         answer["StreamUrl"] = signed(answer["StreamUrl"], owner, region)
     command = [hosts_fixture.program(hosts_fixture.PLUGIN), hosts_fixture.session_of(answer), region]
 

@@ -16,7 +16,11 @@ on the import path, so a script imports it as `hosts_fixture`:
 **The machine.** Two programs that nothing here installs (`setup/README.md`): AWS's Session Manager
 plugin, `session-manager-plugin`, at `MINIMUM_PLUGIN` or later, and an OpenSSH client, `ssh` and
 `ssh-keygen`. A script refuses to start without them, so that a spike fails before its first launch
-rather than after it.
+rather than after it. It refuses as well while the plugin has a logging configuration
+(`plugin_logs`): the plugin's source at `MINIMUM_PLUGIN` reads one from the file `PLUGIN_LOGGING`
+(`src/log/log_unix.go`), and at the level `info` it writes the address of each session it opens to
+the log that file names (`src/websocketutil/websocketutil.go`). An install of AWS's puts only a
+template beside it, and with no such file the plugin logs nothing: its own configuration is off.
 
 **The fixture.** A script cannot refer to a resource of the stage, so it finds each by what the
 stage fixed: the launch template by its name, `LAUNCH_TEMPLATE_NAME`; the seats, the security
@@ -29,8 +33,8 @@ that hold those names import the CDK, which a spike does not need:
 no launch template and no document.
 
 **The refusals.** Before any launch a script refuses with one sentence of `Refusal`: no credentials
-or no region; a part of the fixture missing; the plugin missing or too old; `ssh` or `ssh-keygen`
-missing; a fixture that cannot be read; a host of an earlier run that cannot be ended; an MFA code
+or no region; a part of the fixture missing; the plugin missing or too old, or set to write a log;
+`ssh` or `ssh-keygen` missing; a fixture that cannot be read; a host of an earlier run that cannot be ended; an MFA code
 that the terminal cannot hide.
 
 **The launch** (section 5.1, step 3) is `Script.launch`: one `RunInstances` call per attempt, with
@@ -271,6 +275,8 @@ PLUGIN = "session-manager-plugin"
 MINIMUM_PLUGIN = (1, 2, 764, 0)
 # Seconds: how long the plugin may take to print its version.
 PLUGIN_TIMEOUT = 10
+# Where the plugin reads its logging configuration, on Linux and on macOS (its source, E37).
+PLUGIN_LOGGING = Path("/usr/local/sessionmanagerplugin/seelog.xml")
 
 # What EC2 answers when a zone has no capacity of the type asked for: the next subnet is tried.
 NO_CAPACITY = frozenset({"InsufficientInstanceCapacity"})
@@ -398,6 +404,10 @@ class Refusal(StrEnum):
         " or the private subnets. A parked stage has no launch template and no document."
     )
     NO_PLUGIN = "session-manager-plugin is missing or older than 1.2.764.0."
+    PLUGIN_LOGS = (
+        "session-manager-plugin has a logging configuration, a seelog.xml in its folder, and its log"
+        " would hold the address of a session: remove that file and run again."
+    )
     NO_SSH = "ssh or ssh-keygen is missing: install an OpenSSH client."
     UNREAD = "The fixture could not be read with these credentials in this region."
     NOT_SWEPT = "A host that an earlier run left could not be ended: nothing is launched."
@@ -570,8 +580,16 @@ def version_of(printed: str) -> tuple[int, ...]:
     return tuple(int(part) for part in text.split(".")) if _VERSION.fullmatch(text) else ()
 
 
+def plugin_logs() -> bool:
+    """Whether the plugin has a logging configuration, and so may write a session's address to a
+    log. Whatever the file holds: a level, a list of levels and an exception for one source file
+    each turn a log on, and with no file there is none."""
+    return os.path.lexists(PLUGIN_LOGGING)
+
+
 def require_programs() -> None:
-    """Refuse unless `ssh`, `ssh-keygen` and a plugin of `MINIMUM_PLUGIN` or later are on the `PATH`."""
+    """Refuse unless `ssh`, `ssh-keygen` and a plugin of `MINIMUM_PLUGIN` or later are on the `PATH`,
+    and the plugin has no logging configuration."""
     if any(shutil.which(program) is None for program in SSH_PROGRAMS):
         raise Refused(Refusal.NO_SSH)
     plugin = shutil.which(PLUGIN)
@@ -590,6 +608,8 @@ def require_programs() -> None:
         raise Refused(Refusal.NO_PLUGIN) from None
     if version_of(printed) < MINIMUM_PLUGIN:
         raise Refused(Refusal.NO_PLUGIN)
+    if plugin_logs():
+        raise Refused(Refusal.PLUGIN_LOGS)
 
 
 # The fixture.

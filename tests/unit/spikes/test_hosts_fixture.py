@@ -856,6 +856,11 @@ def test_the_launch_call(programs: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     assert missing(plugin=None) is Refusal.NO_PLUGIN
     assert missing(plugin="1.2.763.9") is Refusal.NO_PLUGIN
     assert missing(plugin="no version") is Refusal.NO_PLUGIN
+    # A plugin with a logging configuration would write a session's address to its log, whatever
+    # the level the file names: the plugin reads the file again when it changes.
+    hosts_fixture.PLUGIN_LOGGING.write_text('<seelog minlevel="off"/>')
+    assert missing() is Refusal.PLUGIN_LOGS
+    hosts_fixture.PLUGIN_LOGGING.unlink()
     assert missing(without="ssh") is Refusal.NO_SSH
     assert missing(without="ssh-keygen") is Refusal.NO_SSH
     assert missing(lambda world: setattr(world, "credentials", None)) is Refusal.NO_CREDENTIALS

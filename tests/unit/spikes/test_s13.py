@@ -18,32 +18,43 @@ things happened. It writes there the digest of each value it was given or answer
 value: a session, a credential, an instance or a key. The tests compare digests, and after a run
 no file holds any of those values (`test_nothing_identifying_is_printed`). The values themselves
 are made when the tests run, and reach the three programs through their environment.
+
+Two things the stand-ins above cannot show have a test each. The plugin with a logging
+configuration writes the address it opens to a log, as AWS's does, and is handed no session. And
+the SDK's own session, with credentials it renews between two readings, shows that form 1's address
+is signed with the set that signed `StartSession`: each request is answered before it leaves.
 """
 
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import warnings
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qs, urlsplit
 
+import boto3
 import botocore.auth
+import botocore.session
 import pytest
 from botocore.auth import SigV4QueryAuth
-from botocore.awsrequest import AWSRequest
+from botocore.awsrequest import AWSRequest, AWSResponse
 from botocore.credentials import Credentials as SdkCredentials
+from botocore.credentials import RefreshableCredentials
 
 import hosts_fixture
 import s13_hand_off
-from hosts_fixture import Outcome
+from hosts_fixture import Outcome, Refusal, Refused
 from s13_hand_off import Credentials, Form
 from test_hosts_fixture import (
     HOST_KEY,
@@ -61,6 +72,9 @@ from test_hosts_fixture import (
     options_of,
     refusal,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 REPO = Path(__file__).resolve().parents[3]
 # The variable that tells every stand-in, in whatever process, how the account and the host behave.
@@ -148,6 +162,10 @@ elif program == "session-manager-plugin":
     # The known-hosts file as the plugin finds it when it starts, before it reads a byte of its input.
     known = read(os.environ["RHI_TEST_KNOWN_HOSTS"])
     session = json.loads(arguments[0])
+    # As the plugin does with a logging configuration: the address it opens, in its log.
+    if os.path.lexists(world["plugin_logging"]):
+        with open(os.path.join(world["state"], "plugin-log"), "a") as log:
+            log.write(session["StreamUrl"] + "\n")
     query = parse_qs(session["StreamUrl"].partition("?")[2])
     seen(
         session={name: digest(value) for name, value in session.items()},
@@ -212,15 +230,21 @@ else:
     sys.exit(world["status"])
 """
 
-# The proxy's command line in these tests: the script's `main`, given the stand-in for the session.
+# The proxy's command line in these tests: the script's `main`, given the stand-in for the session,
+# on a machine whose plugin reads its logging configuration where the test's process says.
 PROXY = """
+import json
+import os
 import sys
+from pathlib import Path
 
 sys.path[:0] = {paths!r}
 
+import hosts_fixture
 import s13_hand_off
 import test_s13
 
+hosts_fixture.PLUGIN_LOGGING = Path(json.loads(os.environ["RHI_TEST_WORLD"])["plugin_logging"])
 sys.exit(s13_hand_off.main(sys.argv[1:], session=test_s13.Account()))
 """
 
@@ -351,6 +375,7 @@ class World:
             "output": OUTPUT,
             "ssh_errors": SSH_ERRORS,
             "plugin_errors": PLUGIN_ERRORS,
+            "plugin_logging": str(hosts_fixture.PLUGIN_LOGGING),
         }
         monkeypatch.setenv(WORLD, json.dumps(behaviour | changes))
         self.account = Account()
@@ -379,6 +404,25 @@ class World:
 
 EMPTY = digest("")
 WRITTEN = digest(f"rhi-host {HOST_KEY}\n")
+# The owner's credentials as the SDK names them for a client, each by its digest.
+OWNED = dict(zip(("aws_access_key_id", "aws_secret_access_key", "aws_session_token"), map(digest, OWNER), strict=True))
+
+
+def handed(folder: Path, **changes: Any) -> dict[str, Any]:
+    """What a connection's hand-off file holds, for a known-hosts file of `folder` with no entry."""
+    (folder / "known-hosts-1").touch()
+    given = {
+        "instance": NAMED,
+        "form": "unsigned",
+        "credentials": "none",
+        "document": "rhi-host-ssh",
+        "parameters": {},
+        "public_key": f"ssh-ed25519 {PAIR}",
+        "host_key": HOST_KEY,
+        "known_hosts": str(folder / "known-hosts-1"),
+        "keys": {},
+    }
+    return given | changes
 
 
 def test_the_proxy_writes_the_host_key_first(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -408,14 +452,14 @@ def test_the_proxy_writes_the_host_key_first(tmp_path: Path, monkeypatch: pytest
     assert read["beside"] == ["hand-off-1", "key-1", "key-1.pub", "known-hosts-1"]
 
 
-def signed_at(moment: str, monkeypatch: pytest.MonkeyPatch) -> str:
-    """What the SDK's query signer gives the session's address at `moment`, with the owner's
-    credentials, for a GET, the service of the data channel and the region, for 60 seconds."""
+def signed_at(moment: str, monkeypatch: pytest.MonkeyPatch, credentials: SdkCredentials | None = None) -> str:
+    """What the SDK's query signer gives the session's address at `moment`, with `credentials`, the
+    owner's unless given, for a GET, the service of the data channel and the region, for 60 seconds."""
     at = datetime.strptime(moment, "%Y%m%dT%H%M%SZ")
     request = AWSRequest(method="GET", url=SESSION["StreamUrl"])
     with monkeypatch.context() as patch:
         patch.setattr(botocore.auth, "get_current_datetime", lambda *_, **__: at)
-        SigV4QueryAuth(SdkCredentials(*OWNER), "ssmmessages", REGION, expires=60).add_auth(request)
+        SigV4QueryAuth(credentials or SdkCredentials(*OWNER), "ssmmessages", REGION, expires=60).add_auth(request)
     return str(request.url)
 
 
@@ -442,7 +486,7 @@ def test_the_three_ways_to_start_a_session(tmp_path: Path, monkeypatch: pytest.M
     # the plugin has the session as `StartSession` answered it, the switch, and no variable of AWS's,
     # the machine's own included.
     world, start, plugin = started(Form.UNSIGNED, Credentials.NONE)
-    assert start["keys"] == {}
+    assert start["keys"] == OWNED
     assert start["asked"] == {"DocumentName": "AWS-StartSSHSession", "Parameters": {"portNumber": ["22"]}}
     assert (plugin["session"], plugin["signature"]) == (plain, {})
     assert plugin["environment"] == switch
@@ -454,7 +498,7 @@ def test_the_three_ways_to_start_a_session(tmp_path: Path, monkeypatch: pytest.M
     # access key and secret, and no switch.
     for credentials in (Credentials.NONE, Credentials.UNRELATED):
         world, start, plugin = started(Form.SIGNED_ADDRESS, credentials, document="rhi-host-ssh")
-        assert start["keys"] == {}
+        assert start["keys"] == OWNED
         assert start["asked"] == {"DocumentName": "rhi-host-ssh"}
         moment = plugin["signature"]["X-Amz-Date"]
         assert plugin["session"] == plain | {"StreamUrl": digest(signed_at(moment, monkeypatch))}
@@ -576,6 +620,97 @@ def test_the_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
         assert not list(world.temporary.iterdir())
 
 
+class Body(io.BytesIO):
+    """What the SDK reads an answer of the service from."""
+
+    def stream(self, *_: object, **__: object) -> Iterator[bytes]:
+        yield self.read()
+
+
+def test_form_1_signs_with_the_credentials_that_started_the_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The SDK's own session and clients, each request answered before it leaves. The owner's
+    # credentials are of a kind the SDK renews: a first set near enough its end that a reading two
+    # seconds later gives the second, and `StartSession` takes those two seconds.
+    World(tmp_path, monkeypatch)
+    now = datetime.now(UTC)
+    clock = [now]
+    first, second = (
+        {"access_key": "ASIA" + digest(name)[:16].upper(), "secret_key": digest(name)[16:56], "token": digest(name)}
+        for name in ("a first set", "a second set")
+    )
+    owner = RefreshableCredentials(
+        **first,
+        expiry_time=now + timedelta(seconds=901),
+        refresh_using=lambda: second | {"expiry_time": (now + timedelta(hours=1)).isoformat()},
+        method="a-stand-in",
+        time_fetcher=lambda: clock[0],
+    )
+    core = botocore.session.Session()
+    # The SDK has no other way to give a session credentials it renews.
+    core._credentials = owner
+    starts: list[tuple[str, str]] = []
+
+    def answer(request: Any, **_: object) -> AWSResponse:
+        # A header is text or bytes, as the SDK made it.
+        target, authorization, token = (
+            value.decode() if isinstance(value, bytes) else value
+            for value in map(request.headers.get, ("X-Amz-Target", "Authorization", "X-Amz-Security-Token"))
+        )
+        body: dict[str, Any] = {"Success": True}
+        if target.endswith("StartSession"):
+            starts.append((authorization, token))
+            clock[0] += timedelta(seconds=2)
+            body = SESSION
+        return AWSResponse(request.url, 200, {}, Body(json.dumps(body).encode()))
+
+    core.register("before-send", answer)
+    command, _ = s13_hand_off.hand(
+        handed(tmp_path, form="signed_address"), boto3.Session(botocore_session=core, region_name=REGION)
+    )
+
+    # The set that signed `StartSession`, by the access key of the request, signed the address, though
+    # a reading of the owner's credentials after the start gives the other.
+    ((authorization, token),) = starts
+    key = re.match(r"AWS4-HMAC-SHA256 Credential=(\w+)/", authorization)
+    assert key is not None
+    (used,) = (each for each in (first, second) if each["access_key"] == key.group(1))
+    assert token == used["token"]
+    assert owner.get_frozen_credentials().access_key == second["access_key"] != used["access_key"]
+    address = json.loads(command[1])["StreamUrl"]
+    moment = parse_qs(urlsplit(address).query)["X-Amz-Date"][0]
+    assert address == signed_at(moment, monkeypatch, SdkCredentials(**used))
+
+
+def test_a_plugin_that_logs_is_handed_no_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plugin_logging: Path
+) -> None:
+    # A machine whose plugin has a logging configuration: the run is refused before its first launch.
+    world = World(tmp_path, monkeypatch)
+    plugin_logging.write_text('<seelog minlevel="info"/>')
+    with pytest.raises(Refused) as refused:
+        world.connect(Form.SIGNED_ADDRESS)
+    assert refused.value.refusal is Refusal.PLUGIN_LOGS
+    assert not world.account.ec2.instances
+    assert not world.log("ssh")
+
+    # A configuration made once the run has begun: the proxy does none of its four steps. No key is
+    # pushed and no session started, the known-hosts file is as it was, and the plugin, which would
+    # have written the signed address to its log, is not started.
+    plugin_logging.unlink()
+    world = World(tmp_path, monkeypatch)
+    with s13_hand_off.Run(session=world.account, clock=lambda: 0.0, sleep=lambda _: None) as run:
+        host = run.launch()
+        plugin_logging.write_text('<seelog minlevel="info"/>')
+        connection = run.connect(host, HOST_KEY, "true", form=Form.SIGNED_ADDRESS)
+    assert connection.outcome is Outcome.NOT_CONNECTED
+    log = [json.loads(line) for line in (world.state / "log").read_text().splitlines()]
+    assert [line["by"] for line in log] == ["ssh", "ssh"]
+    assert log[1]["known_hosts"] == EMPTY
+    assert not (world.state / "plugin-log").exists()
+
+
 def test_nothing_identifying_is_printed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
@@ -673,23 +808,8 @@ def test_help_needs_no_credentials(tmp_path: Path) -> None:
     # The proxy's own command line is this script. With no credentials it ends with 1 before any
     # call, writes nothing, and leaves the known-hosts file as it was.
     assert s13_hand_off.PROXY == (sys.executable, str(REPO / "spikes/s13_hand_off.py"), "proxy")
-    known_hosts, hand_off = tmp_path / "known-hosts-1", tmp_path / "hand-off-1"
-    known_hosts.touch()
-    hand_off.write_text(
-        json.dumps(
-            {
-                "instance": NAMED,
-                "form": "unsigned",
-                "credentials": "none",
-                "document": "rhi-host-ssh",
-                "parameters": {},
-                "public_key": f"ssh-ed25519 {PAIR}",
-                "host_key": HOST_KEY,
-                "known_hosts": str(known_hosts),
-                "keys": {},
-            }
-        )
-    )
+    hand_off = tmp_path / "hand-off-1"
+    hand_off.write_text(json.dumps(handed(tmp_path)))
     ended = run("proxy", str(hand_off), HOME=str(tmp_path), AWS_EC2_METADATA_DISABLED="true", **nowhere)
     assert (ended.returncode, ended.stdout, ended.stderr) == (1, "", "")
-    assert known_hosts.read_text() == ""
+    assert (tmp_path / "known-hosts-1").read_text() == ""
