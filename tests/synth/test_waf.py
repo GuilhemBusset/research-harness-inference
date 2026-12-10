@@ -18,6 +18,8 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import pytest
+
 from rhi import config
 
 if TYPE_CHECKING:
@@ -112,10 +114,23 @@ def ip_set_of(template: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     return set_id, ip_set
 
 
+def under(path_prefix: str) -> dict[str, Any]:
+    """The statement of the requests whose path starts with the prefix, read as it is sent, with no
+    transformation: `/AUTH/` is not under `/auth/`."""
+    return {
+        "ByteMatchStatement": {
+            "FieldToMatch": {"UriPath": {}},
+            "PositionalConstraint": "STARTS_WITH",
+            "SearchString": path_prefix,
+            "TextTransformations": [{"Priority": 0, "Type": "NONE"}],
+        }
+    }
+
+
 def rate_rules(template: dict[str, Any]) -> dict[str, int]:
     """The limit of each rate rule of a template's ACL, in the rules' order, by what the rule
     counts: the path prefix it is scoped to, `FROM_THE_SET` or `NOT_FROM_THE_SET`, where the set is
-    the template's one IP set."""
+    the template's one IP set. A rule that counts anything else is refused."""
     set_id, _ = ip_set_of(template)
     from_the_set = {"IPSetReferenceStatement": {"Arn": {"Fn::GetAtt": [set_id, "Arn"]}}}
     limits: dict[str, int] = {}
@@ -131,9 +146,8 @@ def rate_rules(template: dict[str, Any]) -> dict[str, int]:
         elif scope == {"NotStatement": {"Statement": from_the_set}}:
             counted = NOT_FROM_THE_SET
         else:
-            (match,) = scope.values()
-            assert (match["FieldToMatch"], match["PositionalConstraint"]) == ({"UriPath": {}}, "STARTS_WITH")
-            counted = match["SearchString"]
+            counted = scope["ByteMatchStatement"]["SearchString"]
+            assert scope == under(counted)
         assert counted not in limits
         limits[counted] = rate["Limit"]
     return limits
@@ -229,6 +243,14 @@ def test_four_rate_rules_and_the_reputation_list_on_the_public_load_balancer(tem
     assert "RateBasedStatement" in rules[4]["Statement"]
     assert rules[4]["VisibilityConfig"]["CloudWatchMetricsEnabled"] is True
     assert rules[4]["VisibilityConfig"]["SampledRequestsEnabled"] is False
+    # The issuer's rule and Grafana's read the path as it is sent: lowercased first, the issuer's
+    # would count `/AUTH/` too.
+    lowercased = json.loads(json.dumps(network))
+    scope = acl_of({"": lowercased})["Properties"]["Rules"][1]["Statement"]["RateBasedStatement"]["ScopeDownStatement"]
+    assert scope == under("/auth/")
+    scope["ByteMatchStatement"]["TextTransformations"] = [{"Priority": 0, "Type": "LOWERCASE"}]
+    with pytest.raises(AssertionError):
+        rate_rules(lowercased)
 
     (association,) = resources(templates, "AWS::WAFv2::WebACLAssociation")
     (acl_id,) = [name for name, r in network["Resources"].items() if r is acl]
