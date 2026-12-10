@@ -16,7 +16,9 @@ on the import path, so a script imports it as `hosts_fixture`:
 **The machine.** Two programs that nothing here installs (`setup/README.md`): AWS's Session Manager
 plugin, `session-manager-plugin`, at `MINIMUM_PLUGIN` or later, and an OpenSSH client, `ssh` and
 `ssh-keygen`. A script refuses to start without them, so that a spike fails before its first launch
-rather than after it.
+rather than after it. A spike whose logins keep a host's key in memory (S14) needs more, an `ssh`
+that knows the option `KnownHostsCommand`, as OpenSSH 8.5 and later do: it asks for that itself,
+with `Script.require_keys_in_memory`, and no other script is refused for it.
 
 **The fixture.** A script cannot refer to a resource of the stage, so it finds each by what the
 stage fixed: the launch template by its name, `LAUNCH_TEMPLATE_NAME`; the seats, the security
@@ -31,7 +33,8 @@ no launch template and no document.
 **The refusals.** Before any launch a script refuses with one sentence of `Refusal`: no credentials
 or no region; a part of the fixture missing; the plugin missing or too old; `ssh` or `ssh-keygen`
 missing; a fixture that cannot be read; a host of an earlier run that cannot be ended; an MFA code
-that the terminal cannot hide.
+that the terminal cannot hide. A spike that asked for it is refused too with an `ssh` that does not
+know the option `KnownHostsCommand` (`KNOWS_COMMAND`).
 
 **The launch** (section 5.1, step 3) is `Script.launch`: one `RunInstances` call per attempt, with
 the launch template at its latest version, the size's instance type (`SIZES`), the tags `HOST_TAG`,
@@ -39,7 +42,13 @@ with the launch ID, and `SEAT_TAG`, with the seat's number, a client token made 
 the attempt's ordinal, one instance, and nothing else. The template holds one network interface
 that names no subnet and no group, so the call gives both in its own network interface of device
 index 0, which asks for no public address. A launch ID is `spike-`, the spike's id in lower case, a
-hyphen and 32 random hexadecimal digits: the prefix is how a script finds what it launched.
+hyphen and 32 random hexadecimal digits: the prefix is how a script finds what it launched. The
+first attempt is in the first private subnet unless the script names another by its place in the
+list (`first`), counted around it, as a script does that spreads its launches over the zones: the
+attempts after a refusal then follow from that one, each subnet once. The
+host a launch returns holds the state EC2 reported the instance in when it answered the call,
+`PENDING` as a rule: a spike that asks something of an instance that is not running yet reads it
+there (S14).
 
 What EC2 answers decides the rest (section 5.4). No capacity of the type in the zone
 (`NO_CAPACITY`): the next private subnet, with the next ordinal and so a new token. Every subnet
@@ -49,14 +58,20 @@ SDK cannot read included, and no other zone is tried: a call whose result is unk
 started an instance. So does a request EC2 calls unsupported: that answer does not say the zone
 lacks capacity. An attempt is one request: the SDK would send a call again by itself after an error
 of the service, which is how EC2 answers that a zone has no capacity, and would ask the same zone
-again. `one_request` turns that off for this call alone.
+again. `one_request` turns that off for this call alone. A spike whose launch has a deadline (S12)
+gives the launch its seconds, `within`: a call that has not answered when they have passed is left
+to end by itself, as a read of an enrolment is, and the launch ends with `launch_failed`. Its
+result is unknown, so the ending looks for the instance it may have started, as below.
 
 **The wait** is `Script.wait_running`, apart from the launch so that a spike can act between the
 two. It reads the instance's state every second until EC2 reports it running, then checks that EC2
 reports it in the subnet asked, in the seat's security group alone and with no public address.
 Otherwise it terminates the instance and ends the launch with the cause `placement_wrong`. An
-instance that ends, or is not running after `RUNNING_TIMEOUT` seconds, is terminated as
-`launch_failed`.
+instance that ends, or is not running after the wait, is terminated as `launch_failed`. The wait is
+`RUNNING_TIMEOUT` seconds unless the caller gives another, counted from the moment the wait began.
+It returns the moment of the read that showed the instance running, a reading of the script's
+clock. A read may take long, and the wait bounds only when one starts: a spike whose launch has a
+deadline (S12) gives the seconds one read may take, `read_within`, as it does to an enrolment.
 
 **The enrolment** (section 5.1, steps 3 and 4) is `Script.enrol`, read as the host issuer will read
 it. One attempt is one command of the document `DOCUMENT_NAME`, sent to the instance by its ID
@@ -70,7 +85,18 @@ hold two commands, so `one_request` turns that off for this call too. A read is 
 well: the SDK would send again by itself a read that failed, after the wait as within it, so the
 module alone reads again, a second later and only within the wait. A read answered that the
 invocation does not exist is the ordinary answer before Run Command shows it (evidence, E43): the
-next read is a second later, as after a read that failed. Only the invocation's standard output is
+next read is a second later, as after a read that failed. A read may take long, and the wait bounds
+only when one starts. A spike whose next step has a moment of its own (S14) gives the seconds one
+read may take, `read_within`: a read is then waited for that long, or for what is left of the wait
+when that is less, and one that has not answered by then is left to end by itself, in a thread that
+keeps nothing from ending, and counted as one that failed. So the attempt reads until its wait's
+end and ends by then, whatever a read does. A spike whose launch has a deadline (S12) gives the
+send its seconds too, `send_within`: a send that has not answered by then is left in the same way,
+and the attempt ends with `send_failed`. A send that is given its seconds is made in a thread of
+its own, which may start late, so the moment an attempt was sent, `sent`, is read when the call
+itself is made, not when the attempt began: a script that keeps its attempts apart counts from the
+call before, as it was made (`Once`). A send that was left before it was made is never made. Only
+the invocation's standard output is
 read. The program may write to its error stream, which is no fault: that field is never looked at.
 The output is accepted only when it is exactly two lines, each ended by one newline: 64 lower-case
 hexadecimal characters, the hash of the host's inference key, then `ssh-ed25519`, one space and a
@@ -85,8 +111,11 @@ as its status details give it; `script_failed`, it ended `Failed` with the scrip
 details saying so or nothing;
 `malformed`, it ended `Success` and the output is not the two lines; `no_result`, no end within the
 wait; `other`, any other end. An attempt never raises for a failure: it returns an `Enrolment`,
-which also holds the moment the attempt was sent and the moment of the first read that showed the
-invocation delivered to the agent, in progress or ended, both readings of the script's clock. A
+which also holds the moment the attempt was sent, the moment of the first read that showed the
+invocation delivered to the agent, in progress or ended, and the moment of the read that showed it
+ended, all readings of the script's clock. A script that times a step takes these moments, and
+the one `wait_running` returns, not a reading of its own once the call has returned: the step's
+line is printed in between, and a line may take long to print. A
 read shows a delivery only by what it holds (`reached`): an invocation in progress, one that ended
 in `Success` or by an execution that timed out, and any other end that holds the moment an
 execution started or an exit code. An end that says the command never reached the agent,
@@ -119,6 +148,25 @@ are the caller's to give: the Systems Manager client that opens the session, the
 given; the document and its parameters; and the environment `ssh` starts with, and so the plugin,
 its child, the process's own unless given: the session's variable is added to either.
 
+A connection is three acts, and a spike that asks what each does takes them apart (S14): a pair is
+made (`Script.key_pair`), its public half is pushed (`Script.push`), and a login is one session and
+one `ssh` with a pair, which pushes nothing (`Script.login`). Each login opens a session of its own
+and is given the host's key anew, so a spike can log in with a pair it never pushed, and
+again with one it pushed a while ago. `Script.ssh` is the three, once each.
+
+A login differs from `Script.ssh` in two things. It writes the host's key to no file: the one
+known-hosts line is given to `ssh` with no known-hosts file at all. `ssh` asks a command for the
+keys it knows (`KnownHostsCommand`, which OpenSSH has since 8.5), and that command,
+`KNOWN_HOSTS_COMMAND`, prints the variable `KNOWN_HOSTS_VARIABLE` of its environment, in which the
+module put the line when it started `ssh`. So the key stays in memory, the module's and then that
+of `ssh` and of the command it starts, and a spike that must write no host key anywhere logs in so,
+once `Script.require_keys_in_memory` has told it that its `ssh` knows the option. And a login can
+be given the moment its `ssh` starts, `at`, a reading of the script's clock: the session is opened
+at once, which takes the time it takes, and `ssh` is started at that moment and not before. The
+`Connection` holds the moment `ssh` was started, `began`, so that a spike whose login has a moment
+can tell one that began late. That moment is read once everything `ssh` is started with is ready,
+the program found on the `PATH` included: nothing but the start itself comes after it.
+
 The outcome is one of `Outcome`. `ssh` exits with 255 for an error of its own and with the
 command's status otherwise, so any other status is `ran`. At 255, what `ssh` and the plugin wrote
 to their error stream tells which. `ssh` is asked to write there, as it does at its second debug
@@ -133,7 +181,19 @@ it refused the channel or the request, or because the connection ended first. Wi
 when `sshd` refused the key (`KEY_SENTENCE`), and `not_connected` for anything else, a temporary
 folder or a key that could not be made, a key that could not be pushed and a session that could not
 be opened included. The command's standard output goes to the caller, in the `Connection`. Its
-error stream is dropped with `ssh`'s own.
+error stream is dropped with `ssh`'s own. The `Connection` also holds the moment the session was
+opened and the moment `ssh` ended, as readings of the script's clock:
+None when no session was opened, and when `ssh` did not run to its end. The session is opened when
+`StartSession` answers: the reading is taken then, before the machine's own work on the proxy
+command and on `ssh`, which is in no part of it. A script
+that has a deadline gives the connection the seconds it may take (`timeout`): `ssh` is given what
+is left of them once the session is opened and is killed when they have passed, which is
+`not_connected`. A connection whose seconds are over starts nothing more: no key is pushed, no
+session is asked for and no `ssh` is started once they have passed. `ssh-keygen` has those seconds
+too, when they are fewer than its own `KEYGEN_TIMEOUT`, and is killed when they have passed, which
+is `not_connected` as well. Nor does the connection wait longer for a
+call: a push or a request for a session that has not answered when they have passed is left to end
+by itself, as a read of an enrolment is (`answered_within`), and the connection is `not_connected`.
 
 **The temporary folder.** The key pairs and the known-hosts files are in one folder that only the
 owner can read (mode 0700), made the first time a script connects and removed when its `with` block
@@ -142,17 +202,35 @@ written anywhere else. A script killed with SIGKILL leaves it, in the system's t
 
 **Ending.** Every instance a script launched is terminated when its `with` block ends: after
 success, after an error, and on SIGINT, SIGTERM and SIGHUP, which raise `Interrupted` in the block.
-Once the ending has begun, a further signal does not stop it. EC2 may not show at once what it
+Once the ending has begun, a signal does not stop it: the ending finishes, and then raises
+`Interrupted` with the first such signal, from the `with` statement, unless the block had already
+ended by one. So a script whose block ended with nothing raised knows that no signal came before
+its hosts were ended, and one a signal reached during the ending does not go on as if none had.
+EC2 may not show at once what it
 started, to a read or to a termination, so the ending is patient for `LAUNCH_GRACE` seconds, the
 design's launch grace: a termination EC2 answers with `NOT_SHOWN` is tried again every second for
 that long. A launch whose call never answered (a timeout, an error of the service, a signal during
 the call) may have started an instance the script holds no ID of: the ending looks for an instance
 that carries that launch ID, every second until `LAUNCH_GRACE` seconds after the call ended,
-however long the call took, and terminates it. A script killed with SIGKILL ends nothing, so before
+however long the call took, and terminates it. A call the script left before it answered (`within`)
+counts as ended when it was left, or when it did end, if the ending sees that it has since. So does
+one a signal took the script from: a call that is given its seconds is made in a thread of its own,
+where the signal does not end it, and it may start its instance while the hosts are ended. A script
+killed with SIGKILL ends nothing, so before
 its first launch a script terminates every instance that is not terminated and whose tag `HOST_TAG`
 begins with its own prefix: what an earlier run left. One run of a script at a time. Behind both, a
 host powers itself off eight hours and five minutes after its launch, and the launch template makes
-that a termination.
+that a termination. A script that launches one host after another ends each before the next with
+`Script.end_hosts`, which is that same ending, done within the block, and then a wait: EC2 takes a
+termination at once and the instance is `shutting-down` for a while after, so the state of each
+instance the script ended, those an earlier run left among them, is read every second until it is
+`terminated`, for `TERMINATED_TIMEOUT` seconds at most. It says whether nothing is left, and a
+script that is told otherwise launches nothing more.
+
+`Script.terminate` returns once EC2 took the call, while the instance is still shutting down. A
+spike that launches its hosts one after another, to hold one at a time, waits with
+`Script.wait_terminated` until EC2 reports the instance terminated, its state read every second, or
+`TERMINATED_TIMEOUT` seconds have passed.
 
 **What is printed** (section 10). Each step as a line of its name, its outcome and its seconds, and
 the sentences of this module: never an instance ID, an address, a launch ID, the region or a line of
@@ -166,7 +244,10 @@ errors it meets, with their text, to Python's logging, on loggers of its own tha
 set on at any depth, and Python prints a warning with the path of the file that gave it. So inside
 the `with` block logging and warnings are off, the whole process's and whatever their
 configuration, as `spikes/s15_image_build.py` has them while it reads: a script says what it has to
-with `print`. The exceptions raised here carry a refusal or a cause, and no text of AWS's either.
+with `print`. A call that was left (`answered_within`), a read of an enrolment as a rule, may still
+be sending and reading when the block ends, so logging stays off until the last such call has
+ended, and is then as it was
+before the block (`QUIET`). The exceptions raised here carry a refusal or a cause, and no text of AWS's either.
 The command takes no argument, and one it is given is refused with a sentence that does not repeat
 it.
 
@@ -214,6 +295,7 @@ import binascii
 import json
 import logging
 import os
+import queue
 import re
 import secrets
 import shlex
@@ -222,7 +304,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-import termios
+import threading
 import time
 import warnings
 from dataclasses import dataclass, field
@@ -233,6 +315,12 @@ from typing import TYPE_CHECKING, Any, NoReturn, Self
 import boto3
 import botocore.session
 from botocore.exceptions import ClientError
+
+try:
+    import termios
+except ImportError:
+    # Only a POSIX system has it: on another, `ask_code` refuses before it asks.
+    termios = None
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -269,7 +357,7 @@ SIZES = {
 SSH_PROGRAMS = ("ssh", "ssh-keygen")
 PLUGIN = "session-manager-plugin"
 MINIMUM_PLUGIN = (1, 2, 764, 0)
-# Seconds: how long the plugin may take to print its version.
+# Seconds: how long the plugin may take to print its version, and `ssh` to read its options.
 PLUGIN_TIMEOUT = 10
 
 # What EC2 answers when a zone has no capacity of the type asked for: the next subnet is tried.
@@ -326,25 +414,41 @@ ACCEPTED = re.compile(r"^debug2: exec request accepted on channel \d+\r?$", re.M
 # The name of a pair's private half and of a known-hosts file, in the temporary folder: nothing
 # that `ssh` reads as its own in the value of an option that names files.
 FILE_NAME = re.compile(r"[a-z]+(-[a-z]+)*-\d+")
+# For a login, which writes a host's key to no file: the variable of the environment of `ssh` that
+# holds the one known-hosts line it trusts, and the command `ssh` is told to ask for the keys it
+# knows, which prints that variable. `ssh` starts it itself, by its path and with its own
+# environment, and reads `%` and `${...}` in it as its own, of which it holds none. The module puts
+# there a key that `is_host_key` read, which holds nothing a shell or its `echo` reads as its own.
+KNOWN_HOSTS_VARIABLE = "RHI_KNOWN_HOSTS"
+KNOWN_HOSTS_COMMAND = "/bin/sh -c 'echo \"$" + KNOWN_HOSTS_VARIABLE + "\"'"
+# What `ssh` is asked to tell whether it knows that option: it reads its options, connects nowhere
+# and exits with 0 only when it knows each.
+KNOWS_COMMAND = ("-F", "none", "-G", "-o", f"KnownHostsCommand={KNOWN_HOSTS_COMMAND}", ALIAS)
 # Seconds: how long `ssh-keygen` may take, and how long `ssh` waits for the host's first answer.
 KEYGEN_TIMEOUT = 30
 CONNECT_TIMEOUT = 60
 
 # Seconds between two reads of an instance's state, and between two tries of anything else.
 POLL_SECONDS = 1.0
-# Seconds an instance may take to run before the launch is given up.
+# Seconds an instance may take to run before the launch is given up, unless the caller gives another.
 RUNNING_TIMEOUT = 300.0
+# The state EC2 reports an instance in when it answers the launch that started it.
+PENDING = "pending"
 # How often a termination is tried when EC2 answers anything but `NOT_SHOWN`.
 TERMINATE_TRIES = 5
 # Seconds EC2 may take to show an instance it has started: the design's launch grace (section 17).
 # For that long a termination answered with `NOT_SHOWN` is tried again, and the ending looks for
 # the instance of a launch whose call never answered.
 LAUNCH_GRACE = 120.0
+# Seconds an instance may take to be reported terminated once EC2 took the call that ends it.
+TERMINATED_TIMEOUT = 300.0
+TERMINATED = "terminated"
 # The states of an instance that is not terminated.
 NOT_TERMINATED = ("pending", "running", "shutting-down", "stopping", "stopped")
 
 # The signals that end a script, each after its hosts.
-SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+# SIGHUP is a POSIX system's: where the system has none, the two others are taken.
+SIGNALS = (signal.SIGINT, signal.SIGTERM, *((signal.SIGHUP,) if hasattr(signal, "SIGHUP") else ()))
 
 # The id under which the module, run alone, launches its one host.
 CHECK = "fixture"
@@ -357,6 +461,10 @@ ENROL_EVERY = 5.0
 REGISTER_TIMEOUT = 180.0
 OK = "ok"
 REFUSED = "refused"
+TIMED_OUT = "timed_out"
+# What a push that Instance Connect did not take is printed as, and a wait that saw no host terminated.
+NOT_PUSHED = "not_pushed"
+NOT_CONFIRMED = "not_confirmed"
 
 READY = "The fixture and the machine are ready."
 INTERRUPTED = "Interrupted by a signal."
@@ -399,6 +507,7 @@ class Refusal(StrEnum):
     )
     NO_PLUGIN = "session-manager-plugin is missing or older than 1.2.764.0."
     NO_SSH = "ssh or ssh-keygen is missing: install an OpenSSH client."
+    OLD_SSH = "ssh does not know the option KnownHostsCommand: this spike needs OpenSSH 8.5 or later."
     UNREAD = "The fixture could not be read with these credentials in this region."
     NOT_SWEPT = "A host that an earlier run left could not be ended: nothing is launched."
     # It names neither the thing asked for nor a prompt: a program that types at a prompt reads it.
@@ -462,7 +571,9 @@ class Step(StrEnum):
     LAUNCH = "launch"
     RUNNING = "running"
     ENROL = "enrol"
+    PUSH = "push"
     CONNECT = "connect"
+    TERMINATED = "terminated"
     HOSTS = "hosts"
 
 
@@ -515,7 +626,8 @@ class Fixture:
 @dataclass(frozen=True)
 class Host:
     """A host a script launched. Only its size and its seat's number may be printed, and they are
-    all that its representation shows."""
+    all that its representation shows. `state` is the state EC2 reported the instance in when it
+    answered the launch, empty when it reported none: `PENDING` for one that has just started."""
 
     size: str
     seat: int
@@ -523,13 +635,16 @@ class Host:
     instance: str = field(repr=False)
     subnet: str = field(repr=False)
     group: str = field(repr=False)
+    state: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)
 class Enrolment:
-    """One attempt of an enrolment: `sent`, the moment it was sent, and `delivered`, the moment of
+    """One attempt of an enrolment: `sent`, the moment its send was made, the call itself and not
+    the request for it, and `delivered`, the moment of
     the first read that showed its invocation delivered to the agent, in progress or ended otherwise
-    than by a delivery that failed, None when no read did, both readings of the script's clock.
+    than by a delivery that failed, None when no read did, both readings of the script's clock, as
+    is `ended`, the moment of the read that showed the invocation ended, None when none did.
     Then either the two lines, `key_hash` and `host_key`, or the
     `cause` it failed with, and for `script_failed` the script's `exit_code`. The two lines are
     never printed, and its representation does not show them."""
@@ -540,6 +655,7 @@ class Enrolment:
     exit_code: int | None = None
     key_hash: str = field(default="", repr=False)
     host_key: str = field(default="", repr=False)
+    ended: float | None = None
 
     @property
     def ok(self) -> bool:
@@ -549,11 +665,27 @@ class Enrolment:
 @dataclass(frozen=True)
 class Connection:
     """How a connection ended, and for one that `ran` the command's exit status and what it wrote to
-    its standard output, which is the caller's alone: its representation does not show it."""
+    its standard output, which is the caller's alone: its representation does not show it. `began`
+    is the moment `ssh` was started, a reading of the script's clock, None when it never was.
+    `opened` is the moment its session was opened, a reading of that clock taken when
+    `StartSession` answered: None for a connection that ended before. `ended` is the moment `ssh`
+    ended, on that clock: None when `ssh` was not started or did not run to its end."""
 
     outcome: Outcome
     status: int | None = None
     output: bytes = field(default=b"", repr=False)
+    began: float | None = field(default=None, repr=False)
+    opened: float | None = None
+    ended: float | None = None
+
+
+@dataclass(frozen=True)
+class KeyPair:
+    """A key pair a script made in its temporary folder: the name there of the file of its private
+    half, which is all its representation shows, and its public half."""
+
+    name: str
+    public: str = field(repr=False)
 
 
 def say(line: str) -> None:
@@ -595,10 +727,128 @@ def require_programs() -> None:
 # The fixture.
 
 
+def knows_command() -> bool:
+    """Whether the `ssh` on the `PATH` knows the option that gives it a host's key with no file."""
+    try:
+        asked = subprocess.run(
+            [shutil.which("ssh") or "ssh", *KNOWS_COMMAND],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=PLUGIN_TIMEOUT,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return asked.returncode == 0
+
+
+class Quiet:
+    """Python's logging, off for the whole process while anything holds it: a script's block, and
+    each call a script made in a thread of its own, until that call has ended, however much later
+    than the block. The first to hold turns logging off, whatever its configuration, and the last
+    to let go puts it back as it was. What could go wrong goes the quiet way: a hold that is never
+    let go leaves logging off."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._holders = 0
+        self._was = logging.NOTSET
+
+    def hold(self) -> None:
+        with self._lock:
+            if self._holders == 0:
+                self._was = logging.root.manager.disable
+                logging.disable(logging.CRITICAL)
+            self._holders += 1
+
+    def release(self) -> None:
+        with self._lock:
+            self._holders -= 1
+            if self._holders == 0:
+                logging.disable(self._was)
+
+
+QUIET = Quiet()
+
+
+def answered_within(call: Callable[[], Any], seconds: float) -> Any:
+    """What `call` answers or raises, when it does within `seconds`: `TimeoutError` otherwise. The
+    call is made in a thread of its own, which is then left to end by itself and keeps the script
+    from nothing, its exit included. A call that is left still sends, signs and reads, after the
+    script's block has ended too: the thread holds logging off (`QUIET`) from before it starts
+    until its call has ended, so that nothing of the call is logged whenever it ends."""
+    ended: queue.SimpleQueue[tuple[Any, BaseException | None]] = queue.SimpleQueue()
+
+    def run() -> None:
+        try:
+            ended.put((call(), None))
+        except BaseException as error:  # noqa: BLE001 - whatever the call raised is the caller's to take
+            ended.put((None, error))
+        finally:
+            QUIET.release()
+
+    # Held here and let go by the thread alone: one that could not be started leaves logging off.
+    QUIET.hold()
+    threading.Thread(target=run, daemon=True).start()
+    try:
+        answer, error = ended.get(timeout=max(seconds, 0.0))
+    except queue.Empty:
+        raise TimeoutError from None
+    if error is not None:
+        raise error
+    return answer
+
+
+def answered(call: Callable[[], Any], within: float | None) -> Any:
+    """What `call` answers or raises: waited for, or for `within` seconds when given, as
+    `answered_within` waits, after which it is a call that failed (`TimeoutError`). A call whose
+    seconds are over is not made."""
+    if within is None:
+        return call()
+    if within <= 0:
+        raise TimeoutError
+    return answered_within(call, within)
+
+
+class Once:
+    """A call a script may leave (`answered`), and when it was made. A call that is given its
+    seconds is made in a thread of its own, which may start late: `made` is the moment the call
+    itself began, in whatever thread makes it, and `ended` the moment it answered or raised, both
+    readings of the script's clock and None until then. A call the script has left before it was
+    made is never made (`leave`): what was not sent by then is not sent later."""
+
+    def __init__(self, call: Callable[[], Any], clock: Callable[[], float]) -> None:
+        self._call, self._clock = call, clock
+        self._lock = threading.Lock()
+        self._left = False
+        self.made: float | None = None
+        self.ended: float | None = None
+
+    def __call__(self) -> Any:
+        with self._lock:
+            if self._left:
+                raise TimeoutError
+            self.made = self._clock()
+        try:
+            return self._call()
+        finally:
+            self.ended = self._clock()
+
+    def leave(self) -> float | None:
+        """Wait for the call no longer: the moment it was made, or None for one that was not made,
+        and now never is."""
+        with self._lock:
+            self._left = True
+            return self.made
+
+
 def ask_code(_asked: object = None) -> str:
     """Ask for an MFA code on the terminal, with `MFA_PROMPT` and with what is typed hidden. It
     stands in for the SDK's own prompt, which it is given and does not use: that one names the
-    device. Refuses, before it asks, without a terminal whose echo it has turned off."""
+    device. Refuses, before it asks, without a terminal whose echo it has turned off: so on a
+    system that is not POSIX, which has no such terminal."""
+    if termios is None:
+        raise Refused(Refusal.NO_HIDDEN_ENTRY)
     try:
         terminal = os.open(TERMINAL, os.O_RDWR | os.O_NOCTTY)
     except OSError:
@@ -901,15 +1151,15 @@ def reached(invocation: Mapping[str, Any]) -> bool:
 # The connection.
 
 
-def make_key_pair(private: Path) -> str:
+def make_key_pair(private: Path, timeout: float = KEYGEN_TIMEOUT) -> str:
     """Make with `ssh-keygen` a key pair of type ed25519, with no passphrase and no comment: the
     private half in the file `private`, the public half beside it, and returned. What the program
-    writes is dropped."""
+    writes is dropped. The program is killed when it has not ended after `timeout` seconds."""
     subprocess.run(
         [shutil.which("ssh-keygen") or "ssh-keygen", "-q", "-t", KEY_TYPE, "-N", "", "-C", "", "-f", str(private)],
         stdin=subprocess.DEVNULL,
         capture_output=True,
-        timeout=KEYGEN_TIMEOUT,
+        timeout=timeout,
         check=True,
     )
     return Path(f"{private}.pub").read_text(encoding="ascii").strip()
@@ -936,14 +1186,17 @@ def proxy_command(region: str) -> str:
     return shlex.join(words).replace("%", "%%")
 
 
-def ssh_command(*, identity: str, known_hosts: str, proxy: str, command: str) -> list[str]:
+def ssh_command(*, identity: str, known_hosts: str | None, proxy: str, command: str) -> list[str]:
     """The command line of `ssh` for one command on a host: no configuration file, batch mode, one
     identity and no agent, no shared connection, and the known-hosts file `known_hosts` alone,
     checked strictly under `ALIAS`. It writes that it authenticated and that the host accepted the
     command: `outcome_of` reads both. The two files are named as the folder `ssh` is started in holds them (`FILE_NAME`): `ssh` reads a
-    path's spaces, its `%` and its `${...}` as its own, and those names hold none."""
-    if not all(FILE_NAME.fullmatch(name) for name in (identity, known_hosts)):
+    path's spaces, its `%` and its `${...}` as its own, and those names hold none. With no
+    `known_hosts`, a login's, the host's key is in no file: `ssh` has no known-hosts file and asks
+    `KNOWN_HOSTS_COMMAND` for the one line of `KNOWN_HOSTS_VARIABLE`."""
+    if not all(FILE_NAME.fullmatch(name) for name in (identity, known_hosts) if name is not None):
         raise ValueError("ssh is given the names of two files of the folder it is started in")
+    in_memory = {"KnownHostsCommand": KNOWN_HOSTS_COMMAND} if known_hosts is None else {}
     options = {
         "BatchMode": "yes",
         "IdentityFile": identity,
@@ -953,8 +1206,9 @@ def ssh_command(*, identity: str, known_hosts: str, proxy: str, command: str) ->
         "ControlMaster": "no",
         "ControlPath": "none",
         "StrictHostKeyChecking": "yes",
-        "UserKnownHostsFile": known_hosts,
+        "UserKnownHostsFile": os.devnull if known_hosts is None else known_hosts,
         "GlobalKnownHostsFile": os.devnull,
+        **in_memory,
         "UpdateHostKeys": "no",
         "HostKeyAlias": ALIAS,
         "User": USER,
@@ -1013,15 +1267,24 @@ class Script:
         # may be the tag of an instance the run holds no ID of.
         self._launched: list[str] = []
         self._ended: set[str] = set()
+        # Those of the ended that EC2 has reported terminated.
+        self._terminated: set[str] = set()
         self._unsettled: dict[str, float | None] = {}
+        # The launch calls the run left before they answered, at their seconds' end or by a signal,
+        # each by its launch ID: one may end, and start its instance, after the run stopped waiting
+        # for it.
+        self._left_calls: dict[str, Once] = {}
         self._ending = False
+        # The first signal that came once the ending had begun: it is raised when the ending is done.
+        self._late: int | None = None
         self._handlers: dict[signal.Signals, Any] = {}
         # The temporary folder of the key pairs and the known-hosts files, once a connection needed
-        # it, and how many connections have put theirs in it.
+        # it, and how many pairs have been put in it: a script that makes its own there, as S13's
+        # does, counts them here too, so that no two files of the folder share a name.
         self.folder: Path | None = None
         self._connections = 0
-        # What logging and warnings were before the block turned them off.
-        self._logging: int | None = None
+        # Whether the block holds logging off, and what warnings were before it turned them off.
+        self._quiet = False
         self._warnings: warnings.catch_warnings[None] | None = None
 
     @property
@@ -1051,14 +1314,15 @@ class Script:
         self, kind: type[BaseException] | None, error: BaseException | None, trace: TracebackType | None
     ) -> None:
         # From its first statement on, a signal no longer interrupts the ending. One that arrived
-        # just before it raises here, once: the ending starts again.
+        # just before it raises here, once: the ending starts again. Either is kept.
         try:
             while True:
                 try:
                     self._ending = True
                     self._end()
                     break
-                except Interrupted:
+                except Interrupted as late:
+                    self._late = late.signal if self._late is None else self._late
                     continue
         finally:
             # Whatever came of the hosts, the folder goes, before a signal can interrupt again.
@@ -1066,18 +1330,25 @@ class Script:
             if self.folder is not None:
                 shutil.rmtree(self.folder, ignore_errors=True)
             self._restore()
+        # A signal that did not stop the ending still ended the script: a block that no signal had
+        # ended does not go on as if none had come.
+        if self._late is not None and not isinstance(error, Interrupted):
+            raise Interrupted(self._late)
 
     def _interrupt(self, number: int, _frame: object) -> None:
         if not self._ending:
             raise Interrupted(number)
+        if self._late is None:
+            self._late = number
 
     def _silence(self) -> None:
         """Turn Python's logging and its warnings off until the block ends, whatever their
         configuration. The SDK logs each request it sends, with the session's credentials, each
         answer, and its errors with their text, on loggers that may each have a handler and a level
-        of their own: turning off the process's logging reaches them all, those made later too."""
-        self._logging = logging.root.manager.disable
-        logging.disable(logging.CRITICAL)
+        of their own: turning off the process's logging reaches them all, those made later too.
+        Logging is held off with `QUIET`, as each read the block may leave holds it."""
+        QUIET.hold()
+        self._quiet = True
         self._warnings = warnings.catch_warnings()
         self._warnings.__enter__()
         warnings.simplefilter("ignore")
@@ -1086,9 +1357,10 @@ class Script:
         if self._warnings is not None:
             self._warnings.__exit__(None, None, None)
             self._warnings = None
-        if self._logging is not None:
-            logging.disable(self._logging)
-            self._logging = None
+        if self._quiet:
+            # Logging is back as it was once no read that the block left is still running.
+            self._quiet = False
+            QUIET.release()
         for number, handler in self._handlers.items():
             signal.signal(number, handler)
         self._handlers = {}
@@ -1133,10 +1405,16 @@ class Script:
             raise self._refuse(Step.EARLIER, started, Refused(Refusal.NOT_SWEPT, errors[-1])) from None
         self._step(Step.EARLIER, f"{len(earlier)} ended", started)
 
-    def launch(self, size: str = "small", seat: int | None = None) -> Host:
+    def launch(
+        self, size: str = "small", seat: int | None = None, *, first: int = 0, within: float | None = None
+    ) -> Host:
         """Launch one host of `size` in a seat, the first unless one is named: the `RunInstances`
-        call, once for each private subnet until one has capacity. The host, which is not running
-        yet, or `LaunchEnded` with its cause."""
+        call, once for each private subnet until one has capacity, from the subnet at the place
+        `first` of the list, counted around it, and in the list's order from there. The host, which
+        is not running yet, or `LaunchEnded` with its cause. `within` is the seconds the launch may
+        take, when the script has a deadline: a call is waited for until they have passed, and one
+        that has not answered by then is left to end by itself. The launch then ends with
+        `launch_failed`, and the ending looks for the instance that call may have started."""
         instance_type = SIZES[size]
         number = min(self.fixture.seats) if seat is None else seat
         group = self.fixture.seats[number]
@@ -1144,7 +1422,9 @@ class Script:
         started = self._clock()
         one_request(self.clients.ec2)
         refused: Exception | None = None
-        for ordinal, subnet in enumerate(self.fixture.subnets, start=1):
+        turn = first % len(self.fixture.subnets)
+        subnets = [*self.fixture.subnets[turn:], *self.fixture.subnets[:turn]]
+        for ordinal, subnet in enumerate(subnets, start=1):
             # Until the call has answered, an instance may carry this launch ID unknown to the run.
             self._unsettled[launch_id] = None
             parameters = launch_parameters(
@@ -1155,23 +1435,38 @@ class Script:
                 group=group,
                 seat=number,
             )
+            call = Once(lambda given=parameters: self.clients.ec2.run_instances(**given), self._clock)
             try:
-                answer = self.clients.ec2.run_instances(**parameters)
+                answer = answered(call, None if within is None else within - (self._clock() - started))
             except CALL_ERRORS as error:
+                # A call that is left before it was made is never made.
+                made = call.leave()
                 code = code_of(error)
                 if code in NO_CAPACITY:
                     # A definite refusal: this attempt's token started nothing.
                     refused = error
                     continue
-                if code in QUOTA or is_refusal(error):
+                if code in QUOTA or is_refusal(error) or made is None:
                     self._unsettled.pop(launch_id, None)
                 else:
                     # The result is unknown, from now: the ending looks for what the call started.
                     self._unsettled[launch_id] = self._clock()
+                    if call.ended is None:
+                        # Left before it answered: the ending counts from its end, if it sees it.
+                        self._left_calls[launch_id] = call
                 cause = Cause.CAPACITY_UNAVAILABLE if code in QUOTA else Cause.LAUNCH_FAILED
                 ended = LaunchEnded(cause, error)
                 self._step(Step.LAUNCH, cause.value, started, ended.error)
                 raise ended from None
+            except BaseException:
+                # A signal took the script from its wait, not the call from its thread: one that
+                # was made goes on there, and the ending counts from its end, if it sees it. One
+                # that was not made is never made, and started nothing.
+                if call.leave() is None:
+                    self._unsettled.pop(launch_id, None)
+                else:
+                    self._left_calls[launch_id] = call
+                raise
             instances = answer.get("Instances") or [{}]
             instance = instances[0].get("InstanceId")
             if not instance:
@@ -1182,23 +1477,37 @@ class Script:
             self._launched.append(instance)
             self._unsettled.pop(launch_id, None)
             self._step(Step.LAUNCH, OK, started)
-            return Host(size=size, seat=number, launch_id=launch_id, instance=instance, subnet=subnet, group=group)
+            state = (instances[0].get("State") or {}).get("Name")
+            return Host(
+                size=size,
+                seat=number,
+                launch_id=launch_id,
+                instance=instance,
+                subnet=subnet,
+                group=group,
+                state=state if isinstance(state, str) else "",
+            )
         self._unsettled.pop(launch_id, None)
         ended = LaunchEnded(Cause.CAPACITY_UNAVAILABLE, refused)
         self._step(Step.LAUNCH, Cause.CAPACITY_UNAVAILABLE.value, started, ended.error)
         raise ended
 
-    def wait_running(self, host: Host) -> None:
-        """Wait until EC2 reports `host` running, where and as the launch asked. Otherwise the
-        instance is terminated and `LaunchEnded` raised: `placement_wrong` for an instance in
+    def wait_running(self, host: Host, wait: float = RUNNING_TIMEOUT, *, read_within: float | None = None) -> float:
+        """Wait until EC2 reports `host` running, where and as the launch asked, for `wait` seconds
+        at most: the moment of the read that showed it, a reading of the script's clock. Otherwise
+        the instance is terminated and `LaunchEnded` raised: `placement_wrong` for an instance in
         another subnet, in another group or with a public address, `launch_failed` for one that
-        ended or did not run in time."""
-        started = self._clock()
+        ended or did not run in time. With `read_within`, the seconds one read may take, a read is
+        waited for that long, or for what is left of the wait when that is less, and is then left
+        as a read that failed: the wait ends by its seconds, whatever a read does."""
+        started = read = self._clock()
         failure: str | None = None
+        describe = self.clients.ec2.describe_instances
         while True:
             instance: dict[str, Any] = {}
             try:
-                found = self.clients.ec2.describe_instances(InstanceIds=[host.instance])
+                within = None if read_within is None else min(read_within, wait - (self._clock() - started))
+                found = answered(lambda: describe(InstanceIds=[host.instance]), within)
                 # EC2 may not show yet the instance it has just started: it is read again.
                 for reservation in found.get("Reservations", []):
                     for reported in reservation.get("Instances", []):
@@ -1206,10 +1515,11 @@ class Script:
                 failure = None
             except CALL_ERRORS as error:
                 failure = type(error).__name__
+            read = self._clock()
             state = instance.get("State", {}).get("Name")
             if state == "running":
                 break
-            if state not in (None, "pending") or self._clock() - started >= RUNNING_TIMEOUT:
+            if state not in (None, PENDING) or self._clock() - started >= wait:
                 self.terminate(host.instance)
                 self._step(Step.RUNNING, Cause.LAUNCH_FAILED.value, started, failure)
                 raise LaunchEnded(Cause.LAUNCH_FAILED)
@@ -1219,39 +1529,56 @@ class Script:
             self._step(Step.RUNNING, Cause.PLACEMENT_WRONG.value, started)
             raise LaunchEnded(Cause.PLACEMENT_WRONG)
         self._step(Step.RUNNING, OK, started)
+        return read
 
-    def enrol(self, host: Host, wait: float) -> Enrolment:
+    def enrol(
+        self, host: Host, wait: float, *, read_within: float | None = None, send_within: float | None = None
+    ) -> Enrolment:
         """One attempt of the enrolment of `host`: the document sent to its instance, once, and the
-        invocation read every second until it ends or `wait` seconds have passed since the send.
+        invocation read every second until it ends or `wait` seconds have passed since the send
+        began.
         The two lines or the cause, never an exception for an attempt that failed. The instance
-        need not be running."""
+        need not be running. With `read_within`, the seconds one read may take, a read is waited
+        for that long, or for what is left of the wait when that is less: the attempt reads until
+        the wait's end and ends by then, whatever a read does. With `send_within`, the seconds the
+        send may take, a send that has not answered by then is left as such a read is, and the
+        attempt ends with `send_failed`."""
         one_request(self.clients.ssm, SEND_RETRY)
         # Nor does the SDK read again by itself: it would after the wait, which it knows nothing of.
         one_request(self.clients.ssm, READ_RETRY)
-        sent = self._clock()
+        began = self._clock()
+        send = self.clients.ssm.send_command
+        call = Once(lambda: send(DocumentName=DOCUMENT_NAME, InstanceIds=[host.instance]), self._clock)
         try:
-            answer = self.clients.ssm.send_command(DocumentName=DOCUMENT_NAME, InstanceIds=[host.instance])
+            answer = answered(call, send_within)
             command = answer["Command"]["CommandId"]
         except CALL_ERRORS as error:
+            # A send that is left before it was made is never made: the attempt sent nothing.
+            made = call.leave()
             cause = EnrolCause.SEND_REFUSED if code_of(error) in NOT_REACHABLE else EnrolCause.SEND_FAILED
-            return self._enrolled(Enrolment(sent, None, cause), type(error).__name__)
+            return self._enrolled(Enrolment(began if made is None else made, None, cause), type(error).__name__)
+        # The attempt was sent when its call was made, which a thread that started late made late.
+        sent = began if call.made is None else call.made
         delivered: float | None = None
         failure: str | None = None
         while True:
             # The wait is the caller's: no read is started after it, whatever took the time, the
             # send itself or a second that lasted longer.
-            if self._clock() - sent > wait:
+            passed = self._clock() - began
+            # A read that is given its seconds is given no more than are left of the wait.
+            within = None if read_within is None else min(read_within, wait - passed)
+            if passed > wait or (within is not None and within <= 0):
                 return self._enrolled(Enrolment(sent, delivered, EnrolCause.NO_RESULT), failure)
             invocation: Mapping[str, Any] = {}
             failure = None
             try:
-                invocation = self.clients.ssm.get_command_invocation(CommandId=command, InstanceId=host.instance)
+                invocation = self._read(command, host.instance, within)
             except CALL_ERRORS as error:
                 # An invocation that is not shown yet is no failure: like one, it is read again.
                 failure = None if code_of(error) in NOT_THERE_YET else type(error).__name__
             now = self._clock()
             # An answer that comes after the wait is not taken either.
-            if now - sent > wait:
+            if now - began > wait:
                 return self._enrolled(Enrolment(sent, delivered, EnrolCause.NO_RESULT), failure)
             status = invocation.get("Status")
             if delivered is None and reached(invocation):
@@ -1259,18 +1586,24 @@ class Script:
             if status in ENDED:
                 break
             # The next read would start after the wait: the attempt ends now, not a second later.
-            if now + POLL_SECONDS - sent > wait:
+            if now + POLL_SECONDS - began > wait:
                 return self._enrolled(Enrolment(sent, delivered, EnrolCause.NO_RESULT), failure)
             self._sleep(POLL_SECONDS)
         if status != SUCCESS:
             cause = cause_of(invocation)
             exit_code = invocation.get("ResponseCode") if cause is EnrolCause.SCRIPT_FAILED else None
-            return self._enrolled(Enrolment(sent, delivered, cause, exit_code))
+            return self._enrolled(Enrolment(sent, delivered, cause, exit_code, ended=now))
         # The standard output and nothing else: what the program wrote to its error stream is not read.
         lines = two_lines(invocation.get("StandardOutputContent"))
         if lines is None:
-            return self._enrolled(Enrolment(sent, delivered, EnrolCause.MALFORMED))
-        return self._enrolled(Enrolment(sent, delivered, key_hash=lines[0], host_key=lines[1]))
+            return self._enrolled(Enrolment(sent, delivered, EnrolCause.MALFORMED, ended=now))
+        return self._enrolled(Enrolment(sent, delivered, key_hash=lines[0], host_key=lines[1], ended=now))
+
+    def _read(self, command: str, instance: str, within: float | None) -> Mapping[str, Any]:
+        """One read of an invocation: waited for, or for `within` seconds when given, after which it
+        is a read that failed (`TimeoutError`)."""
+        read = self.clients.ssm.get_command_invocation
+        return answered(lambda: read(CommandId=command, InstanceId=instance), within)
 
     def _enrolled(self, enrolment: Enrolment, error: str | None = None) -> Enrolment:
         self._step(Step.ENROL, OK if enrolment.cause is None else enrolment.cause.value, enrolment.sent, error)
@@ -1286,19 +1619,114 @@ class Script:
         document: str = SSH_DOCUMENT,
         parameters: Mapping[str, Sequence[str]] | None = None,
         environment: Mapping[str, str] | None = None,
+        timeout: float | None = None,
     ) -> Connection:
         """Connect to `host` once and run `command` on it, trusting `host_key` alone, the SSH public
         host key its enrolment read. The session is opened by `ssm`, the owner's Systems Manager
         client unless given, with `document` and `parameters`, AWS's SSH document and port 22 unless
         given, and `ssh` starts with `environment`, the process's own unless given. The outcome,
-        and the command's status and output."""
+        and the command's status and output. `timeout` is the seconds the connection may take, when
+        the script has a deadline: once they have passed nothing more of it is started, a call that
+        has not answered is left, and `ssh` is killed, which is `not_connected`."""
         if not is_host_key(host_key):
             raise ValueError("a host's key is the one its enrolment read")
         started = self._clock()
-        connection, error = self._connect(
+        connection, error = Connection(Outcome.NOT_CONNECTED), None
+        # The making of the pair is given the connection's seconds too.
+        pair = self.key_pair(within=timeout)
+        # A pair or a file that could not be made, and a pair that could not be pushed, are a
+        # connection that cannot be: an outcome, not an error.
+        known_hosts = None if pair is None else self._known_hosts(host_key)
+        until = None if timeout is None else started + timeout
+        pushed = False
+        if pair is not None and known_hosts is not None:
+            pushed, error = self._push(host, pair, until)
+        if pair is not None and known_hosts is not None and pushed:
+            connection, error = self._login(
+                host,
+                host_key,
+                pair,
+                command,
+                known_hosts=known_hosts,
+                opener=self.clients.ssm if ssm is None else ssm,
+                document=document,
+                parameters=SSH_PARAMETERS if parameters is None else parameters,
+                environment=environment,
+                until=until,
+            )
+        self._step(Step.CONNECT, connection.outcome.value, started, error)
+        return connection
+
+    def _known_hosts(self, host_key: str) -> str | None:
+        """The name, in the temporary folder, of a known-hosts file made for the last pair, which
+        holds `host_key` under `ALIAS` and nothing else. None when it could not be made."""
+        try:
+            known_hosts = self._private() / f"known-hosts-{self._connections}"
+            known_hosts.touch(mode=0o600, exist_ok=False)
+            known_hosts.write_text(f"{ALIAS} {host_key}\n", encoding="ascii")
+        except (OSError, UnicodeError):
+            return None
+        return known_hosts.name
+
+    def require_keys_in_memory(self) -> None:
+        """Refuse unless `ssh` knows the option with which a login gives it a host's key in no
+        file: a spike that must write no host key anywhere asks before its first launch."""
+        started = self._clock()
+        if not knows_command():
+            raise self._refuse(Step.MACHINE, started, Refused(Refusal.OLD_SSH))
+
+    def key_pair(self, *, within: float | None = None) -> KeyPair | None:
+        """Make a key pair in the script's temporary folder, pushed nowhere. None when the folder
+        or the pair could not be made. `ssh-keygen` is given `KEYGEN_TIMEOUT` seconds, or `within`
+        when that is less, as a connection with a deadline gives it: it is killed when they have
+        passed, and no pair is made."""
+        self._connections += 1
+        seconds = KEYGEN_TIMEOUT if within is None else min(KEYGEN_TIMEOUT, within)
+        if seconds <= 0:
+            return None
+        try:
+            identity = self._private() / f"key-{self._connections}"
+            return KeyPair(identity.name, make_key_pair(identity, seconds))
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            return None
+
+    def push(self, host: Host, pair: KeyPair) -> bool:
+        """Push the public half of `pair` to `host` through EC2 Instance Connect, for the user
+        `USER`. Whether the service took it."""
+        started = self._clock()
+        pushed, error = self._push(host, pair)
+        self._step(Step.PUSH, OK if pushed else NOT_PUSHED, started, error)
+        return pushed
+
+    def login(
+        self,
+        host: Host,
+        host_key: str,
+        pair: KeyPair,
+        command: str,
+        *,
+        at: float | None = None,
+        ssm: Any = None,
+        document: str = SSH_DOCUMENT,
+        parameters: Mapping[str, Sequence[str]] | None = None,
+        environment: Mapping[str, str] | None = None,
+    ) -> Connection:
+        """Log in to `host` once with `pair` and run `command` on it, as `ssh` does and through a
+        session of its own, pushing nothing: whether the host admits the pair is what the caller
+        asks. The host's key is written to no file. With `at`, a reading of the script's clock, the
+        session is opened at once and `ssh` started at that moment, not before: the time the session
+        took to open is then not the login's. The outcome, the command's status and output, and the
+        moment `ssh` was started."""
+        if not is_host_key(host_key):
+            raise ValueError("a host's key is the one its enrolment read")
+        started = self._clock()
+        connection, error = self._login(
             host,
             host_key,
+            pair,
             command,
+            known_hosts=None,
+            at=at,
             opener=self.clients.ssm if ssm is None else ssm,
             document=document,
             parameters=SSH_PARAMETERS if parameters is None else parameters,
@@ -1311,73 +1739,140 @@ class Script:
         """The script's temporary folder, made at its first use, for its owner alone. No signal is
         taken between its making and its record: the ending removes what the script recorded."""
         if self.folder is None:
-            held = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+            # Only a POSIX system holds signals back: on another, the folder is made without it.
+            masks = hasattr(signal, "pthread_sigmask")
+            held = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS) if masks else None
             try:
                 self.folder = Path(tempfile.mkdtemp(prefix=f"{NAME}-"))
             finally:
-                signal.pthread_sigmask(signal.SIG_SETMASK, held)
+                if held is not None:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, held)
         return self.folder
 
-    def _connect(
+    def _push(self, host: Host, pair: KeyPair, until: float | None = None) -> tuple[bool, str | None]:
+        """Whether Instance Connect took the pair's public half, and the class name of the SDK's
+        error, if it raised one. `until` is the reading of the script's clock from which no key is
+        pushed, and at which a push that has not answered is left and counted as one that failed."""
+        left = None if until is None else until - self._clock()
+        if left is not None and left <= 0:
+            return False, None
+        send = self.clients.instance_connect.send_ssh_public_key
+        try:
+            pushed = answered(
+                lambda: send(InstanceId=host.instance, InstanceOSUser=USER, SSHPublicKey=pair.public), left
+            )
+        except CALL_ERRORS as error:
+            return False, type(error).__name__
+        return bool(pushed.get("Success")), None
+
+    def _login(
         self,
         host: Host,
         host_key: str,
+        pair: KeyPair,
         command: str,
         *,
+        known_hosts: str | None,
         opener: Any,
         document: str,
         parameters: Mapping[str, Sequence[str]],
         environment: Mapping[str, str] | None,
+        at: float | None = None,
+        until: float | None = None,
     ) -> tuple[Connection, str | None]:
-        """The connection, and the class name of the SDK's error that ended it, if one did."""
+        """The connection, and the class name of the SDK's error that ended it, if one did. The
+        host's key is in the file `known_hosts` of the folder, or with none in the environment of
+        `ssh` alone. `ssh` is not started before `at`. `until` is the reading of the script's clock
+        from which nothing more is started, the request for the session and `ssh`, at which a
+        request that has not answered is left, and after which `ssh` no longer runs."""
         nothing = Connection(Outcome.NOT_CONNECTED)
-        self._connections += 1
         try:
-            # A folder that cannot be made is a connection that cannot be: an outcome, not an error.
             folder = self._private()
-            identity = folder / f"key-{self._connections}"
-            known_hosts = folder / f"known-hosts-{self._connections}"
-            public = make_key_pair(identity)
-            known_hosts.touch(mode=0o600, exist_ok=False)
-            known_hosts.write_text(f"{ALIAS} {host_key}\n", encoding="ascii")
-        except (OSError, subprocess.SubprocessError, UnicodeError):
+        except OSError:
             return nothing, None
+        left = None if until is None else until - self._clock()
+        if left is not None and left <= 0:
+            return nothing, None
+        # An empty set of parameters is none: a document that fixes its port takes none.
+        given = {"Parameters": {name: list(values) for name, values in parameters.items()}} if parameters else {}
         try:
-            pushed = self.clients.instance_connect.send_ssh_public_key(
-                InstanceId=host.instance, InstanceOSUser=USER, SSHPublicKey=public
-            )
-            if not pushed.get("Success"):
-                return nothing, None
-            # An empty set of parameters is none: a document that fixes its port takes none.
-            given = {"Parameters": {name: list(values) for name, values in parameters.items()}} if parameters else {}
-            answer = opener.start_session(Target=host.instance, DocumentName=document, **given)
+            answer = answered(lambda: opener.start_session(Target=host.instance, DocumentName=document, **given), left)
+            # The session is opened when the call answers: what follows is the machine's own work.
+            opened = self._clock()
             session = session_of(answer)
-            proxy = proxy_command(opener.meta.region_name)
         except CALL_ERRORS as error:
             return nothing, type(error).__name__
         try:
-            ended = subprocess.run(
-                ssh_command(identity=identity.name, known_hosts=known_hosts.name, proxy=proxy, command=command),
+            proxy = proxy_command(opener.meta.region_name)
+        except CALL_ERRORS as error:
+            return Connection(Outcome.NOT_CONNECTED, opened=opened), type(error).__name__
+        # A host's key that is in no file is the one known-hosts line, in the environment of `ssh`.
+        in_memory = {KNOWN_HOSTS_VARIABLE: f"{ALIAS} {host_key}"} if known_hosts is None else {}
+        # What `ssh` is started with is made ready first, the program looked for on the `PATH`
+        # included: whatever time that takes is before the moment `ssh` starts, not part of it.
+        try:
+            words = ssh_command(identity=pair.name, known_hosts=known_hosts, proxy=proxy, command=command)
+        except (OSError, ValueError):
+            return Connection(Outcome.NOT_CONNECTED, opened=opened), None
+        # The session is in the environment of `ssh`, and so of the plugin, and on no command line.
+        given_to = {**(os.environ if environment is None else environment), SESSION_VARIABLE: session, **in_memory}
+        # The session is open: `ssh` starts at its moment, when it has one.
+        while at is not None and (left := at - self._clock()) > 0:
+            self._sleep(left)
+        # Nothing is done between this reading of the clock and the start of `ssh`.
+        began = self._clock()
+        # What is left of the connection's seconds is `ssh`'s: with none left it is not started.
+        left = None if until is None else until - began
+        if left is not None and left <= 0:
+            return Connection(Outcome.NOT_CONNECTED, opened=opened), None
+        try:
+            ran = subprocess.run(
+                words,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 # `ssh` is started in the folder, and finds the two files by their names alone.
                 cwd=folder,
-                # The session is in the environment of `ssh`, and so of the plugin, and on no command line.
-                env={**(os.environ if environment is None else environment), SESSION_VARIABLE: session},
+                env=given_to,
                 check=False,
+                timeout=left,
             )
         except (OSError, ValueError):
             # `ssh` could not be started, or not with this command or this environment.
-            return nothing, None
+            return Connection(Outcome.NOT_CONNECTED, opened=opened), None
+        except subprocess.TimeoutExpired:
+            # It was killed because it had not ended in the time the script gave it.
+            return Connection(Outcome.NOT_CONNECTED, began=began, opened=opened), None
+        ended = self._clock()
         # The error stream, `ssh`'s and the plugin's, tells the outcome and goes no further.
-        outcome = outcome_of(ended.returncode, ended.stderr.decode(errors="replace"))
+        outcome = outcome_of(ran.returncode, ran.stderr.decode(errors="replace"))
         if outcome is not Outcome.RAN:
-            return Connection(outcome), None
-        return Connection(outcome, ended.returncode, ended.stdout), None
+            return Connection(outcome, began=began, opened=opened, ended=ended), None
+        return Connection(outcome, ran.returncode, ran.stdout, began, opened, ended), None
 
     def terminate(self, instance: str) -> bool:
         """Terminate one instance, by its ID. Whether EC2 took the call."""
         return self._terminate(instance) is None
+
+    def wait_terminated(self, host: Host, wait: float = TERMINATED_TIMEOUT) -> bool:
+        """Whether EC2 reports `host` terminated within `wait` seconds, its state read every second.
+        A read that fails, or that does not say so, is read again."""
+        started = self._clock()
+        while True:
+            state, failure = None, None
+            try:
+                found = self.clients.ec2.describe_instances(InstanceIds=[host.instance])
+                for reservation in found.get("Reservations", []):
+                    for reported in reservation.get("Instances", []):
+                        state = reported.get("State", {}).get("Name")
+            except CALL_ERRORS as error:
+                failure = type(error).__name__
+            if state == TERMINATED:
+                self._step(Step.TERMINATED, OK, started)
+                return True
+            if self._clock() - started >= wait:
+                self._step(Step.TERMINATED, NOT_CONFIRMED, started, failure)
+                return False
+            self._sleep(POLL_SECONDS)
 
     def _terminate(self, instance: str) -> Exception | None:
         """Terminate one instance: None once EC2 took the call, or the SDK's last error. The call
@@ -1396,6 +1891,47 @@ class Script:
             else:
                 self._ended.add(instance)
                 return None
+            self._sleep(POLL_SECONDS)
+
+    def end_hosts(self) -> bool:
+        """End every host the run has launched so far, as the end of the block does, so that a
+        script that launches one host after another leaves none behind a launch when it makes the
+        next: the instances it holds the IDs of, then, until `LAUNCH_GRACE` seconds after its call,
+        the instance of a launch whose call never answered. Then wait until EC2 reports terminated
+        each instance the script ended, those an earlier run left among them. Whether nothing is
+        left: False when an instance could not be ended, when a launch never answered and no host
+        of it shows, and when an instance is not terminated `TERMINATED_TIMEOUT` seconds later. The
+        block's end tries again what is left."""
+        self._end()
+        return not self.left and not self._unsettled and self._wait_terminated()
+
+    def _wait_terminated(self) -> bool:
+        """Read the state of each instance the script ended, every second, until EC2 reports each
+        terminated: whether it does within `TERMINATED_TIMEOUT` seconds. An instance EC2 does not
+        show, or whose read failed, is not known to be terminated: it is read again."""
+        started = self._clock()
+        failure: str | None = None
+        while True:
+            for instance in sorted(self._ended - self._terminated):
+                try:
+                    found = self.clients.ec2.describe_instances(InstanceIds=[instance])
+                    failure = None
+                except CALL_ERRORS as error:
+                    failure = type(error).__name__
+                    continue
+                states = [
+                    reported.get("State", {}).get("Name")
+                    for reservation in found.get("Reservations", [])
+                    for reported in reservation.get("Instances", [])
+                ]
+                if states == [TERMINATED]:
+                    self._terminated.add(instance)
+            if self._ended <= self._terminated:
+                self._step(Step.TERMINATED, OK, started)
+                return True
+            if self._clock() - started >= TERMINATED_TIMEOUT:
+                self._step(Step.TERMINATED, TIMED_OUT, started, failure)
+                return False
             self._sleep(POLL_SECONDS)
 
     def _end(self) -> None:
@@ -1425,7 +1961,12 @@ class Script:
                         self._launched.append(instance)
                     failure = self._terminate(instance) or failure
                     del self._unsettled[launch_id]
-            # A launch is looked for until the grace after its call ended, and once at least.
+            # A launch is looked for until the grace after its call ended, and once at least. A
+            # call that was left counts as ended when it was, or when it has ended since.
+            for launch_id, call in self._left_calls.items():
+                called = self._unsettled.get(launch_id)
+                if called is not None and call.ended is not None:
+                    self._unsettled[launch_id] = max(called, call.ended)
             now = self._clock()
             if all(called is not None and now - called >= LAUNCH_GRACE for called in self._unsettled.values()):
                 break
