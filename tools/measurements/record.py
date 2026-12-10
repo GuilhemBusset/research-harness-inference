@@ -60,6 +60,7 @@ TABLES = {"runs": ("run", "date", "commit", "verdict", "reason"), "rows": ("name
 
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
+_RAW = re.compile("[\x7f\x85\u2028\u2029]")
 _VERDICTS = {Verdict.PASS: "pass", Verdict.FAIL: "fail", Verdict.NOT_MEASURED: "pending"}
 
 
@@ -131,8 +132,9 @@ def toml_value(value: object) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, str):
-        # JSON's escapes are TOML's, and JSON leaves one character raw that TOML does not allow.
-        return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+        # JSON's escapes are TOML's. JSON leaves raw one character that TOML does not allow, and
+        # three that end a line for whoever reads the front matter line by line.
+        return _RAW.sub(lambda raw: f"\\u{ord(raw[0]):04x}", json.dumps(value, ensure_ascii=False))
     if isinstance(value, int | float):
         return repr(value)
     if type(value) is date:

@@ -294,7 +294,7 @@ class Instance:
 @pytest.fixture
 def instance(tmp_path: Path) -> Iterator[Instance]:
     metadata = Metadata()
-    threading.Thread(target=metadata.serve_forever, daemon=True).start()
+    threading.Thread(target=metadata.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
     yield Instance(tmp_path, metadata)
     metadata.shutdown()
     metadata.server_close()

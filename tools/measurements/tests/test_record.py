@@ -23,7 +23,8 @@ from rhi_reporter.measure import Verdict, encode
 REPO = Path(__file__).resolve().parents[3]
 FIRST, LATER = "a" * 40, "b" * 40
 UNITS = {"output_speed_median": "tokens/s", "preemptions": "count", "start_to_serving_p90": "s"}
-CONDITIONS = {"S5": "The median stream at 15 tokens per second or more", "S1": "Warm start under 5 min"}
+# One condition holds the characters that end a line for a reader of lines, and none ends its text.
+CONDITIONS = {"S5": "The median stream at 15\x85tokens\u2028per second\u2029or more", "S1": "Warm start under 5 min"}
 
 
 def format_of_the_records() -> Any:

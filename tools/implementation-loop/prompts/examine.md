@@ -72,13 +72,13 @@ Return, in **one** pass:
   that shows the defect, or a probe. A repository-wide gate (`scripts/check.sh ...`, a whole
   linter, type checker or test suite) is a poor reproduction: it also fails for files the builder
   did not write and may not change, your own probes among them, and where the verifier runs it it
-  may fail on any commit, which leaves the builder a finding it cannot close
-  (`scripts/check.sh types` does: the verifier's `PYTHONPATH` starts with its own directories,
-  its engine's among them, which the type checker reads; `env -u PYTHONPATH` in front of it runs it
-  as CI does).
-  The verifier loads its own pytest plugin through that `PYTHONPATH`: a reproduction or probe
-  command that runs pytest extends it (`PYTHONPATH=src:$PYTHONPATH`), never replaces or unsets
-  it, or pytest fails on every commit, and the finding never closes.
+  may fail on any commit, which leaves the builder a finding it cannot close. Run `scripts/check.sh`
+  steps as written: the script clears `PYTHONPATH` for ty. A type check run directly is written
+  `env -u PYTHONPATH uv run --locked ty check <paths>`. The verifier loads its own pytest plugin
+  through `PYTEST_ADDOPTS` and `PYTHONPATH`: a reproduction or probe that runs pytest keeps
+  `PYTEST_ADDOPTS` and the `PYTHONPATH` it inherits; if it needs another path, it extends it
+  (`PYTHONPATH=src:$PYTHONPATH`), never replaces or unsets it, or pytest fails on every commit and
+  the finding never closes.
 - `probes`: optional, only to reproduce a finding (the finding names it in `probe`). No item needs
   a probe, and no probe is ever committed: the engine keeps it with its finding and writes it into
   its own copy of each later head, until it passes. There is no test file per issue or per

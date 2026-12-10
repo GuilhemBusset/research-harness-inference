@@ -100,7 +100,8 @@ REMOVED = (
 
 # What must stay under its stack and logical ID, by type, beside every log group of a fixed name:
 # the state, the alerts topic and its key, the budget, Cost Anomaly Detection, and the VPC with its
-# subnets, their route tables, its security groups and its S3 endpoint.
+# subnets, their route tables, its security groups and its S3 endpoint. One security group goes:
+# the group of the hosts' image builds (`build_groups`).
 KEPT = {
     "AWS::EC2::VPC",
     "AWS::EC2::Subnet",
@@ -363,12 +364,29 @@ def test_leaving_parked_out_builds_the_stage_as_before(stages: dict[bool, Stage]
     assert held.count("AWS::ElasticLoadBalancingV2::LoadBalancer") == 2
 
 
+def build_groups(stage: Stage) -> set[tuple[str, str]]:
+    """The security groups an image's builds run in, as `(stack, logical ID)`: each group that an
+    Image Builder infrastructure configuration of its own stack names. A parked stage holds no
+    image, so nothing of its builds (agent hosts design, section 8.5): such a group goes with the
+    configuration, which `MAY_STAY` refuses."""
+    return {
+        (stack, group["Fn::GetAtt"][0])
+        for stack, _, resource in resources(stage)
+        if resource["Type"] == "AWS::ImageBuilder::InfrastructureConfiguration"
+        for group in resource["Properties"].get("SecurityGroupIds", [])
+        if isinstance(group, dict) and "Fn::GetAtt" in group
+    }
+
+
 def test_parked_keeps_what_must_stay_under_its_logical_id(stages: dict[bool, Stage]) -> None:
     kept = {(stack, logical_id) for stack, logical_id, _ in resources(stages[True])}
+    # Every security group but the one of the hosts' image builds, which goes with the image.
+    goes = build_groups(stages[False])
+    assert len(goes) == 1
     must_stay = {
         (stack, logical_id, resource["Type"])
         for stack, logical_id, resource in resources(stages[False])
-        if resource["Type"] in KEPT
+        if resource["Type"] in KEPT and (stack, logical_id) not in goes
     }
     assert {kind for _, _, kind in must_stay} >= KEPT
     assert sorted((stack, logical_id) for stack, logical_id, _ in must_stay if (stack, logical_id) not in kept) == []
@@ -389,10 +407,17 @@ def test_parked_keeps_the_budget_under_its_logical_id(stages: dict[bool, Stage])
 def test_parked_keeps_every_log_group_of_a_fixed_name(stages: dict[bool, Stage]) -> None:
     from rhi.access import issuer
     from rhi.gateway import service
+    from rhi.hosts import image_roles
     from rhi.pools import role, scaler
 
     unparked, parked = fixed_log_groups(stages[False]), fixed_log_groups(stages[True])
-    named = {service.LOG_GROUP_NAME, scaler.LOG_GROUP_NAME, issuer.LOG_GROUP_NAME, role.log_group_name("mock")}
+    named = {
+        service.LOG_GROUP_NAME,
+        scaler.LOG_GROUP_NAME,
+        issuer.LOG_GROUP_NAME,
+        role.log_group_name("mock"),
+        image_roles.LOG_GROUP_NAME,
+    }
     assert named <= unparked.keys()
     assert {name: parked.get(name) for name in unparked} == unparked
 

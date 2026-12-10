@@ -200,6 +200,38 @@ class HappyPathTests(EngineCase):
         planned = self.events("planned", 2)[0]
         self.assertEqual((planned["objections"], planned["kept"]), (1, 0))
 
+    def test_a_certified_head_lands_without_a_second_verification(self):
+        self.add_work(2, "docs/a.txt", "alpha")
+        self.epic(2)
+        self.run_engine()
+        self.assertEqual(self.phase(2), Phase.DONE)
+        [exam] = self.events("examined", 2)
+        [merged] = self.events("merged", 2)
+        verified = [e["head"] for e in self.events("verified", 2) if e["ok"] and e["seq"] < exam["seq"]]
+        self.assertEqual(verified[-1:], [exam["head"]], "the examined head was verified first")
+        self.assertEqual(merged["head"], exam["head"])
+        self.assertFalse([e for e in self.events("verified", 2) if e["seq"] > exam["seq"]])
+
+    def test_a_phase_change_removes_only_the_labels_the_issue_carries(self):
+        self.add_work(2, "docs/a.txt", "alpha")
+        self.epic(2)
+        carried = []   # for each label removed or added: did the issue carry it then?
+        remove, add = self.gh.remove_label, self.gh.add_labels
+
+        def removing(n, label):
+            carried.append(("remove", label, {"name": label} in self.gh.issues[n]["labels"]))
+            remove(n, label)
+
+        def adding(n, labels):
+            carried.extend(("add", label, {"name": label} in self.gh.issues[n]["labels"]) for label in labels)
+            add(n, labels)
+        with mock.patch.object(self.gh, "remove_label", removing), mock.patch.object(self.gh, "add_labels", adding):
+            self.run_engine()
+        self.assertEqual(self.phase(2), Phase.DONE)
+        self.assertIn(("add", "loop:landing", False), carried)
+        self.assertEqual([c for c in carried if c[2] != (c[0] == "remove")], [], "nothing removed that was not there, "
+                         "nothing added that was")
+
 
 class RoundTests(EngineCase):
     def test_a_finding_tied_to_no_item_goes_to_a_follow_up_issue(self):
@@ -424,7 +456,7 @@ class DispatchTests(unittest.TestCase):
                          7: "docs/g.txt"})
         self.put(2, here.Phase.BUILD)
         self.running[2] = Future()          # one writer, on `docs/a.txt`
-        self.put(4, here.Phase.WAITING, wait={"kind": "owner_review", "detail": "the owner reviews it"})
+        self.put(4, here.Phase.WAITING, wait={"kind": "owner_landing", "detail": "the owner lands it"})
         self.dispatch()
         self.assertEqual(self.plans(), [3, 6], "#3 can only be the standby; #6 fills the free slot, #5 and #7 wait")
 

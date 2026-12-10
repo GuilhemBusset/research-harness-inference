@@ -7,11 +7,9 @@ directory is a throwaway copy of the builder's current worktree. Run what you ne
 
 For each request return `approve` and a `reason`:
 - `protected_change`: approve when the issue genuinely needs that path changed. For a
-  protected path (the loop's engine, `tools/hygiene/`, `.github/`, `.githooks/`, `tests/policy/`,
-  the agents' own configuration under `.claude/`, `.agents/` and `.codex/`,
-  the pipeline stack under `src/rhi/pipeline/`, the bootstrap policies under `setup/bootstrap/`,
-  the gate scripts, the ruleset), approve only when the issue's own text asks for that change, and
-  never one that loosens a gate, a policy test or the hygiene allow-list so that a change passes.
+  protected path (listed in the rules for every role), approve only when the issue's own text asks
+  for that change, and never one that loosens a gate, a policy test or the hygiene allow-list so
+  that a change passes.
 - `reclassify`: approve only when the item truly needs a capability this host lacks ({{lacks}}) and
   the request keeps the agents' part.
 - `depends`: approve when the item cannot be delivered without that issue's deliverable.

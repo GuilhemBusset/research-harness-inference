@@ -1,0 +1,13 @@
+# The agent hosts' sshd settings: a login by public key, and nothing else
+# (docs/design/agent-hosts.md, section 4.2).
+#
+# install.sh installs this file as the first of /etc/ssh/sshd_config.d/. Ubuntu's sshd_config
+# includes that folder before its own settings, and sshd keeps the first value it reads for a
+# keyword, so these hold whatever the file cloud-init writes there at a host's boot says.
+#
+# No command that lists authorized keys is set here: EC2 Instance Connect sets its own, and does
+# not take over an sshd that already sets one (docs/design/evidence.md, E36).
+
+AuthenticationMethods publickey
+PasswordAuthentication no
+KbdInteractiveAuthentication no
