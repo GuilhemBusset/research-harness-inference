@@ -7,10 +7,14 @@ one, and the key and the model's name are made at run time.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
+import resource
 import secrets
+import signal
 import tomllib
+from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
@@ -40,8 +44,9 @@ BEFORE = {
     "opencode": json.dumps({"theme": "system", "provider": {"other": {"npm": "@ai-sdk/openai-compatible"}}}),
     "pi": json.dumps({"providers": {"other": OTHER}}),
 }
-# The guide's section of each harness whose entry `rhi login` does not write.
+# The guide's section of each harness whose entry `rhi login` does not write, and the member that holds its providers.
 GUIDE_SECTIONS = {"opencode": "OpenCode", "pi": "Pi"}
+PROVIDERS = {"opencode": "provider", "pi": "providers"}
 
 
 class Gateway:
@@ -220,11 +225,120 @@ def test_a_file_that_cannot_be_changed_is_left_as_it_is_and_named_in_one_sentenc
     path = home / FILES[name]
     path.parent.mkdir(parents=True)
     # Codex's helper as a dotted key, which no change of one line removes or sets; for the others, no JSON.
-    unchangeable = 'model_providers.rhi.auth = { command = "another" }\n' if name == "codex" else "{ // mine\n}\n"
+    unchangeable = 'model_providers.rhi.auth = { command = "another" }\n' if name == "codex" else '{ "mine"\n}\n'
     path.write_text(unchangeable, encoding="utf-8")
 
     assert str(path) in refused(run(capsys, state, name))
     assert path.read_text(encoding="utf-8") == unchangeable
+
+
+@contextlib.contextmanager
+def no_room() -> Generator[None]:
+    """No file of this process grows past eight bytes: a write of more stops part of the way, as on a full disk."""
+    limit = resource.getrlimit(resource.RLIMIT_FSIZE)
+    handler = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (8, limit[1]))
+    try:
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, limit)
+        signal.signal(signal.SIGXFSZ, handler)
+
+
+@pytest.mark.parametrize("name", HARNESSES)
+@pytest.mark.parametrize("state", STATES)
+def test_a_write_that_fails_part_of_the_way_leaves_the_file_as_it_was(
+    state: str, name: str, student: Path, gateway: Gateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = student / FILES[name]
+    if state == "off":
+        assert run(capsys, "on", name)[0] == 0
+    before = path.read_bytes()
+
+    with no_room():
+        status, out, error = main.main(["harness", state, name]), *capsys.readouterr()
+
+    assert str(path) in refused((status, out, error))
+    assert path.read_bytes() == before
+    assert [*path.parent.iterdir()] == [path]
+
+
+def test_off_codex_takes_out_a_setting_written_over_several_lines(
+    student: Path, gateway: Gateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = student / FILES["codex"]
+    assert run(capsys, "on", "codex")[0] == 0
+    one_line = path.read_text(encoding="utf-8")
+    assert 'args = ["token"]' in one_line
+    path.write_text(one_line.replace('args = ["token"]', 'args = [\n    "token",\n]'), encoding="utf-8")
+    assert held(student, "codex") == tomllib.loads(one_line)
+
+    assert run(capsys, "off", "codex") == (0, f"Wrote {path}\n", "")
+    assert path.read_text(encoding="utf-8") == BEFORE["codex"]
+
+
+def with_comments(text: str) -> Any:
+    """A file of providers as Pi reads it: without its `//` comments and its trailing commas."""
+    string = r'"(?:\\.|[^"\\])*"'
+    text = re.sub(rf"{string}|//[^\n]*", lambda found: found[0] if found[0].startswith('"') else "", text)
+    return json.loads(re.sub(rf"{string}|,(\s*[}}\]])", lambda found: found[1] or found[0], text))
+
+
+@pytest.mark.parametrize("name", sorted(GUIDE_SECTIONS))
+def test_a_file_with_comments_and_trailing_commas_keeps_them(
+    name: str, home: Path, gateway: Gateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path, member = home / FILES[name], PROVIDERS[name]
+    mine = {"options": {"baseURL": "https://other.example.com/v1"}}
+    before = f'// what the student wrote\n{{\n  "{member}": {{\n    "other": {json.dumps(mine)}, // theirs\n  }},\n}}\n'
+    path.parent.mkdir(parents=True)
+    path.write_text(before, encoding="utf-8")
+    ours = guide_entry(GUIDE_SECTIONS[name])[member]["rhi"]
+
+    assert run(capsys, "on", name) == (0, f"Wrote {path}\n", "")
+    assert with_comments(path.read_text(encoding="utf-8")) == {member: {"other": mine, "rhi": ours}}
+    assert run(capsys, "on", name) == (0, "", "")
+    assert run(capsys, "off", name) == (0, f"Wrote {path}\n", "")
+    assert path.read_text(encoding="utf-8") == before
+
+    # The entry as a student adds it by hand: the last one, under a comment, with no comma after it.
+    by_hand = f'    // the course\'s\n    "rhi": {json.dumps(ours)}\n  }},\n'
+    path.write_text(before.replace("  },\n", by_hand), encoding="utf-8")
+    assert with_comments(path.read_text(encoding="utf-8")) == {member: {"other": mine, "rhi": ours}}
+    assert run(capsys, "off", name) == (0, f"Wrote {path}\n", "")
+    left = path.read_text(encoding="utf-8")
+    assert with_comments(left) == {member: {"other": mine}}
+    assert "// what the student wrote" in left and "// theirs" in left
+    assert run(capsys, "off", name) == (0, "", "")
+
+
+@pytest.mark.parametrize("name", ["claude", "pi"])
+def test_a_setting_whose_text_utf_8_cannot_hold_keeps_its_value(
+    name: str, home: Path, gateway: Gateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Half a surrogate pair, which a JSON text can name with an escape.
+    path, mine = home / FILES[name], {"mine": chr(0xD800) + " é"}
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(mine), encoding="utf-8")
+
+    for state in STATES:
+        assert run(capsys, state, name) == (0, f"Wrote {path}\n", "")
+        assert held(home, name)["mine"] == mine["mine"]
+
+
+@pytest.mark.parametrize("unusable", ["an empty configuration", "a key that others can read"])
+def test_a_store_that_cannot_be_used_is_one_sentence(
+    unusable: str, home: Path, gateway: Gateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    if unusable == "an empty configuration":
+        (store.config_dir() / store.CONFIG_FILE).write_text("", encoding="utf-8")
+    else:
+        (store.config_dir() / store.KEY_FILE).chmod(0o644)
+
+    status, out, error = main.main(["harness", "off", "pi"]), *capsys.readouterr()
+
+    assert gateway.key not in out + error
+    assert str(store.config_dir()) in refused((status, out, error))
 
 
 def guide_entry(section: str) -> Any:

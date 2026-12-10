@@ -60,21 +60,32 @@ value they hold and whoever wrote them, and nothing else: the withdrawn timeout 
 a login wrote, and a table of Codex's profile goes with its last line. A file that holds none of
 them, or that does not exist, is not written, and the function returns None.
 
-Codex's profile is edited as text, a line per owned setting, so the comments and the layout of what
-a student added to it stay. The result is then read back: it is written only if the owned settings
-are right, or gone, the withdrawn one is gone and every other setting is what it was.
+**Editing as text.** Codex's profile is edited as text, the lines of each owned setting, so the
+comments and the layout of what a student added to it stay. OpenCode's and Pi's files are too, the
+provider `rhi` alone: both harnesses read their file with `//` comments and trailing commas, and
+OpenCode with `/* */` comments, which a file written again as JSON would lose. The result is then
+read back: it is written only if the owned settings are right, or gone, the withdrawn one is gone
+and every other setting is what it was. Claude Code's settings are plain JSON, and are written
+again whole.
+
+**Writing.** A file is written in place (`_write`), so that one a student keeps as a link, or
+with a mode of their own, stays so. Nothing is cut off it before its new content is all there, and
+a write that stops part of the way, on a full disk for one, puts back what it wrote over: the file
+is as it was.
 """
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import io
 import json
 import os
 import re
 import tomllib
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 HELPER = ("rhi", "token")
 NAME = "rhi"
@@ -172,40 +183,77 @@ def _read(path: Path) -> str:
         raise HarnessError(f"{path} cannot be read: it is left as it is.") from error
 
 
+def _fill(file: io.FileIO, content: bytes, size: int) -> None:
+    """Write that content from the file's start, and make the file that long."""
+    file.seek(0)
+    rest = memoryview(content)
+    while rest:
+        rest = rest[file.write(rest) or 0 :]
+    file.truncate(size)
+
+
 def _write(path: Path, text: str) -> None:
-    # In place, so that a file a student keeps as a link, or with a mode of their own, stays so.
+    """Give the file that content, in place, or leave it as it was."""
     try:
+        content = text.encode("utf-8")
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
-    except OSError as error:
-        raise HarnessError(f"{path} cannot be written.") from error
+        new = not path.exists()
+        with open(os.open(os.fspath(path), os.O_RDWR | os.O_CREAT, 0o666), "r+b", buffering=0) as file:
+            before = file.read()
+            try:
+                _fill(file, content, len(content))
+            except OSError:
+                # What the write got to goes back, and a file that was not there goes, from where a link put it.
+                with contextlib.suppress(OSError):
+                    if new:
+                        os.unlink(os.path.realpath(path))
+                    else:
+                        _fill(file, before[: file.tell()], len(before))
+                raise
+    except (OSError, UnicodeEncodeError) as error:
+        raise HarnessError(f"{path} cannot be written: it is left as it is.") from error
 
 
-def _settings(path: Path, reader: str, member: str) -> tuple[dict[str, Any], dict[str, Any]]:
-    """A JSON settings file as an object, an empty one when there is no file, and the object its `member` holds."""
-    text = _read(path)
-    try:
-        settings = json.loads(text) if text.strip() else {}
-    except ValueError as error:
-        raise HarnessError(f"{path} is not valid JSON: it is left as it is.") from error
+def _dump(value: Any, margin: str = "") -> str:
+    """A value as JSON over several lines, each after the first behind `margin`.
+
+    Half a surrogate pair, which a JSON text can name and UTF-8 cannot hold, is written as its
+    escape: the value reads back as it was.
+    """
+    text = json.dumps(value, indent=2, ensure_ascii=False).replace("\n", "\n" + margin)
+    return re.sub(r"[\ud800-\udfff]", lambda half: f"\\u{ord(half.group()):04x}", text)
+
+
+def _held(path: Path, reader: str, settings: Any, member: str) -> dict[str, Any]:
+    """The object that `member` of a settings file holds, an empty one when it has no such member."""
     held = settings.get(member, {}) if isinstance(settings, dict) else None
     if not isinstance(held, dict):
         raise HarnessError(f"{path} is not the JSON object {reader} reads: it is left as it is.")
-    return settings, held
+    return held
 
 
-def _rewrite(path: Path, settings: dict[str, Any], wanted: dict[str, Any]) -> Path | None:
-    """Write a JSON settings file as `wanted`, unless that is what it holds; its path when it was written."""
+def _settings(path: Path) -> Any:
+    """What Claude Code's settings file holds, an empty object when there is no file."""
+    text = _read(path)
+    try:
+        return json.loads(text) if text.strip() else {}
+    except (ValueError, RecursionError) as error:
+        raise HarnessError(f"{path} is not valid JSON: it is left as it is.") from error
+
+
+def _rewrite(path: Path, settings: Any, wanted: dict[str, Any]) -> Path | None:
+    """Write Claude Code's settings as `wanted`, unless that is what they hold; the path when it was written."""
     if wanted == settings:
         return None
-    _write(path, json.dumps(wanted, indent=2, ensure_ascii=False) + "\n")
+    _write(path, _dump(wanted) + "\n")
     return path
 
 
 def configure_claude_code(endpoint: str) -> Path | None:
     """Point Claude Code at the endpoint, with `rhi token` as its key helper."""
     path = claude_code_settings()
-    settings, environment = _settings(path, "Claude Code", "env")
+    settings = _settings(path)
+    environment = _held(path, "Claude Code", settings, "env")
     owned = dict(zip(CLAUDE_CODE_ENV, (endpoint, str(AUTO_COMPACT_WINDOW)), strict=True))
     return _rewrite(path, settings, {**settings, "apiKeyHelper": " ".join(HELPER), "env": {**environment, **owned}})
 
@@ -213,46 +261,180 @@ def configure_claude_code(endpoint: str) -> Path | None:
 def clear_claude_code() -> Path | None:
     """Take out of Claude Code's settings the three a login owns."""
     path = claude_code_settings()
-    settings, environment = _settings(path, "Claude Code", "env")
+    settings = _settings(path)
+    environment = _held(path, "Claude Code", settings, "env")
     kept = {name: value for name, value in settings.items() if name != "apiKeyHelper"}
     if "env" in kept:
         kept["env"] = {name: value for name, value in environment.items() if name not in CLAUDE_CODE_ENV}
     return _rewrite(path, settings, kept)
 
 
-def _configure_provider(path: Path, reader: str, member: str, entry: dict[str, Any]) -> Path | None:
-    """Set the provider `rhi` of a JSON file of providers, and keep every other provider and setting."""
-    settings, providers = _settings(path, reader, member)
-    return _rewrite(path, settings, {**settings, member: {**providers, NAME: entry}})
+class _Member(NamedTuple):
+    """One member of a JSON object in a file's text: its name, its value, and where it is."""
+
+    name: str
+    value: Any
+    start: int  # where its name starts
+    at: int  # where its value starts
+    end: int  # where its value ends
+    comma: int | None  # where the comma after it is; None when it has none, so only for the last
 
 
-def _clear_provider(path: Path, reader: str, member: str) -> Path | None:
-    """Take the provider `rhi` out of a JSON file of providers, whoever wrote it."""
-    settings, providers = _settings(path, reader, member)
-    if NAME not in providers:
+# What may stand between two tokens of a file of providers: white space and comments of either kind.
+_BLANK = re.compile(r"(?:\s|//[^\n]*|/\*.*?\*/)*", re.DOTALL)
+# A string, or what may be a number or a literal: `json.loads` says whether it is one.
+_SCALAR = re.compile(r'"(?:[^"\\]|\\.)*"|[-+.\w]+')
+
+
+def _past(text: str, at: int) -> int:
+    """Where the next token starts, at that place or after it."""
+    blank = _BLANK.match(text, at)
+    return blank.end() if blank else at
+
+
+def _scan(text: str, at: int) -> tuple[Any, int]:
+    """The JSON value that starts there, with comments and trailing commas allowed, and where it ends.
+
+    ValueError when it is not one.
+    """
+    if text.startswith("{", at):
+        members, end = _object(text, at)
+        return {member.name: member.value for member in members}, end
+    if text.startswith("[", at):
+        items = []
+        at = _past(text, at + 1)
+        while not text.startswith("]", at):
+            item, at = _scan(text, at)
+            items.append(item)
+            at = _past(text, at)
+            if text.startswith(",", at):
+                at = _past(text, at + 1)
+            elif not text.startswith("]", at):
+                raise ValueError("an array with no end")
+        return items, at + 1
+    token = _SCALAR.match(text, at)
+    if token is None:
+        raise ValueError("no value")
+    return json.loads(token.group()), token.end()
+
+
+def _object(text: str, at: int) -> tuple[list[_Member], int]:
+    """The members of the object that opens there, in the text's order, and where the object ends."""
+    members = []
+    at = _past(text, at + 1)
+    while not text.startswith("}", at):
+        start = at
+        name, at = _scan(text, at)
+        at = _past(text, at)
+        if not isinstance(name, str) or not text.startswith(":", at):
+            raise ValueError("a member with no name")
+        value_at = _past(text, at + 1)
+        value, end = _scan(text, value_at)
+        at = _past(text, end)
+        comma = at if text.startswith(",", at) else None
+        if comma is not None:
+            at = _past(text, comma + 1)
+        elif not text.startswith("}", at):
+            raise ValueError("an object with no end")
+        members.append(_Member(name, value, start, value_at, end, comma))
+    return members, at + 1
+
+
+def _document(text: str) -> tuple[Any, int]:
+    """What a file of providers holds, and where that value starts in its text, after a byte order mark if any."""
+    start = _past(text, 1 if text.startswith("\ufeff") else 0)
+    value, end = _scan(text, start)
+    if _past(text, end) != len(text):
+        raise ValueError("text after the value")
+    return value, start
+
+
+def _insert(text: str, at: int, members: list[_Member], name: str, value: Any, depth: int) -> str:
+    """The text with one more member, the first, in the object that opens at `at`, `depth` objects deep."""
+    margin = "  " * depth
+    member = f"\n{margin}{json.dumps(name)}: {_dump(value, margin)}"
+    return text[: at + 1] + member + ("," if members else "\n" + margin[2:]) + text[at + 1 :]
+
+
+def _cut(text: str, members: list[_Member], index: int) -> str:
+    """The text without one member of an object, and without the comma that set it apart from the others."""
+    member = members[index]
+    start, end = member.start, member.end if member.comma is None else member.comma + 1
+    # Its lines go whole when they hold nothing else.
+    first, last = text.rfind("\n", 0, start) + 1, text.find("\n", end)
+    last = len(text) if last < 0 else last + 1
+    if not text[first:start].strip() and not text[end:last].strip():
+        start, end = first, last
+    text = text[:start] + text[end:]
+    before = members[index - 1].comma if index and member.comma is None else None
+    return text if before is None else text[:before] + text[before + 1 :]
+
+
+def _with_provider(text: str, start: int, member: str, entry: dict[str, Any] | None) -> str:
+    """The text of a file of providers with the provider `rhi` set to `entry`, or taken out when `entry` is None."""
+    holder = next((one for one in reversed(_object(text, start)[0]) if one.name == member), None)
+    if holder is None:
+        return _insert(text, start, _object(text, start)[0], member, {NAME: entry}, 1)
+    while True:
+        providers = _object(text, holder.at)[0]
+        # A name the file gives twice holds its last value: that one is set, and each one is taken out.
+        ours = [index for index, one in enumerate(providers) if one.name == NAME]
+        if entry is None and ours:
+            text = _cut(text, providers, ours[-1])
+        elif entry is None:
+            return text
+        elif ours:
+            one = providers[ours[-1]]
+            margin = text[text.rfind("\n", 0, one.start) + 1 : one.start]
+            return text[: one.at] + _dump(entry, "" if margin.strip() else margin) + text[one.end :]
+        else:
+            return _insert(text, holder.at, providers, NAME, entry, 2)
+
+
+def _set_provider(path: Path, reader: str, member: str, entry: dict[str, Any] | None) -> Path | None:
+    """Set the provider `rhi` of a file of providers to `entry`, or take it out, whoever wrote it, when `entry` is None.
+
+    The text of every other provider and setting stays as it is, with its comments.
+    """
+    text = _read(path)
+    try:
+        settings, start = _document(text) if text.strip() else ({}, 0)
+    except (ValueError, RecursionError) as error:
+        raise HarnessError(f"{path} is not valid JSON: it is left as it is.") from error
+    providers = _held(path, reader, settings, member)
+    if (entry is None and NAME not in providers) or (entry is not None and providers.get(NAME) == entry):
         return None
-    kept = {name: value for name, value in providers.items() if name != NAME}
-    return _rewrite(path, settings, {**settings, member: kept})
+    others = {name: value for name, value in providers.items() if name != NAME}
+    wanted = {**settings, member: others if entry is None else {**others, NAME: entry}}
+    try:
+        edited = _with_provider(text, start, member, entry) if text.strip() else _dump(wanted) + "\n"
+        after = _document(edited)[0]
+    except (ValueError, RecursionError):
+        edited, after = text, None
+    if after != wanted:
+        raise HarnessError(f"{path} holds its providers in a form that rhi cannot change: it is left as it is.")
+    _write(path, edited)
+    return path
 
 
 def configure_opencode(endpoint: str) -> Path | None:
     """Give OpenCode the student guide's provider `rhi` for the endpoint."""
-    return _configure_provider(opencode_config(), "OpenCode", OPENCODE_PROVIDERS, opencode_entry(endpoint))
+    return _set_provider(opencode_config(), "OpenCode", OPENCODE_PROVIDERS, opencode_entry(endpoint))
 
 
 def clear_opencode() -> Path | None:
     """Take the provider `rhi` out of OpenCode's configuration."""
-    return _clear_provider(opencode_config(), "OpenCode", OPENCODE_PROVIDERS)
+    return _set_provider(opencode_config(), "OpenCode", OPENCODE_PROVIDERS, None)
 
 
 def configure_pi(endpoint: str) -> Path | None:
     """Give Pi the student guide's provider `rhi` for the endpoint."""
-    return _configure_provider(pi_models(), "Pi", PI_PROVIDERS, pi_entry(endpoint))
+    return _set_provider(pi_models(), "Pi", PI_PROVIDERS, pi_entry(endpoint))
 
 
 def clear_pi() -> Path | None:
     """Take the provider `rhi` out of Pi's providers."""
-    return _clear_provider(pi_models(), "Pi", PI_PROVIDERS)
+    return _set_provider(pi_models(), "Pi", PI_PROVIDERS, None)
 
 
 def _profile(path: Path) -> tuple[str, dict[str, Any]]:
@@ -408,13 +590,28 @@ def _section(lines: list[str], table: Table) -> tuple[int, int] | None:
     return start, end
 
 
+def _extent(lines: list[str], at: int) -> int:
+    """How many lines the setting that starts on that line takes, an array or a string over several lines being one
+    setting: the fewest that read as TOML on their own, and one line when none do."""
+    for stop in range(at + 1, len(lines) + 1):
+        try:
+            tomllib.loads("\n".join(lines[at:stop]))
+        except tomllib.TOMLDecodeError:
+            continue
+        return stop - at
+    return 1
+
+
 def _remove(lines: list[str], table: Table, keys: Iterable[str]) -> None:
-    """Take the lines that set those keys out of one table's section."""
-    start, end = _section(lines, table) or (0, 0)
+    """Take the lines of the settings of those keys out of one table's section."""
+    at, end = _section(lines, table) or (0, 0)
     settings = [_setting(key) for key in keys]
-    lines[start + 1 : end] = [
-        line for line in lines[start + 1 : end] if not any(setting.match(line) for setting in settings)
-    ]
+    at += 1
+    while at < end:
+        taken = _extent(lines, at) if any(setting.match(lines[at]) for setting in settings) else 0
+        del lines[at : at + taken]
+        end -= taken
+        at += not taken
 
 
 def _drop_empty(lines: list[str], table: Table) -> None:
@@ -442,7 +639,9 @@ def _set(lines: list[str], table: Table, values: Mapping[str, Any]) -> None:
         if at is None:
             added.append(f"{key} = {_value(value)}")
         else:
-            lines[at] = f"{key} = {_value(value)}"
+            taken = _extent(lines, at)
+            lines[at : at + taken] = [f"{key} = {_value(value)}"]
+            end -= taken - 1
     # After the section's last line that holds something, so above the blank lines that end it.
     below = max((index for index in range(start + 1, end) if lines[index].strip()), default=start) + 1
     lines[below:below] = added

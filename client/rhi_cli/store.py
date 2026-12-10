@@ -65,9 +65,13 @@ def _read_private(path: Path) -> str | None:
     try:
         status = os.fstat(fd)
         if status.st_uid != os.getuid() or stat.S_IMODE(status.st_mode) & 0o077:
-            raise StoreError(f"{path} can be read by other users: it is not used. Delete it and run rhi login again.")
+            raise StoreError(
+                f"{path} can be read by other users, so it is not used: delete it and run rhi login again."
+            )
         with os.fdopen(fd, encoding="utf-8", closefd=False) as file:
             return file.read()
+    except (OSError, UnicodeDecodeError) as error:
+        raise StoreError(f"{path} cannot be read.") from error
     finally:
         os.close(fd)
 
@@ -87,12 +91,14 @@ def load_config() -> Config:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return Config()
+    except (OSError, UnicodeDecodeError) as error:
+        raise StoreError(f"{path} cannot be read.") from error
     try:
         data = json.loads(text)
-    except ValueError as error:
-        raise StoreError(f"{path} is not valid JSON. Delete it and run rhi login --endpoint again.") from error
+    except (ValueError, RecursionError) as error:
+        raise StoreError(f"{path} is not valid JSON: delete it and run rhi login --endpoint again.") from error
     if not isinstance(data, dict):
-        raise StoreError(f"{path} is not a JSON object. Delete it and run rhi login --endpoint again.")
+        raise StoreError(f"{path} is not a JSON object: delete it and run rhi login --endpoint again.")
     endpoint, installation = data.get("endpoint"), data.get("installation")
     return Config(
         endpoint=endpoint if isinstance(endpoint, str) else None,
