@@ -14,7 +14,8 @@ The only thing that deploys the endpoint is this pipeline (requirement R6). It h
 - the self-update, which CDK Pipelines adds.
 - the stage, `EndpointStage`, deployed with no approval and no person in the path, a change that
   widens a permission among them: the examiner and `tests/policy/` hold such a change before the
-  merge, and the bounded bootstrap's boundary after it (section 8.4, control 6).
+  merge, and the bounded bootstrap's boundary after it (section 8.4, control 6). Each of its stacks
+  deploys in one action that creates or updates it, without a change set, which nothing would read.
 - the copy of the weights of `rhi.pipeline.weights`, the first of the stage's steps, before the
   stage's deployment: each GPU pool's model, at its pinned revision, copied into the model bucket,
   so that a release finds its weights when its instances start. A copy that fails fails the
@@ -239,7 +240,12 @@ class PipelineStack(cdk.Stack):
             # through, instead of waiting for someone to release a change by hand.
             restart_execution_on_update=True,
         )
-        self.pipeline = pipelines.CodePipeline(self, "Pipeline", code_pipeline=underlying, synth=synth)
+        # No change set: each stack of the stage deploys in one action that creates or updates it.
+        # Nothing reads a change set, there being no approval, and making one costs about a minute
+        # per stack, changed or not (section 8.2, step 5).
+        self.pipeline = pipelines.CodePipeline(
+            self, "Pipeline", code_pipeline=underlying, synth=synth, use_change_sets=False
+        )
         # After every deployment action of the stage: the smoke tests, against what was deployed. The
         # step leaves its marks in the pipeline's artifact bucket, where the reporter reads them. It
         # takes from the stage, as text, what names the stage's heartbeats table to its role: this
