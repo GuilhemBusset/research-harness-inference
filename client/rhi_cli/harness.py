@@ -68,10 +68,16 @@ read back: it is written only if the owned settings are right, or gone, the with
 and every other setting is what it was. Claude Code's settings are plain JSON, and are written
 again whole.
 
+A line of the profile counts as a table's header or as a setting only where a statement starts
+(`_continued`): a string or an array written over several lines is one setting, and what its lines
+look like is nothing to the editor.
+
 **Writing.** A file is written in place (`_write`), so that one a student keeps as a link, or
-with a mode of their own, stays so. Nothing is cut off it before its new content is all there, and
-a write that stops part of the way, on a full disk for one, puts back what it wrote over: the file
-is as it was.
+with a mode of their own, stays so, and stays the same file. Nothing is cut off it before its new
+content is all there, and a write that stops part of the way, on a full disk for one, puts back
+what it wrote over. Where the file takes no write any more, so not that one either, a new file
+beside it, with what it held and its mode, takes its name: either way the file's content is what
+it was, byte for byte.
 """
 
 from __future__ import annotations
@@ -82,6 +88,7 @@ import io
 import json
 import os
 import re
+import secrets
 import tomllib
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -192,26 +199,49 @@ def _fill(file: io.FileIO, content: bytes, size: int) -> None:
     file.truncate(size)
 
 
+def _put_back(path: Path, file: io.FileIO, before: bytes | None) -> bool:
+    """Undo a write that stopped part of the way: the file holds `before` again, or is gone when it was not there
+    (`before` is None). Whether it was undone."""
+    target = Path(os.path.realpath(path))  # where a link put the file
+    beside = target.with_name(f".{target.name}.{secrets.token_hex(8)}")
+    try:
+        if before is None:
+            target.unlink()
+            return True
+        try:
+            _fill(file, before[: file.tell()], len(before))
+        except OSError:
+            # The file takes no write: a new one, with what it held and its mode, takes its name.
+            with open(os.open(beside, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as spare:
+                os.fchmod(spare.fileno(), os.fstat(file.fileno()).st_mode & 0o7777)
+                spare.write(before)
+                spare.flush()
+                os.fsync(spare.fileno())
+            os.replace(beside, target)
+        return True
+    except OSError:
+        with contextlib.suppress(OSError):
+            beside.unlink()
+        return False
+
+
 def _write(path: Path, text: str) -> None:
     """Give the file that content, in place, or leave it as it was."""
+    left = "it is left as it is"
     try:
         content = text.encode("utf-8")
         path.parent.mkdir(parents=True, exist_ok=True)
         new = not path.exists()
         with open(os.open(os.fspath(path), os.O_RDWR | os.O_CREAT, 0o666), "r+b", buffering=0) as file:
-            before = file.read()
+            before = None if new else file.read()
             try:
                 _fill(file, content, len(content))
             except OSError:
-                # What the write got to goes back, and a file that was not there goes, from where a link put it.
-                with contextlib.suppress(OSError):
-                    if new:
-                        os.unlink(os.path.realpath(path))
-                    else:
-                        _fill(file, before[: file.tell()], len(before))
+                if not _put_back(path, file, before):
+                    left = "what the write changed of it could not be put back"
                 raise
     except (OSError, UnicodeEncodeError) as error:
-        raise HarnessError(f"{path} cannot be written: it is left as it is.") from error
+        raise HarnessError(f"{path} cannot be written: {left}.") from error
 
 
 def _dump(value: Any, margin: str = "") -> str:
@@ -577,41 +607,71 @@ def _setting(key: str) -> re.Pattern[str]:
     return re.compile(rf"\s*{_key(key)}\s*=")
 
 
+def _continued(lines: list[str]) -> list[bool]:
+    """For each line, whether it goes on with a value an earlier line opened, a string over several lines or an
+    array, and so starts no statement of its own."""
+    marks = []
+    quote = ""  # the three quotes that end the string that is open
+    depth = 0  # how many brackets and braces are open
+    for line in lines:
+        marks.append(bool(quote) or depth > 0)
+        at = 0
+        while at < len(line):
+            char = line[at]
+            if quote:
+                closed = line.startswith(quote, at)
+                at += 3 if closed else 2 if char == "\\" and quote == '"""' else 1
+                quote = "" if closed else quote
+            elif char == "#":
+                break
+            elif line.startswith(('"""', "'''"), at):
+                quote = line[at : at + 3]
+                at += 3
+            elif char in "\"'":
+                # A string of one line: to its closing quote.
+                at += 1
+                while at < len(line) and line[at] != char:
+                    at += 2 if line[at] == "\\" and char == '"' else 1
+                at += 1
+            else:
+                depth = max(0, depth + (char in "[{") - (char in "]}"))
+                at += 1
+    return marks
+
+
 def _section(lines: list[str], table: Table) -> tuple[int, int] | None:
     """Where one table's section is in the file's lines: its header's line (-1 for the top level,
     whose section is the lines before the first table) and the line after its last; None when the
     file has no such section."""
     name = r"\s*\.\s*".join(map(_key, table))
     header = re.compile(rf"\s*\[\s*{name}\s*\]\s*(?:#.*)?")
-    start = next((index for index, line in enumerate(lines) if header.fullmatch(line)), None) if table else -1
+    # The lines a table's header may be on: the ones that start a statement.
+    starts = [index for index, continued in enumerate(_continued(lines)) if not continued]
+    start = next((index for index in starts if header.fullmatch(lines[index])), None) if table else -1
     if start is None:
         return None
-    end = next((index for index in range(start + 1, len(lines)) if lines[index].lstrip().startswith("[")), len(lines))
+    end = next((index for index in starts if index > start and lines[index].lstrip().startswith("[")), len(lines))
     return start, end
 
 
-def _extent(lines: list[str], at: int) -> int:
-    """How many lines the setting that starts on that line takes, an array or a string over several lines being one
-    setting: the fewest that read as TOML on their own, and one line when none do."""
-    for stop in range(at + 1, len(lines) + 1):
-        try:
-            tomllib.loads("\n".join(lines[at:stop]))
-        except tomllib.TOMLDecodeError:
-            continue
-        return stop - at
-    return 1
+def _settings_of(lines: list[str], table: Table, keys: Iterable[str]) -> list[tuple[int, int, str]]:
+    """The settings of those keys in one table's section, the last first: the line each starts on, the line after
+    its last, a setting over several lines being one, and its key."""
+    start, end = _section(lines, table) or (0, 0)
+    continued = _continued(lines)
+    found = []
+    for at in range(start + 1, end):
+        key = None if continued[at] else next((key for key in keys if _setting(key).match(lines[at])), None)
+        if key is not None:
+            stop = next((index for index in range(at + 1, end) if not continued[index]), end)
+            found.append((at, stop, key))
+    return found[::-1]
 
 
 def _remove(lines: list[str], table: Table, keys: Iterable[str]) -> None:
     """Take the lines of the settings of those keys out of one table's section."""
-    at, end = _section(lines, table) or (0, 0)
-    settings = [_setting(key) for key in keys]
-    at += 1
-    while at < end:
-        taken = _extent(lines, at) if any(setting.match(lines[at]) for setting in settings) else 0
-        del lines[at : at + taken]
-        end -= taken
-        at += not taken
+    for at, stop, _ in _settings_of(lines, table, tuple(keys)):
+        del lines[at:stop]
 
 
 def _drop_empty(lines: list[str], table: Table) -> None:
@@ -625,23 +685,17 @@ def _set(lines: list[str], table: Table, values: Mapping[str, Any]) -> None:
     """Set the keys of one table in the file's lines: in its section when it has one, in a new one at the end."""
     if not values:
         return
-    start, end = _section(lines, table) or (None, 0)
-    if start is None:
+    if _section(lines, table) is None:
         if lines and lines[-1].strip():
             lines.append("")
         lines.append(f"[{'.'.join(table)}]")
         lines.extend(f"{key} = {_value(value)}" for key, value in values.items())
         return
-    added = []
-    for key, value in values.items():
-        setting = _setting(key)
-        at = next((index for index in range(start + 1, end) if setting.match(lines[index])), None)
-        if at is None:
-            added.append(f"{key} = {_value(value)}")
-        else:
-            taken = _extent(lines, at)
-            lines[at : at + taken] = [f"{key} = {_value(value)}"]
-            end -= taken - 1
+    # Each key where the section sets it first, from the last line up so that the lines above keep their place.
+    first = {key: (at, stop) for at, stop, key in _settings_of(lines, table, tuple(values))}
+    for key, (at, stop) in sorted(first.items(), key=lambda held: held[1], reverse=True):
+        lines[at:stop] = [f"{key} = {_value(values[key])}"]
+    start, end = _section(lines, table) or (0, 0)
     # After the section's last line that holds something, so above the blank lines that end it.
     below = max((index for index in range(start + 1, end) if lines[index].strip()), default=start) + 1
-    lines[below:below] = added
+    lines[below:below] = [f"{key} = {_value(value)}" for key, value in values.items() if key not in first]

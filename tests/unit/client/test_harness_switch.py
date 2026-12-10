@@ -7,16 +7,20 @@ one, and the key and the model's name are made at run time.
 
 from __future__ import annotations
 
+import builtins
 import contextlib
+import errno
 import json
+import os
 import re
 import resource
 import secrets
 import signal
+import stat
 import tomllib
 from collections.abc import Generator
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import keyring
 import pytest
@@ -261,6 +265,103 @@ def test_a_write_that_fails_part_of_the_way_leaves_the_file_as_it_was(
     assert str(path) in refused((status, out, error))
     assert path.read_bytes() == before
     assert [*path.parent.iterdir()] == [path]
+
+
+def test_a_file_that_takes_no_more_writes_after_the_first_bytes_holds_what_it_held(
+    student: Path, gateway: Gateway, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A disk that takes forty bytes of the file and then refuses every write to it, the one that would put them back
+    too: the file's content is still what it was."""
+    path = student / FILES["pi"]
+    assert run(capsys, "on", "pi")[0] == 0
+    before, file, room = path.read_bytes(), path.stat(), [40]
+
+    class Failing:
+        def __init__(self, opened: Any) -> None:
+            self.opened = opened
+
+        def __enter__(self) -> Self:
+            self.opened.__enter__()
+            return self
+
+        def __exit__(self, *raised: object) -> Any:
+            return self.opened.__exit__(*raised)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.opened, name)
+
+        def write(self, data: Any) -> int:
+            if not room[0]:
+                raise OSError(errno.EIO, "no write reaches the disk")
+            written = self.opened.write(data[: room[0]])
+            room[0] -= written
+            return written
+
+    def faulty_open(name: Any, mode: str = "r", *rest: Any, **named: Any) -> Any:
+        opened = open_file(name, mode, *rest, **named)
+        writes = set(mode) & set("wax+") and os.path.samestat(os.fstat(opened.fileno()), file)
+        return Failing(opened) if writes else opened
+
+    open_file = builtins.open
+    monkeypatch.setattr(builtins, "open", faulty_open)
+    status, out, error = main.main(["harness", "off", "pi"]), *capsys.readouterr()
+    monkeypatch.undo()
+
+    assert str(path) in refused((status, out, error))
+    assert path.read_bytes() == before
+    assert [*path.parent.iterdir()] == [path]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="no file is read-only to root")
+def test_a_file_kept_as_a_link_stays_that_file_with_its_mode_and_a_read_only_one_is_refused(
+    home: Path, gateway: Gateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path, kept = home / FILES["pi"], home / "dotfiles" / "models.json"
+    kept.parent.mkdir()
+    kept.write_text(BEFORE["pi"], encoding="utf-8")
+    kept.chmod(0o640)
+    file = kept.stat().st_ino
+    path.parent.mkdir(parents=True)
+    path.symlink_to(kept)
+
+    assert run(capsys, "on", "pi") == (0, f"Wrote {path}\n", "")
+    assert path.is_symlink() and "rhi" in held(home, "pi")["providers"]
+    assert (kept.stat().st_ino, stat.S_IMODE(kept.stat().st_mode)) == (file, 0o640)
+
+    kept.chmod(0o440)
+    switched_on = kept.read_bytes()
+    assert str(path) in refused(run(capsys, "off", "pi"))
+    assert kept.read_bytes() == switched_on
+
+
+def test_codex_s_profile_keeps_a_string_over_several_lines_whose_lines_read_as_a_table_and_a_setting(
+    home: Path, gateway: Gateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = home / FILES["codex"]
+    before = """developer_instructions = '''
+See the guide.
+[guide]: https://example.com/guide
+model = "mine"
+'''
+model_reasoning_effort = "low"
+notify = [
+  [ "one" ],
+]
+
+[tui]
+notifications = false
+"""
+    path.parent.mkdir(parents=True)
+    path.write_text(before, encoding="utf-8")
+    mine = tomllib.loads(before)
+
+    assert run(capsys, "on", "codex") == (0, f"Wrote {path}\n", "")
+    profile = held(home, "codex")
+    assert (profile["model_provider"], profile["model"]) == ("rhi", gateway.default)
+    assert {name: profile[name] for name in mine} == mine
+
+    assert run(capsys, "off", "codex") == (0, f"Wrote {path}\n", "")
+    assert path.read_text(encoding="utf-8") == before
 
 
 def test_off_codex_takes_out_a_setting_written_over_several_lines(
