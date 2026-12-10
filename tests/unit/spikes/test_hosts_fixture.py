@@ -1,27 +1,37 @@
 """What the spikes run by hand share (`spikes/hosts_fixture.py`): the fixture found or refused, the
 launch call and its attempts, the wait that checks where the instance is, every launched instance
-ended on every path, and what is printed.
+ended on every path, the enrolment's two lines, the connection, the temporary folder, and what is
+printed.
 
-Stand-ins answer for EC2, Systems Manager and the SDK's session, and three small programs on a
-temporary `PATH` for `ssh`, `ssh-keygen` and `session-manager-plugin`. The stand-ins have no method
-the module should not call, so such a call fails the test, and no request leaves the process. The
-clock and the sleep are the test's: nothing waits. Where the SDK's own behaviour matters, its
-retries, its reading of an answer and what it logs, the launch call goes through a client of the
-pinned SDK whose network is a stand-in too.
+Stand-ins answer for EC2, Systems Manager, EC2 Instance Connect and the SDK's session, and three
+small programs on a temporary `PATH` for `ssh`, `ssh-keygen` and `session-manager-plugin`
+(`STAND_IN`). They record what they were started with, and behave as a host would whose state the
+`World` holds: the stand-in `ssh` runs its proxy command as OpenSSH does, checks the host's key
+against its known-hosts file and the key it offers against those pushed. The stand-ins have no
+method the module should not call, so such a call fails the test, and no request leaves the
+process. The clock and the sleep are the test's: nothing waits. Where the SDK's own behaviour
+matters, its retries, its reading of an answer and what it logs, the call goes through a client of
+the pinned SDK whose network is a stand-in too.
 """
 
 from __future__ import annotations
 
 import ast
+import base64
 import hashlib
+import itertools
+import json
 import logging
 import os
 import pty
 import re
 import select
+import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import termios
 import threading
 import time
@@ -29,6 +39,7 @@ import warnings
 from fnmatch import fnmatchcase
 from io import BytesIO, StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, NoReturn
 from urllib.parse import parse_qs
 
@@ -42,7 +53,7 @@ from botocore.httpsession import URLLib3Session
 from botocore.session import Session
 
 import hosts_fixture
-from hosts_fixture import Cause, Interrupted, LaunchEnded, Refusal, Refused
+from hosts_fixture import Cause, EnrolCause, Interrupted, LaunchEnded, Outcome, Refusal, Refused
 
 REPO = Path(__file__).resolve().parents[3]
 REGION = "xx-nowhere-7"
@@ -82,6 +93,99 @@ MESSAGE = f"The request was refused by the service, which said so at length: {NA
 TOKEN = "a-stand-in-for-the-token-of-a-session"
 
 
+def a_key(name: str) -> str:
+    """A stand-in SSH public key, made when the tests run: it has the shape of an ed25519 key."""
+    body = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00 " + hashlib.sha256(name.encode()).digest()
+    return "ssh-ed25519 " + base64.b64encode(body).decode()
+
+
+# What a host's enrolment answers: the hash of its inference key and its SSH public host key. And
+# what its program wrote to its error stream, which is nobody's to read.
+HASH = hashlib.sha256(b"a host's inference key").hexdigest()
+HOST_KEY, OTHER_KEY = a_key("the host"), a_key("another host")
+TWO_LINES = f"{HASH}\n{HOST_KEY}\n"
+ERRORS = "a line the enrolment's program wrote to its error stream\n"
+# The public half of the pair the stand-in `ssh-keygen` makes.
+PAIR = a_key("the owner's pair").split()[1]
+# What `StartSession` answers. Its values hold what a shell and `ssh` would each read as their own.
+SESSION = {
+    "SessionId": "owner-" + hashlib.sha256(b"a session").hexdigest()[:17],
+    "StreamUrl": "wss://ssmmessages.example.com/v1/data-channel/a-stand-in?role=publish_subscribe&cell=%2Fa%h",
+    "TokenValue": "a-stand-in+for/the%2Ftoken=of'a\"session`$HOME",
+}
+# What the plugin and `ssh` write of their own, and what the command wrote on the host.
+PLUGIN_ERRORS = "a line the plugin wrote to its error stream\n"
+PLUGIN_SAYS = "Cannot perform start session: a line the plugin wrote in place of a connection\n"
+SSH_ERRORS = "debug1: a line ssh wrote to its error stream\r\n"
+OUTPUT = "what the command wrote on the host\n"
+COMMAND_ERRORS = "what the command wrote to its error stream on the host\n"
+
+# The three programs: `python stand-in <program> <folder> <arguments>`. Each appends what it was
+# started with to the file of its name in the folder, and reads the host's state in `host.json`.
+STAND_IN = r"""
+import json
+import os
+import subprocess
+import sys
+
+program, state, *arguments = sys.argv[1:]
+with open(os.path.join(state, "host.json")) as held:
+    host = json.load(held)
+
+
+def seen(**more):
+    with open(os.path.join(state, program), "a") as record:
+        record.write(json.dumps({"arguments": arguments, "environment": dict(os.environ), **more}) + "\n")
+
+
+def fail(said):
+    sys.stderr.write(host["ssh_errors"] + said + "\r\n")
+    sys.exit(255)
+
+
+if program == "ssh-keygen":
+    private = arguments[arguments.index("-f") + 1]
+    os.umask(0o077)
+    with open(private, "w") as half:
+        half.write("the private half of a stand-in pair\n")
+    with open(private + ".pub", "w") as half:
+        half.write("ssh-" + arguments[arguments.index("-t") + 1] + " " + host["pair"] + "\n")
+    seen()
+elif program == "session-manager-plugin":
+    seen()
+    sys.stderr.write(host["plugin_errors"])
+    sys.stdout.write("SSH-2.0-a-stand-in\r\n" if host["relays"] else host["plugin_says"])
+else:
+    options = dict(word.split("=", 1) for flag, word in zip(arguments, arguments[1:]) if flag == "-o")
+    with open(options["UserKnownHostsFile"]) as file:
+        known = file.read()
+    with open(arguments[arguments.index("-i") + 1] + ".pub") as file:
+        offered = file.read().strip()
+    seen(known_hosts=known, offered=offered)
+    # As OpenSSH reads a proxy command: `%%` is one `%`, any other `%` is a token of its own.
+    proxy, rest = "", options["ProxyCommand"]
+    while "%" in rest:
+        before, _, rest = rest.partition("%")
+        if not rest.startswith("%"):
+            fail("percent_expand: unknown key")
+        proxy, rest = proxy + before + "%", rest[1:]
+    answer = subprocess.run(
+        ["/bin/sh", "-c", "exec " + proxy + rest], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE
+    ).stdout
+    if not answer.startswith(b"SSH-2.0-"):
+        fail("Connection closed by UNKNOWN port 65535")
+    if known != options["HostKeyAlias"] + " " + host["key"] + "\n":
+        fail("@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\r\nHost key verification failed.")
+    if offered not in host["admitted"]:
+        fail(options["User"] + "@" + arguments[-3] + ": Permission denied (publickey).")
+    if options.get("LogLevel") == "VERBOSE":
+        sys.stderr.write("Authenticated to " + options["HostKeyAlias"] + " (via proxy) using \"publickey\".\r\n")
+    sys.stdout.write(host["output"])
+    sys.stderr.write(host["ssh_errors"] + host["errors"])
+    sys.exit(host["status"])
+"""
+
+
 def tags(**values: str) -> list[dict[str, str]]:
     return [{"Key": key.replace("_", "-"), "Value": value} for key, value in values.items()]
 
@@ -90,6 +194,31 @@ def refusal(code: str, status: int = 400, message: str = MESSAGE) -> ClientError
     """An error EC2 answers with: its code, the HTTP status, and a message of its own."""
     answer: Any = {"Error": {"Code": code, "Message": message}, "ResponseMetadata": {"HTTPStatusCode": status}}
     return ClientError(answer, "RunInstances")
+
+
+def invocation(status: str, details: str | None = None, *, code: int = -1, output: str = "") -> dict[str, Any]:
+    """What a read of an enrolment's invocation answers."""
+    return {
+        "Status": status,
+        "StatusDetails": status if details is None else details,
+        "ResponseCode": code,
+        "StandardOutputContent": output,
+        "StandardErrorContent": ERRORS,
+    }
+
+
+class Read(dict[str, Any]):
+    """An invocation as the module reads it: `fields` holds each field it looked at."""
+
+    fields: list[str]
+
+    def __getitem__(self, field: str, /) -> Any:
+        self.fields.append(field)
+        return super().__getitem__(field)
+
+    def get(self, field: object, default: Any = None, /) -> Any:
+        self.fields.append(str(field))
+        return super().get(field, default)
 
 
 def send(number: int) -> None:
@@ -329,14 +458,80 @@ class Wired(Ec2):
 
 
 class Ssm:
+    """Systems Manager. `sends` holds what the next sends of a command answer in place of one, and
+    `reads` what the reads of an invocation answer, in turn, the last one from then on: by default
+    an invocation that is not shown at first, is pending, in progress, then ended with the two
+    lines. `opening` is what the next opening of a session raises."""
+
     def __init__(self) -> None:
         # The enrolment document, and the stage's other one.
         self.documents = [DOCUMENT_NAME, "rhi-host-ssh"]
+        self.meta = SimpleNamespace(region_name=REGION)
+        self.log: list[tuple[str, dict[str, Any]]] = []
+        self.during: dict[str, Any] = {}
+        self.sends: list[Exception] = []
+        self.reads: list[Any] = [
+            refusal("InvocationDoesNotExist"),
+            invocation("Pending"),
+            invocation("InProgress", "In Progress"),
+            invocation("Success", code=0, output=TWO_LINES),
+        ]
+        self.fields: list[str] = []
+        self.session = dict(SESSION)
+        self.opening: Exception | None = None
+
+    def _called(self, method: str, arguments: dict[str, Any]) -> None:
+        self.log.append((method, arguments))
+        if method in self.during:
+            self.during.pop(method)()
+
+    def calls(self, method: str) -> list[dict[str, Any]]:
+        return [arguments for name, arguments in self.log if name == method]
 
     def list_documents(self, *, Filters: list[dict[str, Any]]) -> dict[str, Any]:
         wanted = {each["Key"]: each["Values"] for each in Filters}
         assert wanted["Owner"] == ["Self"]
         return {"DocumentIdentifiers": [{"Name": name} for name in self.documents if name in wanted["Name"]]}
+
+    def send_command(self, *, DocumentName: str, InstanceIds: list[str]) -> dict[str, Any]:
+        self._called("send_command", {"DocumentName": DocumentName, "InstanceIds": InstanceIds})
+        if self.sends:
+            raise self.sends.pop(0)
+        return {"Command": {"CommandId": an_id("command", str(len(self.log)))}}
+
+    def get_command_invocation(self, *, CommandId: str, InstanceId: str) -> dict[str, Any]:
+        self._called("get_command_invocation", {"CommandId": CommandId, "InstanceId": InstanceId})
+        answer = self.reads[0] if len(self.reads) == 1 else self.reads.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        read = Read(answer)
+        read.fields = self.fields
+        return read
+
+    def start_session(self, **asked: Any) -> dict[str, Any]:
+        self._called("start_session", asked)
+        if self.opening is not None:
+            raise self.opening
+        return self.session | {"ResponseMetadata": {"RequestId": MESSAGE}}
+
+
+class InstanceConnect:
+    """EC2 Instance Connect: `pushed` holds each push, which the host then admits unless `admits`
+    is off, as after its 60 seconds. `answers` holds what the next pushes raise."""
+
+    def __init__(self, world: World) -> None:
+        self.world = world
+        self.pushed: list[dict[str, str]] = []
+        self.answers: list[Exception] = []
+        self.admits = True
+
+    def send_ssh_public_key(self, *, InstanceId: str, InstanceOSUser: str, SSHPublicKey: str) -> dict[str, Any]:
+        self.pushed.append({"InstanceId": InstanceId, "InstanceOSUser": InstanceOSUser, "SSHPublicKey": SSHPublicKey})
+        if self.answers:
+            raise self.answers.pop(0)
+        if self.admits and InstanceOSUser == "ubuntu":
+            self.world.set(admitted=[*self.world.host["admitted"], SSHPublicKey])
+        return {"Success": True, "RequestId": MESSAGE}
 
 
 class World:
@@ -345,14 +540,37 @@ class World:
     def __init__(
         self, programs: Path, *, plugin: str | None = "1.2.764.0", without: str = "", ec2: Ec2 | None = None
     ) -> None:
+        # Where the programs record what they were started with, and where the module's temporary
+        # folder is made (the fixture `programs`).
+        self.state, self.temporary = programs.parent / "state", programs.parent / "temporary"
+        shutil.rmtree(self.state, ignore_errors=True)
+        self.state.mkdir()
+        (self.state / "stand-in").write_text(STAND_IN)
         for program in programs.iterdir():
             program.unlink()
-        lines = {"ssh": "exit 0", "ssh-keygen": "exit 0", hosts_fixture.PLUGIN: f"echo {plugin}"}
-        for name, line in lines.items():
+        for name in ("ssh", "ssh-keygen", hosts_fixture.PLUGIN):
             if name != without and (name != hosts_fixture.PLUGIN or plugin is not None):
-                (programs / name).write_text(f"#!/bin/sh\n{line}\n")
+                version = f'[ "$1" = --version ] && echo {plugin} && exit 0\n' if name == hosts_fixture.PLUGIN else ""
+                run = f"exec '{sys.executable}' -I -S '{self.state}/stand-in' {name} '{self.state}' \"$@\""
+                (programs / name).write_text(f"#!/bin/sh\n{version}{run}\n")
                 (programs / name).chmod(0o755)
+        # The host as the programs meet it: the key it presents, the keys it admits, whether the
+        # plugin relays to it, and what the command writes and exits with.
+        self.host: dict[str, Any] = {}
+        self.set(
+            pair=PAIR,
+            key=HOST_KEY,
+            admitted=[],
+            relays=True,
+            plugin_errors=PLUGIN_ERRORS,
+            plugin_says=PLUGIN_SAYS,
+            ssh_errors=SSH_ERRORS,
+            output=OUTPUT,
+            errors=COMMAND_ERRORS,
+            status=0,
+        )
         self.ssm = Ssm()
+        self.connect = InstanceConnect(self)
         self.region: str | None = REGION
         self.credentials: object | None = object()
         self.now = 0.0
@@ -370,7 +588,18 @@ class World:
         return self.credentials
 
     def client(self, service: str) -> Any:
-        return {"ec2": self.ec2, "ssm": self.ssm}[service]
+        return {"ec2": self.ec2, "ssm": self.ssm, "ec2-instance-connect": self.connect}[service]
+
+    # The host, and what the programs saw.
+
+    def set(self, **changes: Any) -> None:
+        self.host |= changes
+        (self.state / "host.json").write_text(json.dumps(self.host))
+
+    def seen(self, program: str) -> list[dict[str, Any]]:
+        """What each start of a program recorded: its arguments, its environment, and more for `ssh`."""
+        record = self.state / program
+        return [json.loads(line) for line in record.read_text().splitlines()] if record.exists() else []
 
     # The clock.
 
@@ -398,6 +627,9 @@ def programs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     folder = tmp_path / "programs"
     folder.mkdir()
     monkeypatch.setenv("PATH", str(folder))
+    # Where a temporary folder is made: one of the test's own, which holds nothing else.
+    (tmp_path / "temporary").mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "temporary"))
     return folder
 
 
@@ -701,40 +933,58 @@ def test_every_launched_instance_is_terminated(programs: Path) -> None:
     assert not world.ec2.calls("run_instances")
 
 
+SENTENCES = {
+    *Refusal,
+    *(getattr(hosts_fixture, name) for name in ("READY", "INTERRUPTED", "NOT_ENDED", "UNSETTLED", "NO_ARGUMENT")),
+}
+STEP = re.compile(
+    r"(machine|fixture|earlier hosts|launch|running|hosts): "
+    r"(ok|refused|capacity_unavailable|launch_failed|placement_wrong|\d+ ended) in \d+\.\d s( \([A-Za-z]+\))?"
+    rf"|enrol: (ok|{'|'.join(EnrolCause)}) in \d+\.\d s( \([A-Za-z]+\))?"
+    rf"|connect: ({'|'.join(Outcome)}) in \d+\.\d s( \([A-Za-z]+\))?"
+)
+
+
+def said(capsys: pytest.CaptureFixture[str], world: World) -> list[str]:
+    """The lines a run printed: fixed sentences and steps, which hold nothing of what the stand-ins
+    answered with, wrote or were given."""
+    captured = capsys.readouterr()
+    text = captured.out + captured.err
+    secrets = {
+        REGION,
+        MESSAGE,
+        NAMED,
+        PUBLIC_ADDRESS,
+        NETWORK,
+        BUILD_GROUP,
+        *SEATS.values(),
+        *SUBNETS,
+        *world.launch_ids(),
+        HASH,
+        *HOST_KEY.split(),
+        *OTHER_KEY.split(),
+        PAIR,
+        *SESSION.values(),
+        *(stream.strip() for stream in (ERRORS, PLUGIN_ERRORS, PLUGIN_SAYS, SSH_ERRORS, OUTPUT, COMMAND_ERRORS)),
+        "Permission denied",
+        "verification failed",
+        str(world.temporary),
+    }
+    for instance in world.ec2.instances.values():
+        secrets |= {instance["InstanceId"], instance.get("PrivateIpAddress", MESSAGE)}
+    secrets |= {call["CommandId"] for call in world.ssm.calls("get_command_invocation")}
+    assert not [secret for secret in secrets if secret in text]
+    lines = text.splitlines()
+    assert lines
+    assert not [line for line in lines if line not in SENTENCES and not STEP.fullmatch(line)]
+    return lines
+
+
 def test_nothing_identifying_is_printed(
     programs: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    sentences = {
-        *Refusal,
-        *(getattr(hosts_fixture, name) for name in ("READY", "INTERRUPTED", "NOT_ENDED", "UNSETTLED", "NO_ARGUMENT")),
-    }
-    step = re.compile(
-        r"(machine|fixture|earlier hosts|launch|running|hosts): "
-        r"(ok|refused|capacity_unavailable|launch_failed|placement_wrong|\d+ ended) in \d+\.\d s( \([A-Za-z]+\))?"
-    )
-
     def printed(world: World) -> list[str]:
-        """What a run printed, which holds nothing of what the stand-ins answered with."""
-        captured = capsys.readouterr()
-        text = captured.out + captured.err
-        secrets = {
-            REGION,
-            MESSAGE,
-            NAMED,
-            PUBLIC_ADDRESS,
-            NETWORK,
-            BUILD_GROUP,
-            *SEATS.values(),
-            *SUBNETS,
-            *world.launch_ids(),
-        }
-        for instance in world.ec2.instances.values():
-            secrets |= {instance["InstanceId"], instance.get("PrivateIpAddress", MESSAGE)}
-        assert not [secret for secret in secrets if secret in text]
-        lines = text.splitlines()
-        assert lines
-        assert not [line for line in lines if line not in sentences and not step.fullmatch(line)]
-        return lines
+        return said(capsys, world)
 
     # A launch by a spike's script, with a leftover.
     world = World(programs)
@@ -892,6 +1142,384 @@ def test_nothing_identifying_is_printed(
     assert world.main() == 128 + signal.SIGINT
     assert not world.ec2.alive()
     assert printed(world)[-2:] == ["hosts: 1 ended in 0.0 s", hosts_fixture.INTERRUPTED]
+
+
+def enrolled(world: World, wait: float = 10.0) -> hosts_fixture.Enrolment:
+    """One attempt of an enrolment, on a host the script has just launched."""
+    with world.script() as script:
+        return script.enrol(script.launch(), wait)
+
+
+def test_the_two_lines(programs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # One command of the document, sent to the instance by its ID and with nothing else, then its
+    # invocation read every second: not shown yet, pending, in progress, ended with the two lines.
+    world = World(programs)
+    with world.script() as script:
+        host = script.launch()
+        enrolment = script.enrol(host, 10.0)
+        # It asked nothing of EC2: the instance is still pending, as when S14 sends.
+        assert world.ec2.instances[host.instance]["State"]["Name"] == "pending"
+        assert all(call["InstanceIds"] is None for call in world.ec2.calls("describe_instances"))
+    (sent,) = world.ssm.calls("send_command")
+    assert sent == {"DocumentName": "rhi-host-enrol", "InstanceIds": [host.instance]}
+    reads = world.ssm.calls("get_command_invocation")
+    assert len(reads) == 4
+    assert {call["InstanceId"] for call in reads} == {host.instance}
+    assert world.sleeps == [1.0, 1.0, 1.0]
+    assert (enrolment.ok, enrolment.cause) == (True, None)
+    assert (enrolment.key_hash, enrolment.host_key) == (HASH, HOST_KEY)
+    # The moment it was sent, and the moment of the first read that showed it in progress.
+    assert (enrolment.sent, enrolment.delivered) == (0.0, 2.0)
+    # Only the standard output was read: the error stream holds anything, and is not looked at.
+    assert "StandardOutputContent" in world.ssm.fields
+    assert "StandardErrorContent" not in world.ssm.fields
+
+    def ending(answer: Any, wait: float = 10.0) -> tuple[hosts_fixture.Enrolment, World]:
+        world = World(programs)
+        world.ssm.reads = [answer]
+        return enrolled(world, wait), world
+
+    # Anything but exactly the two lines, each ended by one newline, is malformed, and gives neither.
+    for output in (
+        f"{HASH}\n",
+        f"{TWO_LINES}{HOST_KEY}\n",
+        f"{HASH[:63]}\n{HOST_KEY}\n",
+        f"{HASH.upper()}\n{HOST_KEY}\n",
+        f"{HASH}\n{HOST_KEY.replace('ssh-ed25519', 'ssh-rsa')}\n",
+        f"{HASH}\n{HOST_KEY} a-comment\n",
+        f"{TWO_LINES}\n",
+        TWO_LINES[:-1],
+        TWO_LINES.replace("\n", "\r\n"),
+        f"\n{TWO_LINES}",
+        "",
+    ):
+        enrolment, _ = ending(invocation("Success", code=0, output=output))
+        assert enrolment.cause is EnrolCause.MALFORMED, output
+        assert (enrolment.ok, enrolment.key_hash, enrolment.host_key) == (False, "", ""), output
+
+    # Each end of an invocation, as its status details give it, and a script that failed, with its
+    # exit code: the two lines of an invocation that did not end in success are not read.
+    for answer, cause, exit_code in (
+        (invocation("Failed", "Undeliverable"), EnrolCause.UNDELIVERABLE, None),
+        (invocation("TimedOut", "Delivery Timed Out"), EnrolCause.DELIVERY_TIMED_OUT, None),
+        (invocation("TimedOut", "Execution Timed Out", output=TWO_LINES), EnrolCause.EXECUTION_TIMED_OUT, None),
+        (invocation("Cancelled"), EnrolCause.CANCELLED, None),
+        (invocation("Failed", code=1), EnrolCause.SCRIPT_FAILED, 1),
+        (invocation("Failed", code=3, output=TWO_LINES), EnrolCause.SCRIPT_FAILED, 3),
+        (invocation("Failed", "Terminated"), EnrolCause.OTHER, None),
+        (invocation("TimedOut"), EnrolCause.OTHER, None),
+    ):
+        enrolment, _ = ending(answer)
+        assert (enrolment.cause, enrolment.exit_code, enrolment.key_hash) == (cause, exit_code, ""), answer
+        assert enrolment.delivered == enrolment.sent
+
+    # No end within the wait: an invocation that is never shown, which is what a read answers at
+    # first, one that stays pending or in progress, and reads that fail. Each is read every second
+    # until the wait has passed.
+    for answer, delivered in (
+        (refusal("InvocationDoesNotExist"), False),
+        (invocation("Pending"), False),
+        (invocation("Delayed"), False),
+        (invocation("InProgress", "In Progress"), True),
+        (refusal("ThrottlingException"), False),
+    ):
+        enrolment, world = ending(answer, wait=4.0)
+        assert enrolment.cause is EnrolCause.NO_RESULT, answer
+        assert world.sleeps == [1.0] * 4, answer
+        assert len(world.ssm.calls("get_command_invocation")) == 5, answer
+        assert enrolment.delivered == (enrolment.sent if delivered else None), answer
+
+    # A send that is refused, because the instance is not one Run Command can reach, and one that
+    # fails otherwise: nothing is read.
+    for answer, cause in (
+        (refusal("InvalidInstanceId"), EnrolCause.SEND_REFUSED),
+        (refusal("AccessDeniedException"), EnrolCause.SEND_FAILED),
+        (refusal("InternalServerError", 500), EnrolCause.SEND_FAILED),
+        (ReadTimeoutError(endpoint_url="https://ssm.example.com"), EnrolCause.SEND_FAILED),
+    ):
+        world = World(programs)
+        world.ssm.sends = [answer]
+        enrolment = enrolled(world)
+        assert (enrolment.cause, enrolment.delivered) == (cause, None), answer
+        assert not world.ssm.calls("get_command_invocation"), answer
+
+    # An attempt is one submission. Through the SDK's own client, a send that Systems Manager took
+    # and whose answer was lost is not sent again by the SDK: that would be a second command.
+    wire: list[str] = []
+
+    def lost(_transport: object, request: Any) -> NoReturn:
+        target = request.headers["X-Amz-Target"]
+        wire.append(target.decode() if isinstance(target, bytes) else target)
+        raise ReadTimeoutError(endpoint_url="https://ssm.example.com")
+
+    monkeypatch.setattr(URLLib3Session, "send", lost)
+    sdk = Session().create_client("ssm", region_name=REGION, config=Config(signature_version=UNSIGNED))
+    world = World(programs)
+    world.ssm.meta, world.ssm.send_command = sdk.meta, sdk.send_command
+    assert enrolled(world).cause is EnrolCause.SEND_FAILED
+    assert wire == ["AmazonSSM.SendCommand"]
+
+
+def options_of(arguments: list[str]) -> dict[str, str]:
+    """The options of an `ssh` command line, each given as `-o name=value`."""
+    return dict(word.split("=", 1) for flag, word in itertools.pairwise(arguments) if flag == "-o")
+
+
+def test_the_connection(programs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RHI_TEST_OWN", "the process's own environment")
+    world = World(programs)
+    with world.script() as script:
+        host = script.launch()
+        connection = script.ssh(host, HOST_KEY, "-v uname")
+        folder = script.folder
+        assert folder is not None
+    assert (connection.outcome, connection.status, connection.output) == (Outcome.RAN, 0, OUTPUT.encode())
+
+    # The command line of `ssh`: no configuration file, batch mode, one identity, no shared
+    # connection, and a known-hosts file of the folder that holds the enrolment's key and no other.
+    (ssh,) = world.seen("ssh")
+    arguments, options = ssh["arguments"], options_of(ssh["arguments"])
+    assert arguments[:2] == ["-F", "none"]
+    assert arguments[-3:] == ["rhi-host", "--", "-v uname"]
+    assert arguments.count("-i") == 1
+    identity = Path(arguments[arguments.index("-i") + 1])
+    assert (options["BatchMode"], options["IdentitiesOnly"], options["IdentityAgent"]) == ("yes", "yes", "none")
+    assert (options["ControlMaster"], options["ControlPath"]) == ("no", "none")
+    assert (options["StrictHostKeyChecking"], options["HostKeyAlias"], options["User"]) == ("yes", "rhi-host", "ubuntu")
+    assert options["GlobalKnownHostsFile"] == os.devnull
+    assert identity.parent == Path(options["UserKnownHostsFile"]).parent == folder
+    assert ssh["known_hosts"] == f"rhi-host {HOST_KEY}\n"
+
+    # The pair is one `ssh-keygen` made, of type ed25519 and with no passphrase, and its public half
+    # is what was pushed, for the user `ubuntu`.
+    (keygen,) = world.seen("ssh-keygen")
+    made = dict(zip(keygen["arguments"][1::2], keygen["arguments"][2::2], strict=False))
+    assert (made["-t"], made["-N"], made["-f"]) == ("ed25519", "", str(identity))
+    assert ssh["offered"] == f"ssh-ed25519 {PAIR}"
+    assert world.connect.pushed == [
+        {"InstanceId": host.instance, "InstanceOSUser": "ubuntu", "SSHPublicKey": ssh["offered"]}
+    ]
+
+    # The session is opened by the owner's client, with AWS's document and port 22 named in the
+    # call, and the plugin is started with it as `ssh`'s proxy command, in the process's environment.
+    assert world.ssm.calls("start_session") == [
+        {"Target": host.instance, "DocumentName": "AWS-StartSSHSession", "Parameters": {"portNumber": ["22"]}}
+    ]
+    (plugin,) = world.seen(hosts_fixture.PLUGIN)
+    material, *rest = plugin["arguments"]
+    assert json.loads(material) == SESSION
+    assert rest == [REGION, "StartSession"]
+    assert plugin["environment"]["RHI_TEST_OWN"] == "the process's own environment"
+
+    # A caller gives another client, another document with its parameters, and another environment:
+    # the owner's client then opens nothing.
+    for parameters, asked in (({}, {}), ({"portNumber": ["2222"]}, {"Parameters": {"portNumber": ["2222"]}})):
+        world = World(programs)
+        other = Ssm()
+        other.meta.region_name = "xx-elsewhere-1"
+        other.session = {name: f"another-{value}" for name, value in SESSION.items()}
+        given = {"PATH": os.environ["PATH"], "RHI_TEST_GIVEN": "what the caller gave"}
+        with world.script() as script:
+            host = script.launch()
+            connection = script.ssh(
+                host, HOST_KEY, "true", ssm=other, document="rhi-host-ssh", parameters=parameters, environment=given
+            )
+        assert connection.outcome is Outcome.RAN
+        assert other.calls("start_session") == [{"Target": host.instance, "DocumentName": "rhi-host-ssh"} | asked]
+        assert not world.ssm.calls("start_session")
+        (plugin,) = world.seen(hosts_fixture.PLUGIN)
+        assert json.loads(plugin["arguments"][0]) == other.session
+        assert plugin["arguments"][1:] == ["xx-elsewhere-1", "StartSession"]
+        assert plugin["environment"]["RHI_TEST_GIVEN"] == "what the caller gave"
+        assert "RHI_TEST_OWN" not in plugin["environment"]
+        assert "RHI_TEST_OWN" not in world.seen("ssh")[0]["environment"]
+
+    # The four outcomes, from what `ssh` and the plugin wrote and how `ssh` ended. A command that
+    # fails ran, and gives its status. A host that no longer admits the key pushed, as after its 60
+    # seconds, refused it. A host that presents another key than the enrolment's has changed. A
+    # plugin that relays nothing connected nothing.
+    def outcome(change: Any) -> hosts_fixture.Connection:
+        world = World(programs)
+        change(world)
+        with world.script() as script:
+            return script.ssh(script.launch(), HOST_KEY, "true")
+
+    failed = outcome(lambda world: world.set(status=3))
+    assert (failed.outcome, failed.status, failed.output) == (Outcome.RAN, 3, OUTPUT.encode())
+    for change, ended in (
+        (lambda world: setattr(world.connect, "admits", False), Outcome.KEY_REFUSED),
+        (lambda world: world.set(key=OTHER_KEY), Outcome.HOST_KEY_CHANGED),
+        (lambda world: world.set(relays=False), Outcome.NOT_CONNECTED),
+        # A command that wrote the same words as `ssh` does ran, whatever it ended with: `ssh`
+        # wrote before it that the host admitted the key.
+        (lambda world: world.set(errors="Permission denied (publickey).", status=1), Outcome.RAN),
+        (lambda world: world.set(errors="Permission denied (publickey).", status=255), Outcome.RAN),
+    ):
+        connection = outcome(change)
+        assert connection.outcome is ended
+        if ended is not Outcome.RAN:
+            assert (connection.status, connection.output) == (None, b"")
+
+    # A push or an opening that fails connected nothing, and `ssh` is not started.
+    for change in (
+        lambda world: world.connect.answers.append(refusal("AuthException", 403)),
+        lambda world: setattr(world.ssm, "opening", refusal("TargetNotConnected")),
+    ):
+        world = World(programs)
+        change(world)
+        with world.script() as script:
+            assert script.ssh(script.launch(), HOST_KEY, "true").outcome is Outcome.NOT_CONNECTED
+        assert not world.seen("ssh")
+
+    # Each connection has a pair and a known-hosts file of its own, in the one folder, and a key
+    # that is not one an enrolment read is no host's.
+    world = World(programs)
+    with world.script() as script:
+        host = script.launch()
+        script.ssh(host, HOST_KEY, "true")
+        script.ssh(host, HOST_KEY, "true")
+        with pytest.raises(ValueError, match="enrolment"):
+            script.ssh(host, f"{HOST_KEY}\nrhi-host {OTHER_KEY}", "true")
+    first, second = (options_of(seen["arguments"]) for seen in world.seen("ssh"))
+    assert first["UserKnownHostsFile"] != second["UserKnownHostsFile"]
+    assert Path(first["UserKnownHostsFile"]).parent == Path(second["UserKnownHostsFile"]).parent
+    assert len({push["InstanceId"] for push in world.connect.pushed}) == 1
+    assert len(world.connect.pushed) == 2
+
+
+def test_nothing_of_an_enrolment_or_a_connection_is_printed(programs: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    def folders(world: World) -> list[Path]:
+        return list(world.temporary.iterdir())
+
+    # An enrolment and a connection by a spike's script. While it runs, the key pairs and the
+    # known-hosts file are in one folder that only the owner can read; afterwards it is gone. What
+    # an enrolment and a connection return does not show what they hold.
+    world = World(programs)
+    with world.script() as script:
+        host = script.launch()
+        assert script.folder is None, "the folder is made when a connection first needs it"
+        enrolment = script.enrol(host, 10.0)
+        connection = script.ssh(host, enrolment.host_key, "true")
+        script.ssh(host, enrolment.host_key, "true")
+        (folder,) = folders(world)
+        assert folder == script.folder
+        assert stat.S_IMODE(folder.stat().st_mode) == 0o700
+        assert len(list(folder.iterdir())) == 6, "two pairs and two known-hosts files"
+    assert connection.output == OUTPUT.encode()
+    assert not [held for held in (HASH, HOST_KEY) if held in repr(enrolment)]
+    assert OUTPUT.strip() not in repr(connection)
+    assert not folders(world)
+    assert [line.partition(" in ")[0] for line in said(capsys, world)] == [
+        "machine: ok",
+        "fixture: ok",
+        "earlier hosts: 0 ended",
+        "launch: ok",
+        "enrol: ok",
+        "connect: ran",
+        "connect: ran",
+        "hosts: 1 ended",
+    ]
+
+    # Run alone: each step with its outcome and its seconds, in order, and the host terminated.
+    world = World(programs)
+    assert world.main() == 0
+    assert not world.ec2.alive()
+    assert not folders(world)
+    assert said(capsys, world) == [
+        "machine: ok in 0.0 s",
+        "fixture: ok in 0.0 s",
+        "earlier hosts: 0 ended in 0.0 s",
+        "launch: ok in 0.0 s",
+        "running: ok in 2.0 s",
+        "enrol: ok in 3.0 s",
+        "connect: ran in 0.0 s",
+        "hosts: 1 ended in 0.0 s",
+        hosts_fixture.READY,
+    ]
+
+    # A host that has just started running is not one Run Command can reach yet: the check sends
+    # again, a line for each attempt, and gives up after a time.
+    world = World(programs)
+    world.ssm.sends = [refusal("InvalidInstanceId")] * 2
+    assert world.main() == 0
+    lines = said(capsys, world)
+    assert lines[5:8] == ["enrol: send_refused in 0.0 s (ClientError)"] * 2 + ["enrol: ok in 3.0 s"]
+    assert world.sleeps.count(hosts_fixture.ENROL_EVERY) == 2
+
+    world = World(programs)
+    world.ssm.sends = [refusal("InvalidInstanceId")] * 10**3
+    assert world.main() == 1
+    lines = said(capsys, world)
+    assert lines[-2:] == ["enrol: send_refused in 0.0 s (ClientError)", "hosts: 1 ended in 0.0 s"]
+    assert hosts_fixture.REGISTER_TIMEOUT <= world.now < 2 * hosts_fixture.REGISTER_TIMEOUT
+    assert not world.ec2.alive()
+
+    # Failures, whose answers carry a hash, a host key, a session, the service's message and the
+    # error streams of the program, of the plugin and of `ssh`: the step, its outcome and the class
+    # name of an error of the SDK, the check failed, the host ended and the folder gone.
+    for change, step in (
+        (
+            lambda world: world.ssm.sends.append(refusal("AccessDeniedException", 403)),
+            "enrol: send_failed in 0.0 s (ClientError)",
+        ),
+        (
+            lambda world: setattr(world.ssm, "reads", [invocation("Failed", code=1, output=TWO_LINES)]),
+            "enrol: script_failed in 0.0 s",
+        ),
+        (lambda world: setattr(world.ssm, "reads", [invocation("Success", output=HASH)]), "enrol: malformed in 0.0 s"),
+        (
+            lambda world: setattr(world.ssm, "reads", [refusal("ThrottlingException")]),
+            "enrol: no_result in 75.0 s (ClientError)",
+        ),
+        # An invocation that is never shown is no error of a read: the step names none.
+        (
+            lambda world: setattr(world.ssm, "reads", [refusal("InvocationDoesNotExist")]),
+            "enrol: no_result in 75.0 s",
+        ),
+        (lambda world: setattr(world.connect, "admits", False), "connect: key_refused in 0.0 s"),
+        (lambda world: world.set(key=OTHER_KEY), "connect: host_key_changed in 0.0 s"),
+        (lambda world: world.set(relays=False), "connect: not_connected in 0.0 s"),
+        (lambda world: world.set(status=1), "connect: ran in 0.0 s"),
+        (
+            lambda world: world.connect.answers.append(refusal("AuthException", 403)),
+            "connect: not_connected in 0.0 s (ClientError)",
+        ),
+        (
+            lambda world: setattr(world.ssm, "opening", refusal("TargetNotConnected")),
+            "connect: not_connected in 0.0 s (ClientError)",
+        ),
+    ):
+        world = World(programs)
+        change(world)
+        assert world.main() == 1, step
+        assert said(capsys, world)[-2:] == [step, "hosts: 1 ended in 0.0 s"]
+        assert not world.ec2.alive(), step
+        assert not folders(world), step
+
+    # The folder is removed after a script that raises too, and after one a signal interrupts while
+    # the session is opened, once the pair and the known-hosts file are made: here a real SIGINT.
+    world = World(programs)
+    with pytest.raises(ZeroDivisionError), world.script() as script:
+        script.ssh(script.launch(), HOST_KEY, "true")
+        assert folders(world)
+        raise ZeroDivisionError
+    assert not folders(world)
+    said(capsys, world)
+
+    world = World(programs)
+    held: list[int] = []
+
+    def interrupt() -> None:
+        held.extend(stat.S_IMODE(folder.stat().st_mode) for folder in folders(world))
+        held.extend(len(list(folder.iterdir())) for folder in folders(world))
+        send(signal.SIGINT)
+
+    world.ssm.during["start_session"] = interrupt
+    assert world.main() == 128 + signal.SIGINT
+    assert held == [0o700, 3], "the folder held the pair and the known-hosts file when the signal came"
+    assert not folders(world)
+    assert not world.ec2.alive()
+    assert said(capsys, world)[-2:] == ["hosts: 1 ended in 0.0 s", hosts_fixture.INTERRUPTED]
 
 
 def test_an_mfa_code_is_asked_hidden_or_not_at_all(
