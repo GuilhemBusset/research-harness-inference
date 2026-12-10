@@ -13,7 +13,10 @@ stack, the observability stack and the access stack then import nothing, and eac
 every stack it imported from (`PARKED_ORDER`). The pools stack still imports from the network stack
 and the observability stack, and keeps the exports of theirs it imported unparked
 (`rhi.pools.stack`); the guardrails stack reads the pools stack through outputs, not exports.
-`tests/synth/test_parked.py` holds the rule over both syntheses.
+The hosts stack imports the VPC's ID, which parking keeps under the same export, and, unparked, the
+ID of the first zone's private subnet, whose export the pools stack keeps while parked, so it has
+no entry in `PARKED_ORDER`: it deploys last both ways. `tests/synth/test_parked.py` holds the rule
+over both syntheses.
 """
 
 from __future__ import annotations
@@ -25,6 +28,7 @@ import aws_cdk as cdk
 from rhi.access.stack import AccessStack
 from rhi.gateway.stack import GatewayStack
 from rhi.guardrails.stack import GuardrailsStack
+from rhi.hosts.stack import HostsStack
 from rhi.network.stack import NetworkStack
 from rhi.observability.stack import ObservabilityStack
 from rhi.pools.stack import PoolsStack
@@ -101,6 +105,13 @@ class EndpointStage(cdk.Stage):
         if self.guardrails.alarms_gateway is not None:
             # The gateway's error-rate alarm counts in the gateway's log group, by its fixed name.
             self.guardrails.add_dependency(self.gateway, "The gateway's log group exists before its metric filter.")
+        # The agent hosts' part of the stage, in the network's VPC: its seats (`rhi.hosts.stack`).
+        # It is deployed last, unparked and parked: what fails in it fails the execution after the
+        # endpoint's stacks have changed (agent hosts design, sections 4.2 and 8.2).
+        self.hosts = HostsStack(self, "Hosts", config=config, network=self.network)
+        for stack in self.node.children:
+            if isinstance(stack, cdk.Stack) and stack is not self.hosts:
+                self.hosts.add_stack_dependency(stack, "The hosts stack is the last the stage deploys.")
         if config.parked:
             for first, later in PARKED_ORDER.items():
                 for stack in later:

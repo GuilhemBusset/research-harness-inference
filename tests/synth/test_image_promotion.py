@@ -194,4 +194,17 @@ def test_the_role_alone_writes_the_images_and_starts_an_instance(templates: Temp
             # Other roles pass roles of their own stacks; the job's passes the GPU pools' only.
             assert {resource for action, resource, _ in job["allowed"] if action == wanted} == {GPU_ROLES}
             continue
+        if wanted == "ec2:RunInstances":
+            # The execution role of the hosts' image starts its build's instances, and no other
+            # role does (`tests/policy/test_pipeline.py` admits it only for a build): it is the one
+            # role of the app that Image Builder may assume.
+            builders = [
+                (path, role)
+                for path, template in templates.items()
+                for role, resource in template.get("Resources", {}).items()
+                if resource["Type"] == "AWS::IAM::Role"
+                and "imagebuilder.amazonaws.com" in json.dumps(resource["Properties"]["AssumeRolePolicyDocument"])
+            ]
+            assert len(builders) == 1
+            holders = [holder for holder in holders if holder not in builders]
         assert holders == [(PIPELINE_TEMPLATE, job["role"])], wanted

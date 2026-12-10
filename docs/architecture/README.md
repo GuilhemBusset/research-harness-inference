@@ -46,7 +46,7 @@ The numbers match the badges in the picture.
 4. **Merge to main.** Work arrives as GitHub issues, is built by the implement loop and lands as
    a pull request whose `required` check is green. The merge starts CodePipeline: mirror the
    pinned images, synthesize with cdk-nag, publish assets, copy weights, hold while any session
-   is active, deploy the six stacks in order, then verify against the live endpoint. A reporter
+   is active, deploy the seven stacks in order, then verify against the live endpoint. A reporter
    posts `deploy/<stage>` and `verify/<stage>` back as commit statuses.
    [Design, section 8](../design/system-design.md#8-delivery).
 
@@ -56,8 +56,8 @@ alert the instructor through SNS. [Observability and guardrails](observability-a
 
 ## What runs where
 
-The CDK app (`app.py`) builds one pipeline stack and one stage, `Rhi`, of six stacks. The pipeline
-deploys them in the order below; each later stack may use what an earlier one exports.
+The CDK app (`app.py`) builds one pipeline stack and one stage, `Rhi`, of seven stacks. The
+pipeline deploys them in the order below; each later stack may use what an earlier one exports.
 
 | Stack | What it holds | Constructs | Runtime code |
 | --- | --- | --- | --- |
@@ -67,6 +67,7 @@ deploys them in the order below; each later stack may use what an earlier one ex
 | `Rhi-Pools` | Per pool: an Auto Scaling group, its launch template, lifecycle hooks, release parameter and bearer secret. Shared: the internal load balancer, the model-store bucket, the scaler (Lambda and its one-minute schedule), the pool-state and heartbeats tables, the engine contract document | [`src/rhi/pools/`](../../src/rhi/pools/) | [`services/scaler/`](../../services/scaler/), [`services/engine/`](../../services/engine/) |
 | `Rhi-Gateway` | The gateway on ECS Fargate, with an OpenTelemetry collector beside it | [`src/rhi/gateway/`](../../src/rhi/gateway/) | [`services/gateway/`](../../services/gateway/) |
 | `Rhi-Guardrails` | CloudWatch alarms on the fleet, the scaler and the gateway; the SNS alert topic; the AWS budget; cost anomaly detection | [`src/rhi/guardrails/`](../../src/rhi/guardrails/) | none |
+| `Rhi-Hosts` | The agent hosts' seats: two security groups of the VPC, each admitting only itself, with nothing in them yet. The last stack the pipeline deploys | [`src/rhi/hosts/`](../../src/rhi/hosts/) | none |
 | `RhiPipeline` | CodePipeline, its CodeBuild steps, the ECR mirror of upstream images, the reporter of commit statuses | [`src/rhi/pipeline/`](../../src/rhi/pipeline/) | [`scripts/pipeline/`](../../scripts/pipeline/), [`services/reporter/`](../../services/reporter/) |
 
 Code shared by the services is in [`services/common/`](../../services/common/). The stacks name

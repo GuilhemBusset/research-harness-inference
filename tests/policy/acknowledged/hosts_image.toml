@@ -1,0 +1,37 @@
+# What `src/rhi/hosts/image.py` grants the two roles of the image's build, each action on each
+# resource, with its reason. The file's tables hold only what cdk-nag and the wildcard check read,
+# so the inventory is written here as comments. The roles and what they hold beside these grants
+# are those of `src/rhi/hosts/image_roles.py` (`hosts_image_roles.toml`): this module attaches one
+# policy of its own to each, and each statement names a resource of this module by its ARN.
+#
+# The policy attached to the build instance's role, which a build instance and a test instance
+# hold through the profile the infrastructure configuration names:
+# - s3:GetObject on the one object of the image's archive in the bootstrap's bucket, by the key
+#   the asset step publishes it under, and no other object: each component downloads the archive
+#   with Image Builder's S3 download action, on the instance, before it runs its script.
+# - imagebuilder:GetComponent on the build component and on the test component, each by its ARN,
+#   and no other component: Image Builder's tooling reads on the instance the document of each
+#   component of the recipe. AWS's policy for a build instance, EC2InstanceProfileForImageBuilder
+#   (version 12, read on 2026-12-09), grants this action on every resource.
+#
+# The policy attached to the image's execution role:
+# - ec2:RunInstances on the first zone's private subnet and on the build's security group, each
+#   by its ARN in the deploying account and region, under no condition, as AWS's policy holds the
+#   action on a subnet and on a security group: the start of the build instance and of the test
+#   instance in the subnet and with the group the infrastructure configuration names. The role's
+#   own policy grants the rest of a start, and names neither. The group is this module's, carries
+#   no tag rhi-seat and admits nothing, so the role starts nothing in a seat
+#   (tests/policy/test_pipeline.py), and no statement names a launch template.
+#
+# What else AWS's published execution policy asks on the recipe, the components, the
+# infrastructure configuration and the image: nothing. EC2ImageBuilderExecutionPolicy (version 3,
+# read on 2026-12-09) holds two actions of Image Builder, imagebuilder:StartImagePipelineExecution
+# and imagebuilder:TagResource, both on a pipeline of images, which the stage does not have, and
+# no action on a recipe, a component, an infrastructure configuration or an image of Image
+# Builder. Its actions on the image that EC2 holds, the AMI, and on its snapshots are in the
+# role's own policy, by pattern and under Image Builder's tag: the AMI has no ID before a build.
+# So this module grants the execution role the one statement above.
+# That a build runs under these grants is seen only in an account: spike S15 records it.
+#
+# No table: cdk-nag raises no finding on a resource of the module, whose statements each name
+# their resources in full, and no grant allows an action on every resource.

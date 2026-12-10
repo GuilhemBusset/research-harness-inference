@@ -176,7 +176,7 @@ def forwarder() -> Iterator[tuple[str, int]]:
             pass
 
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         try:
             yield "127.0.0.1", server.server_address[1]
         finally:
