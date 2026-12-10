@@ -350,6 +350,10 @@ class Ec2:
         self.clock: Any = lambda: 0.0
         self.shown_at: dict[str, float] = {}
         self.failing_terminations = 0
+        # The seconds an instance is shutting down for, once its termination is taken, before a
+        # read reports it terminated.
+        self.terminates_after = 0.0
+        self.terminated_at: dict[str, float] = {}
         # Whether a read by tag answers with every instance, whatever the filters asked.
         self.unfiltered = False
         self.during: dict[str, Any] = {}
@@ -374,6 +378,12 @@ class Ec2:
         """What EC2 answers of an instance it does not show yet."""
         if not self.shown(name):
             raise refusal("InvalidInstanceID.NotFound", message=f"{MESSAGE} {name}")
+
+    def _settle(self) -> None:
+        """What a read finds: an instance that has shut down is terminated."""
+        for name, at in self.terminated_at.items():
+            if self.clock() >= at:
+                self.instances[name]["State"] = {"Name": "terminated"}
 
     def hold(self, name: str, launch_id: str, state: str = "running") -> str:
         """An instance that was there before the script started. Its ID."""
@@ -444,6 +454,7 @@ class Ec2:
         self, *, InstanceIds: list[str] | None = None, Filters: list[dict[str, Any]] | None = None
     ) -> dict[str, Any]:
         self._called("describe_instances", {"InstanceIds": InstanceIds, "Filters": Filters})
+        self._settle()
         if InstanceIds is None:
             assert Filters is not None
             found = [
@@ -470,6 +481,7 @@ class Ec2:
             self.known(name)
             if self.instances[name]["State"]["Name"] != "terminated":
                 self.instances[name]["State"] = {"Name": "shutting-down"}
+                self.terminated_at.setdefault(name, self.clock() + self.terminates_after)
         return {}
 
 
@@ -1043,6 +1055,28 @@ def test_every_launched_instance_is_terminated(programs: Path) -> None:
         assert world.now - before >= hosts_fixture.LAUNCH_GRACE
     assert not world.ec2.instances
 
+    # EC2 takes a termination at once, and the instance shuts down for a while: the script is told
+    # that nothing is left once EC2 reports terminated each instance it ended, the one an earlier
+    # run left too.
+    world = World(programs)
+    world.ec2.terminates_after = 40.0
+    leftover = world.ec2.hold("leftover", "spike-s12-" + "0" * 32)
+    with world.script() as script:
+        world.now = 30.0
+        assert world.ec2.instances[leftover]["State"]["Name"] == "shutting-down"
+        assert script.end_hosts() and world.now == 40.0
+        script.wait_running(script.launch())
+        before = world.now
+        assert script.end_hosts() and world.now - before == 40.0
+        assert {instance["State"]["Name"] for instance in world.ec2.instances.values()} == {"terminated"}
+        # One that is not terminated in time is left: the script launches nothing more.
+        script.launch()
+        world.ec2.terminates_after = float("inf")
+        before = world.now
+        assert not script.end_hosts()
+        assert world.now - before == hosts_fixture.TERMINATED_TIMEOUT
+    assert not world.ec2.alive()
+
     # What an earlier run of the script left is terminated at the next start, before the launch.
     # An instance of another prefix, a host with no prefix and a terminated one are left alone,
     # even by a read that answers with more than its filters asked.
@@ -1080,8 +1114,8 @@ SENTENCES = {
     *(getattr(hosts_fixture, name) for name in ("READY", "INTERRUPTED", "NOT_ENDED", "UNSETTLED", "NO_ARGUMENT")),
 }
 STEP = re.compile(
-    r"(machine|fixture|earlier hosts|launch|running|hosts): "
-    r"(ok|refused|capacity_unavailable|launch_failed|placement_wrong|\d+ ended) in \d+\.\d s( \([A-Za-z]+\))?"
+    r"(machine|fixture|earlier hosts|launch|running|hosts|terminated): "
+    r"(ok|refused|capacity_unavailable|launch_failed|placement_wrong|\d+ ended|timed_out) in \d+\.\d s( \([A-Za-z]+\))?"
     rf"|enrol: (ok|{'|'.join(EnrolCause)}) in \d+\.\d s( \([A-Za-z]+\))?"
     rf"|connect: ({'|'.join(Outcome)}) in \d+\.\d s( \([A-Za-z]+\))?"
 )
@@ -1626,6 +1660,28 @@ def test_the_connection(programs: Path, tmp_path: Path, monkeypatch: pytest.Monk
             connection = script.ssh(script.launch(), HOST_KEY, "true")
         assert (connection.outcome, connection.opened) == (Outcome.NOT_CONNECTED, None)
         assert not world.seen("ssh")
+
+    # A script with a deadline gives the connection its seconds: an `ssh` that has not ended when
+    # they have passed is killed, which connected nothing, and its session was opened. Here the
+    # machine's own clock, and an `ssh` that would take a minute.
+    world = World(programs)
+    started = world.state / "ssh-started"
+    slow = f"#!/bin/sh\n: > '{started}'\nexec '{sys.executable}' -I -S -c 'import time; time.sleep(60)'\n"
+    (programs / "ssh").write_text(slow)
+    with hosts_fixture.Script("S12", session=world) as script:
+        host, before = script.launch(), time.monotonic()
+        connection = script.ssh(host, HOST_KEY, "true", timeout=1.0)
+        assert 1.0 <= time.monotonic() - before < 10.0
+    assert started.exists()
+    assert (connection.outcome, connection.status, connection.output) == (Outcome.NOT_CONNECTED, None, b"")
+    assert connection.opened is not None and before <= connection.opened < before + 1.0
+    # Seconds that are over before the session is opened start no `ssh`.
+    world = World(programs)
+    world.ssm.during["start_session"] = lambda: world.sleep(7.0)
+    with world.script() as script:
+        connection = script.ssh(script.launch(), HOST_KEY, "true", timeout=5.0)
+    assert (connection.outcome, connection.opened) == (Outcome.NOT_CONNECTED, 7.0)
+    assert not world.seen("ssh")
 
     # Each connection has a pair and a known-hosts file of its own, in the one folder, and a key
     # that is not one an enrolment read is no host's.

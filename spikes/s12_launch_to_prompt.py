@@ -14,32 +14,38 @@ each host as the three functions will:
 
 The same command resumes a run that was interrupted. It does not start while a file under `spikes/`
 holds an uncommitted change (`hosts_record.require_committed`): the run is recorded with the
-checkout's commit.
+checkout's commit, the one it started on. When the checkout's `HEAD` is another by the time the
+rounds are done, nothing is recorded (`MOVED`): the state is kept, and the same command records it
+once that commit is checked out again.
 
 **The sizes** are `DEFAULT_SIZES`, small, medium and large: xlarge is not offered until the owner
 raises its maximum (section 4.1). `--sizes` names others, xlarge among them.
 
-**The rounds.** `ROUNDS` rounds, each of one launch of each size, one after another. A round starts
-no sooner than `ROUND_SECONDS` after the previous one started, by the machine's UTC clock, so that
-thirty rounds span about a day. Every host is in the first seat. Within a round each launch asks
-first for the private subnet after the one the launch before it asked for, and a round begins one
-subnet further than the round before it: over the rounds every size meets every zone in turn, which
-a single count over all the launches would not give when there are as many sizes as zones.
+**The rounds.** `ROUNDS` rounds, each of one launch of each size, one after another. A round starts,
+with the launch call of its first launch, no sooner than `ROUND_SECONDS` after the previous one
+started, by the machine's UTC clock, so that thirty rounds span about a day. Every host is in the
+first seat. Each launch asks first for the private subnet after the one the launch before it asked
+for, the first launch of a round after the last of the round before: the place in the list is the
+count of the launches the state holds. With as many sizes as zones, as at the defaults in a region
+of three, a size then meets one zone throughout, and the three sizes the three zones.
 
 **A launch** (`measure`) is a host's start as the design has it. From the moment EC2 reports the
 instance running, the script sends an enrolment attempt, and the next one no sooner than
 `ENROL_EVERY` seconds after the one before was sent, the rate of section 17, until one returns the
 two lines. An attempt's invocation is read for `ENROL_WAIT` seconds at most. Then it connects, again
 a second later if the command did not run, and runs one fixed command, `COMMAND`. A launch with no
-prompt within `READY_TIMEOUT` seconds of the launch call is a failed start. A launch the module
-ends with `capacity_unavailable` is a capacity refusal, and one it ends with `launch_failed` or
-`placement_wrong` a launch error: neither gives a sample.
+prompt within `READY_TIMEOUT` seconds of the launch call is a failed start: no attempt and no
+connection is given longer than what is left of them, and `ssh` is killed when they have passed. A
+launch the module ends with `capacity_unavailable` is a capacity refusal, and one it ends with
+`launch_failed` or `placement_wrong` a launch error: neither gives a sample.
 
-**Before the next launch** the script ends every host of the run with `Script.end_hosts`, which
-also looks, for the launch grace, for the instance of a launch whose call never answered. When that
-leaves something, an instance that could not be ended or a launch of which no host shows, the
-launch is still counted, and the run stops there with `NOT_CLEAN`: the same command, run again,
-first ends what an earlier run left and then continues.
+**Before a launch**, the first of a run too, the script ends every host of the run with
+`Script.end_hosts`, which also looks, for the launch grace, for the instance of a launch whose call
+never answered, and then waits until EC2 reports each instance it ended terminated, the host an
+earlier run left among them. When that leaves something, an instance that could not be ended, a
+launch of which no host shows or an instance that is not terminated in time, the launch is still
+counted, and the run stops there with `NOT_CLEAN`: the same command, run again, first ends what an
+earlier run left and then continues.
 
 **The stages** (`STAGES`), each in seconds from the launch call, on the machine's monotonic clock
 unless said:
@@ -53,19 +59,25 @@ unless said:
   active is the one that listens (`active_since`);
 - `agent_takes_command`: the first read that showed an enrolment attempt delivered to the agent;
 - `enrolment_read`: the two lines read;
-- `session_started`: the key pushed and the session opened, of the connection that ran;
+- `session_started`: the key pushed and the session opened, for the first time: a connection that
+  opened its session and ran nothing reached this stage, and the next one does not move it;
 - `prompt`: `ssh` authenticated and the fixed command ran.
 
+The seconds are kept as the clocks gave them, and nothing rounds them: not in the state, not before
+a percentile and not in a row.
+
 A failed start counts as `READY_TIMEOUT` seconds at each stage it did not reach in that time. Only
-the command reads `sshd_up`, so a start that never ran it has 600 there too. An answer of the
-command that holds no such time is not a sample of anything: the run stops with `UNREAD`, the
-launch is not counted, and the fault is the script's or the image's to repair. That the command
-reads the image so is the owner's first launch to show.
+the command reads `sshd_up`, so a start that never ran it has 600 there too. A command that ran in
+time and whose answer holds no such time is not a sample of anything: the run stops with `UNREAD`,
+the launch is not counted, and the fault is the script's or the image's to repair. That the command
+reads the image so is the owner's first launch to show. A command that ended after the ten minutes
+is a failed start whatever it answered.
 
 **The state.** A run of a day must survive an interruption. After each launch the script writes its
 state to `STATE_FILE` under the owner's state folder, `XDG_STATE_HOME` or else `.local/state` in
 the home directory, as a new file renamed over the old one. It refuses a path inside the working
-tree. The file holds the commit, each completed launch's stage seconds by size, the failed starts,
+tree: the place the file is renamed to, whatever links lead to its folder, and the file a link of
+that name leads to. The file holds the commit, each completed launch's stage seconds by size, the failed starts,
 the capacity refusals and the launch errors by size, the rounds done and the UTC time the last
 round started, in seconds since 1970: numbers, and no launch ID, instance ID, address or key.
 Started again, the script continues with the next launch the state lacks, at the round's interval.
@@ -76,7 +88,7 @@ be read is refused with one sentence of this file: the owner removes it to start
 **The record.** When the rounds are done the script writes `docs/measurements/s12.md` with
 `hosts_record.record_run`: one run per size, labelled with the size's name. It passes when the size
 has `ROUNDS` launches, failed starts among them, whose prompt is under `PASS_BELOW` seconds at the
-95th percentile, fails when it has that many and does not, and is pending with the reason
+95th percentile, the row's own value, fails when it has that many and does not, and is pending with the reason
 `TOO_FEW` when capacity refusals or launch errors left it fewer. Its rows: for each stage,
 `seconds_from_launch_median` and `seconds_from_launch_p95`, labelled `stage`; and the counts
 `launches`, `failed_starts`, `capacity_refusals` and `launch_errors`. A percentile is `percentile`
@@ -175,8 +187,12 @@ OTHER_SIZES = "The state file is of a run of other sizes: name the same sizes, o
 NOT_A_STATE = f"The state file cannot be read as a state of this script. {START_OVER}"
 NOT_WRITTEN = "The state file could not be written: the run stops here."
 NOT_CLEAN = (
-    "A host of the last launch may be left, so nothing more is launched. Run the same command"
+    "A host may be left or is not terminated yet, so nothing more is launched. Run the same command"
     " again: it first ends what an earlier run left, then continues."
+)
+MOVED = (
+    "The checkout's HEAD is no longer the commit the launches ran on, so nothing is recorded. Check"
+    " that commit out and run the same command again: the state is kept."
 )
 UNREAD = (
     "The host's answer held no time for the unit that listens on port 22: the run stops here, and"
@@ -200,9 +216,12 @@ def state_path(environ: Mapping[str, str], checkout: Path) -> Path:
     # A state folder that is not an absolute path is none (the XDG base directory specification).
     folder = Path(named) if os.path.isabs(named) else Path(environ.get("HOME") or Path.home()) / ".local" / "state"
     path = folder / STATE_FILE
-    tree, resolved = checkout.resolve(), path.resolve()
-    if resolved == tree or tree in resolved.parents:
-        raise Stopped(IN_TREE)
+    tree = checkout.resolve()
+    # The name the new file is renamed to, in its folder as the links lead to it, and the file that
+    # is read when that name is itself a link.
+    for place in (path.parent.resolve() / path.name, path.resolve()):
+        if place == tree or tree in place.parents:
+            raise Stopped(IN_TREE)
     return path
 
 
@@ -324,11 +343,15 @@ def measure(
     clock: Callable[[], float],
     utc: Callable[[], float],
     sleep: Callable[[float], object],
+    called_utc: float | None = None,
 ) -> tuple[str, dict[str, float] | None]:
     """One launch of `size`, its first attempt in the subnet at the place `first`: how it ended,
     and for a sample and for a failed start the seconds from the launch call to each stage. The
-    host is the caller's to end."""
-    called, called_utc = clock(), utc()
+    host is the caller's to end. `called_utc` is the UTC time of the launch call when the caller
+    has just read it, as for the launch a round starts with."""
+    called = clock()
+    if called_utc is None:
+        called_utc = utc()
     deadline = called + READY_TIMEOUT
     try:
         host = script.launch(size, first=first)
@@ -355,24 +378,28 @@ def measure(
             break
         send_at = enrolment.sent + ENROL_EVERY
 
-    # The connection, again while the command did not run.
-    while host_key is not None and clock() < deadline:
-        connection = script.ssh(host, host_key, COMMAND)
+    # The connection, again while the command did not run, for what is left of the ten minutes.
+    while host_key is not None and (left := deadline - clock()) > 0:
+        connection = script.ssh(host, host_key, COMMAND, timeout=left)
         now = clock()
+        if connection.opened is not None:
+            reached.setdefault(SESSION, connection.opened - called)
         if connection.outcome is Outcome.RAN:
             since = active_since(connection.output)
-            if since is None:
-                raise Stopped(UNREAD)
-            reached[SSHD_UP] = since - called_utc
-            reached[SESSION] = (now if connection.opened is None else connection.opened) - called
+            if since is not None:
+                reached[SSHD_UP] = since - called_utc
+            reached.setdefault(SESSION, now - called)
             reached[PROMPT] = now - called
+            # A command that ended too late is a failed start, whatever it answered.
+            if since is None and reached[PROMPT] <= READY_TIMEOUT:
+                raise Stopped(UNREAD)
             break
-        sleep(hosts_fixture.POLL_SECONDS)
+        if (left := deadline - clock()) > 0:
+            sleep(min(hosts_fixture.POLL_SECONDS, left))
 
     if reached.get(PROMPT, math.inf) <= READY_TIMEOUT:
-        return SAMPLE, {stage: round(reached[stage], 3) for stage in STAGES}
-    late = {stage: min(reached.get(stage, READY_TIMEOUT), READY_TIMEOUT) for stage in STAGES}
-    return FAILED_START, {stage: round(seconds, 3) for stage, seconds in late.items()}
+        return SAMPLE, {stage: reached[stage] for stage in STAGES}
+    return FAILED_START, {stage: min(reached.get(stage, READY_TIMEOUT), READY_TIMEOUT) for stage in STAGES}
 
 
 # The rounds.
@@ -390,19 +417,27 @@ def run(
 ) -> None:
     """The launches the state lacks, each written to the state once its host is ended."""
     sizes = list(state["launches"])
+    # What an earlier run left, which the block's start ended, is terminated before the first launch.
+    if not script.end_hosts():
+        raise Stopped(NOT_CLEAN)
     while (done := state["rounds_done"]) < ROUNDS:
         todo = [size for size in sizes if attempts(state, size) == done]
+        started: float | None = None
         if len(todo) == len(sizes):
-            # A new round, no sooner than the interval after the last one started.
+            # A new round, no sooner than the interval after the last one started: the seconds since
+            # then are what is compared, as the clock gave them.
             last = state["last_round_started"]
-            if last is not None and (early := last + ROUND_SECONDS - utc()) > 0:
+            if last is not None and (early := ROUND_SECONDS - (utc() - last)) > 0:
                 out(f"round {done + 1} of {ROUNDS} starts in {math.ceil(early / 60)} min")
-                while (early := last + ROUND_SECONDS - utc()) > 0:
+                while (early := ROUND_SECONDS - (utc() - last)) > 0:
                     sleep(min(early, WAIT_STEP))
-            state["last_round_started"] = round(utc(), 3)
+            # The round starts with its first launch call, at this reading.
+            state["last_round_started"] = started = utc()
         for size in todo:
-            # The next subnet in turn within the round, and one further at each round.
-            outcome, stages = measure(script, size, done + sizes.index(size), clock=clock, utc=utc, sleep=sleep)
+            # The next subnet in turn: one further at each launch, from round to round too.
+            turn = sum(attempts(state, each) for each in sizes)
+            outcome, stages = measure(script, size, turn, clock=clock, utc=utc, sleep=sleep, called_utc=started)
+            started = None
             clean = script.end_hosts()
             if stages is not None:
                 state["launches"][size].append(stages)
@@ -427,8 +462,8 @@ def verdict_of(state: Mapping[str, Any], size: str) -> tuple[str, str | None, li
     at_95: dict[str, float] = {}
     for stage in STAGES if samples else ():
         seconds = [sample[stage] for sample in samples]
-        at_95[stage] = round(percentile(seconds, 95), 3)
-        rows.append(Row("seconds_from_launch_median", round(median(seconds), 3), "s", {"stage": stage}))
+        at_95[stage] = percentile(seconds, 95)
+        rows.append(Row("seconds_from_launch_median", median(seconds), "s", {"stage": stage}))
         rows.append(Row("seconds_from_launch_p95", at_95[stage], "s", {"stage": stage}))
     rows.append(Row("launches", len(samples), "count"))
     rows.extend(Row(key, state[key][size], "count") for key in COUNTS.values())
@@ -438,13 +473,23 @@ def verdict_of(state: Mapping[str, Any], size: str) -> tuple[str, str | None, li
 
 
 def record(state: Mapping[str, Any], checkout: Path, out: Callable[[str], object]) -> int:
-    """Write one run per size into the record: 0 when every size passed, 1 when one failed or is
-    pending, 2 when the record refused a run."""
+    """Write one run per size into the record, each with the commit the launches ran on: 0 when
+    every size passed, 1 when one failed or is pending, 2 when the checkout is at another commit or
+    the record refused a run."""
+    commit = state["commit"]
+    try:
+        moved = hosts_record.head_of(checkout) != commit
+    except hosts_record.Refused:
+        moved = True
+    if moved:
+        out(MOVED)
+        return 2
     verdicts = []
     for size in state["launches"]:
         verdict, reason, rows = verdict_of(state, size)
         try:
-            hosts_record.record_run(SPIKE, size, verdict, rows, reason=reason, checkout=checkout)
+            # The writer reads `HEAD` again as it writes, and refuses a run of another commit.
+            hosts_record.record_run(SPIKE, size, verdict, rows, reason=reason, checkout=checkout, commit=commit)
         except hosts_record.Refused as refusal:
             out(f"not recorded: {refusal}")
             return 2

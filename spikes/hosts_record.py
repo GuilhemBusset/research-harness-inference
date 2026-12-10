@@ -26,7 +26,9 @@ ignore or not to look at is no exception, for `HEAD` does not hold it either. On
 that the running Python keeps under `__pycache__` is, and only when it is what a tracked source
 compiles to: it then runs nothing that `HEAD` does not hold. Bytecode with no such source, of
 another Python or of other code is refused like any other file: remove it. A change elsewhere in
-the checkout stops neither, so a record written a moment ago does not stop the next.
+the checkout stops neither, so a record written a moment ago does not stop the next. A script whose
+run is long reads `head_of()` at its start and gives it to `record_run` as `commit`: `HEAD` may
+have moved since, and a run is then refused rather than recorded with a commit it did not run on.
 
 **A run.** `record_run(spike, run, verdict, rows)` writes one run: its label, the day in UTC, the
 commit, its verdict (`pass`, `fail` or `pending`, the last with a reason) and its rows, each
@@ -368,10 +370,12 @@ def record_run(
     reason: str | None = None,
     checkout: Path = REPO,
     record: Path | None = None,
+    commit: str | None = None,
 ) -> Path:
     """Writes one run of a spike into its record, `docs/measurements/<id in lower case>.md` of the
     checkout unless another file is given, and returns the file. `Refused`, with nothing written,
-    for uncommitted spikes and for what the module's text lists."""
+    for uncommitted spikes, for what the module's text lists and, when the script gives the
+    `commit` its run started on, for a checkout whose `HEAD` is another."""
     identity, condition = _plain(spike.id), _text(spike.pass_condition)
     if identity is None or not RECORD_ID.fullmatch(identity):
         raise Refused("the spike's id is not letters, digits and hyphens after a letter")
@@ -390,7 +394,10 @@ def record_run(
         try:
             held, prose = _held(identity, condition, target)
             require_committed(checkout)  # again: the wait for another writer may have been long
-            entry = table | {"date": datetime.now(UTC).date(), "commit": head_of(checkout)}
+            head = head_of(checkout)
+            if commit is not None and head != commit:
+                raise Refused("the checkout's HEAD is not the commit the run started on")
+            entry = table | {"date": datetime.now(UTC).date(), "commit": head}
             runs, held_rows = held["runs"], held["rows"]
             held["runs"] = _replaced(runs, [entry], [other.get("run") == label for other in runs])
             held["rows"] = _replaced(

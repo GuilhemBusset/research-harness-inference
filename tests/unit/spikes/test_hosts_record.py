@@ -261,6 +261,19 @@ def test_uncommitted_spikes_are_refused(checkout: Path, folder: str, change: str
         assert [run["run"] for run in record_of(record)["runs"]] == ["macos", "linux"]
 
 
+def test_a_run_of_another_commit_than_head_is_refused(checkout: Path) -> None:
+    # A long run gives the commit it started on: it is recorded while `HEAD` is that commit.
+    started = git(checkout, "rev-parse", "HEAD").strip()
+    path = record_run(SPIKE, "macos", "pass", [Row("scp", True)], checkout=checkout, commit=started)
+    written = path.read_bytes()
+    assert record_of(path)["runs"][0]["commit"] == started
+    # Once `HEAD` has moved, with no change to a spike, the run is not recorded with the new commit.
+    git(checkout, "commit", "--quiet", "--allow-empty", "--message=second")
+    with pytest.raises(Refused):
+        record_run(SPIKE, "linux", "pass", [Row("scp", True)], checkout=checkout, commit=started)
+    assert path.read_bytes() == written
+
+
 def test_spikes_changed_while_a_run_is_given_are_refused(checkout: Path) -> None:
     path = record_run(SPIKE, "macos", "pass", [Row("scp", True)], checkout=checkout)
     written = path.read_bytes()

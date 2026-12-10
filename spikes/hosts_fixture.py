@@ -137,7 +137,10 @@ when `sshd` refused the key (`KEY_SENTENCE`), and `not_connected` for anything e
 folder or a key that could not be made, a key that could not be pushed and a session that could not
 be opened included. The command's standard output goes to the caller, in the `Connection`. Its
 error stream is dropped with `ssh`'s own. The `Connection` also holds the moment the session was
-opened, the key pushed before it, as a reading of the script's clock: None when none was.
+opened, the key pushed before it, as a reading of the script's clock: None when none was. A script
+that has a deadline gives the connection the seconds it may take (`timeout`): `ssh` is given what
+is left of them once the session is opened and is killed when they have passed, which is
+`not_connected`, and a connection whose seconds are over before then starts no `ssh`.
 
 **The temporary folder.** The key pairs and the known-hosts files are in one folder that only the
 owner can read (mode 0700), made the first time a script connects and removed when its `with` block
@@ -157,8 +160,11 @@ its first launch a script terminates every instance that is not terminated and w
 begins with its own prefix: what an earlier run left. One run of a script at a time. Behind both, a
 host powers itself off eight hours and five minutes after its launch, and the launch template makes
 that a termination. A script that launches one host after another ends each before the next with
-`Script.end_hosts`, which is that same ending, done within the block: it says whether nothing is
-left, and a script that is told otherwise launches nothing more.
+`Script.end_hosts`, which is that same ending, done within the block, and then a wait: EC2 takes a
+termination at once and the instance is `shutting-down` for a while after, so the state of each
+instance the script ended, those an earlier run left among them, is read every second until it is
+`terminated`, for `TERMINATED_TIMEOUT` seconds at most. It says whether nothing is left, and a
+script that is told otherwise launches nothing more.
 
 **What is printed** (section 10). Each step as a line of its name, its outcome and its seconds, and
 the sentences of this module: never an instance ID, an address, a launch ID, the region or a line of
@@ -348,6 +354,10 @@ TERMINATE_TRIES = 5
 LAUNCH_GRACE = 120.0
 # The states of an instance that is not terminated.
 NOT_TERMINATED = ("pending", "running", "shutting-down", "stopping", "stopped")
+TERMINATED = "terminated"
+# Seconds an instance is given to be terminated, from the moment EC2 took its termination, before a
+# script that launches one host after another is told that something is left.
+TERMINATED_TIMEOUT = 300.0
 
 # The signals that end a script, each after its hosts.
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
@@ -363,6 +373,7 @@ ENROL_EVERY = 5.0
 REGISTER_TIMEOUT = 180.0
 OK = "ok"
 REFUSED = "refused"
+TIMED_OUT = "timed_out"
 
 READY = "The fixture and the machine are ready."
 INTERRUPTED = "Interrupted by a signal."
@@ -470,6 +481,7 @@ class Step(StrEnum):
     ENROL = "enrol"
     CONNECT = "connect"
     HOSTS = "hosts"
+    TERMINATED = "terminated"
 
 
 class Refused(Exception):
@@ -1022,6 +1034,8 @@ class Script:
         # may be the tag of an instance the run holds no ID of.
         self._launched: list[str] = []
         self._ended: set[str] = set()
+        # Those of the ended that EC2 has reported terminated.
+        self._terminated: set[str] = set()
         self._unsettled: dict[str, float | None] = {}
         self._ending = False
         self._handlers: dict[signal.Signals, Any] = {}
@@ -1298,12 +1312,14 @@ class Script:
         document: str = SSH_DOCUMENT,
         parameters: Mapping[str, Sequence[str]] | None = None,
         environment: Mapping[str, str] | None = None,
+        timeout: float | None = None,
     ) -> Connection:
         """Connect to `host` once and run `command` on it, trusting `host_key` alone, the SSH public
         host key its enrolment read. The session is opened by `ssm`, the owner's Systems Manager
         client unless given, with `document` and `parameters`, AWS's SSH document and port 22 unless
         given, and `ssh` starts with `environment`, the process's own unless given. The outcome,
-        and the command's status and output."""
+        and the command's status and output. `timeout` is the seconds the connection may take, when
+        the script has a deadline: `ssh` is killed once they have passed, which is `not_connected`."""
         if not is_host_key(host_key):
             raise ValueError("a host's key is the one its enrolment read")
         started = self._clock()
@@ -1315,6 +1331,7 @@ class Script:
             document=document,
             parameters=SSH_PARAMETERS if parameters is None else parameters,
             environment=environment,
+            until=None if timeout is None else started + timeout,
         )
         self._step(Step.CONNECT, connection.outcome.value, started, error)
         return connection
@@ -1340,8 +1357,10 @@ class Script:
         document: str,
         parameters: Mapping[str, Sequence[str]],
         environment: Mapping[str, str] | None,
+        until: float | None,
     ) -> tuple[Connection, str | None]:
-        """The connection, and the class name of the SDK's error that ended it, if one did."""
+        """The connection, and the class name of the SDK's error that ended it, if one did. `until`
+        is the reading of the script's clock after which `ssh` no longer runs."""
         nothing = Connection(Outcome.NOT_CONNECTED)
         self._connections += 1
         try:
@@ -1368,6 +1387,8 @@ class Script:
         except CALL_ERRORS as error:
             return nothing, type(error).__name__
         opened = self._clock()
+        if until is not None and opened >= until:
+            return Connection(Outcome.NOT_CONNECTED, opened=opened), None
         try:
             ended = subprocess.run(
                 ssh_command(identity=identity.name, known_hosts=known_hosts.name, proxy=proxy, command=command),
@@ -1378,9 +1399,11 @@ class Script:
                 # The session is in the environment of `ssh`, and so of the plugin, and on no command line.
                 env={**(os.environ if environment is None else environment), SESSION_VARIABLE: session},
                 check=False,
+                timeout=None if until is None else until - opened,
             )
-        except (OSError, ValueError):
-            # `ssh` could not be started, or not with this command or this environment.
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            # `ssh` could not be started, or not with this command or this environment, or it was
+            # killed because it had not ended in the time the script gave it.
             return Connection(Outcome.NOT_CONNECTED, opened=opened), None
         # The error stream, `ssh`'s and the plugin's, tells the outcome and goes no further.
         outcome = outcome_of(ended.returncode, ended.stderr.decode(errors="replace"))
@@ -1415,11 +1438,42 @@ class Script:
         """End every host the run has launched so far, as the end of the block does, so that a
         script that launches one host after another leaves none behind a launch when it makes the
         next: the instances it holds the IDs of, then, until `LAUNCH_GRACE` seconds after its call,
-        the instance of a launch whose call never answered. Whether nothing is left: False when an
-        instance could not be ended, and when a launch never answered and no host of it shows. The
+        the instance of a launch whose call never answered. Then wait until EC2 reports terminated
+        each instance the script ended, those an earlier run left among them. Whether nothing is
+        left: False when an instance could not be ended, when a launch never answered and no host
+        of it shows, and when an instance is not terminated `TERMINATED_TIMEOUT` seconds later. The
         block's end tries again what is left."""
         self._end()
-        return not self.left and not self._unsettled
+        return not self.left and not self._unsettled and self._wait_terminated()
+
+    def _wait_terminated(self) -> bool:
+        """Read the state of each instance the script ended, every second, until EC2 reports each
+        terminated: whether it does within `TERMINATED_TIMEOUT` seconds. An instance EC2 does not
+        show, or whose read failed, is not known to be terminated: it is read again."""
+        started = self._clock()
+        failure: str | None = None
+        while True:
+            for instance in sorted(self._ended - self._terminated):
+                try:
+                    found = self.clients.ec2.describe_instances(InstanceIds=[instance])
+                    failure = None
+                except CALL_ERRORS as error:
+                    failure = type(error).__name__
+                    continue
+                states = [
+                    reported.get("State", {}).get("Name")
+                    for reservation in found.get("Reservations", [])
+                    for reported in reservation.get("Instances", [])
+                ]
+                if states == [TERMINATED]:
+                    self._terminated.add(instance)
+            if self._ended <= self._terminated:
+                self._step(Step.TERMINATED, OK, started)
+                return True
+            if self._clock() - started >= TERMINATED_TIMEOUT:
+                self._step(Step.TERMINATED, TIMED_OUT, started, failure)
+                return False
+            self._sleep(POLL_SECONDS)
 
     def _end(self) -> None:
         """End every host of the run: those it holds the IDs of, then those a launch whose call

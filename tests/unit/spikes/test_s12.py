@@ -3,8 +3,9 @@ run resumes from, the verdict of a size and the record.
 
 A stand-in takes the place of the shared module's `Script` and plays launches as they were recorded,
 a `Tape` each, on the test's own clock: nothing waits, no client of the SDK is made and nothing is
-connected to. The checkout is a temporary git repository and the state folder a temporary one. No
-number here is a measurement.
+connected to. One test drives the shared module itself, over the stand-ins of its own tests for the
+account and for the three programs. The checkout is a temporary git repository and the state folder
+a temporary one. No number here is a measurement.
 """
 
 from __future__ import annotations
@@ -29,7 +30,12 @@ import pytest
 
 import hosts_fixture
 import s12_launch_to_prompt as s12
+from common import percentile
 from hosts_fixture import Cause, Connection, EnrolCause, Enrolment, Interrupted, LaunchEnded, Outcome
+
+# The account and the three programs, as the shared module's own tests stand in for them.
+from test_hosts_fixture import World as Account
+from test_hosts_fixture import programs  # noqa: F401 - a fixture, which pytest finds by its name
 
 REPO = Path(__file__).resolve().parents[3]
 RECORD = Path("docs") / "measurements" / "s12.md"
@@ -65,11 +71,13 @@ class Tape:
     prompt: float = 30.0
     # The cause the launch ends with, and no host.
     cause: Cause | None = None
-    # The connections that run nothing, before the one that does.
+    # The connections that open their session and run nothing, before the one that does.
     unconnected: int = 0
     # What the command writes, in place of systemd's answer.
     answer: bytes | None = None
-    # Whether the host cannot be ended.
+    # Whether the connection ends after the seconds it was given, as one that ended at the last of them.
+    overruns: bool = False
+    # Whether the host cannot be ended, or is not terminated in time.
     left: bool = False
 
 
@@ -118,6 +126,8 @@ class World:
         self.calls: list[Call] = []
         self.made: dict[str, int] = {}
         self.current: Call | None = None
+        # Whether a host an earlier run left is still shutting down.
+        self.lingers = False
         self.blocks = 0
         self.cut: int | None = None
         self.ahead = 0.0
@@ -159,6 +169,7 @@ class Script:
     def launch(self, size: str, seat: int | None = None, *, first: int = 0) -> hosts_fixture.Host:
         world = self.world
         assert world.current is None, "the hosts of a launch are ended before the next launch"
+        assert not world.lingers, "nothing is launched while a host an earlier run left is not terminated"
         assert seat is None, "every host is in the same seat, the first"
         place = world.made.get(size, 0)
         call = Call(size, first, world.utc(), world.clock(), world.tapes(size, place))
@@ -204,24 +215,35 @@ class Script:
         assert world.now - sent <= wait
         return Enrolment(sent, delivered, key_hash=HASH, host_key=HOST_KEY)
 
-    def ssh(self, host: hosts_fixture.Host, host_key: str, command: str) -> Connection:
+    def ssh(self, host: hosts_fixture.Host, host_key: str, command: str, *, timeout: float) -> Connection:
         world, call = self.world, self._call()
         assert (host_key, command) == (HOST_KEY, s12.COMMAND)
+        # No connection is given longer than what is left of the ten minutes.
+        until = world.now + timeout
+        assert world.now < until <= call.called + 600.0
+        opened = world.now + 0.25
         if call.unconnected:
             call.unconnected -= 1
-            world.now += 2.0
-            return Connection(Outcome.NOT_CONNECTED)
-        opened = world.now + 0.25
-        world.now = max(opened + 0.25, call.called + call.tape.prompt)
+            world.now = min(world.now + 2.0, until)
+            return Connection(Outcome.NOT_CONNECTED, opened=opened)
+        ends = max(opened + 0.25, call.called + call.tape.prompt)
+        if ends > until and not call.tape.overruns:
+            # `ssh` is killed.
+            world.now = until
+            return Connection(Outcome.NOT_CONNECTED, opened=opened)
+        world.now = ends
         # The socket unit has listened since the boot, and `sshd`'s own started at this connection.
         since = call.at + call.tape.sshd_up + world.ahead
         said = answer(since, EPOCH + opened + world.ahead) if call.tape.answer is None else call.tape.answer
         return Connection(Outcome.RAN, 0, said, opened)
 
     def end_hosts(self) -> bool:
-        call = self._call()
-        self.world.made[call.size] = self.world.made.get(call.size, 0) + 1
-        self.world.current = None
+        world, call = self.world, self.world.current
+        if call is None:
+            # Before the first launch: what an earlier run left.
+            return not world.lingers
+        world.made[call.size] = world.made.get(call.size, 0) + 1
+        world.current = None
         return not call.tape.left
 
 
@@ -295,6 +317,11 @@ def run_of(record: dict[str, Any], size: str) -> dict[str, Any]:
     return {key: value for key, value in found.items() if key != "date"}
 
 
+def near(seconds: float) -> Any:
+    """A row's value, in seconds, as nothing rounded it: to a microsecond of what was recorded."""
+    return (pytest.approx(seconds, rel=0, abs=1e-6), "s")
+
+
 def rows_of(record: dict[str, Any], size: str) -> dict[tuple[str, str | None], Any]:
     """A size's rows: each value by the row's name and its stage."""
     rows = [row for row in record["rows"] if row["labels"]["run"] == size]
@@ -323,14 +350,9 @@ def test_a_size_passes_under_60_seconds_at_the_95th_percentile(checkout: Path, t
     starts = [call.at for call in world.calls[::3]]
     assert all(later - earlier >= INTERVAL for earlier, later in pairwise(starts))
     assert starts[1] - starts[0] == INTERVAL
-    # Each launch asks first for the next subnet in turn, in a round and for a size from round to
-    # round: every size meets every zone as often.
-    turns = [call.first % len(SUBNETS) for call in world.calls]
-    assert turns[:6] == [0, 1, 2, 1, 2, 0]
-    for index in range(3):
-        of_size = turns[index::3]
-        assert all((later - earlier) % 3 == 1 for earlier, later in pairwise(of_size))
-        assert [of_size.count(subnet) for subnet in range(3)] == [10, 10, 10]
+    # Each launch asks first for the subnet after the one the launch before it asked for, the first
+    # of a round too.
+    assert [call.first % len(SUBNETS) for call in world.calls] == [0, 1, 2] * ROUNDS
 
     # No two enrolment attempts of a launch are under five seconds apart, from the moment it runs
     # until the two lines are read, or until the ten minutes have passed.
@@ -342,7 +364,7 @@ def test_a_size_passes_under_60_seconds_at_the_95th_percentile(checkout: Path, t
 
     # The seconds from the launch call to each stage, the hosts' clock in `sshd_up` and nowhere else.
     state = json.loads(state_file(tmp_path / "state").read_text())
-    assert state["launches"]["small"][0] == PLAYED | {"sshd_up": 15.5, "prompt": 40.0}
+    assert state["launches"]["small"][0] == pytest.approx(PLAYED | {"sshd_up": 15.5, "prompt": 40.0})
     assert [sample["prompt"] for sample in state["launches"]["medium"]] == [
         by_size["medium"](place).prompt for place in range(ROUNDS)
     ]
@@ -364,12 +386,13 @@ def test_a_size_passes_under_60_seconds_at_the_95th_percentile(checkout: Path, t
     assert run_of(record, "large") == {"run": "large", "commit": head, "verdict": "fail"}
 
     small, medium, large = (rows_of(record, size) for size in ("small", "medium", "large"))
-    assert small["seconds_from_launch_p95", "prompt"] == (59.0, "s")
-    assert medium["seconds_from_launch_p95", "prompt"] == (61.0, "s")
-    assert small["seconds_from_launch_median", "prompt"] == (40.0, "s")
+    assert small["seconds_from_launch_p95", "prompt"] == near(59.0)
+    assert medium["seconds_from_launch_p95", "prompt"] == near(61.0)
+    assert small["seconds_from_launch_median", "prompt"] == near(40.0)
     for stage, seconds in (PLAYED | {"sshd_up": 15.5}).items():
         if stage != "prompt":
-            assert small["seconds_from_launch_median", stage] == small["seconds_from_launch_p95", stage] == (seconds, "s")
+            assert small["seconds_from_launch_median", stage] == near(seconds)
+            assert small["seconds_from_launch_p95", stage] == near(seconds)
     assert {name for name, _ in small} == {
         "seconds_from_launch_median",
         "seconds_from_launch_p95",
@@ -383,8 +406,30 @@ def test_a_size_passes_under_60_seconds_at_the_95th_percentile(checkout: Path, t
     assert [small[name, None] for name in counts] == [(30, "count"), (0, "count"), (0, "count"), (0, "count")]
     # Two failed starts in thirty: the 95th percentile is between a prompt and 600 seconds.
     assert [large[name, None] for name in counts] == [(30, "count"), (2, "count"), (0, "count"), (0, "count")]
-    assert large["seconds_from_launch_p95", "prompt"] == (30.0 + 0.55 * 570.0, "s")
-    assert large["seconds_from_launch_p95", "running"] == (6.0, "s")
+    assert large["seconds_from_launch_p95", "prompt"] == near(30.0 + 0.55 * 570.0)
+    assert large["seconds_from_launch_p95", "running"] == near(6.0)
+
+
+def test_the_seconds_are_as_the_clocks_gave_them(checkout: Path, tmp_path: Path) -> None:
+    # Thirty prompts whose 95th percentile is under 60 seconds by a third of a millisecond.
+    recorded = [40.0] * 27 + [59.899, 60.082, 200.0]
+    at_95 = percentile(recorded, 95)
+    assert 59.999 < at_95 < 60.0
+    world = World(lambda size, place: Tape(prompt=recorded[place]))
+    # The run starts between two milliseconds of the clock.
+    world.now += 0.0004
+    assert run(world, checkout, tmp_path / "state", "--sizes", "small").status == 0
+
+    # The percentile of the samples is the row and decides the verdict: nothing rounded it to 60.
+    record = record_of(checkout)
+    assert run_of(record, "small")["verdict"] == "pass"
+    value, unit = rows_of(record, "small")["seconds_from_launch_p95", "prompt"]
+    assert unit == "s" and value == pytest.approx(at_95, rel=0, abs=1e-8) and value < 60.0
+    # Nor is the start of a round rounded: the next one is no sooner than 48 minutes after it.
+    starts = [call.at for call in world.calls]
+    assert min(later - earlier for earlier, later in pairwise(starts)) >= INTERVAL
+    state = json.loads(state_file(tmp_path / "state").read_text())
+    assert state["last_round_started"] == starts[-1]
 
 
 def test_a_size_with_fewer_than_thirty_launches_is_pending(checkout: Path, tmp_path: Path) -> None:
@@ -406,7 +451,7 @@ def test_a_size_with_fewer_than_thirty_launches_is_pending(checkout: Path, tmp_p
     small, xlarge = rows_of(record, "small"), rows_of(record, "xlarge")
     # Twenty-nine launches, each at a prompt in 30 seconds, are no pass.
     assert (xlarge["launches", None], xlarge["capacity_refusals", None]) == ((29, "count"), (1, "count"))
-    assert xlarge["seconds_from_launch_p95", "prompt"] == (30.0, "s")
+    assert xlarge["seconds_from_launch_p95", "prompt"] == near(30.0)
     assert (small["launches", None], small["launch_errors", None]) == ((28, "count"), (2, "count"))
     assert (small["failed_starts", None], small["capacity_refusals", None]) == ((0, "count"), (0, "count"))
 
@@ -469,7 +514,9 @@ def test_a_run_survives_an_interruption(checkout: Path, tmp_path: Path) -> None:
     # The record is the one the uninterrupted run gave: no launch is counted twice, and none is lost.
     record = record_of(checkout)
     assert [run_of(record, size) for size in state["launches"]] == [run_of(whole, size) for size in state["launches"]]
-    assert record["rows"] == whole["rows"]
+    names = [[{key: row[key] for key in ("name", "unit", "labels")} for row in each["rows"]] for each in (record, whole)]
+    assert names[0] == names[1]
+    assert [row["value"] for row in record["rows"]] == pytest.approx([row["value"] for row in whole["rows"]])
     for size, launches in (("small", 30), ("medium", 29), ("large", 30)):
         assert rows_of(record, size)["launches", None] == (launches, "count")
     assert rows_of(record, "medium")["capacity_refusals", None] == (1, "count")
@@ -495,6 +542,17 @@ def test_it_does_not_start_on_another_commit_or_with_its_state_in_the_working_tr
         refused = run(world, checkout, folder)
         assert (refused.status, refused.printed) == (2, [f"not started: {s12.IN_TREE}"])
         assert world.blocks == 0 and not list(checkout.rglob("s12.json"))
+    # Nor a name in the working tree that is a link to a file outside it, which the new state would
+    # take the place of, nor a name outside it that is a link to a file inside.
+    inside, outside = state_file(checkout / "state"), state_file(tmp_path / "elsewhere")
+    for name, target in ((inside, tmp_path / "outside.json"), (outside, checkout / "inside.json")):
+        name.parent.mkdir(parents=True)
+        name.symlink_to(target)
+        world = World()
+        refused = run(world, checkout, name.parents[1])
+        assert (refused.status, refused.printed) == (2, [f"not started: {s12.IN_TREE}"])
+        assert world.blocks == 0 and name.is_symlink() and not target.exists()
+    inside.unlink()
 
     # An uncommitted change to a spike script: the start check of the record writer.
     script = checkout / "spikes" / "s12_launch_to_prompt.py"
@@ -525,28 +583,38 @@ def test_it_does_not_start_on_another_commit_or_with_its_state_in_the_working_tr
 
 
 def test_a_prompt_is_a_command_that_ran_within_ten_minutes(checkout: Path, tmp_path: Path) -> None:
+    unread = b's "failed"\nt 0\nand a line of the host\n'
     tapes = [
-        # Two connections run nothing, two seconds each: the third is a second after the second.
+        # Two connections open their session and run nothing, two seconds each, and the third runs
+        # the command: the session was first opened at the first.
         Tape(unconnected=2),
-        # The command ran, a second too late.
+        # The command would run a second too late: `ssh` is killed when the ten minutes have passed.
         Tape(prompt=601.0),
+        # A command that ended after them all the same, with an answer that holds no time.
+        Tape(prompt=600.5, overruns=True, answer=unread),
+        # No connection runs the command: the session was opened, and there is no prompt.
+        Tape(unconnected=10**6),
         # No socket unit on the host: `sshd`'s own unit is the one that listens.
-        Tape(answer=answer(None, EPOCH + 1000.0 + 2 * INTERVAL + 9.0)),
-        # The command's answer holds no time.
-        Tape(answer=b's "failed"\nt 0\nand a line of the host\n'),
+        Tape(answer=answer(None, EPOCH + 1000.0 + 4 * INTERVAL + 9.0)),
+        # The command ran in time, and its answer holds no time.
+        Tape(answer=unread),
     ]
     world = World(lambda size, place: tapes[place])
     ran = run(world, checkout, tmp_path / "state", "--sizes", "small")
     # The run stops at the answer it cannot read, and does not count that launch.
     assert (ran.status, ran.printed[-1]) == (1, s12.UNREAD)
-    assert len(world.calls) == 4 and world.current is None
+    assert len(world.calls) == 6 and world.current is None
     state = json.loads(state_file(tmp_path / "state").read_text())
+    # A failed start keeps the stages it reached: only the command reads `sshd_up`.
+    no_prompt = PLAYED | {"sshd_up": 600.0, "prompt": 600.0}
     assert state["launches"]["small"] == [
-        PLAYED | {"session_started": 26.25},
-        PLAYED | {"prompt": 600.0},
-        PLAYED | {"sshd_up": 9.0},
+        PLAYED,
+        no_prompt,
+        no_prompt,
+        no_prompt,
+        pytest.approx(PLAYED | {"sshd_up": 9.0}),
     ]
-    assert (state["failed_starts"], state["rounds_done"]) == ({"small": 1}, 3)
+    assert (state["failed_starts"], state["rounds_done"]) == ({"small": 3}, 5)
 
 
 def test_a_host_that_cannot_be_ended_stops_the_run(checkout: Path, tmp_path: Path) -> None:
@@ -564,6 +632,74 @@ def test_a_host_that_cannot_be_ended_stops_the_run(checkout: Path, tmp_path: Pat
     world.cut = 4
     assert run(world, checkout, tmp_path / "state").status == 128 + signal.SIGINT
     assert [call.size for call in world.calls] == ["small", "medium", "large", "small"]
+
+    # The host of the launch that was cut is ended at the next start, and nothing is launched until
+    # it is terminated.
+    world.lingers = True
+    stopped = run(world, checkout, tmp_path / "state")
+    assert (stopped.status, stopped.printed[-1], len(world.calls)) == (1, s12.NOT_CLEAN, 4)
+
+
+def test_a_run_is_recorded_with_the_commit_it_ran_on(checkout: Path, tmp_path: Path) -> None:
+    first = git(checkout, "rev-parse", "HEAD").strip()
+
+    def tapes(size: str, place: int) -> Tape:
+        # The checkout moves to another commit during the last launch.
+        if place == ROUNDS - 1:
+            git(checkout, "commit", "--quiet", "--allow-empty", "--message=second")
+        return Tape()
+
+    moved = run(World(tapes), checkout, tmp_path / "state", "--sizes", "small")
+    assert (moved.status, moved.printed[-1]) == (2, s12.MOVED)
+    assert not (checkout / RECORD).exists()
+    # The state is kept: on that commit again, the same command records the run and launches nothing.
+    git(checkout, "checkout", "--quiet", "--detach", first)
+    world = World()
+    assert run(world, checkout, tmp_path / "state", "--sizes", "small").status == 0
+    assert world.blocks == 0
+    assert run_of(record_of(checkout), "small") == {"run": "small", "commit": first, "verdict": "pass"}
+
+
+def test_the_launches_go_through_the_shared_module(
+    programs: Path,  # noqa: F811 - the fixture of that name
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    account = Account(programs)
+    # The host answers the fixed command, and an instance shuts down for half a minute.
+    account.set(output=answer(EPOCH + 4.0, EPOCH + 9.0).decode())
+    account.ec2.terminates_after = 30.0
+    launch, found = account.ec2.run_instances, []
+
+    def run_instances(**parameters: Any) -> dict[str, Any]:
+        found.append([instance["State"]["Name"] for instance in account.ec2.instances.values()])
+        return launch(**parameters)
+
+    monkeypatch.setattr(account.ec2, "run_instances", run_instances)
+    monkeypatch.setattr(s12, "ROUNDS", 1)
+    state = s12.new_state("a" * 40, ("small", "medium"))
+    path = tmp_path / "s12.json"
+    with account.script("S12") as script:
+        s12.run(
+            script,
+            state,
+            path,
+            clock=account.clock,
+            utc=lambda: EPOCH + account.now,
+            sleep=account.sleep,
+            out=lambda _: None,
+        )
+    # The first host was terminated, and not only asked to end, when the second was launched.
+    assert found == [[], ["terminated"]]
+    asked = account.ec2.calls("run_instances")
+    assert [call["InstanceType"] for call in asked] == ["m7i-flex.large", "m7i-flex.xlarge"]
+    assert [call["NetworkInterfaces"][0]["SubnetId"] for call in asked] == script.fixture.subnets[:2]
+    # Each ran the fixed command over `ssh`, and has its six stages in the state.
+    assert [seen["arguments"][-1] for seen in account.seen("ssh")] == [s12.COMMAND] * 2
+    held = json.loads(path.read_text())
+    assert [set(sample) for size in ("small", "medium") for sample in held["launches"][size]] == [set(s12.STAGES)] * 2
+    assert held["launches"]["small"][0]["sshd_up"] == pytest.approx(4.0)
+    assert held["rounds_done"] == 1 and held["failed_starts"] == {"small": 0, "medium": 0}
 
 
 def test_the_stand_in_has_the_shared_module_s_methods() -> None:
