@@ -39,7 +39,10 @@ with the launch ID, and `SEAT_TAG`, with the seat's number, a client token made 
 the attempt's ordinal, one instance, and nothing else. The template holds one network interface
 that names no subnet and no group, so the call gives both in its own network interface of device
 index 0, which asks for no public address. A launch ID is `spike-`, the spike's id in lower case, a
-hyphen and 32 random hexadecimal digits: the prefix is how a script finds what it launched.
+hyphen and 32 random hexadecimal digits: the prefix is how a script finds what it launched. The
+first attempt is in the first private subnet unless the script names another by its place in the
+list (`first`), counted around it, as a script does that spreads its launches over the zones: the
+attempts after a refusal then follow from that one, each subnet once.
 
 What EC2 answers decides the rest (section 5.4). No capacity of the type in the zone
 (`NO_CAPACITY`): the next private subnet, with the next ordinal and so a new token. Every subnet
@@ -133,7 +136,8 @@ it refused the channel or the request, or because the connection ended first. Wi
 when `sshd` refused the key (`KEY_SENTENCE`), and `not_connected` for anything else, a temporary
 folder or a key that could not be made, a key that could not be pushed and a session that could not
 be opened included. The command's standard output goes to the caller, in the `Connection`. Its
-error stream is dropped with `ssh`'s own.
+error stream is dropped with `ssh`'s own. The `Connection` also holds the moment the session was
+opened, the key pushed before it, as a reading of the script's clock: None when none was.
 
 **The temporary folder.** The key pairs and the known-hosts files are in one folder that only the
 owner can read (mode 0700), made the first time a script connects and removed when its `with` block
@@ -152,7 +156,9 @@ however long the call took, and terminates it. A script killed with SIGKILL ends
 its first launch a script terminates every instance that is not terminated and whose tag `HOST_TAG`
 begins with its own prefix: what an earlier run left. One run of a script at a time. Behind both, a
 host powers itself off eight hours and five minutes after its launch, and the launch template makes
-that a termination.
+that a termination. A script that launches one host after another ends each before the next with
+`Script.end_hosts`, which is that same ending, done within the block: it says whether nothing is
+left, and a script that is told otherwise launches nothing more.
 
 **What is printed** (section 10). Each step as a line of its name, its outcome and its seconds, and
 the sentences of this module: never an instance ID, an address, a launch ID, the region or a line of
@@ -549,11 +555,14 @@ class Enrolment:
 @dataclass(frozen=True)
 class Connection:
     """How a connection ended, and for one that `ran` the command's exit status and what it wrote to
-    its standard output, which is the caller's alone: its representation does not show it."""
+    its standard output, which is the caller's alone: its representation does not show it. `opened`
+    is the moment its session was opened, once its key was pushed, a reading of the script's clock:
+    None for a connection that ended before."""
 
     outcome: Outcome
     status: int | None = None
     output: bytes = field(default=b"", repr=False)
+    opened: float | None = None
 
 
 def say(line: str) -> None:
@@ -1133,10 +1142,11 @@ class Script:
             raise self._refuse(Step.EARLIER, started, Refused(Refusal.NOT_SWEPT, errors[-1])) from None
         self._step(Step.EARLIER, f"{len(earlier)} ended", started)
 
-    def launch(self, size: str = "small", seat: int | None = None) -> Host:
+    def launch(self, size: str = "small", seat: int | None = None, *, first: int = 0) -> Host:
         """Launch one host of `size` in a seat, the first unless one is named: the `RunInstances`
-        call, once for each private subnet until one has capacity. The host, which is not running
-        yet, or `LaunchEnded` with its cause."""
+        call, once for each private subnet until one has capacity, from the subnet at the place
+        `first` of the list, counted around it, and in the list's order from there. The host, which
+        is not running yet, or `LaunchEnded` with its cause."""
         instance_type = SIZES[size]
         number = min(self.fixture.seats) if seat is None else seat
         group = self.fixture.seats[number]
@@ -1144,7 +1154,9 @@ class Script:
         started = self._clock()
         one_request(self.clients.ec2)
         refused: Exception | None = None
-        for ordinal, subnet in enumerate(self.fixture.subnets, start=1):
+        turn = first % len(self.fixture.subnets)
+        subnets = [*self.fixture.subnets[turn:], *self.fixture.subnets[:turn]]
+        for ordinal, subnet in enumerate(subnets, start=1):
             # Until the call has answered, an instance may carry this launch ID unknown to the run.
             self._unsettled[launch_id] = None
             parameters = launch_parameters(
@@ -1355,6 +1367,7 @@ class Script:
             proxy = proxy_command(opener.meta.region_name)
         except CALL_ERRORS as error:
             return nothing, type(error).__name__
+        opened = self._clock()
         try:
             ended = subprocess.run(
                 ssh_command(identity=identity.name, known_hosts=known_hosts.name, proxy=proxy, command=command),
@@ -1368,12 +1381,12 @@ class Script:
             )
         except (OSError, ValueError):
             # `ssh` could not be started, or not with this command or this environment.
-            return nothing, None
+            return Connection(Outcome.NOT_CONNECTED, opened=opened), None
         # The error stream, `ssh`'s and the plugin's, tells the outcome and goes no further.
         outcome = outcome_of(ended.returncode, ended.stderr.decode(errors="replace"))
         if outcome is not Outcome.RAN:
-            return Connection(outcome), None
-        return Connection(outcome, ended.returncode, ended.stdout), None
+            return Connection(outcome, opened=opened), None
+        return Connection(outcome, ended.returncode, ended.stdout, opened), None
 
     def terminate(self, instance: str) -> bool:
         """Terminate one instance, by its ID. Whether EC2 took the call."""
@@ -1397,6 +1410,16 @@ class Script:
                 self._ended.add(instance)
                 return None
             self._sleep(POLL_SECONDS)
+
+    def end_hosts(self) -> bool:
+        """End every host the run has launched so far, as the end of the block does, so that a
+        script that launches one host after another leaves none behind a launch when it makes the
+        next: the instances it holds the IDs of, then, until `LAUNCH_GRACE` seconds after its call,
+        the instance of a launch whose call never answered. Whether nothing is left: False when an
+        instance could not be ended, and when a launch never answered and no host of it shows. The
+        block's end tries again what is left."""
+        self._end()
+        return not self.left and not self._unsettled
 
     def _end(self) -> None:
         """End every host of the run: those it holds the IDs of, then those a launch whose call

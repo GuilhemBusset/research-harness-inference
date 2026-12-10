@@ -775,6 +775,29 @@ def test_the_launch_call(programs: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         if wired is not None:
             assert wired.wire == [(SUBNETS[0], f"{host.launch_id}-1"), (SUBNETS[1], f"{host.launch_id}-2")]
 
+    # A script names the subnet a launch asks first, by its place in the list, counted around it:
+    # the attempts after a refusal follow from that one, each subnet once, and the host is where
+    # the last one asked.
+    world = World(programs)
+    world.ec2.answers = [refusal("InsufficientInstanceCapacity", 500)] * 2
+    with world.script() as script:
+        host = script.launch(first=4)
+        script.wait_running(host)
+        asked = [call["NetworkInterfaces"][0]["SubnetId"] for call in world.ec2.calls("run_instances")]
+        assert asked == [SUBNETS[1], SUBNETS[2], SUBNETS[0]] and host.subnet == SUBNETS[0]
+        assert [call["ClientToken"] for call in world.ec2.calls("run_instances")] == [
+            f"{host.launch_id}-{ordinal}" for ordinal in (1, 2, 3)
+        ]
+        world.ec2.answers = [refusal("InsufficientInstanceCapacity", 500)] * 3
+        with pytest.raises(LaunchEnded) as nowhere:
+            script.launch(first=2)
+        assert nowhere.value.cause is Cause.CAPACITY_UNAVAILABLE
+        assert [call["NetworkInterfaces"][0]["SubnetId"] for call in world.ec2.calls("run_instances")[3:]] == [
+            SUBNETS[2],
+            SUBNETS[0],
+            SUBNETS[1],
+        ]
+
     # Through the SDK's client too, an answer whose result is unknown is one request, and the end.
     wired = Wired(monkeypatch)
     wired.answers = [refusal("InternalError", 500)]
@@ -976,6 +999,49 @@ def test_every_launched_instance_is_terminated(programs: Path) -> None:
         script.launch()
     assert not world.ec2.alive()
     assert script.left == 0
+
+    # A script that launches one host after another ends each before the next, within the block,
+    # and is told that nothing is left: of a host it holds, and of one whose launch call never
+    # answered, found by its launch ID once EC2 shows it.
+    world = World(programs)
+    world.ec2.shown_after = 20.0
+    with world.script() as script:
+        script.wait_running(script.launch())
+        assert script.end_hosts() and not world.ec2.alive()
+        world.ec2.answers = [Lost(ReadTimeoutError(endpoint_url="https://ec2.example.com"))]
+        with pytest.raises(LaunchEnded):
+            script.launch()
+        assert len(world.ec2.alive()) == 1
+        assert script.end_hosts() and not world.ec2.alive()
+        ended_so_far = len(world.ec2.calls("terminate_instances"))
+        script.wait_running(script.launch())
+        assert len(world.ec2.alive()) == 1
+    assert (len(world.ec2.instances), world.ec2.alive(), script.left) == (3, [], 0)
+    # The block's end ends the third, and asks nothing again of the two that were ended.
+    assert len(world.ec2.calls("terminate_instances")) > ended_so_far
+    assert {call["InstanceIds"][0] for call in world.ec2.calls("terminate_instances")[ended_so_far:]} == {
+        list(world.ec2.instances)[2]
+    }
+
+    # It is told that something is left: a host that cannot be ended, and a launch that never
+    # answered of which no host shows within the launch grace.
+    world = World(programs)
+    with world.script() as script:
+        script.launch()
+        world.ec2.failing_terminations = hosts_fixture.TERMINATE_TRIES
+        assert not script.end_hosts() and script.left == 1
+        # The block's end tries again, and ends it.
+    assert (world.ec2.alive(), script.left) == ([], 0)
+
+    world = World(programs)
+    world.ec2.answers = [refusal("InternalError", 500)]
+    with world.script() as script:
+        with pytest.raises(LaunchEnded):
+            script.launch()
+        before = world.now
+        assert not script.end_hosts()
+        assert world.now - before >= hosts_fixture.LAUNCH_GRACE
+    assert not world.ec2.instances
 
     # What an earlier run of the script left is terminated at the next start, before the launch.
     # An instance of another prefix, a host with no prefix and a terminated one are left alone,
@@ -1428,10 +1494,14 @@ def test_the_connection(programs: Path, tmp_path: Path, monkeypatch: pytest.Monk
     world = World(programs)
     with world.script() as script:
         host = script.launch()
+        # The session is opened at 7 seconds on the script's clock, and `ssh` ends later.
+        world.ssm.during["start_session"] = lambda: world.sleep(7.0)
+        world.now = 100.0
         connection = script.ssh(host, HOST_KEY, "-v uname")
         folder = script.folder
         assert folder is not None
     assert (connection.outcome, connection.status, connection.output) == (Outcome.RAN, 0, OUTPUT.encode())
+    assert connection.opened == 107.0
 
     # The command line of `ssh`: no configuration file, batch mode, one identity, no shared
     # connection, and a known-hosts file of the folder that holds the enrolment's key and no other.
@@ -1536,6 +1606,8 @@ def test_the_connection(programs: Path, tmp_path: Path, monkeypatch: pytest.Monk
     ):
         connection = outcome(change)
         assert connection.outcome is ended
+        # Each had its key pushed and its session opened, whatever came of `ssh`.
+        assert connection.opened == 0.0
         if ended is Outcome.RAN:
             assert (connection.status, connection.output) == (connection.status or 0, OUTPUT.encode())
         else:
@@ -1551,7 +1623,8 @@ def test_the_connection(programs: Path, tmp_path: Path, monkeypatch: pytest.Monk
         world = World(programs)
         change(world)
         with world.script() as script:
-            assert script.ssh(script.launch(), HOST_KEY, "true").outcome is Outcome.NOT_CONNECTED
+            connection = script.ssh(script.launch(), HOST_KEY, "true")
+        assert (connection.outcome, connection.opened) == (Outcome.NOT_CONNECTED, None)
         assert not world.seen("ssh")
 
     # Each connection has a pair and a known-hosts file of its own, in the one folder, and a key
