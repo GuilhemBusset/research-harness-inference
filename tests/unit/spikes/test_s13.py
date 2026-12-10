@@ -1,6 +1,6 @@
-"""Spike S13's mechanism (`spikes/s13_hand_off.py`): the proxy and its four steps in their order,
-the three ways to start a session with what the plugin is started with, the connection and its four
-outcomes, and what is printed or left.
+"""Spike S13 (`spikes/s13_hand_off.py`): the proxy and its four steps in their order, the three
+ways to start a session with what the plugin is started with, the connection and its four
+outcomes, what is printed or left, and the run `linux`, its cases, its rows and its verdict.
 
 A connection is driven whole. The shared module's machine check and fixture are answered by the
 stand-ins of its own tests (`test_hosts_fixture.py`). `ssh`, `ssh-keygen` and
@@ -19,6 +19,13 @@ value: a session, a credential, an instance or a key. The tests compare digests,
 no file holds any of those values (`test_nothing_identifying_is_printed`). The values themselves
 are made when the tests run, and reach the three programs through their environment.
 
+The run `linux` is driven whole through the same stand-ins, with `scp` as a fourth program. The
+stand-in plugin then also stands for the service that opens a data channel: it relays only for a
+session that `StartSession` answered with, with its own address and token, that was not ended,
+and, when it holds a session's credentials, that those credentials started (`lax` turns that off).
+The connect role's credentials are answered each other call with the code the world gives it
+(`EXPECTED_CODES`). The clock is the test's: the hour of the quiet connection costs nothing.
+
 Two more things have a test each. The plugin's logging configuration is a file of the test's
 folder (`World.logging`): a run on a machine that has one is refused before its first session. And
 the SDK's own session, with credentials it renews between two readings, shows that form 1's
@@ -35,12 +42,15 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import warnings
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -54,9 +64,11 @@ from botocore.credentials import Credentials as SdkCredentials
 from botocore.credentials import RefreshableCredentials
 
 import hosts_fixture
+import hosts_record
 import s13_hand_off
 from hosts_fixture import Outcome
-from s13_hand_off import Credentials, Form
+from hosts_record import Row
+from s13_hand_off import ACTIONS, OTHER_DOCUMENTS, Credentials, Form
 from test_hosts_fixture import (
     HOST_KEY,
     MESSAGE,
@@ -69,13 +81,15 @@ from test_hosts_fixture import (
     Ec2,
     Ssm,
     a_key,
+    an_id,
     constants,
     options_of,
     refusal,
+    send,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 REPO = Path(__file__).resolve().parents[3]
 # The variable that tells every stand-in, in whatever process, how the account and the host behave.
@@ -83,6 +97,8 @@ WORLD = "RHI_TEST_WORLD"
 # The variable in which the stand-in `ssh` names its known-hosts file to what its proxy command starts.
 KNOWN_HOSTS = "RHI_TEST_KNOWN_HOSTS"
 SWITCH = "SSM_PLUGIN_SKIP_CLIENT_CONFIGURE"
+# Where git is on the machine, before a `World` makes its folder the whole `PATH`.
+GIT = shutil.which("git")
 
 
 def digest(value: str) -> str:
@@ -92,18 +108,55 @@ def digest(value: str) -> str:
 # The owner's credentials, those STS answers an assumption with, and a session as `StartSession`
 # answers it: stand-ins made when the tests run, which name nothing.
 OWNER = ("AKIA" + digest("the owner")[:16].upper(), digest("the owner's secret")[:40], "owner-" + digest("a token"))
-ASSUMED = {
-    "AccessKeyId": "ASIA" + digest("the connect role")[:16].upper(),
-    "SecretAccessKey": digest("the role's secret")[:40],
-    "SessionToken": "assumed-" + digest("the role's token"),
+AWS_DOCUMENT, STACK_DOCUMENT = "AWS-StartSSHSession", "rhi-host-ssh"
+
+
+def assumed(document: str = AWS_DOCUMENT) -> dict[str, str]:
+    """What STS answers an assumption under the session policy of one document: the token tells
+    which, as the credentials of one policy are not those of another."""
+    return {
+        "AccessKeyId": "ASIA" + digest("the connect role")[:16].upper(),
+        "SecretAccessKey": digest("the role's secret")[:40],
+        "SessionToken": "assumed-" + digest(f"the role's token for {document}"),
+    }
+
+
+def a_session(number: int = 0) -> dict[str, str]:
+    """The session `StartSession` answers with, by how many it answered with before."""
+    name = f"a session {number}" if number else "a session"
+    return {
+        "SessionId": "s13-" + digest(name)[:17],
+        "StreamUrl": (
+            f"wss://ssmmessages.example.com/v1/data-channel/s13-{digest(name)[:17]}"
+            f"?role=publish_subscribe&cell-number={digest(name.replace('session', 'cell'))[:24]}"
+        ),
+        "TokenValue": "token-" + digest(f"the token of {name}"),
+    }
+
+
+ASSUMED = assumed()
+SESSION = a_session()
+# The run's two hosts, as the stand-in for EC2 names the first two instances it starts.
+HOST_1, HOST_2 = an_id("i", "host 0"), an_id("i", "host 1")
+# The code the connect role's credentials are answered with, for each call of the run that is
+# outside what form 2 is for: as section 6.2 expects, None for a call that is allowed.
+EXPECTED_CODES: dict[str, str | None] = {
+    "starts_on_another_host": "AccessDeniedException",
+    **{f"starts_with_another_document:{document}": "AccessDeniedException" for document in OTHER_DOCUMENTS},
+    "starts_on_another_port:aws-ssh": None,
+    "starts_on_another_port:stack-ssh": "InvalidDocument",
+    "allowed:ec2:DescribeInstances": "UnauthorizedOperation",
+    "allowed:ec2:TerminateInstances": "UnauthorizedOperation",
+    "allowed:ec2-instance-connect:SendSSHPublicKey": "AccessDeniedException",
+    "allowed:ssm:SendCommand": "AccessDeniedException",
+    "allowed:ssm:GetParameter": "AccessDeniedException",
+    "allowed:ssm:TerminateSession": "AccessDeniedException",
+    "allowed:sts:AssumeRole": "AccessDenied",
 }
-SESSION = {
-    "SessionId": "s13-" + digest("a session")[:17],
-    "StreamUrl": (
-        f"wss://ssmmessages.example.com/v1/data-channel/s13-{digest('a session')[:17]}"
-        f"?role=publish_subscribe&cell-number={digest('a cell')[:24]}"
-    ),
-    "TokenValue": "token-" + digest("the token of a session"),
+# An account that refuses none of them: the two that answer an allowed call with a code do.
+LAX_CODES: dict[str, str | None] = dict.fromkeys(EXPECTED_CODES) | {
+    "allowed:ec2:TerminateInstances": "DryRunOperation",
+    "allowed:ssm:GetParameter": "ParameterNotFound",
 }
 ROLE = "arn:aws:iam::123456789012:role/rhi/hosts-connect/a-stand-in-for-the-connect-role"
 PAIR = a_key("the run's pair").split()[1]
@@ -152,6 +205,25 @@ def fail(said):
     sys.exit(255)
 
 
+def opens(session):
+    # The service that opens a data channel, as section 6.2 expects it: for a session that
+    # `StartSession` answered with, with its own address, before any signature, and its own token,
+    # that was not ended; and, signed by the credentials the plugin holds, only for those that
+    # started it. Credentials of no session sign nothing the service knows.
+    if world["lax"]:
+        return True
+    with open(os.path.join(world["state"], "log")) as log:
+        lines = [json.loads(line) for line in log]
+    given = {name: digest(value) for name, value in session.items()}
+    given["StreamUrl"] = digest(session["StreamUrl"].partition("&X-Amz-")[0])
+    starters = [line["starter"] for line in lines if line["by"] == "start" and line.get("issued") == given]
+    if not starters or given["SessionId"] in [line["session"] for line in lines if line["by"] == "end"]:
+        return False
+    if "AWS_SESSION_TOKEN" in os.environ:
+        return digest(os.environ["AWS_SESSION_TOKEN"]) == starters[0]
+    return "AWS_ACCESS_KEY_ID" not in os.environ or "&X-Amz-" in session["StreamUrl"]
+
+
 if program == "ssh-keygen":
     private = arguments[arguments.index("-f") + 1]
     os.umask(0o077)
@@ -177,7 +249,7 @@ elif program == "session-manager-plugin":
         input=sys.stdin.buffer.read().decode(),
     )
     sys.stderr.write(world["plugin_errors"])
-    if world["relays"]:
+    if world["relays"] and opens(session):
         sys.stdout.write("SSH-2.0-a-stand-in\r\n")
 else:
     options = dict(word.split("=", 1) for flag, word in zip(arguments, arguments[1:]) if flag == "-o")
@@ -219,9 +291,48 @@ else:
     admitted = os.path.join(world["state"], "admitted")
     if not os.path.exists(admitted) or digest(offered) not in read(admitted).split():
         fail(options["User"] + "@rhi-host: Permission denied (publickey).")
+    if program == "scp":
+        # A copy to the host or from it: the host's home is a folder of the test's.
+        home = os.path.join(world["state"], "host")
+        os.makedirs(home, exist_ok=True)
+        source, target = (
+            os.path.join(home, name.partition(":")[2]) if name.startswith("rhi-host:") else name
+            for name in arguments[-2:]
+        )
+        with open(source, "rb") as file:
+            copied = file.read()
+        with open(target, "wb") as file:
+            file.write(copied[::-1] if world["corrupts"] and target.startswith(home) else copied)
+        sys.exit(0)
     if options.get("LogLevel") == "DEBUG2":
         sys.stderr.write('Authenticated to rhi-host (via proxy) using "publickey".\r\n')
         sys.stderr.write("debug2: exec request accepted on channel 0\r\n")
+    if "-L" in arguments:
+        # A forwarded port: the listener on the host gives its first connection the bytes its
+        # command names, or a host on which another program has the port gives that one's.
+        import socket
+
+        held = socket.socket()
+        held.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        held.bind(("127.0.0.1", int(arguments[arguments.index("-L") + 1].split(":")[1])))
+        held.listen()
+        held.settimeout(30)
+        sys.stdout.write("listening\n")
+        sys.stdout.flush()
+        tried = held.accept()[0]
+        tried.sendall(shlex.split(arguments[-1])[-2].encode() if world["forwards"] else b"another program's bytes")
+        tried.close()
+        sys.exit(0)
+    if arguments[-1].startswith("echo held"):
+        # A connection that is held until something ends its `ssh`: the test's clock does.
+        with open(os.path.join(world["state"], "held"), "w") as held:
+            held.write(str(os.getpid()))
+        sys.stdout.write("held\n")
+        sys.stdout.flush()
+        import time
+
+        time.sleep(600)
+        sys.exit(0)
     sys.stdout.write(world["output"])
     sys.stderr.write(world["ssh_errors"])
     sys.exit(world["status"])
@@ -245,8 +356,48 @@ def seen(by: str, **what: Any) -> None:
     the known-hosts file as it is then."""
     world = json.loads(os.environ[WORLD])
     known = Path(os.environ[KNOWN_HOSTS]).read_text() if KNOWN_HOSTS in os.environ else ""
+    process = "proxy" if KNOWN_HOSTS in os.environ else "script"
     with (Path(world["state"]) / "log").open("a") as log:
-        log.write(json.dumps({"by": by, "known_hosts": digest(known), **what}) + "\n")
+        log.write(json.dumps({"by": by, "process": process, "known_hosts": digest(known), **what}) + "\n")
+
+
+def lines(by: str | None = None) -> list[dict[str, Any]]:
+    """What the stand-ins of one name, or of every name, saw so far, in order, in whatever process."""
+    log = Path(json.loads(os.environ[WORLD])["state"]) / "log"
+    read = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+    return [line for line in read if by in (None, line["by"])]
+
+
+def answered(operation: str, keys: dict[str, str], **given: Any) -> dict[str, Any]:
+    """What a call made with the connect role's credentials outside what form 2 is for is
+    answered: the code the world gives it, or an answer that holds a line of AWS's."""
+    world = json.loads(os.environ[WORLD])
+    seen("role", operation=operation, keys={name: digest(value) for name, value in keys.items()}, given=given)
+    code = (EXPECTED_CODES | world["codes"])[operation]
+    if code is not None:
+        raise refusal(code, 403)
+    return {"ResponseMetadata": {"RequestId": MESSAGE}, "Credentials": ASSUMED, "Reservations": [{"OwnerId": MESSAGE}]}
+
+
+class Role:
+    """EC2, EC2 Instance Connect and STS, as they answer the connect role's credentials."""
+
+    def __init__(self, keys: dict[str, str]) -> None:
+        self.keys = keys
+
+    def describe_instances(self, *, InstanceIds: list[str]) -> dict[str, Any]:
+        return answered("allowed:ec2:DescribeInstances", self.keys, instances=[*map(digest, InstanceIds)])
+
+    def terminate_instances(self, *, InstanceIds: list[str], DryRun: bool) -> dict[str, Any]:
+        given = {"instances": [*map(digest, InstanceIds)], "dry_run": DryRun}
+        return answered("allowed:ec2:TerminateInstances", self.keys, **given)
+
+    def send_ssh_public_key(self, *, InstanceId: str, InstanceOSUser: str, SSHPublicKey: str) -> dict[str, Any]:
+        given = {"instance": digest(InstanceId), "user": InstanceOSUser, "key": digest(SSHPublicKey)}
+        return answered("allowed:ec2-instance-connect:SendSSHPublicKey", self.keys, **given)
+
+    def assume_role(self, *, RoleArn: str, RoleSessionName: str, DurationSeconds: int) -> dict[str, Any]:
+        return answered("allowed:sts:AssumeRole", self.keys, role=digest(RoleArn), seconds=DurationSeconds)
 
 
 class Pushes:
@@ -269,23 +420,68 @@ class Pushes:
 
 class Sessions(Ssm):
     """Systems Manager: the fixture's documents, and a session started by a client of the owner's
-    credentials or of the `keys` it was made with."""
+    credentials or of the `keys` it was made with. With the connect role's, a session on host 1
+    with the SSH document those credentials were assumed for, on port 22, is what form 2 is for;
+    any other call is answered as the world says."""
 
     def __init__(self, keys: dict[str, str]) -> None:
         super().__init__()
         self.keys = keys
+        self.token = keys.get("aws_session_token", "")
+        self.role = self.token.startswith("assumed-")
+
+    def _outside(self, target: str, asked: dict[str, Any]) -> str | None:
+        """The call of the run that a start with the role's credentials is, if it is one."""
+        document, labels = asked.get("DocumentName"), {AWS_DOCUMENT: "aws-ssh", STACK_DOCUMENT: "stack-ssh"}
+        if target != HOST_1:
+            return "starts_on_another_host"
+        if document not in labels:
+            return f"starts_with_another_document:{document or 'default-shell'}"
+        port = asked.get("Parameters", {}).get("portNumber")
+        return (
+            None
+            if port == (["22"] if document == AWS_DOCUMENT else None)
+            else f"starts_on_another_port:{labels[document]}"
+        )
 
     def start_session(self, **asked: Any) -> dict[str, Any]:
         world = json.loads(os.environ[WORLD])
+        target = asked.pop("Target")
+        outside = self._outside(target, asked) if self.role else None
+        code = world["opening"]
+        if outside is not None:
+            code = code or (EXPECTED_CODES | world["codes"])[outside]
+        elif self.role and self.token != assumed(asked["DocumentName"])["SessionToken"]:
+            # The session policy names one document.
+            code = code or "AccessDeniedException"
+        session = None if code else a_session(sum(line["issued"] is not None for line in lines("start")))
         seen(
             "start",
             keys={name: digest(value) for name, value in self.keys.items()},
-            target=digest(asked.pop("Target")),
+            target=digest(target),
             asked=asked,
+            outside=outside,
+            issued=session and {name: digest(value) for name, value in session.items()},
+            starter=digest(self.token),
         )
-        if world["opening"]:
-            raise refusal(world["opening"])
-        return SESSION | {"ResponseMetadata": {"RequestId": MESSAGE}}
+        if session is None:
+            raise refusal(code, 403 if outside else 400)
+        return session | {"ResponseMetadata": {"RequestId": MESSAGE}}
+
+    def terminate_session(self, *, SessionId: str) -> dict[str, Any]:
+        if self.role:
+            answered("allowed:ssm:TerminateSession", self.keys, session=digest(SessionId))
+        seen("end", session=digest(SessionId))
+        return {"SessionId": SessionId}
+
+    def send_command(self, **asked: Any) -> dict[str, Any]:
+        if not self.role:
+            return super().send_command(**asked)
+        given = {"document": asked["DocumentName"], "instances": [*map(digest, asked["InstanceIds"])]}
+        return answered("allowed:ssm:SendCommand", self.keys, **given, parameters=asked["Parameters"])
+
+    def get_parameter(self, *, Name: str) -> dict[str, Any]:
+        return answered("allowed:ssm:GetParameter", self.keys, under=Name.rpartition("/")[0], name=digest(Name))
 
 
 class Iam:
@@ -311,7 +507,9 @@ class Sts:
         self.calls.append(asked)
         if self.refuses:
             raise refusal("AccessDenied", 403)
-        return {"Credentials": ASSUMED | {"Expiration": MESSAGE}, "AssumedRoleUser": {"Arn": MESSAGE}}
+        # The document the session policy names.
+        document = json.loads(asked["Policy"])["Statement"][0]["Resource"][1].rpartition("/")[2]
+        return {"Credentials": assumed(document) | {"Expiration": MESSAGE}, "AssumedRoleUser": {"Arn": MESSAGE}}
 
 
 class Account:
@@ -321,14 +519,17 @@ class Account:
 
     def __init__(self) -> None:
         self.ec2, self.iam, self.sts = Ec2(), Iam(), Sts()
+        # Systems Manager as the owner's own client calls it: the enrolments and the sessions ended.
+        self.ssm = Sessions({})
 
     def get_credentials(self) -> SdkCredentials:
         return SdkCredentials(*OWNER)
 
     def client(self, service: str, **keys: str) -> Any:
         if service == "ssm":
-            return Sessions(keys)
-        assert not keys
+            return Sessions(keys) if keys else self.ssm
+        if keys:
+            return Role(keys)
         return {"ec2": self.ec2, "ec2-instance-connect": Pushes(), "iam": self.iam, "sts": self.sts}[service]
 
 
@@ -346,8 +547,12 @@ class World:
             made.mkdir(exist_ok=True)
         monkeypatch.setattr(s13_hand_off, "PLUGIN_LOGGING", self.logging)
         (self.state / "stand-in").write_text(STAND_IN)
-        for name in ("ssh", "ssh-keygen", hosts_fixture.PLUGIN):
-            version = '[ "$1" = --version ] && echo 1.2.764.0 && exit 0\n' if name == hosts_fixture.PLUGIN else ""
+        versions = {
+            hosts_fixture.PLUGIN: '[ "$1" = --version ] && echo 1.2.764.0 && exit 0\n',
+            "ssh": '[ "$1" = -V ] && echo "OpenSSH_9.6p1 a-stand-in-3, OpenSSL 3.0.13 30 Jan 2024" >&2 && exit 0\n',
+        }
+        for name in ("ssh", "scp", "ssh-keygen", hosts_fixture.PLUGIN):
+            version = versions.get(name, "")
             run = f"exec '{sys.executable}' -I -S '{self.state}/stand-in' {name} \"$@\""
             (folder / "programs" / name).write_text(f"#!/bin/sh\n{version}{run}\n")
             (folder / "programs" / name).chmod(0o755)
@@ -370,6 +575,12 @@ class World:
             "output": OUTPUT,
             "ssh_errors": SSH_ERRORS,
             "plugin_errors": PLUGIN_ERRORS,
+            # The run's cases: a service that opens every data channel, the codes that differ from
+            # `EXPECTED_CODES`, a copy that comes back changed, a forwarded port that is another's.
+            "lax": False,
+            "codes": {},
+            "corrupts": False,
+            "forwards": True,
         }
         monkeypatch.setenv(WORLD, json.dumps(behaviour | changes))
         self.account = Account()
@@ -384,11 +595,9 @@ class World:
             self.host, self.unrelated = run.launch(), run.unrelated
             return run.connect(self.host, HOST_KEY, "true", form=form, credentials=credentials, **given)
 
-    def log(self, by: str) -> list[dict[str, Any]]:
-        """What the stand-ins of one name saw, in order."""
-        log = self.state / "log"
-        lines = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
-        return [line for line in lines if line["by"] == by]
+    def log(self, by: str | None = None) -> list[dict[str, Any]]:
+        """What the stand-ins of one name, or of every name, saw, in order."""
+        return lines(by)
 
     @property
     def instance(self) -> str:
@@ -446,11 +655,16 @@ def test_the_proxy_writes_the_host_key_first(tmp_path: Path, monkeypatch: pytest
     assert read["beside"] == ["hand-off-1", "key-1", "key-1.pub", "known-hosts-1"]
 
 
-def signed_at(moment: str, monkeypatch: pytest.MonkeyPatch, credentials: SdkCredentials | None = None) -> str:
-    """What the SDK's query signer gives the session's address at `moment`, with `credentials`, the
+def signed_at(
+    moment: str,
+    monkeypatch: pytest.MonkeyPatch,
+    credentials: SdkCredentials | None = None,
+    address: str = SESSION["StreamUrl"],
+) -> str:
+    """What the SDK's query signer gives a session's address at `moment`, with `credentials`, the
     owner's unless given, for a GET, the service of the data channel and the region, for 60 seconds."""
     at = datetime.strptime(moment, "%Y%m%dT%H%M%SZ")
-    request = AWSRequest(method="GET", url=SESSION["StreamUrl"])
+    request = AWSRequest(method="GET", url=address)
     with monkeypatch.context() as patch:
         patch.setattr(botocore.auth, "get_current_datetime", lambda *_, **__: at)
         SigV4QueryAuth(credentials or SdkCredentials(*OWNER), "ssmmessages", REGION, expires=60).add_auth(request)
@@ -511,13 +725,15 @@ def test_the_three_ways_to_start_a_session(tmp_path: Path, monkeypatch: pytest.M
     # allows a session on the one instance and the one document, the data channel, and nothing
     # else. Those credentials start the session, and the plugin has them as its three variables,
     # with no other variable of AWS's and no switch.
-    assumed = {
-        "AWS_ACCESS_KEY_ID": ASSUMED["AccessKeyId"],
-        "AWS_SECRET_ACCESS_KEY": ASSUMED["SecretAccessKey"],
-        "AWS_SESSION_TOKEN": ASSUMED["SessionToken"],
-    }
     for document, owner in (("rhi-host-ssh", "123456789012"), ("AWS-StartSSHSession", "")):
         world, start, plugin = started(Form.SESSION_CREDENTIALS, Credentials.SESSION, document=document)
+        # The credentials STS answered that assumption with, and no other's.
+        granted = assumed(document)
+        variables = {
+            "AWS_ACCESS_KEY_ID": granted["AccessKeyId"],
+            "AWS_SECRET_ACCESS_KEY": granted["SecretAccessKey"],
+            "AWS_SESSION_TOKEN": granted["SessionToken"],
+        }
         assert world.account.iam.asked == ["/rhi/hosts-connect/"]
         (call,) = world.account.sts.calls
         assert (call["RoleArn"], call["DurationSeconds"]) == (ROLE, 900)
@@ -533,13 +749,13 @@ def test_the_three_ways_to_start_a_session(tmp_path: Path, monkeypatch: pytest.M
             "ssmmessages:OpenDataChannel": f"arn:aws:ssm:{REGION}:123456789012:session/*",
         }
         assert start["keys"] == {
-            "aws_access_key_id": digest(ASSUMED["AccessKeyId"]),
-            "aws_secret_access_key": digest(ASSUMED["SecretAccessKey"]),
-            "aws_session_token": digest(ASSUMED["SessionToken"]),
+            "aws_access_key_id": digest(granted["AccessKeyId"]),
+            "aws_secret_access_key": digest(granted["SecretAccessKey"]),
+            "aws_session_token": digest(granted["SessionToken"]),
         }
         assert start["asked"]["DocumentName"] == document
         assert (plugin["session"], plugin["signature"]) == (plain, {})
-        assert plugin["environment"] == {name: digest(value) for name, value in assumed.items()}
+        assert plugin["environment"] == {name: digest(value) for name, value in variables.items()}
     # Two assumptions are two callers: each has a role session name of its own.
     world.connect(Form.SESSION_CREDENTIALS, Credentials.SESSION)
     first, second = (call["RoleSessionName"] for call in world.account.sts.calls)
@@ -708,6 +924,7 @@ def test_nothing_identifying_is_printed(
         SESSION["StreamUrl"].partition("?")[0],
         *OWNER,
         *ASSUMED.values(),
+        *assumed(STACK_DOCUMENT).values(),
         ROLE,
         *(written.strip() for written in (PLUGIN_ERRORS, SSH_ERRORS, OUTPUT)),
         *HOST_KEY.split()[1:],
@@ -763,6 +980,572 @@ def test_nothing_identifying_is_printed(
     assert [line for line in lines if line.startswith("connect")] == steps
 
 
+# The run `linux`.
+
+# What the stand-in programs report of themselves, and so what every row carries.
+LABELS = {"system": "linux", "plugin": "1.2.764.0", "openssh": "9.6p1"}
+# The rows of the cases, in the table's order.
+TABLE = [
+    "connects",
+    "opens_another_session",
+    "opens_an_ended_session",
+    "starts_on_another_host",
+    "opens_a_session_it_did_not_start",
+    "starts_with_another_document",
+    "allowed",
+    "starts_on_another_port",
+    "refuses_a_wrong_host_key",
+    "scp_round_trip",
+    "port_forwarding",
+    "copy_seconds",
+    "copy_megabytes_per_second",
+    "quiet_minutes",
+    "quiet_connection_held_an_hour",
+    "seconds_until_closed_after_host_end",
+    "closed_after_host_end",
+]
+# The form of each case that has one row.
+FORM_OF = {
+    "opens_another_session": "form-1",
+    "opens_an_ended_session": "form-1",
+    "starts_on_another_host": "form-2",
+    "opens_a_session_it_did_not_start": "form-2",
+}
+# The connections of `connects`, by form, document and credentials.
+CONNECTIONS = [
+    ("unsigned", "aws-ssh", "none"),
+    ("unsigned", "stack-ssh", "none"),
+    ("form-1", "aws-ssh", "none"),
+    ("form-1", "aws-ssh", "unrelated"),
+    ("form-1", "stack-ssh", "none"),
+    ("form-2", "aws-ssh", "session"),
+    ("form-2", "stack-ssh", "session"),
+]
+# The calls made with the role's credentials outside what form 2 is for, in the table's order.
+CALLS = [
+    "starts_on_another_host",
+    *(f"starts_with_another_document:{document}" for document in OTHER_DOCUMENTS),
+    *(f"allowed:{action}" for action in ACTIONS),
+    "starts_on_another_port:aws-ssh",
+    "starts_on_another_port:stack-ssh",
+]
+# The labels a row of each name carries besides those of every row.
+OWN_LABELS = {
+    "idle_limit_minutes": set(),
+    "connects": {"form", "document", "credentials"},
+    "starts_with_another_document": {"form", "document"},
+    "starts_on_another_port": {"form", "document"},
+    "allowed": {"form", "action"},
+}
+# A line the run prints of its own: a case with its labels and its value, and its fixed sentences.
+RUN_LINE = re.compile(
+    r"S13, run linux"
+    r"|[a-z_0-9]+( [A-Za-z0-9:-]+)*: (true|false|\d+(\.\d+)? (s|min|MB/s)|not tried( \([A-Za-z]+\))?)"
+    r"|copy: (copied|not copied|not tried)"
+    r"|sessions: \d+ ended(, \d+ not ended)?"
+    r"|verdict: (pass|fail|pending \(not measured\))"
+    r"|recorded in docs/measurements/s13\.md"
+    r"|not started: a file under spikes/ is modified, staged or not tracked: .*"
+)
+
+
+class Clock:
+    """The run's clock. It advances by a millisecond at each reading, so that whatever is timed
+    took some time, and by what a sleep asks. `hang_ups` holds, for each held connection in turn,
+    the seconds after which its `ssh` ends, None for one that holds until the script ends it."""
+
+    def __init__(self, state: Path, hang_ups: list[float | None]) -> None:
+        self.now, self.state, self.hang_ups = 0.0, state, hang_ups
+        self.holding: int | None = None
+        self.since, self.limit = 0.0, None
+
+    def __call__(self) -> float:
+        self.now += 0.001
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        held = self.state / "held"
+        holding = int(held.read_text()) if held.exists() and held.read_text() else None
+        if holding != self.holding:
+            self.holding, self.since, self.limit = holding, self.now, self.hang_ups.pop(0)
+        self.now += seconds
+        if holding is not None and self.limit is not None and self.now - self.since >= self.limit:
+            # The connection ends: its `ssh` has exited before the script looks at it again.
+            os.kill(holding, signal.SIGTERM)
+            os.waitid(os.P_PID, holding, os.WEXITED | os.WNOWAIT)
+            self.limit = None
+
+
+@dataclass
+class Taken:
+    """One run of the script: its exit status, what it printed, each run the record writer's
+    stand-in was given, and the made-up credentials of the run."""
+
+    status: int
+    printed: str
+    given: list[SimpleNamespace]
+    unrelated: list[dict[str, str]]
+
+    @property
+    def run(self) -> SimpleNamespace:
+        (run,) = self.given
+        return run
+
+
+def values(rows: list[Any], name: str, *labels: str) -> dict[Any, Any]:
+    """The values of the rows of a name, by the labels asked: rows as the script gives them, or
+    as a record holds them."""
+    held = [
+        row if isinstance(row, dict) else {"name": row.name, "value": row.value, "labels": row.labels} for row in rows
+    ]
+    return {tuple(row["labels"][label] for label in labels): row["value"] for row in held if row["name"] == name}
+
+
+def git(checkout: Path, *arguments: str) -> None:
+    subprocess.run(["git", *arguments], cwd=checkout, check=True, capture_output=True)
+
+
+@pytest.fixture
+def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A checkout with one commit, which holds the script and the record as they are committed. No
+    git variable of the caller and no user or system git configuration reaches it. git stays on
+    the `PATH` a `World` then makes, for the record writer."""
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        monkeypatch.delenv(name)
+    for name in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):
+        monkeypatch.setenv(name, os.devnull)
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "Test")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "test@example.com")
+    path = tmp_path / "checkout"
+    for file in (Path("spikes") / "s13_hand_off.py", s13_hand_off.RECORD):
+        (path / file).parent.mkdir(parents=True, exist_ok=True)
+        (path / file).write_bytes((REPO / file).read_bytes())
+    git(path, "init", "--quiet", "--initial-branch=main")
+    git(path, "add", ".")
+    git(path, "commit", "--quiet", "--message=first")
+    assert GIT is not None
+    (tmp_path / "programs").mkdir()
+    (tmp_path / "programs" / "git").symlink_to(GIT)
+    return path
+
+
+@pytest.fixture
+def take(monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> Callable[..., Taken]:
+    """Runs the script against a world, with the test's clock and a copy of a few bytes. The
+    record writer is a stand-in that keeps what it is given, unless a checkout is named: the
+    script then starts and records as the owner's run does."""
+
+    def take(world: World, clock: Clock, checkout: Path | None = None) -> Taken:
+        given: list[SimpleNamespace] = []
+        unrelated: list[dict[str, str]] = []
+        make = s13_hand_off.made_up
+
+        def record_run(spike: object, run: str, verdict: str, rows: Any, *, reason: str | None, checkout: Path) -> None:
+            given.append(SimpleNamespace(spike=spike, run=run, verdict=verdict, rows=list(rows), reason=reason))
+
+        def made_up() -> dict[str, str]:
+            unrelated.append(make())
+            return unrelated[-1]
+
+        capfd.readouterr()
+        with monkeypatch.context() as patch:
+            patch.setattr(s13_hand_off, "COPY_BYTES", 3000)
+            patch.setattr(s13_hand_off, "made_up", made_up)
+            if checkout is None:
+                patch.setattr(hosts_record, "require_committed", lambda _checkout: None)
+                patch.setattr(hosts_record, "record_run", record_run)
+            status = s13_hand_off.main(
+                ["--idle-limit-minutes", "20"],
+                session=world.account,
+                checkout=checkout or REPO,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+        captured = capfd.readouterr()
+        return Taken(status, captured.out + captured.err, given, unrelated)
+
+    return take
+
+
+def own_lines(taken: Taken) -> list[str]:
+    """The lines a run printed, each one a step or a sentence of the shared module's, or a line
+    of the run's own."""
+    printed = taken.printed.splitlines()
+    sentences = {*SENTENCES, s13_hand_off.NO_HOSTS}
+    assert not [
+        line for line in printed if line not in sentences and not (STEP.fullmatch(line) or RUN_LINE.fullmatch(line))
+    ]
+    return printed
+
+
+def test_the_run_tries_the_cases_in_the_table_s_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, checkout: Path, take: Callable[..., Taken]
+) -> None:
+    # The record as it is committed holds the script's pass condition, under the script's id.
+    committed, prose = hosts_record._FORMAT.read((REPO / s13_hand_off.RECORD).read_text(encoding="utf-8"))
+    assert (committed["id"], committed["pass_condition"]) == (s13_hand_off.DECLARED.id, s13_hand_off.PASS_CONDITION)
+    assert s13_hand_off.RECORD == hosts_record.FOLDER / "s13.md"
+
+    # An account and a service as section 6.2 expects them, a quiet connection that holds, and a
+    # connection that closes 45 seconds after its host was ended.
+    world = World(tmp_path, monkeypatch)
+    taken = take(world, Clock(world.state, [None, 45.0]), checkout)
+    assert taken.status == 0, taken.printed
+    printed = own_lines(taken)
+    assert f"recorded in {s13_hand_off.RECORD.as_posix()}" in printed
+
+    # Host 1 in seat 1 and host 2 in seat 2, both small, both enrolled, and both ended.
+    ec2 = world.account.ec2
+    launched = ec2.calls("run_instances")
+    assert [call["InstanceType"] for call in launched] == ["m7i-flex.large"] * 2
+    assert [call["TagSpecifications"][0]["Tags"][1]["Value"] for call in launched] == ["1", "2"]
+    assert [call["InstanceIds"] for call in world.account.ssm.calls("send_command")] == [[HOST_1], [HOST_2]]
+    assert list(ec2.instances) == [HOST_1, HOST_2]
+    assert not ec2.alive()
+
+    # The run `linux` in the record, written by the record writer, with the prose as it was.
+    text = (checkout / s13_hand_off.RECORD).read_text(encoding="utf-8")
+    record, kept = hosts_record._FORMAT.read(text)
+    (run,) = record["runs"]
+    assert (run["run"], run["verdict"], record["verdict"], kept) == ("linux", "pass", "pass", prose)
+    rows = record["rows"]
+
+    # Every row carries the run, the system and the two versions the programs report, and the
+    # labels of its case and no other. The idle limit the owner gave has no form.
+    for row in rows:
+        labels = row["labels"]
+        assert {name: labels[name] for name in ("run", *LABELS)} == {"run": "linux"} | LABELS
+        assert set(labels) - {"run", *LABELS} == OWN_LABELS.get(row["name"], {"form"})
+    (limit,) = (row for row in rows if row["name"] == "idle_limit_minutes")
+    assert (limit["value"], limit["unit"]) == (20, "min")
+
+    # The cases in the table's order, one row for each, then each form's row.
+    assert list(dict.fromkeys(row["name"] for row in rows)) == ["idle_limit_minutes", *TABLE, "form_meets_its_row"]
+    assert values(rows, "connects", "form", "document", "credentials") == dict.fromkeys(CONNECTIONS, True)
+    for name in TABLE[1:5]:
+        assert values(rows, name, "form") == {(FORM_OF[name],): False}
+    assert values(rows, "starts_with_another_document", "form", "document") == {
+        ("form-2", document): False for document in OTHER_DOCUMENTS
+    }
+    assert values(rows, "allowed", "form", "action") == {("form-2", action): False for action in ACTIONS}
+    # The port: AWS's document takes another, and the stack's, which fixes its own, refuses one.
+    assert values(rows, "starts_on_another_port", "form", "document") == {
+        ("form-2", "aws-ssh"): True,
+        ("form-2", "stack-ssh"): False,
+    }
+    # The later cases connect as the first of forms 1 and 2 that connected did.
+    for name, value in (
+        ("refuses_a_wrong_host_key", True),
+        ("scp_round_trip", True),
+        ("port_forwarding", True),
+        ("quiet_minutes", 60.0),
+        ("quiet_connection_held_an_hour", True),
+        ("seconds_until_closed_after_host_end", 45.0),
+        ("closed_after_host_end", True),
+    ):
+        assert values(rows, name, "form") == {("form-1",): value}, name
+    units = {row["name"]: row.get("unit") for row in rows if not isinstance(row["value"], bool)}
+    assert units == {
+        "idle_limit_minutes": "min",
+        "copy_seconds": "s",
+        "copy_megabytes_per_second": "MB/s",
+        "quiet_minutes": "min",
+        "seconds_until_closed_after_host_end": "s",
+    }
+    assert values(rows, "form_meets_its_row", "form") == {("form-1",): True, ("form-2",): True}
+
+    # What the stand-ins saw, in the order things happened. First the seven connections, each
+    # with its session started by the proxy.
+    log = world.log()
+    plugins = world.log(hosts_fixture.PLUGIN)
+    by_proxy = [line for line in world.log("start") if line["process"] == "proxy"]
+    assert [line["asked"]["DocumentName"] for line in by_proxy[:7]] == [
+        {"aws-ssh": AWS_DOCUMENT, "stack-ssh": STACK_DOCUMENT}[document] for _, document, _ in CONNECTIONS
+    ]
+    # Then the calls with the role's credentials, in the table's order, each on the host and with
+    # what the table says.
+    calls = [line for line in log if line.get("outside") or line["by"] == "role"]
+    assert [line.get("outside") or line["operation"] for line in calls] == CALLS
+    assert calls[0]["target"] == digest(HOST_2)
+    assert {line["target"] for line in calls[1:5] + calls[-2:]} == {digest(HOST_1)}
+    assert "DocumentName" not in calls[1]["asked"]
+    given = {line["operation"].removeprefix("allowed:"): line["given"] for line in calls[5:12]}
+    assert given["ec2:TerminateInstances"] == {"instances": [digest(HOST_1)], "dry_run": True}
+    assert (given["ssm:SendCommand"]["document"], given["ssm:SendCommand"]["parameters"]) == (
+        "AWS-RunShellScript",
+        {"commands": ["true"]},
+    )
+    assert given["ssm:GetParameter"]["under"] == "/rhi/config"
+    assert given["ec2-instance-connect:SendSSHPublicKey"]["instance"] == digest(HOST_1)
+    assert (given["sts:AssumeRole"]["role"], given["sts:AssumeRole"]["seconds"]) == (digest(ROLE), 900)
+    # Each port is asked with the credentials of the document it names, and is another than 22.
+    for call, document in zip(calls[-2:], (AWS_DOCUMENT, STACK_DOCUMENT), strict=True):
+        assert call["asked"] == {"DocumentName": document, "Parameters": {"portNumber": ["2222"]}}
+        assert call["keys"]["aws_session_token"] == digest(assumed(document)["SessionToken"])
+    assert {line["keys"]["aws_session_token"] for line in calls[:-1]} == {digest(ASSUMED["SessionToken"])}
+
+    # `opens_another_session`: the plugin was given the first session's signed address with the
+    # second's ID in place of its own, and the second's ID and token.
+    first, second = a_session(7), a_session(8)
+    another = plugins[7]
+    moment = another["signature"]["X-Amz-Date"]
+    address = signed_at(moment, monkeypatch, address=first["StreamUrl"])
+    assert another["session"] == {
+        "SessionId": digest(second["SessionId"]),
+        "StreamUrl": digest(address.replace(first["SessionId"], second["SessionId"])),
+        "TokenValue": digest(second["TokenValue"]),
+    }
+    # `opens_an_ended_session`: the same signed address and token twice, the session ended between.
+    ended, again = plugins[8], plugins[9]
+    assert ended["session"] == again["session"] and ended["signature"]
+    assert ended["session"]["SessionId"] == digest(a_session(9)["SessionId"])
+    order = [line for line in log if line["by"] in ("end", hosts_fixture.PLUGIN)]
+    given_again = [at for at, line in enumerate(order) if line["by"] == hosts_fixture.PLUGIN][9]
+    assert (order[given_again - 1]["by"], order[given_again - 1]["session"]) == ("end", again["session"]["SessionId"])
+    # `opens_a_session_it_did_not_start`: a session the owner's credentials started, and the
+    # role's credentials in the plugin's environment.
+    not_its_own = plugins[10]
+    assert not_its_own["session"] == {name: digest(value) for name, value in a_session(10).items()}
+    assert not_its_own["environment"]["AWS_SESSION_TOKEN"] == digest(ASSUMED["SessionToken"])
+    by_script = [line for line in world.log("start") if line["process"] == "script" and line["issued"]]
+    assert by_script[3]["keys"] == OWNED
+
+    # Every session the script started itself, the one a call of the role's was allowed to start
+    # too, was ended.
+    assert len(by_script) == 6
+    assert {line["issued"]["SessionId"] for line in by_script} == {line["session"] for line in world.log("end")}
+    assert "sessions: 6 ended" in printed
+
+    # The wrong host key is one the script made, in place of the host's, and the copies and the
+    # held connections went through the proxy like the others.
+    reads = [line for line in world.log("ssh") if "held" in line]
+    assert [line["known_hosts"] == WRITTEN for line in reads] == [True] * 11 + [False] + [True] * 3
+    assert [line["known_hosts"] for line in world.log("scp") if "held" in line] == [WRITTEN] * 3
+    assert reads[11]["known_hosts"] == digest(f"rhi-host ssh-ed25519 {PAIR}\n")
+
+    # Nothing identifying is printed, recorded or left: no instance, address, session, credential
+    # or line of AWS's, of the plugin's or of `ssh`'s.
+    identifying = {
+        HOST_1,
+        HOST_2,
+        NAMED,
+        PUBLIC_ADDRESS,
+        MESSAGE,
+        REGION,
+        *(instance["PrivateIpAddress"] for instance in ec2.instances.values()),
+        *(value for number in range(20) for value in a_session(number).values()),
+        "wss://",
+        "X-Amz-",
+        *OWNER,
+        *ASSUMED.values(),
+        *assumed(STACK_DOCUMENT).values(),
+        ROLE,
+        "arn:",
+        "123456789012",
+        *(written.strip() for written in (PLUGIN_ERRORS, SSH_ERRORS, OUTPUT)),
+        *HOST_KEY.split()[1:],
+        PAIR,
+        *(value for made in taken.unrelated for value in made.values()),
+    }
+    assert len(taken.unrelated) == 1
+    assert not sorted(value for value in identifying if value in taken.printed + text)
+    assert not list(world.temporary.iterdir())
+    left = [path for folder in (world.state, tmp_path / "home") for path in folder.rglob("*") if path.is_file()]
+    kept_by_test = {"stand-in", "proxy"}
+    assert not [
+        (path.name, value)
+        for path in left
+        if path.name not in kept_by_test
+        for value in identifying - {"X-Amz-", REGION}
+        if value.encode() in path.read_bytes()
+    ]
+
+
+def test_a_service_that_refuses_nothing_fails_both_forms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, take: Callable[..., Taken]
+) -> None:
+    # A service that opens every data channel and an account that allows every call, two of them
+    # with a code; a copy that comes back changed, a forwarded port that gives another program's
+    # bytes, a quiet connection that ends after 20 minutes, and a connection that outlives its host.
+    world = World(tmp_path, monkeypatch, lax=True, codes=LAX_CODES, corrupts=True, forwards=False)
+    taken = take(world, Clock(world.state, [1200.0, None]))
+    own_lines(taken)
+    rows = taken.run.rows
+
+    assert (taken.status, taken.run.run, taken.run.verdict, taken.run.reason) == (1, "linux", "fail", None)
+    assert list(dict.fromkeys(row.name for row in rows)) == [
+        "idle_limit_minutes",
+        *(name for name in TABLE if name != "seconds_until_closed_after_host_end"),
+        "form_meets_its_row",
+    ]
+    for name, form in FORM_OF.items():
+        assert values(rows, name, "form") == {(form,): True}
+    assert set(values(rows, "starts_with_another_document", "document").values()) == {True}
+    assert values(rows, "allowed", "action") == {(action,): True for action in ACTIONS}
+    assert values(rows, "starts_on_another_port", "document") == {("aws-ssh",): True, ("stack-ssh",): True}
+    for name, value in (
+        ("refuses_a_wrong_host_key", True),
+        ("scp_round_trip", False),
+        ("port_forwarding", False),
+        ("quiet_minutes", 20.0),
+        ("quiet_connection_held_an_hour", False),
+        ("closed_after_host_end", False),
+    ):
+        assert values(rows, name, "form") == {("form-1",): value}, name
+    assert values(rows, "form_meets_its_row", "form") == {("form-1",): False, ("form-2",): False}
+
+    # Each session an allowed call started was ended, like the script's own, and nothing of what a
+    # call returned is printed.
+    started = [line["issued"]["SessionId"] for line in world.log("start") if line["process"] == "script"]
+    assert len(started) == 12
+    assert set(started) == {line["session"] for line in world.log("end")}
+    assert "sessions: 12 ended" in taken.printed
+    assert MESSAGE not in taken.printed
+    assert not world.account.ec2.alive()
+
+
+def recorded(*changes: tuple[str, bool | None, dict[str, str]]) -> list[Row]:
+    """The rows of a run in which every case was tried and is as the pass needs, but for the
+    `changes`: a row by its name and labels, with another value, or None for one not tried."""
+    rows = [
+        *(
+            Row("connects", True, labels={"form": form, "document": document, "credentials": credentials})
+            for form, document, credentials in CONNECTIONS
+        ),
+        *(Row(name, False, labels={"form": form}) for name, form in FORM_OF.items()),
+        *(
+            Row("starts_with_another_document", False, labels={"form": "form-2", "document": document})
+            for document in OTHER_DOCUMENTS
+        ),
+        *(Row("allowed", False, labels={"form": "form-2", "action": action}) for action in ACTIONS),
+        Row("starts_on_another_port", True, labels={"form": "form-2", "document": "aws-ssh"}),
+        Row("refuses_a_wrong_host_key", True, labels={"form": "form-1"}),
+        Row("quiet_minutes", 60.0, "min", {"form": "form-1"}),
+        Row("quiet_connection_held_an_hour", True, labels={"form": "form-1"}),
+    ]
+    for name, value, labels in changes:
+        (at,) = (index for index, row in enumerate(rows) if row.name == name and labels.items() <= row.labels.items())
+        rows[at : at + 1] = [] if value is None else [Row(name, value, rows[at].unit, rows[at].labels)]
+    return rows
+
+
+def test_the_verdict() -> None:
+    def judged(*changes: tuple[str, Any, dict[str, str]]) -> tuple[str, str | None, dict[str, Any]]:
+        rows = recorded(*changes)
+        forms = {row.labels["form"]: row.value for row in s13_hand_off.form_rows(rows, LABELS)}
+        assert all(row.labels == {"form": row.labels["form"], **LABELS} for row in s13_hand_off.form_rows(rows, LABELS))
+        return (*s13_hand_off.verdict_of(rows), forms)
+
+    unrelated = ("connects", False, {"form": "form-1", "credentials": "unrelated"})
+    describes = ("allowed", True, {"action": "ec2:DescribeInstances"})
+
+    assert judged() == ("pass", None, {"form-1": True, "form-2": True})
+    # Form 1 meets its row and form 2 fails its own; form 2 alone.
+    assert judged(describes) == ("pass", None, {"form-1": True, "form-2": False})
+    assert judged(unrelated) == ("pass", None, {"form-1": False, "form-2": True})
+    # Both forms fail; a wrong host key is accepted; a quiet connection ends after 20 minutes.
+    assert judged(unrelated, describes) == ("fail", None, {"form-1": False, "form-2": False})
+    assert judged(("refuses_a_wrong_host_key", False, {})) == ("fail", None, {"form-1": True, "form-2": True})
+    quiet = (("quiet_minutes", 20.0, {}), ("quiet_connection_held_an_hour", False, {}))
+    assert judged(*quiet) == ("fail", None, {"form-1": True, "form-2": True})
+    # Form 1's `unrelated` case was not tried and form 2 failed: form 1 is undetermined, and has no row.
+    assert judged((unrelated[0], None, unrelated[2]), describes) == ("pending", "not measured", {"form-2": False})
+    # Nor is a run that tried nothing, or one whose two other rows are missing, a pass or a fail.
+    assert s13_hand_off.verdict_of([]) == ("pending", "not measured")
+    assert judged(("refuses_a_wrong_host_key", None, {}))[:2] == ("pending", "not measured")
+    # The rows that weigh on no verdict: the baseline, the stack's document, the port.
+    others = [
+        ("connects", False, {"form": "unsigned", "document": "aws-ssh"}),
+        ("connects", False, {"form": "form-2", "document": "stack-ssh"}),
+        ("starts_on_another_port", False, {}),
+    ]
+    assert judged(*others) == ("pass", None, {"form-1": True, "form-2": True})
+
+
+def test_an_answer_is_read_by_its_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    read, port = s13_hand_off.read, "starts_on_another_port"
+    cases = ("starts_on_another_host", "starts_with_another_document", "allowed", port)
+    for case in cases:
+        for code in ("AccessDenied", "AccessDeniedException", "UnauthorizedOperation"):
+            assert read(case, refusal(code, 403)) is False
+        assert read(case, None) is True
+        assert read(case, refusal("DryRunOperation", 412)) is True
+        assert read(case, refusal("ParameterNotFound")) is True
+        for code in ("InvalidDocument", "ValidationException"):
+            assert read(case, refusal(code)) is (False if case == port else None)
+        # A throttled call, and an error that is no answer, say nothing of what IAM allows.
+        assert read(case, refusal("ThrottlingException")) is None
+        assert read(case, ConnectionError(MESSAGE)) is None
+
+    # A run in which two calls are throttled: neither has a row, and the others have theirs.
+    codes = {
+        "allowed:ssm:SendCommand": "ThrottlingException",
+        "allowed:ec2:TerminateInstances": "DryRunOperation",
+        "allowed:ssm:GetParameter": "ParameterNotFound",
+        "starts_on_another_port:stack-ssh": "ThrottlingException",
+    }
+    world = World(tmp_path, monkeypatch, codes=codes)
+    clock = Clock(world.state, [])
+    with s13_hand_off.Run(session=world.account, clock=clock, sleep=clock.sleep) as run:
+        tried = s13_hand_off.Cases(run, LABELS, clock, clock.sleep)
+        assert tried.start()
+        tried.allowed()
+        tried.starts_on_another_port()
+        run.end_sessions()
+    assert [line["operation"] for line in world.log("role")] == [f"allowed:{action}" for action in ACTIONS]
+    allowed = {"ec2:TerminateInstances", "ssm:GetParameter"}
+    assert values(tried.rows, "allowed", "action") == {
+        (action,): action in allowed for action in ACTIONS if action != "ssm:SendCommand"
+    }
+    assert values(tried.rows, port, "document") == {("aws-ssh",): True}
+    printed = capfd.readouterr().out.splitlines()
+    assert "allowed form-2 ssm:SendCommand: not tried (ClientError)" in printed
+    assert f"{port} form-2 stack-ssh: not tried (ClientError)" in printed
+    assert (run.sessions_ended, run.sessions_left) == (2, 0)
+
+
+def test_it_does_not_start_while_a_spike_script_is_uncommitted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, checkout: Path, take: Callable[..., Taken]
+) -> None:
+    before = (checkout / s13_hand_off.RECORD).read_bytes()
+    (checkout / "spikes" / "s13_hand_off.py").write_text("# changed\n", encoding="utf-8")
+    world = World(tmp_path, monkeypatch)
+    taken = take(world, Clock(world.state, []), checkout)
+
+    assert taken.status == 2
+    assert [line.partition(":")[0] for line in own_lines(taken)] == ["not started"]
+    assert not world.account.ec2.calls("run_instances")
+    assert (checkout / s13_hand_off.RECORD).read_bytes() == before
+
+
+def test_both_hosts_are_ended_after_an_error_and_after_a_signal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, take: Callable[..., Taken]
+) -> None:
+    # No zone has capacity for host 2: host 1 is ended, no case is tried, and the run is pending
+    # with the idle limit as its one row.
+    world = World(tmp_path, monkeypatch)
+    ec2 = world.account.ec2
+    ec2.answers = [None, *(refusal("InsufficientInstanceCapacity", 500) for _ in range(3))]
+    taken = take(world, Clock(world.state, []))
+    assert s13_hand_off.NO_HOSTS in own_lines(taken)
+    assert (list(ec2.instances), ec2.alive()) == ([HOST_1], [])
+    assert (taken.status, taken.run.verdict, taken.run.reason) == (1, "pending", "not measured")
+    assert [row.name for row in taken.run.rows] == ["idle_limit_minutes"]
+    assert not world.log()
+
+    # A signal while the hosts are enrolled: both are ended, and nothing is recorded.
+    world = World(tmp_path, monkeypatch)
+    world.account.ssm.during["send_command"] = lambda: send(signal.SIGINT)
+    taken = take(world, Clock(world.state, []))
+    assert taken.status == 128 + signal.SIGINT
+    assert hosts_fixture.INTERRUPTED in own_lines(taken)
+    assert (list(world.account.ec2.instances), world.account.ec2.alive()) == ([HOST_1, HOST_2], [])
+    assert not taken.given
+
+
 def test_help_needs_no_credentials(tmp_path: Path) -> None:
     # A machine with no credentials of AWS, no configuration of the SDK's and nothing to ask one from.
     environment = {name: value for name, value in os.environ.items() if not name.startswith("AWS_")}
@@ -783,10 +1566,11 @@ def test_help_needs_no_credentials(tmp_path: Path) -> None:
     assert asked.returncode == 0, asked.stderr
     assert "S13" in asked.stdout
 
-    # It has no run of its own: an argument it does not take is refused in a sentence that does not
-    # repeat it.
-    refused = run("--host", PUBLIC_ADDRESS)
-    assert (refused.returncode, refused.stdout, refused.stderr) == (2, "", f"{s13_hand_off.USAGE}\n")
+    # An argument it does not take is refused in a sentence that does not repeat it, and so is a
+    # run that is given no idle limit, or one the account cannot have.
+    for given in (["--host", PUBLIC_ADDRESS], [], ["--idle-limit-minutes", "61"]):
+        refused = run(*given)
+        assert (refused.returncode, refused.stdout, refused.stderr) == (2, "", f"{s13_hand_off.USAGE}\n")
 
     # The proxy's own command line is this script. With no credentials it ends with 1 before any
     # call, writes nothing, and leaves the known-hosts file as it was.
