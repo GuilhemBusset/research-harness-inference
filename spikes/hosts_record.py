@@ -8,7 +8,8 @@ imports it as `hosts_record`.
 
 **What a spike declares.** A `Spike` is its id, its pass condition and, for each label its rows
 carry, what the label's value may be: an enumeration (its sizes, stages, cases or outcomes) or a
-pattern, for the version of a program. It also declares the reasons a run of its may be pending for.
+pattern, for the version of a program. It also declares the reasons a run of its may be pending for,
+and, when its pass condition is about more runs than one script takes, the runs it waits for.
 
     S13 = Spike(
         "S13",
@@ -35,6 +36,17 @@ In a record that exists, the run takes the place of the run of its label and of 
 names it; the other runs and their rows, the record's pass condition, a waiver and the prose after
 the front matter stay as they are. The record's verdict is then the one its runs give by the
 README's rule, unless the owner wrote `waived`, which stands.
+
+**The runs a spike waits for.** By that rule a record whose every run passed has passed. A spike
+whose pass condition needs several runs, one for each system, say, declares them all in `awaited`,
+each with the reason it is pending for until it is taken:
+
+    Spike("S13", ..., reasons=("not taken yet",), awaited={"macos": "not taken yet", "windows": "not taken yet"})
+
+In the same write as a run, each of those the record holds no run of becomes a pending run with
+its reason, the day and the commit of that write, and no row. So the first run of three that
+passes leaves the record pending, and the run that is taken later replaces the pending one of its
+label. A run the record already holds, whatever its verdict, stays as it is.
 
 The new record takes the old one's place in one step, so a write that fails leaves the record as
 it was, and one writer at a time holds a record's folder, so two scripts that write at once each
@@ -128,14 +140,16 @@ _FORMAT = _measurements()
 @dataclass(frozen=True)
 class Spike:
     """A spike as it declares itself: its id, its pass condition, and what each label of its rows
-    may hold, as an enumeration of values or as the pattern of a program's version, and the
-    reasons a run of its may be pending for."""
+    may hold, as an enumeration of values or as the pattern of a program's version, the reasons a
+    run of its may be pending for, and the runs its pass condition waits for, each with the one of
+    those reasons it is pending for until it is taken."""
 
     id: str
     pass_condition: str
     enumerations: Mapping[str, Collection[str]] = field(default_factory=dict)
     patterns: Mapping[str, str] = field(default_factory=dict)
     reasons: Collection[str] = ()
+    awaited: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -277,6 +291,16 @@ def _run_table(spike: Spike, run: str, verdict: str, reason: str | None) -> dict
     return table | {"reason": text}
 
 
+def _waited_for(spike: Spike) -> list[dict[str, Any]]:
+    """The pending run of each label the spike waits for, but for its day and its commit, or the
+    refusal of what a run does not hold."""
+    try:
+        awaited = dict(spike.awaited)
+    except (TypeError, ValueError):
+        raise Refused("the runs a spike waits for are not labels, each with its reason") from None
+    return [_run_table(spike, other, "pending", why) for other, why in awaited.items()]
+
+
 def _row_tables(spike: Spike, run: str, rows: Iterable[Row]) -> list[dict[str, Any]]:
     """The rows' tables, each labelled with the run, or the refusal of the first row that a
     record does not hold."""
@@ -380,6 +404,7 @@ def record_run(
     table = _run_table(spike, run, verdict, reason)
     label = table["run"]
     new_rows = _row_tables(spike, label, list(rows))
+    waited_for = _waited_for(spike)
     # Everything the script gives is held by now: none of its code runs between this check and the write.
     require_committed(checkout)
 
@@ -390,9 +415,12 @@ def record_run(
         try:
             held, prose = _held(identity, condition, target)
             require_committed(checkout)  # again: the wait for another writer may have been long
-            entry = table | {"date": datetime.now(UTC).date(), "commit": head_of(checkout)}
+            written = {"date": datetime.now(UTC).date(), "commit": head_of(checkout)}
             runs, held_rows = held["runs"], held["rows"]
-            held["runs"] = _replaced(runs, [entry], [other.get("run") == label for other in runs])
+            runs = _replaced(runs, [table | written], [other.get("run") == label for other in runs])
+            # The runs the spike waits for and the record does not hold: pending, with no row.
+            labels = {other.get("run") for other in runs}
+            held["runs"] = [*runs, *(other | written for other in waited_for if other["run"] not in labels)]
             held["rows"] = _replaced(
                 held_rows,
                 new_rows,
