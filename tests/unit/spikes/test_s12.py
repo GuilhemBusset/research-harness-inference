@@ -3,7 +3,8 @@ run resumes from, the verdict of a size and the record.
 
 A stand-in takes the place of the shared module's `Script` and plays launches as they were recorded,
 a `Tape` each, on the test's own clock: nothing waits, no client of the SDK is made and nothing is
-connected to. Three tests drive the shared module itself, over the stand-ins of its own tests for the
+connected to. The plugin's logging configuration is looked for in a temporary folder, never in the
+machine's own. Three tests drive the shared module itself, over the stand-ins of its own tests for the
 account and for the three programs. The checkout is a temporary git repository and the state folder
 a temporary one. No number here is a measurement.
 """
@@ -32,6 +33,7 @@ import pytest
 import hosts_fixture
 import hosts_record
 import s12_launch_to_prompt as s12
+import s13_hand_off
 from common import percentile
 from hosts_fixture import Cause, Connection, EnrolCause, Enrolment, Interrupted, LaunchEnded, Outcome
 
@@ -275,6 +277,16 @@ def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     git(path, "init", "--quiet", "--initial-branch=main")
     git(path, "add", ".")
     git(path, "commit", "--quiet", "--message=first")
+    return path
+
+
+@pytest.fixture(autouse=True)
+def plugin_logging(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Where the plugin of the test's machine reads its logging configuration, the place S13's
+    check looks at: no file until a test makes one, and the real machine's folder is never read."""
+    path = tmp_path / "plugin" / "seelog.xml"
+    path.parent.mkdir()
+    monkeypatch.setattr(s13_hand_off, "PLUGIN_LOGGING", path)
     return path
 
 
@@ -574,6 +586,47 @@ def test_a_second_run_started_meanwhile_launches_nothing(
     refused = run(third, checkout, elsewhere, "--sizes", "small")
     assert (refused.status, refused.printed, third.blocks) == (2, [f"not started: {s12.NO_LOCK}"], 0)
     assert not (tmp_path / "another-file").exists()
+
+
+def test_it_launches_nothing_while_the_plugin_has_a_logging_configuration(
+    checkout: Path, tmp_path: Path, plugin_logging: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The look and the sentence are S13's own, unchanged.
+    assert s12.plugin_logs is s13_hand_off.plugin_logs and s12.PLUGIN_LOGS is s13_hand_off.PLUGIN_LOGS
+    monkeypatch.setattr(s12, "ROUNDS", 2)
+    worlds: list[World] = []
+    looks: list[tuple[int, int]] = []
+
+    def looked() -> bool:
+        # What the run had done when it looked: the blocks it entered and the launch calls it made.
+        looks.append((worlds[-1].blocks, len(worlds[-1].calls)))
+        return s13_hand_off.plugin_logs()
+
+    monkeypatch.setattr(s12, "plugin_logs", looked)
+
+    # A configuration there, whatever it holds: the run enters no block of the shared module, so it
+    # ends and launches nothing, writes no state, and says so in S13's sentence.
+    plugin_logging.write_text('<seelog minlevel="off"/>')
+    worlds.append(World())
+    refused = run(worlds[-1], checkout, tmp_path / "state", "--sizes", "small")
+    assert (refused.status, refused.printed) == (2, [s13_hand_off.PLUGIN_LOGS])
+    assert worlds[-1].blocks == 0 and not worlds[-1].calls
+    assert not state_file(tmp_path / "state").exists()
+    assert looks == [(0, 0)]
+
+    # The file moved aside, the same command runs: it looked once, before its first launch, and a
+    # configuration made while the run goes on is not looked for.
+    plugin_logging.unlink()
+    looks.clear()
+
+    def tapes(size: str, place: int) -> Tape:
+        plugin_logging.write_text("<seelog/>")
+        return Tape()
+
+    worlds.append(World(tapes))
+    ran = run(worlds[-1], checkout, tmp_path / "state", "--sizes", "small")
+    assert (ran.status, len(worlds[-1].calls)) == (0, 2)
+    assert looks == [(0, 0)]
 
 
 def test_a_correction_of_the_time_of_day_moves_no_round(

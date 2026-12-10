@@ -109,6 +109,15 @@ meanwhile on that state folder launches nothing, ends nothing and says so (`ANOT
 script adds no other guard: the lock covers no other state folder, temporary folder or machine,
 and the module's sweep is what it is for every spike.
 
+**The plugin's own log.** The Session Manager plugin reads a logging configuration of its own when
+it starts, and with one it can write a session's address (S13's script, `spikes/s13_hand_off.py`).
+The machine the script runs on is the owner's, and the script trusts it. Before its first launch,
+once its other start checks have passed and before the shared module's block is entered, it looks
+once, with S13's `plugin_logs`: with a configuration there it launches nothing, ends nothing and
+prints S13's sentence `PLUGIN_LOGS`, both imported from S13's script unchanged. It does not watch
+for a configuration made while the run goes on, and it does not bound what a configuration the
+owner wrote makes the plugin do: both are the machine's.
+
 **The record.** When the rounds are done the script writes `docs/measurements/s12.md` with
 `hosts_record.record_runs`: one run per size, labelled with the size's name, all of them in the one
 step or none, so the record never holds the verdict of some sizes only. A run passes when the size
@@ -119,8 +128,8 @@ has `ROUNDS` launches, failed starts among them, whose prompt is under `PASS_BEL
 `launches`, `failed_starts`, `capacity_refusals` and `launch_errors`. A percentile is `percentile`
 of `spikes/common.py`, so that a spike and a dashboard give one number for the same samples.
 
-**What is printed** (section 10): the shared module's lines, and for each launch its round, its
-size, how it ended and its seconds to the prompt. No ID, address or key, and no line of AWS's.
+**What is printed** (section 10): the shared module's lines, the sentences of this file, S13's
+`PLUGIN_LOGS`, and for each launch its round, its size, how it ended and its seconds to the prompt. No ID, address or key, and no line of AWS's.
 """
 
 from __future__ import annotations
@@ -150,6 +159,7 @@ import hosts_record
 from common import median, percentile
 from hosts_fixture import Cause, Outcome
 from hosts_record import Row, Run, Spike
+from s13_hand_off import PLUGIN_LOGS, plugin_logs
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping, Sequence
@@ -603,9 +613,10 @@ def main(
     checkout: Path = hosts_record.REPO,
     environ: Mapping[str, str] = os.environ,
 ) -> int:
-    """End what an earlier run left, run the launches the state lacks, then write the record. 0 when every size passed, 1 when
-    one did not or the run stopped, 2 when it did not start or the record refused a run, and 128
-    plus the signal's number for a run that was interrupted."""
+    """End what an earlier run left, run the launches the state lacks, then write the record. 0
+    when every size passed, 1 when one did not or the run stopped, 2 when it did not start, the
+    plugin's logging configuration among the reasons, or the record refused a run, and 128 plus the
+    signal's number for a run that was interrupted."""
     sizes = sizes_of(sys.argv[1:] if argv is None else argv)
     with ExitStack() as held:
         try:
@@ -617,6 +628,11 @@ def main(
             state = read_state(path, commit, sizes) or new_state(commit, sizes)
         except (hosts_record.Refused, Stopped) as refusal:
             out(f"not started: {refusal}")
+            return 2
+        # The one look of the run at the plugin's own logging configuration, before the block that
+        # ends, launches and connects: with one, nothing is launched.
+        if plugin_logs():
+            out(PLUGIN_LOGS)
             return 2
         # With the rounds done too: the last launch's host may be left, which the state does not
         # tell, and nothing is recorded before it is ended.
