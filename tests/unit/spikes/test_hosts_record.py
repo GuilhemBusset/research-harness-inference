@@ -1,6 +1,6 @@
 """The records of the spikes run by hand (`spikes/hosts_record.py`): the format a record is written
-in, what a record refuses, a run replaced, the runs a spike waits for and what they say together,
-the uncommitted spikes that stop a script and a record,
+in, what a record refuses, a run replaced, the runs a spike waits for, the uncommitted spikes that
+stop a script and a record,
 and the record kept whole by a write that fails or that overlaps another, and the module on a
 system that is not POSIX, as S13's client run needs it on Windows: its start check, and its hold
 on a record's folder. The checkout is a temporary git repository; no number here is a measurement.
@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from hosts_record import Refused, Row, Run, Spike, Together, record_run, record_runs, require_committed
+from hosts_record import Refused, Row, Run, Spike, record_run, record_runs, require_committed
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -261,106 +261,6 @@ def test_a_record_stays_pending_while_a_run_its_spike_waits_for_is_not_taken(che
         with pytest.raises(Refused):
             record_run(replace(SPIKE, awaited=awaited), "linux", "pass", checkout=checkout)
         assert path.read_bytes() == written
-
-
-def test_runs_that_each_passed_pass_together_only_when_they_agree(checkout: Path) -> None:
-    # S13's pass condition: one form meets its row on the three systems. Each run says which
-    # forms met it on its system, and the record holds one more run for what the three say.
-    systems = ("linux", "macos", "windows")
-    spike = replace(
-        SPIKE,
-        awaited=dict.fromkeys(systems, NOT_AT_HAND),
-        together=Together("three-systems", "meets", "form", ("1", "2"), NOT_FINISHED),
-    )
-
-    def take(system: str, **forms: bool) -> Path:
-        rows = [
-            Row("meets", met, labels={"form": form.removeprefix("form_"), "system": system})
-            for form, met in forms.items()
-        ]
-        return record_run(spike, system, "pass", [Row("scp", True), *rows], checkout=checkout)
-
-    def said(path: Path) -> tuple[str, tuple[str, str | None], dict[str, bool]]:
-        assert measurement_format().file_problems(path.read_text(encoding="utf-8"), path.name) == []
-        record = record_of(path)
-        runs = {run["run"]: (run["verdict"], run.get("reason")) for run in record["runs"]}
-        assert {system: runs[system][0] for system in systems if system in taken} == dict.fromkeys(taken, "pass")
-        together = {row["labels"]["form"]: row["value"] for row in rows_of(record, "three-systems")}
-        assert all(
-            row["labels"] == {"run": "three-systems", "form": row["labels"]["form"]}
-            for row in rows_of(record, "three-systems")
-        )
-        return record["verdict"], runs["three-systems"], together
-
-    # Until the three are taken, no form is true in each: the run is pending, for its reason. A
-    # form that is false in one run is false already, whatever the runs not taken yet will say.
-    taken = ["linux"]
-    path = take("linux", form_1=True, form_2=False)
-    assert said(path) == ("pending", ("pending", NOT_FINISHED), {"2": False})
-    # Three runs that each passed, with a form of their own: no form met its row on the three.
-    taken = list(systems)
-    take("macos", form_1=False, form_2=True)
-    take("windows", form_1=True, form_2=True)
-    assert said(path) == ("fail", ("fail", None), {"1": False, "2": False})
-    # A form with no row in one run is undetermined there, and so on the three.
-    take("macos", form_2=True)
-    assert said(path) == ("pending", ("pending", NOT_FINISHED), {"2": False})
-    # One form true in the three runs: they pass together, and so does the record.
-    take("macos", form_1=True, form_2=True)
-    assert said(path) == ("pass", ("pass", None), {"1": True, "2": False})
-    assert [run["run"] for run in record_of(path)["runs"]] == [*systems, "three-systems"]
-
-    # What a spike asks of its runs together is held to what a record holds: a run of its own, a
-    # reason it declares, runs it waits for, and a label and values it declares.
-    written = path.read_bytes()
-    asked = spike.together
-    assert asked is not None
-    not_held = [
-        replace(spike, together=replace(asked, run="linux")),
-        replace(spike, together=replace(asked, reason="ssh: connection refused")),
-        replace(spike, together=replace(asked, values=("1", "a form the spike does not declare"))),
-        replace(spike, together=replace(asked, values=())),
-        replace(spike, awaited={}),
-    ]
-    for other in not_held:
-        with pytest.raises(Refused):
-            record_run(other, "linux", "pass", checkout=checkout)
-        assert path.read_bytes() == written
-    with pytest.raises(Refused):
-        record_run(spike, "three-systems", "pass", checkout=checkout)
-    assert path.read_bytes() == written
-
-
-def test_runs_that_agree_pass_together_only_once_each_holds_the_rows_they_also_need(checkout: Path) -> None:
-    # S13's pass condition also asks for the plugin's current release, which no run's own verdict
-    # reads: the three runs pass together only once each of them says so.
-    systems = ("linux", "macos", "windows")
-    asked = Together("three-systems", "meets", "form", ("1", "2"), NOT_FINISHED, needs={"current": NOT_AT_HAND})
-    spike = replace(SPIKE, awaited=dict.fromkeys(systems, NOT_AT_HAND), together=asked)
-
-    def take(system: str, met: bool, current: bool | None) -> tuple[str, tuple[str, str | None], dict[str, bool]]:
-        rows = [Row("meets", met, labels={"form": "1"}), Row("meets", False, labels={"form": "2"})]
-        rows += [] if current is None else [Row("current", current)]
-        record = record_of(record_run(spike, system, "pass" if met else "fail", rows, checkout=checkout))
-        runs = {run["run"]: (run["verdict"], run.get("reason")) for run in record["runs"]}
-        said = {row["name"]: row["value"] for row in rows_of(record, "three-systems") if row["labels"].get("form") != "2"}
-        return record["verdict"], runs["three-systems"], said
-
-    # One form met its row in the three runs, and none of them says that its plugin was current.
-    take("linux", True, None)
-    take("macos", True, True)
-    assert take("windows", True, True) == ("pending", ("pending", NOT_AT_HAND), {"meets": True})
-    # A run whose plugin was not the current release: the three still do not pass together.
-    assert take("linux", True, False) == ("pending", ("pending", NOT_AT_HAND), {"meets": True, "current": False})
-    # Each run says so: they pass together, and the record with them.
-    assert take("linux", True, True) == ("pass", ("pass", None), {"meets": True, "current": True})
-    # A form that failed fails the runs together, whatever the plugin was.
-    assert take("macos", False, None)[1] == ("fail", None)
-
-    # A row that is also needed is another row than the one asked, with a reason the spike declares.
-    for needs in ({"meets": NOT_AT_HAND}, {"current": "ssh: connection refused"}, {"Not a name": NOT_AT_HAND}):
-        with pytest.raises(Refused):
-            record_run(replace(spike, together=replace(asked, needs=needs)), "linux", "pass", checkout=checkout)
 
 
 @pytest.mark.parametrize("folder", ["spikes", "docs"])

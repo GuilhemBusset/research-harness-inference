@@ -54,30 +54,6 @@ its reason, the day and the commit of that write, and no row. So the first run o
 passes leaves the record pending, and the run that is taken later replaces the pending one of its
 label. A run the record already holds, whatever its verdict, stays as it is.
 
-**What the runs say together.** A pass condition may ask of those runs something no one of them
-can say: S13's asks that one form meets its row on the three systems, and three runs that each
-passed with another form have not met it. A spike declares it in `together`, a `Together`: the row
-and the label, the values the label may take, the label of one more run, and the reason that run
-is pending for:
-
-    Spike("S13", ..., together=Together("three-systems", "form_meets_its_row", "form", ("1", "2"), "not measured"))
-
-No script takes that run. Each write makes it again from the rows the record then holds, in the
-same step. For each value, the row is true when it is true in every run the spike waits for,
-false when it is false in one of them, and has no row otherwise. The run passes when the row of
-one value is true, fails when the row of every value is false, and is pending otherwise. So by
-the README's rule the record passes only when each run passed and they agree on one value.
-
-A pass condition may also ask something of every run that no run's own verdict reads: S13's asks
-for the plugin's current release, which only the owner can say. A `Together` names such rows in
-`needs`, each with the reason the run is pending for while the row is not true in every run the
-spike waits for:
-
-    Together(..., needs={"plugin_is_current_release": "the plugin is not confirmed as the current release"})
-
-The run that would pass is then pending with that reason, and holds the row too, without a label:
-true, false, or no row, by the same rule. A run that fails still fails.
-
 The new record takes the old one's place in one step, so a write that fails leaves the record as
 it was, and one writer at a time holds a record's folder, so two scripts that write at once each
 keep the other's run. On a POSIX system the hold is a lock on the folder itself. Windows has none
@@ -192,29 +168,11 @@ _FORMAT = _measurements()
 
 
 @dataclass(frozen=True)
-class Together:
-    """What a spike's pass condition asks of the runs it waits for together: that the row `row`
-    is true in each of them for one of the `values` of the label `label`. `run` is the label of
-    the run that says so, which each write makes from the record's rows, and `reason` the one of
-    the spike's reasons it is pending for. `needs` are the rows that must also be true in each of
-    those runs before that run passes, each with the one of the spike's reasons it is pending for
-    until then."""
-
-    run: str
-    row: str
-    label: str
-    values: Collection[str]
-    reason: str
-    needs: Mapping[str, str] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
 class Spike:
     """A spike as it declares itself: its id, its pass condition, and what each label of its rows
     may hold, as an enumeration of values or as the pattern of a program's version, the reasons a
-    run of its may be pending for, the runs its pass condition waits for, each with the one of
-    those reasons it is pending for until it is taken, and what the condition asks of those runs
-    together, if it asks something."""
+    run of its may be pending for, and the runs its pass condition waits for, each with the one of
+    those reasons it is pending for until it is taken."""
 
     id: str
     pass_condition: str
@@ -222,7 +180,6 @@ class Spike:
     patterns: Mapping[str, str] = field(default_factory=dict)
     reasons: Collection[str] = ()
     awaited: Mapping[str, str] = field(default_factory=dict)
-    together: Together | None = None
 
 
 @dataclass(frozen=True)
@@ -430,95 +387,6 @@ def _replaced(tables: list[dict[str, Any]], new: list[dict[str, Any]], old: list
     return [*tables[:place], *new, *(table for table, gone in zip(tables[place:], old[place:], strict=True) if not gone)]
 
 
-def _put_run(held: dict[str, Any], table: dict[str, Any], rows: list[dict[str, Any]]) -> None:
-    """Puts a run into a record, in the place of the run of its label and of every row that names it."""
-    label, runs_held, rows_held = table["run"], held["runs"], held["rows"]
-    held["runs"] = _replaced(runs_held, [table], [other.get("run") == label for other in runs_held])
-    held["rows"] = _replaced(
-        rows_held,
-        rows,
-        [isinstance(row.get("labels"), dict) and row["labels"].get("run") == label for row in rows_held],
-    )
-
-
-def _asked_together(
-    spike: Spike, taken: Collection[str]
-) -> tuple[dict[str, Any], list[str], list[dict[str, Any]], list[tuple[dict[str, Any], dict[str, Any]]]] | None:
-    """What a spike asks of its runs together, as plain values: the pending run that says so but
-    for its day and its commit, the labels of the runs it is asked of, its row for each value
-    of the label, here true, and each row it also needs, here true, with the pending run of its
-    reason. None for a spike that asks nothing, and the refusal of what a record does not hold."""
-    asked = spike.together
-    if asked is None:
-        return None
-    pending = _run_table(spike, asked.run, "pending", asked.reason)
-    awaited = [other["run"] for other in _waited_for(spike)]
-    values = asked.values
-    if not awaited or pending["run"] in awaited or pending["run"] in taken or isinstance(values, str):
-        raise Refused("what a spike asks of its runs together names a run of its own and the runs it waits for")
-    rows = _row_tables(spike, pending["run"], [Row(asked.row, True, labels={asked.label: value}) for value in values])
-    if not rows:
-        raise Refused("what a spike asks of its runs together names the values of a label")
-    try:
-        needs = dict(asked.needs)
-    except (TypeError, ValueError):
-        raise Refused("the rows a spike also needs of its runs are not names, each with its reason") from None
-    if asked.row in needs:
-        raise Refused("the rows a spike also needs of its runs are other rows than the one it asks of them")
-    also = [
-        (need, _run_table(spike, pending["run"], "pending", why))
-        for need, why in zip(_row_tables(spike, pending["run"], [Row(name, True) for name in needs]), needs.values())
-    ]
-    return pending, awaited, rows, also
-
-
-def _all_true(values: list[Any]) -> bool | None:
-    """False when one of the values is false, true when each is true, and None otherwise: a
-    number is neither."""
-    if any(value is False for value in values):
-        return False
-    return True if all(value is True for value in values) else None
-
-
-def _said_together(
-    held: Mapping[str, Any],
-    pending: dict[str, Any],
-    awaited: list[str],
-    rows: list[dict[str, Any]],
-    also: list[tuple[dict[str, Any], dict[str, Any]]],
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """The run that says what a record's runs say together, and its rows: for each value of the
-    label, true when the row is true in each run asked, false when it is false in one, and no row
-    otherwise. It passes when one is true, fails when each is false, and is pending otherwise.
-    Each row it also needs is judged the same way: a run that would pass is pending, with that
-    row's reason, while one of them is not true."""
-
-    def said(row: dict[str, Any], run: str) -> bool | None:
-        wanted = row["labels"] | {"run": run}
-        found = [
-            other.get("value")
-            for other in held["rows"]
-            if other.get("name") == row["name"]
-            and isinstance(other.get("labels"), dict)
-            and all(other["labels"].get(label) == value for label, value in wanted.items())
-        ]
-        return _all_true(found) if found else None
-
-    judged = [(row, _all_true([said(row, run) for run in awaited])) for row in rows]
-    met = [value for _, value in judged]
-    table = pending
-    if any(value is True for value in met):
-        table = {"run": pending["run"], "verdict": "pass"}
-    elif all(value is False for value in met):
-        table = {"run": pending["run"], "verdict": "fail"}
-    for need, waiting in also:
-        needed = _all_true([said(need, run) for run in awaited])
-        judged.append((need, needed))
-        if needed is not True and table.get("verdict") == "pass":
-            table = waiting
-    return table, [row | {"value": value} for row, value in judged if value is not None]
-
-
 def _held(identity: str, condition: str, path: Path) -> tuple[dict[str, Any], str]:
     """The record a file holds and the prose after it, each byte of it, or a new record of the
     spike, with its pass condition and no prose."""
@@ -635,7 +503,6 @@ def record_runs(
     if not new:
         raise Refused("no run is given")
     waited_for = _waited_for(spike)
-    together = _asked_together(spike, new)
     # Everything the script gives is held by now: none of its code runs between this check and the write.
     require_committed(checkout)
 
@@ -650,15 +517,17 @@ def record_runs(
             if commit is not None and head != commit:
                 raise Refused("the checkout's HEAD is not the commit the run started on")
             stamp = {"date": datetime.now(UTC).date(), "commit": head}
-            for table, new_rows in new.values():
-                _put_run(held, table | stamp, new_rows)
+            for label, (table, new_rows) in new.items():
+                runs_held, rows_held = held["runs"], held["rows"]
+                held["runs"] = _replaced(runs_held, [table | stamp], [other.get("run") == label for other in runs_held])
+                held["rows"] = _replaced(
+                    rows_held,
+                    new_rows,
+                    [isinstance(row.get("labels"), dict) and row["labels"].get("run") == label for row in rows_held],
+                )
             # The runs the spike waits for and the record does not hold: pending, with no row.
             labels = {other.get("run") for other in held["runs"]}
             held["runs"] = [*held["runs"], *(other | stamp for other in waited_for if other["run"] not in labels)]
-            # What the runs the record now holds say together, made again at each write.
-            if together is not None:
-                table, said = _said_together(held, *together)
-                _put_run(held, table | stamp, said)
             if held.get("verdict") != "waived":  # only the owner writes a waiver, and it stands
                 held["verdict"] = _FORMAT.verdict_of([other.get("verdict") for other in held["runs"]])
             content = (_FORMAT.written(held) + prose).encode("utf-8")

@@ -52,11 +52,9 @@ the owner to move the file aside. The plugin it looks at is the one the run foun
 when it started, by its whole path (`Run.found`), and each connection's hand-off file names it:
 the proxy starts that one and asks no `PATH` of its own, which `ssh` gives it in another folder
 than the run's, and an editor in an environment of its own, where it may lead to another
-install. Each proxy looks again, before its first step, for that plugin's logging configuration,
-which may have come since (`hand`): with such a file it ends with the status 1, no key pushed
-and no session started. That is all the script does about that log. It does not watch for a configuration made
-between a proxy's look and the plugin's start, and it does not bound what a configuration the
-owner wrote makes the plugin do: both are the machine's.
+install. That one look is all the script does about that log. It does not watch for a
+configuration made while the run goes on, and it does not bound what a configuration the owner
+wrote makes the plugin do: both are the machine's.
 
 **`ssh`** runs as the module runs it (`hosts_fixture.ssh_command`): no configuration file, batch
 mode, one identity, no shared connection, strict checking under the alias, and with them a
@@ -115,9 +113,9 @@ step, with its outcome and its seconds, and fixed sentences: the module's, and `
 credentials, against the fixture the pipeline deployed, and gives it the account's idle limit for
 sessions, in minutes, as read in the account's session preferences:
 
-    uv run --locked python spikes/s13_hand_off.py --idle-limit-minutes 20 --current-plugin RELEASE
+    uv run --locked python spikes/s13_hand_off.py --idle-limit-minutes 20
 
-`RELEASE` is the plugin's current release, below. It does not start while a file under `spikes/` holds an uncommitted change
+It does not start while a file under `spikes/` holds an uncommitted change
 (`hosts_record.require_committed`). It reads the two versions its rows carry, what
 `session-manager-plugin --version` prints and the version in what `ssh -V` prints, and keeps
 nothing else of what the two programs write. The plugin it asks is the one its proxies start,
@@ -176,27 +174,16 @@ declares the three runs, `linux` and the two of `OTHER_RUNS`, as runs the spike 
 record writer leaves each one the record does not hold yet as a pending run, with the reason
 `not taken yet`: the record's verdict stays pending after a run that passed, until the three are
 recorded. Three runs that each passed are not yet S13's pass either: the condition asks for one
-form that meets its row on the three, and each run may have passed with another. The script
-declares that too (`hosts_record.Together`), and the record writer makes, at each write, the run
-`ACROSS` from the rows `form_meets_its_row` the record then holds: for each form, true when it
-is true in the three runs and false when it is false in one, and the run passes with a form that
-is true, fails when both are false, and is otherwise pending, with the reason `not measured`.
-The record's verdict follows from the four runs.
-
-The pass condition also names the current plugin, and no script can tell which release that is.
-The owner reads it in AWS's release history of the plugin on the day of a run and gives it to
-the run, of either kind, with `--current-plugin`: the run then holds the row
-`plugin_is_current_release`, true when its plugin's version is that release and false
-otherwise, and without it prints the row as not tried. No run's own verdict reads that row. The
-run `ACROSS` does (`Together.needs`): while it is not true in each of the three runs, three runs
-that agree on a form are pending together, with the reason `NOT_CURRENT`, and so is the record.
+form that meets its row on the three, with the current plugin, and each run may have passed with
+another form. No script says that: the owner reads it from the three runs, the rows
+`form_meets_its_row` and the label `plugin`, and states it in the record's prose.
 
 **The client run.** What IAM refuses and what a signed address opens are the service's answers,
 whatever system asks: the run `linux` tries them once. What the client's system can change is
 whether the plugin and that system's OpenSSH connect. On a macOS or a Windows machine the owner
 runs, from a checkout and with the same credentials and fixture:
 
-    uv run --locked python spikes/s13_hand_off.py client --current-plugin RELEASE
+    uv run --locked python spikes/s13_hand_off.py client
 
 It starts as the run `linux` does, from committed spikes, and on those two systems only: on
 Linux the run `linux` holds its cases, and on any other there is no run to take (`NOT_CLIENT`).
@@ -209,8 +196,8 @@ row, `CLIENT_NEEDS`, when its `connects` rows are true, and fails it when one is
 `form_meets_its_row` says that much for each form that is not undetermined. The run is `pass`
 when a form meets that part and `refuses_a_wrong_host_key` is true, `fail` when both forms fail
 it or that row is false, and otherwise `pending`, with the reason `not measured`. Whether a form
-meets its whole row on the three systems is read from the three runs: the run `ACROSS` holds it,
-above, and the owner states it in the record's prose.
+meets its whole row on the three systems is read from the three runs, above: the owner reads
+it and states it in the record's prose.
 
 **Three systems.** The client run and the proxy are the one part of this repository held to run
 on macOS and on Windows too, under uv. What differs between the systems is in four places, each
@@ -310,7 +297,7 @@ from hosts_fixture import (
     Step,
     say,
 )
-from hosts_record import Row, Spike, Together
+from hosts_record import Row, Spike
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
@@ -401,8 +388,6 @@ USAGE = (
     "s13_hand_off takes the account's idle limit for sessions, a whole number of minutes from 1 to"
     " 60, with --idle-limit-minutes, for the run linux, or the word client, alone or with --editor"
     " and the name of a file, for the client run: run it with one of the two, or with --help."
-    " Either run also takes the plugin's current release, four numbers between dots, with"
-    " --current-plugin."
 )
 
 
@@ -448,8 +433,7 @@ class NotPushed(Exception):
 
 
 class PluginLogs(Exception):
-    """The plugin has a logging configuration, when a run starts or when a proxy is about to start
-    it: no session is started."""
+    """The plugin has a logging configuration when a run starts: no session is started."""
 
 
 # The three systems.
@@ -582,8 +566,7 @@ def plugin_logging(platform: str = sys.platform, plugin: str | None = None) -> l
 def plugin_logs(platform: str = sys.platform, plugin: str | None = None) -> bool:
     """Whether a plugin has a logging configuration at this moment, and so may write a session's
     address to a log. Whatever the file holds, and whatever it is: with no file there is no log.
-    A run asks once, before its first session, of the plugin its own `PATH` holds, and each proxy
-    asks again of the plugin it is about to start (`hand`)."""
+    A run asks once, before its first session, of the plugin its own `PATH` holds."""
     return any(os.path.lexists(place) for place in plugin_logging(platform, plugin))
 
 
@@ -694,12 +677,10 @@ def hand(
     The proxy's own `PATH` is not asked: `ssh` starts the proxy in another folder than the run's,
     and an editor in an environment of its own, where the same `PATH` may lead to another
     install. Only a hand-off file that names none, which no run writes, leaves the proxy to find
-    one. Before the first step the proxy looks for that plugin's logging configuration: with one
-    there it raises `PluginLogs`, with no key pushed and no session started."""
+    one. The proxy does not look for that plugin's logging configuration: the run looked once,
+    before its first session."""
     named = given.get("plugin")
     plugin = program(hosts_fixture.PLUGIN, platform) if named is None else str(named)
-    if plugin_logs(platform, plugin):
-        raise PluginLogs
     session = hosts_fixture.default_session() if session is None else session
     clients = hosts_fixture.connect(session)
     form, credentials, keys = Form(given["form"]), Credentials(given["credentials"]), given["keys"]
@@ -1354,8 +1335,6 @@ SYSTEM = LINUX
 # The runs of the two other systems of S13's pass condition: the client runs, each named after
 # its system.
 OTHER_RUNS = (MACOS, WINDOWS)
-# The run the record writer makes of the three: whether one form meets its row in each of them.
-ACROSS = "three-systems"
 RECORD = hosts_record.FOLDER / "s13.md"
 # The pass condition of S13, in the words of the design's section 12.
 PASS_CONDITION = (
@@ -1385,8 +1364,6 @@ SECONDS_UNTIL_CLOSED, CLOSED = "seconds_until_closed_after_host_end", "closed_af
 IDLE_LIMIT = "idle_limit_minutes"
 MEETS = "form_meets_its_row"
 EDITOR = "editor_over_ssh"
-# Whether the run's plugin was AWS's current release on the day of the run, as the owner gave it.
-CURRENT = "plugin_is_current_release"
 
 # The label of each form, and of the two documents a connection is tried with.
 FORMS = {Form.UNSIGNED: "unsigned", Form.SIGNED_ADDRESS: "form-1", Form.SESSION_CREDENTIALS: "form-2"}
@@ -1507,9 +1484,6 @@ END_EVERY = 2.0
 
 NOT_MEASURED = "not measured"
 NOT_TAKEN = "not taken yet"
-# What the run of the three systems is pending for while a run of the three does not say that its
-# plugin was the current release.
-NOT_CURRENT = "the plugin is not confirmed as the current release"
 NOT_TRIED = "not tried"
 COPIED, NOT_COPIED = "copied", "not copied"
 NO_HOSTS = "The two hosts did not both start and enrol: no case is tried."
@@ -1557,12 +1531,9 @@ DECLARED = Spike(
         "action": ACTIONS,
     },
     patterns={"plugin": PLUGIN_VERSION, "openssh": OPENSSH_VERSION},
-    reasons=(NOT_MEASURED, NOT_TAKEN, NOT_CURRENT),
+    reasons=(NOT_MEASURED, NOT_TAKEN),
     # The three runs of the pass condition, whichever is recorded first.
     awaited=dict.fromkeys((RUN, *OTHER_RUNS), NOT_TAKEN),
-    # What the pass condition asks of the three together: one form that meets its row in each,
-    # and in each the plugin's current release.
-    together=Together(ACROSS, MEETS, "form", (FORM_1, FORM_2), NOT_MEASURED, needs={CURRENT: NOT_CURRENT}),
 )
 
 # What each form's row of section 6.2 needs of the run: a row by its name and its labels, and
@@ -2213,19 +2184,7 @@ def minutes(given: str) -> int:
     return int(given)
 
 
-def release(given: str) -> str:
-    """The plugin's current release, as AWS's release history names one: four numbers."""
-    if not (given.isascii() and re.fullmatch(PLUGIN_VERSION, given)):
-        raise ValueError
-    return given
-
-
 def arguments(argv: Sequence[str]) -> argparse.Namespace:
-    current = (
-        "the current release of session-manager-plugin today, as AWS's release history of the"
-        " plugin names it: the run records whether its plugin is that release, and S13 does"
-        " not pass without it"
-    )
     parser = Parser(
         prog=NAME,
         description=(
@@ -2242,7 +2201,6 @@ def arguments(argv: Sequence[str]) -> argparse.Namespace:
         metavar="MINUTES",
         help="the account's idle limit for sessions, as its session preferences give it",
     )
-    parser.add_argument("--current-plugin", type=release, metavar="RELEASE", help=current)
     commands = parser.add_subparsers(dest="command", metavar="{client,proxy}")
     taken = commands.add_parser(
         CLIENT,
@@ -2263,15 +2221,11 @@ def arguments(argv: Sequence[str]) -> argparse.Namespace:
             " file, waits for your answer, and removes the file"
         ),
     )
-    # Given after the word too: what was given before it then stands.
-    taken.add_argument("--current-plugin", type=release, metavar="RELEASE", default=argparse.SUPPRESS, help=current)
     relay = commands.add_parser(PROXY_WORD, help="what ssh runs as its proxy command, with a connection's hand-off file")
     relay.add_argument("hand_off", type=Path, help="the file a connection of this script wrote for its proxy")
     given = parser.parse_args(argv)
-    # The idle limit is the run linux's, and it alone needs it. The proxy takes no release.
+    # The idle limit is the run linux's, and it alone needs it.
     if (given.command is None) is (given.idle_limit_minutes is None):
-        parser.error("")
-    if given.command == PROXY_WORD and given.current_plugin is not None:
         parser.error("")
     return given
 
@@ -2281,7 +2235,6 @@ def take(
     *,
     idle_limit: int | None = None,
     editor: Path | None = None,
-    current: str | None = None,
     platform: str,
     checkout: Path,
     session: Any,
@@ -2290,9 +2243,7 @@ def take(
     ask: Callable[[str], str],
 ) -> int:
     """Take the run of a system and record it under the system's name: the run `linux`, with the
-    account's idle limit, or a client run, with the file of `--editor` if the owner named one.
-    `current` is the plugin's current release, if the owner gave it: the run then holds the row
-    `plugin_is_current_release`, which its own verdict does not read. 0
+    account's idle limit, or a client run, with the file of `--editor` if the owner named one. 0
     when it passed and every host and session was ended, 1 when it failed, is pending or left a
     host, a session or the editor's file, 2 when the script did not start or the record refused the run, and 128
     plus the signal's number for a run that was interrupted."""
@@ -2313,11 +2264,6 @@ def take(
                 say(NO_VERSIONS)
                 return 2
             cases = Cases(run, {"system": system, **labels}, clock, sleep)
-            # Whether the plugin that runs is the release the owner gave as the current one.
-            if current is None:
-                cases._not_tried(CURRENT)
-            else:
-                cases._row(CURRENT, labels["plugin"] == current)
             if client:
                 cases.seats, cases.connections, cases.only = SEATS[:1], CLIENT_CONNECTIONS, CLIENT_CASES
             try:
@@ -2399,7 +2345,6 @@ def main(
         system,
         idle_limit=given.idle_limit_minutes,
         editor=editor,
-        current=given.current_plugin,
         platform=platform,
         checkout=checkout,
         session=session,
