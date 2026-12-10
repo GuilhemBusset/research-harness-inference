@@ -237,12 +237,19 @@ else:
         fail("@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\r\nHost key verification failed.")
     if offered not in host["admitted"]:
         fail(options["User"] + "@" + arguments[-3] + ": Permission denied (publickey).")
-    if options.get("LogLevel") == "VERBOSE":
+    # As OpenSSH writes: that it authenticated at its verbose level and above, and that the host
+    # accepted the request to run the command at its second debug level and above.
+    levels = ["VERBOSE", "DEBUG", "DEBUG1", "DEBUG2", "DEBUG3"]
+    level = levels.index(options["LogLevel"]) if options.get("LogLevel") in levels else -1
+    if level >= 0:
         sys.stderr.write("Authenticated to " + options["HostKeyAlias"] + " (via proxy) using \"publickey\".\r\n")
     if host["refuses"]:
-        # A host that admitted the key and refuses to start the command: `ssh` says so, and ends.
+        # A host that admitted the key and starts no command, or a connection that ends before it
+        # does: `ssh` says which, and ends.
         sys.stderr.write(host["refuses"] + "\r\n")
         sys.exit(255)
+    if level >= levels.index("DEBUG2"):
+        sys.stderr.write("debug2: exec request accepted on channel 0\r\n")
     sys.stdout.write(host["output"])
     sys.stderr.write(host["ssh_errors"] + host["errors"])
     sys.exit(host["status"])
@@ -1389,6 +1396,23 @@ def test_the_two_lines(programs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert enrolled(world).cause is EnrolCause.SEND_FAILED
     assert wire == ["AmazonSSM.SendCommand"]
 
+    # A read is one request too. The SDK knows nothing of the wait and would read again by itself
+    # after a read that failed: here each read is lost, and the only reads are the module's, a
+    # second apart within the wait, and none once a read has outlasted it.
+    monkeypatch.setattr("botocore.endpoint.time.sleep", lambda _seconds: None)
+    for taking, wait, reads in ((0.0, 4.0, 5), (2.0, 1.0, 1)):
+        wire.clear()
+        sdk = Session().create_client("ssm", region_name=REGION, config=Config(signature_version=UNSIGNED))
+        world = World(programs)
+        world.ssm.meta = sdk.meta
+        world.ssm.send_command = lambda **_: {"Command": {"CommandId": hashlib.sha256(b"a command").hexdigest()[:36]}}
+        world.ssm.get_command_invocation = sdk.get_command_invocation
+        monkeypatch.setattr(URLLib3Session, "send", lambda *request, w=world, t=taking: (w.sleep(t), lost(*request)))
+        enrolment = enrolled(world, wait=wait)
+        assert enrolment.cause is EnrolCause.NO_RESULT
+        assert wire == ["AmazonSSM.GetCommandInvocation"] * reads
+        assert world.now == max(taking, wait)
+
 
 def options_of(arguments: list[str]) -> dict[str, str]:
     """The options of an `ssh` command line, each given once as `-o name=value`."""
@@ -1494,19 +1518,30 @@ def test_the_connection(programs: Path, tmp_path: Path, monkeypatch: pytest.Monk
         (lambda world: setattr(world.connect, "admits", False), Outcome.KEY_REFUSED),
         (lambda world: world.set(key=OTHER_KEY), Outcome.HOST_KEY_CHANGED),
         (lambda world: world.set(relays=False), Outcome.NOT_CONNECTED),
-        # A command that wrote the same words as `ssh` does ran, whatever it ended with: `ssh`
-        # wrote before it that the host admitted the key.
+        # A command that wrote the same words as `ssh` does ran, whatever it ended with, 255
+        # included, and its status and its output are the caller's: `ssh` wrote before it that the
+        # host admitted the key and started the command.
         (lambda world: world.set(errors="Permission denied (publickey).", status=1), Outcome.RAN),
         (lambda world: world.set(errors="Permission denied (publickey).", status=255), Outcome.RAN),
+        (lambda world: world.set(errors="Host key verification failed.\r\n", status=255), Outcome.RAN),
+        (lambda world: world.set(errors="exec request failed on channel 0\n", status=255), Outcome.RAN),
+        (lambda world: world.set(errors="channel 0: open failed: connect failed: refused\n", status=255), Outcome.RAN),
         # A host that admitted the key and then refused the channel, or to start the command, ran
-        # nothing: that is no `ran`.
+        # nothing, and neither did one whose connection ended before the command started: that is
+        # no `ran`, whatever `ssh` wrote of it.
         (lambda world: world.set(refuses="exec request failed on channel 0"), Outcome.NOT_CONNECTED),
         (lambda world: world.set(refuses="channel 0: open failed: connect failed: refused"), Outcome.NOT_CONNECTED),
+        (lambda world: world.set(refuses="Connection to rhi-host closed by remote host."), Outcome.NOT_CONNECTED),
+        (lambda world: world.set(refuses=""), Outcome.RAN),
     ):
         connection = outcome(change)
         assert connection.outcome is ended
-        if ended is not Outcome.RAN:
+        if ended is Outcome.RAN:
+            assert (connection.status, connection.output) == (connection.status or 0, OUTPUT.encode())
+        else:
             assert (connection.status, connection.output) == (None, b"")
+    # A command that exits with 255, the status `ssh` gives its own errors, gave that status.
+    assert outcome(lambda world: world.set(errors="exec request failed on channel 0\n", status=255)).status == 255
 
     # A push or an opening that fails connected nothing, and `ssh` is not started.
     for change in (

@@ -66,7 +66,9 @@ no read is started after it, whatever took the time, the send itself or a second
 longer, and a read whose answer comes after it is not taken, whatever it holds. An attempt is one
 submission: the SDK
 would send the call again by itself after an answer that was lost, and Systems Manager would then
-hold two commands, so `one_request` turns that off for this call too. A read answered that the
+hold two commands, so `one_request` turns that off for this call too. A read is one request as
+well: the SDK would send again by itself a read that failed, after the wait as within it, so the
+module alone reads again, a second later and only within the wait. A read answered that the
 invocation does not exist is the ordinary answer before Run Command shows it (evidence, E43): the
 next read is a second later, as after a read that failed. Only the invocation's standard output is
 read. The program may write to its error stream, which is no fault: that field is never looked at.
@@ -119,15 +121,19 @@ its child, the process's own unless given: the session's variable is added to ei
 
 The outcome is one of `Outcome`. `ssh` exits with 255 for an error of its own and with the
 command's status otherwise, so any other status is `ran`. At 255, what `ssh` and the plugin wrote
-to their error stream tells which. `ssh` is asked to write there, as it does at its verbose level,
-that it authenticated (`AUTHENTICATED`): after that sentence the outcome is `ran` too, for a
-command that itself exits with 255 and for a connection that broke while it ran, whatever the
-command wrote, unless `ssh` wrote that the host refused to start it (`NOT_STARTED`): `ran` is a
-command that started, and that refusal is `not_connected`. Without the sentence: `host_key_changed` when the host's key was not the enrolment's
-(`HOST_KEY_SENTENCE`), `key_refused` when `sshd` refused the key (`KEY_SENTENCE`), and
-`not_connected` for anything else, a temporary folder or a key that could not be made, a key that
-could not be pushed and a session that could not be opened included. The command's standard output goes to the caller, in the `Connection`. Its
-error stream comes on the same stream as `ssh`'s own and is dropped with it.
+to their error stream tells which. `ssh` is asked to write there, as it does at its second debug
+level, that it authenticated (`AUTHENTICATED`) and then that the host accepted the request to run
+the command (`ACCEPTED`), which the host answers once it has started it. After both the outcome is
+`ran` too, for a command that itself exits with 255 and for a connection that broke while it ran.
+What the command wrote to its error stream comes on the same stream and changes nothing: only a
+command that started writes there, so no line of it is read as saying that none did. After the
+first alone the outcome is `not_connected`: the host admitted the key and started nothing, because
+it refused the channel or the request, or because the connection ended first. Without either:
+`host_key_changed` when the host's key was not the enrolment's (`HOST_KEY_SENTENCE`), `key_refused`
+when `sshd` refused the key (`KEY_SENTENCE`), and `not_connected` for anything else, a temporary
+folder or a key that could not be made, a key that could not be pushed and a session that could not
+be opened included. The command's standard output goes to the caller, in the `Connection`. Its
+error stream is dropped with `ssh`'s own.
 
 **The temporary folder.** The key pairs and the known-hosts files are in one folder that only the
 owner can read (mode 0700), made the first time a script connects and removed when its `with` block
@@ -272,9 +278,11 @@ NO_CAPACITY = frozenset({"InsufficientInstanceCapacity"})
 QUOTA = frozenset({"InstanceLimitExceeded", "VcpuLimitExceeded"})
 # What it answers of an instance it has just started and does not show yet.
 NOT_SHOWN = frozenset({"InvalidInstanceID.NotFound"})
-# The events on which the SDK decides to send again a launch call, and the send of an enrolment.
+# The events on which the SDK decides to send again a launch call, the send of an enrolment and a
+# read of its invocation.
 LAUNCH_RETRY = "needs-retry.ec2.RunInstances"
 SEND_RETRY = "needs-retry.ssm.SendCommand"
+READ_RETRY = "needs-retry.ssm.GetCommandInvocation"
 
 # What Systems Manager answers a send to an instance that Run Command cannot reach: one whose agent
 # has not registered, among others.
@@ -304,15 +312,17 @@ ALIAS = "rhi-host"
 KEY_TYPE = "ed25519"
 # The status `ssh` exits with for an error of its own: any other is the command's.
 SSH_ERROR = 255
-# What `ssh` writes at its verbose level once the host admitted it, when the host's key is not the
-# one its known-hosts file holds, whichever the difference, and when `sshd` admitted none of the
-# keys offered. They tell an outcome and no more.
+# The level `ssh` writes at, and what it then writes once the host admitted it, when the host's key
+# is not the one its known-hosts file holds, whichever the difference, and when `sshd` admitted none
+# of the keys offered. They tell an outcome and no more.
+LOG_LEVEL = "DEBUG2"
 AUTHENTICATED = f"Authenticated to {ALIAS} "
 HOST_KEY_SENTENCE = "Host key verification failed"
 KEY_SENTENCE = "Permission denied ("
-# What `ssh` writes, as a line, when the host that admitted it refuses the channel or the request to
-# run the command: nothing was started.
-NOT_STARTED = re.compile(r"^(exec request failed on channel \d+|channel \d+: open failed: .*)\r?$", re.MULTILINE)
+# What `ssh` writes at that level, as a line, once the host accepted the request to run the command,
+# which a host answers when it has started it (the function `client_status_confirm` of OpenSSH's
+# `clientloop.c`). Without it nothing was started.
+ACCEPTED = re.compile(r"^debug2: exec request accepted on channel \d+\r?$", re.MULTILINE)
 # The name of a pair's private half and of a known-hosts file, in the temporary folder: nothing
 # that `ssh` reads as its own in the value of an option that names files.
 FILE_NAME = re.compile(r"[a-z]+(-[a-z]+)*-\d+")
@@ -766,8 +776,9 @@ def one_request(client: Any, event: str = LAUNCH_RETRY) -> None:
     `RunInstances`. EC2 answers that a zone has no capacity as an error of the service, which the
     SDK would send again by itself, to the same subnet: here an attempt is one request, and what
     EC2 answered decides the next. The send of an enrolment (`SEND_RETRY`) is one request too: sent
-    again after an answer that was lost, it would be a second command. The client's other calls
-    keep the SDK's retries. A stand-in for a client has no events, and no retries."""
+    again after an answer that was lost, it would be a second command. So is a read of its
+    invocation (`READ_RETRY`): the SDK would read again after the caller's wait. The client's other
+    calls keep the SDK's retries. A stand-in for a client has no events, and no retries."""
     events = getattr(getattr(client, "meta", None), "events", None)
     if events is not None:
         events.register_first(event, _no_retry, unique_id=f"{NAME}-{event}")
@@ -928,8 +939,8 @@ def proxy_command(region: str) -> str:
 def ssh_command(*, identity: str, known_hosts: str, proxy: str, command: str) -> list[str]:
     """The command line of `ssh` for one command on a host: no configuration file, batch mode, one
     identity and no agent, no shared connection, and the known-hosts file `known_hosts` alone,
-    checked strictly under `ALIAS`. It writes that it authenticated: `outcome_of` reads it. The
-    two files are named as the folder `ssh` is started in holds them (`FILE_NAME`): `ssh` reads a
+    checked strictly under `ALIAS`. It writes that it authenticated and that the host accepted the
+    command: `outcome_of` reads both. The two files are named as the folder `ssh` is started in holds them (`FILE_NAME`): `ssh` reads a
     path's spaces, its `%` and its `${...}` as its own, and those names hold none."""
     if not all(FILE_NAME.fullmatch(name) for name in (identity, known_hosts)):
         raise ValueError("ssh is given the names of two files of the folder it is started in")
@@ -948,7 +959,7 @@ def ssh_command(*, identity: str, known_hosts: str, proxy: str, command: str) ->
         "HostKeyAlias": ALIAS,
         "User": USER,
         "ConnectTimeout": str(CONNECT_TIMEOUT),
-        "LogLevel": "VERBOSE",
+        "LogLevel": LOG_LEVEL,
         "ProxyCommand": proxy,
     }
     chosen = [word for name, value in options.items() for word in ("-o", f"{name}={value}")]
@@ -958,13 +969,16 @@ def ssh_command(*, identity: str, known_hosts: str, proxy: str, command: str) ->
 
 def outcome_of(status: int, said: str) -> Outcome:
     """How a connection ended, from the status `ssh` exited with and what it and the plugin wrote
-    to their error stream. What the command wrote comes on that stream too, after `ssh` wrote that
-    it authenticated. A host that admitted the key and then refused to start the command ran
-    nothing: `ssh` says so in a line of its own (`NOT_STARTED`), and that is no connection."""
+    to their error stream. A command ran when `ssh` wrote that it authenticated and, after it, that
+    the host accepted the request to run the command (`ACCEPTED`). What the command wrote comes on
+    that stream too, and only after that line: nothing it wrote makes a command that started one
+    that did not. A host that admitted the key and started nothing, whether it refused or the
+    connection ended first, is no connection."""
     if 0 <= status != SSH_ERROR:
         return Outcome.RAN
-    if AUTHENTICATED in said:
-        return Outcome.NOT_CONNECTED if NOT_STARTED.search(said) else Outcome.RAN
+    _, authenticated, after = said.partition(AUTHENTICATED)
+    if authenticated:
+        return Outcome.RAN if ACCEPTED.search(after) else Outcome.NOT_CONNECTED
     if HOST_KEY_SENTENCE in said:
         return Outcome.HOST_KEY_CHANGED
     if KEY_SENTENCE in said:
@@ -1212,6 +1226,8 @@ class Script:
         The two lines or the cause, never an exception for an attempt that failed. The instance
         need not be running."""
         one_request(self.clients.ssm, SEND_RETRY)
+        # Nor does the SDK read again by itself: it would after the wait, which it knows nothing of.
+        one_request(self.clients.ssm, READ_RETRY)
         sent = self._clock()
         try:
             answer = self.clients.ssm.send_command(DocumentName=DOCUMENT_NAME, InstanceIds=[host.instance])
