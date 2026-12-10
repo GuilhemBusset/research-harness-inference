@@ -17,12 +17,15 @@ What a stand-in saw in another process, it appends to one log in the test's fold
 things happened. It writes there the digest of each value it was given or answered with, never the
 value: a session, a credential, an instance or a key. The tests compare digests, and after a run
 no file holds any of those values (`test_nothing_identifying_is_printed`). The values themselves
-are made when the tests run, and reach the three programs through their environment.
+are made when the tests run, and reach the three programs through their environment. The plugin is
+started unable to write a file, so it tells `ssh` what it saw through a pipe, and `ssh` writes it.
 
-Two things the stand-ins above cannot show have a test each. The plugin with a logging
-configuration writes the address it opens to a log, as AWS's does, and is handed no session. And
-the SDK's own session, with credentials it renews between two readings, shows that form 1's address
-is signed with the set that signed `StartSession`: each request is answered before it leaves.
+Two more things have a test each. The plugin's logging configuration is a file of the test's
+folder (`World.logging`): with one, this plugin writes the address it opens to a log, as AWS's
+does, and the tests make one before a run, during it, while the session starts, and as the plugin
+starts. And the SDK's own session, with credentials it renews between two readings, shows that
+form 1's address is signed with the set that signed `StartSession`: each request is answered
+before it leaves.
 """
 
 from __future__ import annotations
@@ -54,7 +57,7 @@ from botocore.credentials import RefreshableCredentials
 
 import hosts_fixture
 import s13_hand_off
-from hosts_fixture import Outcome, Refusal, Refused
+from hosts_fixture import Outcome
 from s13_hand_off import Credentials, Form
 from test_hosts_fixture import (
     HOST_KEY,
@@ -142,8 +145,13 @@ def read(name):
 
 
 def seen(**what):
+    line = json.dumps({"by": program, **what}) + "\n"
+    if program == "session-manager-plugin":
+        # The plugin can write no file: it tells `ssh`, which writes for it.
+        os.write(int(os.environ["RHI_TEST_TELLS"]), line.encode())
+        return
     with open(os.path.join(world["state"], "log"), "a") as log:
-        log.write(json.dumps({"by": program, **what}) + "\n")
+        log.write(line)
 
 
 def fail(said):
@@ -162,10 +170,18 @@ elif program == "session-manager-plugin":
     # The known-hosts file as the plugin finds it when it starts, before it reads a byte of its input.
     known = read(os.environ["RHI_TEST_KNOWN_HOSTS"])
     session = json.loads(arguments[0])
-    # As the plugin does with a logging configuration: the address it opens, in its log.
+    # As the plugin does with a logging configuration, one made as it starts included: it writes
+    # the address it opens to its log, and a write that fails does not end it.
+    if world["logs"] == "plugin":
+        open(world["plugin_logging"], "w").close()
+    logged = False
     if os.path.lexists(world["plugin_logging"]):
-        with open(os.path.join(world["state"], "plugin-log"), "a") as log:
-            log.write(session["StreamUrl"] + "\n")
+        try:
+            with open(os.path.join(world["state"], "plugin-log"), "a") as log:
+                log.write(session["StreamUrl"] + "\n")
+            logged = True
+        except OSError:
+            pass
     query = parse_qs(session["StreamUrl"].partition("?")[2])
     seen(
         session={name: digest(value) for name, value in session.items()},
@@ -177,6 +193,7 @@ elif program == "session-manager-plugin":
             name: digest(value) for name, value in os.environ.items() if name.startswith(("AWS_", "SSM_"))
         },
         known_hosts=digest(known),
+        logged=logged,
         input=sys.stdin.buffer.read().decode(),
     )
     sys.stderr.write(world["plugin_errors"])
@@ -195,14 +212,20 @@ else:
     )
     offered = read(options["IdentityFile"] + ".pub").strip()
     # The proxy command is a line a shell reads, in `ssh`'s environment and folder, with `ssh`'s
-    # first line already on its input. `ssh` reads the known-hosts file once it has answered.
+    # first line already on its input. `ssh` reads the known-hosts file once it has answered. What
+    # the plugin saw comes through a pipe of the test's, and goes to the log in its place.
+    tells, told = os.pipe()
     proxy = subprocess.run(
         ["/bin/sh", "-c", "exec " + line],
         input=b"SSH-2.0-a-client\r\n",
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        env={**os.environ, "RHI_TEST_KNOWN_HOSTS": os.path.abspath(known_hosts)},
+        env={**os.environ, "RHI_TEST_KNOWN_HOSTS": os.path.abspath(known_hosts), "RHI_TEST_TELLS": str(told)},
+        pass_fds=[told],
     )
+    os.close(told)
+    with os.fdopen(tells) as pipe, open(os.path.join(world["state"], "log"), "a") as log:
+        log.write(pipe.read())
     known = read(known_hosts)
     held.seek(0)
     seen(
@@ -240,11 +263,10 @@ from pathlib import Path
 
 sys.path[:0] = {paths!r}
 
-import hosts_fixture
 import s13_hand_off
 import test_s13
 
-hosts_fixture.PLUGIN_LOGGING = Path(json.loads(os.environ["RHI_TEST_WORLD"])["plugin_logging"])
+s13_hand_off.PLUGIN_LOGGING = Path(json.loads(os.environ["RHI_TEST_WORLD"])["plugin_logging"])
 sys.exit(s13_hand_off.main(sys.argv[1:], session=test_s13.Account()))
 """
 
@@ -294,6 +316,9 @@ class Sessions(Ssm):
         )
         if world["opening"]:
             raise refusal(world["opening"])
+        if world["logs"] == "start":
+            # A logging configuration made while the request is on its way.
+            Path(world["plugin_logging"]).write_text(CONFIGURED)
         return SESSION | {"ResponseMetadata": {"RequestId": MESSAGE}}
 
 
@@ -347,9 +372,13 @@ class World:
 
     def __init__(self, folder: Path, monkeypatch: pytest.MonkeyPatch, **changes: Any) -> None:
         self.state, self.temporary = folder / "state", folder / "temporary"
-        shutil.rmtree(self.state, ignore_errors=True)
-        for made in (self.state, self.temporary, folder / "programs", folder / "home"):
+        # Where this machine's plugin reads its logging configuration: no file until a test makes it.
+        self.logging = folder / "plugin" / "seelog.xml"
+        for emptied in (self.state, self.logging.parent):
+            shutil.rmtree(emptied, ignore_errors=True)
+        for made in (self.state, self.logging.parent, self.temporary, folder / "programs", folder / "home"):
             made.mkdir(exist_ok=True)
+        monkeypatch.setattr(s13_hand_off, "PLUGIN_LOGGING", self.logging)
         (self.state / "stand-in").write_text(STAND_IN)
         for name in ("ssh", "ssh-keygen", hosts_fixture.PLUGIN):
             version = '[ "$1" = --version ] && echo 1.2.764.0 && exit 0\n' if name == hosts_fixture.PLUGIN else ""
@@ -375,7 +404,8 @@ class World:
             "output": OUTPUT,
             "ssh_errors": SSH_ERRORS,
             "plugin_errors": PLUGIN_ERRORS,
-            "plugin_logging": str(hosts_fixture.PLUGIN_LOGGING),
+            "plugin_logging": str(self.logging),
+            "logs": None,
         }
         monkeypatch.setenv(WORLD, json.dumps(behaviour | changes))
         self.account = Account()
@@ -402,6 +432,8 @@ class World:
         return self.host.instance
 
 
+# A logging configuration of the plugin that turns its log on.
+CONFIGURED = '<seelog minlevel="info"/>'
 EMPTY = digest("")
 WRITTEN = digest(f"rhi-host {HOST_KEY}\n")
 # The owner's credentials as the SDK names them for a client, each by its digest.
@@ -683,32 +715,56 @@ def test_form_1_signs_with_the_credentials_that_started_the_session(
     assert address == signed_at(moment, monkeypatch, SdkCredentials(**used))
 
 
-def test_a_plugin_that_logs_is_handed_no_session(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plugin_logging: Path
+def test_the_plugin_logs_no_address(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
-    # A machine whose plugin has a logging configuration: the run is refused before its first launch.
+    def run(world: World, *, logs_from_the_launch: bool = False) -> tuple[hosts_fixture.Connection, list[str]]:
+        """One connection by a signed address, and the stand-ins that saw something, in order."""
+        with s13_hand_off.Run(session=world.account, clock=lambda: 0.0, sleep=lambda _: None) as run:
+            host = run.launch()
+            if logs_from_the_launch:
+                world.logging.write_text(CONFIGURED)
+            connection = run.connect(host, HOST_KEY, "true", form=Form.SIGNED_ADDRESS)
+        log = world.state / "log"
+        return connection, [json.loads(line)["by"] for line in log.read_text().splitlines()]
+
+    # A machine whose plugin has a logging configuration, whatever it holds: this script's run is
+    # refused before its first launch, in a sentence of its own. The shared module's machine check
+    # is other spikes' too, and passes on that machine.
     world = World(tmp_path, monkeypatch)
-    plugin_logging.write_text('<seelog minlevel="info"/>')
-    with pytest.raises(Refused) as refused:
+    world.logging.write_text('<seelog minlevel="off"/>')
+    capfd.readouterr()
+    with pytest.raises(s13_hand_off.PluginLogs):
         world.connect(Form.SIGNED_ADDRESS)
-    assert refused.value.refusal is Refusal.PLUGIN_LOGS
+    assert capfd.readouterr().out.splitlines() == ["machine: refused in 0.0 s", s13_hand_off.PLUGIN_LOGS]
     assert not world.account.ec2.instances
     assert not world.log("ssh")
+    hosts_fixture.require_programs()
 
     # A configuration made once the run has begun: the proxy does none of its four steps. No key is
-    # pushed and no session started, the known-hosts file is as it was, and the plugin, which would
-    # have written the signed address to its log, is not started.
-    plugin_logging.unlink()
+    # pushed and no session started, and the known-hosts file is as it was.
     world = World(tmp_path, monkeypatch)
-    with s13_hand_off.Run(session=world.account, clock=lambda: 0.0, sleep=lambda _: None) as run:
-        host = run.launch()
-        plugin_logging.write_text('<seelog minlevel="info"/>')
-        connection = run.connect(host, HOST_KEY, "true", form=Form.SIGNED_ADDRESS)
-    assert connection.outcome is Outcome.NOT_CONNECTED
-    log = [json.loads(line) for line in (world.state / "log").read_text().splitlines()]
-    assert [line["by"] for line in log] == ["ssh", "ssh"]
-    assert log[1]["known_hosts"] == EMPTY
+    connection, by = run(world, logs_from_the_launch=True)
+    assert (connection.outcome, by) == (Outcome.NOT_CONNECTED, ["ssh", "ssh"])
+    assert world.log("ssh")[1]["known_hosts"] == EMPTY
+
+    # One made while the session starts, after the proxy's first look: the plugin, which would read
+    # it as it starts and write the signed address to its log, is not started.
+    world = World(tmp_path, monkeypatch, logs="start")
+    connection, by = run(world)
+    assert (connection.outcome, by) == (Outcome.NOT_CONNECTED, ["ssh", "push", "start", "ssh"])
+    assert world.logging.exists()
     assert not (world.state / "plugin-log").exists()
+
+    # One made as the plugin starts, after the proxy's last look. The plugin takes it up and writes
+    # its log, and can write no byte of it: the log is empty, and the connection runs all the same.
+    world = World(tmp_path, monkeypatch, logs="plugin")
+    connection, by = run(world)
+    assert (connection.outcome, by) == (Outcome.RAN, ["ssh", "push", "start", hosts_fixture.PLUGIN, "ssh"])
+    (plugin,) = world.log(hosts_fixture.PLUGIN)
+    assert world.logging.exists()
+    assert not plugin["logged"]
+    assert (world.state / "plugin-log").read_bytes() == b""
 
 
 def test_nothing_identifying_is_printed(

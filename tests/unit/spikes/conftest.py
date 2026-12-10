@@ -1,7 +1,6 @@
 """What the tests of the jobs that run in a booked session share: the pool-state table and the
 gateway's status, as stand-ins. pytest finds the fixtures by their names, so a test file imports
-nothing from here. And what every test of the spikes run by hand has: a machine whose plugin has no
-logging configuration, whatever the machine the tests run on holds.
+nothing from here.
 """
 
 from __future__ import annotations
@@ -10,26 +9,14 @@ import io
 import json
 import time
 import urllib.request
-from pathlib import Path
 from typing import Any
 
 import boto3
 import pytest
 
-import hosts_fixture
 from rhi_common.records import ScalerNote, Session
 
 POOL = "coursework"
-
-
-@pytest.fixture(autouse=True)
-def plugin_logging(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Where the shared module looks for the plugin's logging configuration: a file of the test's
-    folder, which is not there until a test makes it."""
-    configuration = tmp_path / "plugin" / "seelog.xml"
-    configuration.parent.mkdir()
-    monkeypatch.setattr(hosts_fixture, "PLUGIN_LOGGING", configuration)
-    return configuration
 
 
 class PoolState:
