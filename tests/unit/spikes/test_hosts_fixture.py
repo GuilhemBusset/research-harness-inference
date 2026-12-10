@@ -1110,6 +1110,46 @@ def test_every_launched_instance_is_terminated(programs: Path) -> None:
     assert not world.ec2.calls("run_instances")
 
 
+def test_one_run_of_a_script_at_a_time_on_a_fixture(programs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def refused(world: World, spike: str = "S12") -> Refusal:
+        with pytest.raises(Refused) as caught, world.script(spike):
+            raise AssertionError("a script that was refused ran")
+        return caught.value.refusal
+
+    # While a run has a host, the same script is started again on the fixture: it would take the
+    # host for one an earlier run left. It ends nothing and launches nothing, each time.
+    world = World(programs)
+    with world.script("S12") as script:
+        host = script.launch()
+        lock = hosts_fixture.lock_of(script.prefix, script.fixture)
+        assert lock.parent == world.temporary and lock.exists()
+        assert [refused(world), refused(world)] == [Refusal.ANOTHER_RUN] * 2
+        assert world.ec2.alive() == [host.instance] and not world.ec2.calls("terminate_instances")
+        # Another script on the fixture, and the same script on another fixture, are other runs.
+        with world.script("S13"):
+            pass
+        elsewhere = Ec2()
+        elsewhere.groups[1]["GroupId"] = an_id("sg", "seat 1 of another stage")
+        with World(programs, ec2=elsewhere).script("S12"):
+            pass
+        assert world.ec2.alive() == [host.instance]
+    # The lock ends with the run, and its file with it: the next run ends what this one left.
+    assert not list(world.temporary.iterdir())
+    world.ec2.hold("leftover", "spike-s12-" + "0" * 32)
+    with world.script("S12"):
+        assert len(world.ec2.calls("terminate_instances")) == 2
+    # Nor does the file a killed run left hold anything: no process holds it.
+    lock.touch()
+    with world.script("S12"):
+        pass
+    # A lock that cannot be taken at all: nothing is ended and nothing is launched.
+    world = World(programs)
+    world.ec2.hold("leftover", "spike-s12-" + "0" * 32)
+    monkeypatch.setattr(tempfile, "tempdir", str(world.temporary / "missing"))
+    assert refused(world) is Refusal.NO_LOCK
+    assert not world.ec2.calls("terminate_instances") and not world.ec2.calls("run_instances")
+
+
 SENTENCES = {
     *Refusal,
     *(getattr(hosts_fixture, name) for name in ("READY", "INTERRUPTED", "NOT_ENDED", "UNSETTLED", "NO_ARGUMENT")),
@@ -1686,6 +1726,25 @@ def test_the_connection(programs: Path, tmp_path: Path, monkeypatch: pytest.Monk
         connection = script.ssh(script.launch(), HOST_KEY, "true", timeout=5.0)
     assert (connection.outcome, connection.opened) == (Outcome.NOT_CONNECTED, 7.0)
     assert not world.seen("ssh")
+    # The session is opened when the call answers, here at 7 seconds: the machine's own work after
+    # it, four seconds over the proxy command, is not in that moment, and is taken off the seconds
+    # `ssh` is given, so a connection whose seconds that work took starts no `ssh`.
+    world = World(programs)
+    world.ssm.during["start_session"] = lambda: world.sleep(7.0)
+    proxy_command = hosts_fixture.proxy_command
+
+    def slow_proxy(region: str) -> str:
+        world.sleep(4.0)
+        return proxy_command(region)
+
+    with monkeypatch.context() as patch, world.script() as script:
+        patch.setattr(hosts_fixture, "proxy_command", slow_proxy)
+        host = script.launch()
+        connection = script.ssh(host, HOST_KEY, "true")
+        late = script.ssh(host, HOST_KEY, "true", timeout=3.0)
+    assert (connection.outcome, connection.opened, connection.ended) == (Outcome.RAN, 7.0, 11.0)
+    assert (late.outcome, late.opened, late.ended) == (Outcome.NOT_CONNECTED, 11.0, None)
+    assert len(world.seen("ssh")) == 1
     # Nor is a session asked for once they are over: here the push of the key took them.
     world = World(programs)
     push = world.connect.send_ssh_public_key
@@ -1739,7 +1798,8 @@ def test_nothing_of_an_enrolment_or_a_connection_is_printed(
     programs: Path, capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def folders(world: World) -> list[Path]:
-        return list(world.temporary.iterdir())
+        # The folders alone: the lock of the run is a file beside them, which holds nothing.
+        return [each for each in world.temporary.iterdir() if each.is_dir()]
 
     # An enrolment and a connection by a spike's script. While it runs, the key pairs and the
     # known-hosts file are in one folder that only the owner can read; afterwards it is gone. What

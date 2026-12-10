@@ -3,7 +3,7 @@ run resumes from, the verdict of a size and the record.
 
 A stand-in takes the place of the shared module's `Script` and plays launches as they were recorded,
 a `Tape` each, on the test's own clock: nothing waits, no client of the SDK is made and nothing is
-connected to. Two tests drive the shared module itself, over the stand-ins of its own tests for the
+connected to. Four tests drive the shared module itself, over the stand-ins of its own tests for the
 account and for the three programs. The checkout is a temporary git repository and the state folder
 a temporary one. No number here is a measurement.
 """
@@ -507,16 +507,19 @@ def test_a_run_survives_an_interruption(checkout: Path, tmp_path: Path) -> None:
     # Started again a while later, it makes the launch that was cut, and each one after it once.
     world.cut = None
     world.now += 100.0
+    restarted = world.clock()
     again = run(world, checkout, folder)
     assert again.status == 1, again.printed
     assert world.blocks == 2
     (interrupted, *resumed), before = world.calls[7:], world.calls[:7]
     assert (interrupted.size, resumed[0].size) == ("medium", "medium")
     assert [call.size for call in [*before, *resumed]] == ["small", "medium", "large"] * ROUNDS
-    # The rounds keep their interval over the interruption.
-    starts = [call.at for call in [*before, *resumed][::3]]
+    # The launches the round still lacked are made at once. The rounds keep their interval over the
+    # interruption: the next one starts 48 minutes after the script was started again.
+    assert resumed[0].called == restarted
+    starts = [call.called for call in [*before, *resumed][::3]]
     assert all(later - earlier >= INTERVAL for earlier, later in pairwise(starts))
-    assert starts[3] - starts[2] == INTERVAL
+    assert starts[3] - restarted == INTERVAL
 
     # The record is the one the uninterrupted run gave: no launch is counted twice, and none is lost.
     record = record_of(checkout)
@@ -589,6 +592,29 @@ def test_a_correction_of_the_time_of_day_moves_no_round(
     # The state holds the time of day each round started, as the clock then gave it.
     state = json.loads(state_file(tmp_path / "state").read_text())
     assert state["last_round_started"] == world.calls[-1].at == EPOCH + starts[-1] - 3600.0
+
+    class Stopped(Corrected):
+        """The script is interrupted as it waits for its second round, and the time of day is two
+        hours forward when it is started again."""
+
+        corrections = {1: 7200.0}  # noqa: RUF012 - never changed
+
+        def sleep(self, seconds: float) -> None:
+            super().sleep(seconds)
+            if self.correction and self.blocks == 1:
+                raise Interrupted(signal.SIGINT)
+
+    # By the UTC time the state holds, the interval has long passed. In elapsed time it has not:
+    # the second round still starts no sooner than 48 minutes after the first.
+    monkeypatch.setattr(s12, "ROUNDS", 2)
+    (checkout / RECORD).unlink()
+    world = Stopped()
+    assert run(world, checkout, tmp_path / "stopped", "--sizes", "small").status == 128 + signal.SIGINT
+    assert len(world.calls) == 1 and world.correction == 7200.0
+    restarted = world.clock()
+    assert run(world, checkout, tmp_path / "stopped", "--sizes", "small").status == 0
+    first, second = (call.called for call in world.calls)
+    assert restarted - first < 120 and second - restarted == INTERVAL
 
 
 def test_the_record_holds_every_size_or_none(checkout: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -722,7 +748,9 @@ def test_a_prompt_is_a_command_that_ran_within_ten_minutes(checkout: Path, tmp_p
     assert (state["failed_starts"], state["rounds_done"]) == ({"small": 3}, 5)
 
 
-def test_a_host_that_cannot_be_ended_stops_the_run(checkout: Path, tmp_path: Path) -> None:
+def test_a_host_that_cannot_be_ended_stops_the_run(
+    checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # The second launch never answered, and no host of it shows: the ending says something is left.
     tapes = {("medium", 0): Tape(cause=Cause.LAUNCH_FAILED, left=True)}
     world = World(lambda size, place: tapes.get((size, place), Tape()))
@@ -744,6 +772,21 @@ def test_a_host_that_cannot_be_ended_stops_the_run(checkout: Path, tmp_path: Pat
     stopped = run(world, checkout, tmp_path / "state")
     assert (stopped.status, stopped.printed[-1], len(world.calls)) == (1, s12.NOT_CLEAN, 4)
 
+    # The host of the last launch of all: the rounds are done, and nothing is recorded while it is
+    # left. The same command ends it first, and then records.
+    monkeypatch.setattr(s12, "ROUNDS", 1)
+    world = World(lambda size, place: Tape(left=True))
+    for lingers in (False, True):
+        stopped = run(world, checkout, tmp_path / "last", "--sizes", "small")
+        assert (stopped.status, stopped.printed[-1], len(world.calls)) == (1, s12.NOT_CLEAN, 1)
+        assert json.loads(state_file(tmp_path / "last").read_text())["rounds_done"] == 1
+        assert not (checkout / RECORD).exists()
+        world.lingers = True
+    world.lingers = False
+    assert run(world, checkout, tmp_path / "last", "--sizes", "small").status == 0
+    assert (world.blocks, len(world.calls)) == (3, 1)
+    assert run_of(record_of(checkout), "small")["verdict"] == "pass"
+
 
 def test_a_run_is_recorded_with_the_commit_it_ran_on(checkout: Path, tmp_path: Path) -> None:
     first = git(checkout, "rev-parse", "HEAD").strip()
@@ -757,11 +800,12 @@ def test_a_run_is_recorded_with_the_commit_it_ran_on(checkout: Path, tmp_path: P
     moved = run(World(tapes), checkout, tmp_path / "state", "--sizes", "small")
     assert (moved.status, moved.printed[-1]) == (2, s12.MOVED)
     assert not (checkout / RECORD).exists()
-    # The state is kept: on that commit again, the same command records the run and launches nothing.
+    # The state is kept: on that commit again, the same command records the run and launches
+    # nothing. It still ends first what the last launch may have left.
     git(checkout, "checkout", "--quiet", "--detach", first)
     world = World()
     assert run(world, checkout, tmp_path / "state", "--sizes", "small").status == 0
-    assert world.blocks == 0
+    assert world.blocks == 1 and not world.calls
     assert run_of(record_of(checkout), "small") == {"run": "small", "commit": first, "verdict": "pass"}
 
 
@@ -807,6 +851,78 @@ def test_the_launches_go_through_the_shared_module(
     assert held["rounds_done"] == 1 and held["failed_starts"] == {"small": 0, "medium": 0}
 
 
+def started(account: Account, checkout: Path, folder: Path) -> Ran:
+    """One start of the script on the shared module itself, for one round of small hosts."""
+    printed: list[str] = []
+    status = s12.main(
+        ["--sizes", "small"],
+        scripts=lambda spike, **given: hosts_fixture.Script(spike, session=account, **given),
+        clock=account.clock,
+        utc=lambda: EPOCH + account.now,
+        sleep=account.sleep,
+        out=printed.append,
+        checkout=checkout,
+        environ={"XDG_STATE_HOME": str(folder)},
+    )
+    return Ran(status, printed)
+
+
+@pytest.fixture
+def account(
+    checkout: Path,
+    programs: Path,  # noqa: F811 - the fixture of that name
+    monkeypatch: pytest.MonkeyPatch,
+) -> Account:
+    """The account and the three programs, with git beside them for the record writer, a host that
+    answers the fixed command, and a run of one round."""
+    git_program = shutil.which("git", path=os.defpath)
+    assert git_program is not None
+    world = Account(programs)
+    (programs / "git").symlink_to(git_program)
+    world.set(output=answer(EPOCH + 1.0, EPOCH + 2.0).decode())
+    monkeypatch.setattr(s12, "ROUNDS", 1)
+    return world
+
+
+def test_a_run_with_a_state_folder_of_its_own_ends_no_host_of_a_run_under_way(
+    account: Account, checkout: Path, tmp_path: Path
+) -> None:
+    meanwhile: list[tuple[int, str, bool]] = []
+
+    def overlap() -> None:
+        # While the first run enrols its host, the same command is started with another state folder.
+        (host,) = account.ec2.alive()
+        second = started(account, checkout, tmp_path / "another")
+        meanwhile.append((second.status, second.printed[-1], account.ec2.alive() == [host]))
+
+    account.ssm.during["send_command"] = overlap
+    first = started(account, checkout, tmp_path / "state")
+    # The second run launched nothing and ended nothing, and the first one's host ran on.
+    assert meanwhile == [(1, hosts_fixture.Refusal.ANOTHER_RUN, True)]
+    assert len(account.ec2.calls("run_instances")) == 1 and not state_file(tmp_path / "another").exists()
+    assert first.status == 0, first.printed
+    assert not account.ec2.alive()
+    assert run_of(record_of(checkout), "small")["verdict"] == "pass"
+
+
+def test_the_host_of_the_last_launch_is_ended_before_the_record_is_written(
+    account: Account, checkout: Path, tmp_path: Path
+) -> None:
+    # EC2 takes no termination: the last launch's host is left, and the run stops with its rounds done.
+    account.ec2.failing_terminations = 10**6
+    stopped = started(account, checkout, tmp_path / "state")
+    assert (stopped.status, stopped.printed[-1]) == (1, s12.NOT_CLEAN)
+    assert len(account.ec2.alive()) == 1 and not (checkout / RECORD).exists()
+    assert json.loads(state_file(tmp_path / "state").read_text())["rounds_done"] == 1
+    # Once it does, the same command ends that host, launches nothing, and only then records.
+    account.ec2.failing_terminations = 0
+    again = started(account, checkout, tmp_path / "state")
+    assert again.status == 0, again.printed
+    assert not account.ec2.alive() and len(account.ec2.calls("run_instances")) == 1
+    assert {instance["State"]["Name"] for instance in account.ec2.instances.values()} == {"terminated"}
+    assert run_of(record_of(checkout), "small")["verdict"] == "pass"
+
+
 def test_a_stage_is_timed_when_it_is_reached_not_when_its_line_is_printed(
     programs: Path,  # noqa: F811 - the fixture of that name
     monkeypatch: pytest.MonkeyPatch,
@@ -838,6 +954,23 @@ def test_a_stage_is_timed_when_it_is_reached_not_when_its_line_is_printed(
         assert outcome == s12.SAMPLE and slow is not None
         stages = [stage for stage in s12.STAGES if stage != "sshd_up"][:reached]
         assert {stage: slow[stage] for stage in stages} == {stage: quick[stage] for stage in stages}
+
+    # The session is started when it is opened: the four seconds the machine then takes over the
+    # proxy command are in the prompt, and not in that stage.
+    proxy_command = hosts_fixture.proxy_command
+
+    def slow_proxy(account: Account) -> None:
+        def made(region: str) -> str:
+            account.sleep(4.0)
+            return proxy_command(region)
+
+        patch.setattr(hosts_fixture, "proxy_command", made)
+
+    with monkeypatch.context() as patch:
+        outcome, slow, _ = measured(change=slow_proxy)
+    assert outcome == s12.SAMPLE and slow is not None
+    assert slow["session_started"] == quick["session_started"] == quick["enrolment_read"]
+    assert slow["prompt"] == quick["prompt"] + 4.0
 
     # A command that ran a second before the ten minutes were over is a prompt, however long its
     # line took to print.

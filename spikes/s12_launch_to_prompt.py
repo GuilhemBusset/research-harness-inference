@@ -23,11 +23,14 @@ raises its maximum (section 4.1). `--sizes` names others, xlarge among them.
 
 **The rounds.** `ROUNDS` rounds, each of one launch of each size, one after another. A round starts,
 with the launch call of its first launch, no sooner than `ROUND_SECONDS` after the previous one
-started, so that thirty rounds span about a day. While the script runs, those seconds are the
-machine's monotonic clock's, which no correction of the time of day moves. The UTC time a round
-started, which the state holds, is read once, when a run is started again, for the seconds the
-round has left. Every host is in the
-first seat. Each launch asks first for the private subnet after the one the launch before it asked
+started, so that thirty rounds span about a day. Those seconds are elapsed ones, the machine's
+monotonic clock's, which no correction of the time of day moves. A run that is started again
+cannot count them from the round an earlier run started: the state holds that round's UTC time, and
+the time of day may have been corrected while the script was stopped, which nothing tells. So it
+makes at once the launches the round that was cut still lacks, and starts the next round the whole
+interval after it was itself started: an interruption costs 48 minutes at most, and no round is
+early. The UTC time in the state tells when the last round started, and shortens no wait. Every
+host is in the first seat. Each launch asks first for the private subnet after the one the launch before it asked
 for, the first launch of a round after the last of the round before: the place in the list is the
 count of the launches the state holds. With as many sizes as zones, as at the defaults in a region
 of three, a size then meets one zone throughout, and the three sizes the three zones.
@@ -49,7 +52,10 @@ never answered, and then waits until EC2 reports each instance it ended terminat
 earlier run left among them. When that leaves something, an instance that could not be ended, a
 launch of which no host shows or an instance that is not terminated in time, the launch is still
 counted, and the run stops there with `NOT_CLEAN`: the same command, run again, first ends what an
-earlier run left and then continues.
+earlier run left and then continues. That holds for the last launch too: a run started again once
+the rounds are done still ends first what an earlier run left, and records nothing while a host
+is left. The state does not tell whether one is, so that run also asks for the credentials and
+the fixture.
 
 **The stages** (`STAGES`), each in seconds from the launch call, on the machine's monotonic clock
 unless said:
@@ -91,10 +97,13 @@ Started again, the script continues with the next launch the state lacks, at the
 The launch an interruption cut is not counted, and its host is ended by the module, at the block's
 end or by the next run's first step. A state file of another commit, of other sizes or that cannot
 be read is refused with one sentence of this file: the owner removes it to start over. One run at
-a time: a run holds the state's folder, with a lock that ends with the process, from before it
-reads the state until it has recorded, and a second run started meanwhile launches nothing and says
-so (`ANOTHER_RUN`). It would otherwise end the first one's host, as what an earlier run left, and
-each would write its state over the other's.
+a time, held twice. A run holds the state's folder, with a lock that ends with the process, from
+before it reads the state until it has recorded, and a second run started meanwhile on that folder
+launches nothing and says so (`ANOTHER_RUN`): each would write its state over the other's. And the
+shared module holds a lock for the script on the fixture it found, whatever the state folder, from
+before it ends anything: a second run with a state folder of its own would otherwise end the first
+one's host, as what an earlier run left. That lock is the machine's (`hosts_fixture.lock_of`): two
+machines on one fixture are the owner's to avoid.
 
 **The record.** When the rounds are done the script writes `docs/measurements/s12.md` with
 `hosts_record.record_runs`: one run per size, labelled with the size's name, all of them in the one
@@ -452,16 +461,16 @@ def run(
     sleep: Callable[[float], object],
     out: Callable[[str], object],
 ) -> None:
-    """The launches the state lacks, each written to the state once its host is ended."""
+    """What an earlier run left ended, then the launches the state lacks, each written to the state
+    once its host is ended."""
     sizes = list(state["launches"])
     # What an earlier run left, which the block's start ended, is terminated before the first launch.
     if not script.end_hosts():
         raise Stopped(NOT_CLEAN)
-    # The reading of the monotonic clock at which the last round started. For a round of an earlier
-    # run it is this reading less the seconds since the UTC time the state holds, taken once: from
-    # here on a correction of the time of day moves no round.
-    last = state["last_round_started"]
-    began = None if last is None else clock() - (utc() - last)
+    # The reading of the monotonic clock at which the last round started. A round of an earlier run
+    # has none, and the seconds since its UTC time are not elapsed ones when the time of day was
+    # corrected meanwhile: it counts as started now, the latest it can have been.
+    began = None if state["last_round_started"] is None else clock()
     while (done := state["rounds_done"]) < ROUNDS:
         todo = [size for size in sizes if attempts(state, size) == done]
         at: tuple[float, float] | None = None
@@ -585,7 +594,7 @@ def main(
     checkout: Path = hosts_record.REPO,
     environ: Mapping[str, str] = os.environ,
 ) -> int:
-    """Run the launches the state lacks, then write the record. 0 when every size passed, 1 when
+    """End what an earlier run left, run the launches the state lacks, then write the record. 0 when every size passed, 1 when
     one did not or the run stopped, 2 when it did not start or the record refused a run, and 128
     plus the signal's number for a run that was interrupted."""
     sizes = sizes_of(sys.argv[1:] if argv is None else argv)
@@ -600,20 +609,21 @@ def main(
         except (hosts_record.Refused, Stopped) as refusal:
             out(f"not started: {refusal}")
             return 2
-        if state["rounds_done"] < ROUNDS:
-            try:
-                with scripts(ID, clock=clock, sleep=sleep, out=out) as script:
-                    run(script, state, path, clock=clock, utc=utc, sleep=sleep, out=out)
-            except hosts_fixture.Refused:
-                # The shared module has said why.
-                return 1
-            except Stopped as stopped:
-                out(str(stopped))
-                return 1
-            except hosts_fixture.Interrupted as interrupted:
-                out(hosts_fixture.INTERRUPTED)
-                out(RESUME)
-                return 128 + interrupted.signal
+        # With the rounds done too: the last launch's host may be left, which the state does not
+        # tell, and nothing is recorded before it is ended.
+        try:
+            with scripts(ID, clock=clock, sleep=sleep, out=out) as script:
+                run(script, state, path, clock=clock, utc=utc, sleep=sleep, out=out)
+        except hosts_fixture.Refused:
+            # The shared module has said why.
+            return 1
+        except Stopped as stopped:
+            out(str(stopped))
+            return 1
+        except hosts_fixture.Interrupted as interrupted:
+            out(hosts_fixture.INTERRUPTED)
+            out(RESUME)
+            return 128 + interrupted.signal
         return record(state, checkout, out)
 
 
