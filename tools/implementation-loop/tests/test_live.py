@@ -1,10 +1,8 @@
-"""The live adapter, driven against fake `claude` and `codex` executables: no tokens spent.
-Also the CI loop guard, against real commits."""
+"""The live adapter, driven against fake `claude` and `codex` executables: no tokens spent."""
 
 import json
 import os
 import stat
-import subprocess
 import sys
 import tempfile
 import threading
@@ -14,12 +12,11 @@ import unittest
 from contextlib import contextmanager
 from pathlib import Path
 
-from helpers import INVARIANTS, REPO_ROOT, SHIP, TempRepo, git, load_fixture
-from implement_loop import engine, live, schemas
+from helpers import INVARIANTS, load_fixture
+from implement_loop import live, schemas
 from implement_loop.agents import IssueRequest
 from implement_loop.issue_parser import parse
 from implement_loop.model import CheckSpec, Issue
-from implement_loop.workspace import Workspace
 
 FAKE = r'''#!{python}
 import json, os, sys, time
@@ -431,166 +428,6 @@ class LiveAdapterTests(unittest.TestCase):
             strict(schema, role)
         for role, answer in ANSWERS.items():
             self.assertEqual(schemas.validate(answer, schemas.BY_ROLE[role]), [], role)
-
-
-class LoopGuardTests(unittest.TestCase):
-    def setUp(self):
-        self.repo = TempRepo()
-        self.wt = self.repo.work
-        git("switch", "-q", "-c", "feat/x", cwd=self.wt)
-        self.base = git("rev-parse", "HEAD", cwd=self.wt)
-
-    def tearDown(self):
-        self.repo.cleanup()
-
-    def commit(self, path, content, trailer=None):
-        (self.wt / path).parent.mkdir(parents=True, exist_ok=True)
-        (self.wt / path).write_text(content)
-        git("add", "-A", cwd=self.wt)
-        msg = "change" + (f"\n\nLoop-Phase: {trailer}" if trailer else "")
-        git("commit", "-q", "-m", msg, cwd=self.wt)
-
-    def guard(self):
-        head = git("rev-parse", "HEAD", cwd=self.wt)
-        return subprocess.run(["bash", str(REPO_ROOT / "scripts" / "check-loop-guard.sh"), self.base, head],
-                              cwd=self.wt, capture_output=True, text=True, check=False)
-
-    def test_implementation_after_locked_checks_passes(self):
-        self.commit("tests/test_a.py", "def test_a(): pass\n", "acceptance-checks")
-        self.commit("src/a.py", "x = 1\n", "implementation")
-        self.assertEqual(self.guard().returncode, 0)
-
-    def test_editing_a_locked_check_later_fails(self):
-        self.commit("tests/test_a.py", "def test_a(): pass\n", "acceptance-checks")
-        self.commit("tests/test_a.py", "def test_a(): assert True\n", "implementation")
-        result = self.guard()
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("tests/test_a.py was locked", result.stdout)
-
-    def test_relocking_after_changed_requirements_is_allowed(self):
-        self.commit("tests/test_a.py", "def test_a(): pass\n", "acceptance-checks")
-        self.commit("tests/test_a.py", "def test_a(): assert 1\n", "acceptance-checks")
-        self.assertEqual(self.guard().returncode, 0)
-
-    def test_a_retired_check_is_no_longer_locked(self):
-        self.commit("tests/test_old.py", "def test_old(): pass\n", "acceptance-checks")
-        (self.wt / "tests" / "test_old.py").unlink()
-        git("add", "-A", cwd=self.wt)
-        git("commit", "-q", "-m", "retire\n\nLoop-Phase: acceptance-checks\nLoop-Unlocks: tests/test_old.py", cwd=self.wt)
-        self.commit("tests/test_old.py", "the implementer may reuse the path\n", "implementation")
-        self.assertEqual(self.guard().returncode, 0)
-
-    def test_unlocking_one_check_keeps_the_others_locked(self):
-        self.commit("tests/test_a.py", "def test_a(): pass\n", "acceptance-checks")
-        self.commit("tests/test_b.py", "def test_b(): pass\n", "acceptance-checks")
-        git("commit", "-q", "--allow-empty", "-m", "retire a\n\nLoop-Phase: acceptance-checks\nLoop-Unlocks: tests/test_a.py", cwd=self.wt)
-        self.commit("tests/test_b.py", "def test_b(): assert True\n", "implementation")
-        result = self.guard()
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("tests/test_b.py was locked", result.stdout)
-
-    def test_a_main_commit_merged_in_does_not_count_against_a_lock(self):
-        self.commit("tests/test_a.py", "def test_a(): pass\n", "acceptance-checks")
-        git("fetch", "-q", "origin", cwd=self.repo.merger)
-        git("checkout", "-q", "main", cwd=self.repo.merger)
-        (self.repo.merger / "tests").mkdir()
-        (self.repo.merger / "tests" / "test_a.py").write_text("def test_a(): assert 'main'\n")
-        git("add", "-A", cwd=self.repo.merger)
-        git("commit", "-q", "-m", "main changes the file through its own PR", cwd=self.repo.merger)
-        git("push", "-q", "origin", "HEAD:main", cwd=self.repo.merger)
-        git("fetch", "-q", "origin", cwd=self.wt)
-        git("merge", "-q", "-X", "theirs", "--no-edit", "origin/main", cwd=self.wt)
-        self.base = git("rev-parse", "origin/main", cwd=self.wt)   # CI's base is main's tip
-        self.assertEqual(self.guard().returncode, 0, self.guard().stdout)
-        self.commit("tests/test_a.py", "def test_a(): assert True\n", "implementation")
-        result = self.guard()
-        self.assertEqual(result.returncode, 1, "a branch commit after the merge is still judged")
-        self.assertIn("tests/test_a.py was locked", result.stdout)
-
-    # Loop-Locks: lock files already on the branch, which the acceptance-checks commit leaves unchanged
-
-    def trailers(self, phase, **paths):
-        """An empty commit carrying `phase` and one Loop-Locks / Loop-Unlocks line per path."""
-        lines = [f"Loop-Phase: {phase}"]
-        for key, name in (("locks", "Loop-Locks"), ("unlocks", "Loop-Unlocks")):
-            lines += [f"{name}: {p}" for p in paths.get(key, ())]
-        git("commit", "-q", "--allow-empty", "-m", "lock\n\n" + "\n".join(lines), cwd=self.wt)
-        return git("rev-parse", "HEAD", cwd=self.wt)
-
-    def head(self):
-        return git("rev-parse", "HEAD", cwd=self.wt)
-
-    def test_a_file_locked_by_trailer_then_changed_by_an_implementation_commit_fails(self):
-        self.commit("tests/test_a.py", "def test_a(): pass\n", "implementation")   # the builder wrote it
-        locker = self.trailers("acceptance-checks", locks=["tests/test_a.py"])
-        self.commit("tests/test_a.py", "def test_a(): assert True\n", "implementation")
-        result = self.guard()
-        self.assertEqual(result.returncode, 1)
-        self.assertIn(f"::error file=tests/test_a.py::tests/test_a.py was locked by acceptance-checks commit "
-                      f"{locker[:7]} but changed by {self.head()[:7]}", result.stdout)
-        self.assertEqual(result.stdout.count("::error"), 1, "the commit before the lock is not judged")
-
-    def test_a_file_locked_by_trailer_may_change_in_a_later_acceptance_checks_commit(self):
-        self.commit("tests/test_a.py", "def test_a(): pass\n", "implementation")
-        self.trailers("acceptance-checks", locks=["tests/test_a.py"])
-        self.commit("tests/test_a.py", "def test_a(): assert 1\n", "acceptance-checks")
-        self.commit("src/a.py", "x = 1\n", "implementation")
-        self.assertEqual(self.guard().returncode, 0)
-
-    def test_a_file_locked_by_trailer_and_released_by_loop_unlocks_may_change(self):
-        self.commit("tests/test_a.py", "def test_a(): pass\n", "implementation")
-        self.trailers("acceptance-checks", locks=["tests/test_a.py"])
-        self.trailers("acceptance-checks", unlocks=["tests/test_a.py"])
-        self.commit("tests/test_a.py", "def test_a(): assert True\n", "implementation")
-        self.assertEqual(self.guard().returncode, 0)
-
-    def test_several_loop_locks_trailers_lock_each_path(self):
-        self.commit("tests/test_a.py", "def test_a(): pass\n", "implementation")
-        self.commit("tests/test_b.py", "def test_b(): pass\n", "implementation")
-        self.trailers("acceptance-checks", locks=["tests/test_a.py", "tests/test_b.py"])
-        self.commit("tests/test_b.py", "def test_b(): assert True\n", "implementation")
-        self.commit("tests/test_a.py", "def test_a(): assert True\n", "implementation")
-        result = self.guard()
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("tests/test_a.py was locked", result.stdout)
-        self.assertIn("tests/test_b.py was locked", result.stdout)
-
-    def test_a_file_both_written_and_named_in_loop_locks_is_reported_once(self):
-        (self.wt / "tests").mkdir()
-        (self.wt / "tests" / "test_a.py").write_text("def test_a(): pass\n")
-        git("add", "-A", cwd=self.wt)
-        git("commit", "-q", "-m", "checks\n\nLoop-Phase: acceptance-checks\nLoop-Locks: tests/test_a.py", cwd=self.wt)
-        self.commit("tests/test_a.py", "def test_a(): assert True\n", "implementation")
-        result = self.guard()
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stdout.count("::error"), 1)
-
-    def test_loop_locks_on_a_commit_that_is_not_acceptance_checks_locks_nothing(self):
-        self.commit("tests/test_a.py", "def test_a(): pass\n", "implementation")
-        self.trailers("implementation", locks=["tests/test_a.py"])
-        self.commit("tests/test_a.py", "def test_a(): assert True\n", "implementation")
-        self.assertEqual(self.guard().returncode, 0)
-
-    # The engine locks nothing any more: what an earlier engine locked on a branch is released
-
-    def test_the_engine_reads_what_the_guard_holds_locked_and_releases_it(self):
-        self.commit("tests/test_a.py", "def test_a(): pass\n", "acceptance-checks")      # locked as written
-        self.commit("tests/test_b.py", "def test_b(): pass\n", "implementation")
-        self.trailers("acceptance-checks", locks=["tests/test_b.py"])                    # locked by name
-        self.commit("tests/test_c.py", "def test_c(): pass\n", "acceptance-checks")
-        self.trailers("acceptance-checks", unlocks=["tests/test_c.py"])                  # already released
-        ws = Workspace(self.repo.work, 1, SHIP, base_dir=self.repo.loop_dir)
-        self.assertEqual(engine.locked_on_branch(ws, self.wt), ["tests/test_a.py", "tests/test_b.py"])
-        (self.wt / "tests" / "test_a.py").write_text("work the standing checks refused\n")
-        tree = git("rev-parse", "HEAD^{tree}", cwd=self.wt)
-        ws.commit_unlocks(self.wt, "Release the locked tests of #2", 2, ["tests/test_a.py", "tests/test_b.py"])
-        self.assertEqual(git("rev-parse", "HEAD^{tree}", cwd=self.wt), tree, "the release changes no file")
-        self.assertIn("tests/test_a.py", git("status", "--porcelain", cwd=self.wt), "uncommitted work stays so")
-        self.assertEqual(engine.locked_on_branch(ws, self.wt), [])
-        self.commit("tests/test_a.py", "def test_a(): assert True\n", "implementation")
-        self.commit("tests/test_b.py", "def test_b(): assert True\n", "implementation")
-        result = self.guard()
-        self.assertEqual(result.returncode, 0, result.stdout)
 
 
 if __name__ == "__main__":

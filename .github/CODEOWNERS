@@ -16,7 +16,6 @@
 /setup/bootstrap/ @GuilhemBusset
 
 /scripts/check.sh @GuilhemBusset
-/scripts/check-loop-guard.sh @GuilhemBusset
 /scripts/implement.sh @GuilhemBusset
 /scripts/ship.sh @GuilhemBusset
 /setup/pr-only-main.json @GuilhemBusset

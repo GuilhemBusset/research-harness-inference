@@ -132,9 +132,9 @@ repository's requirements:
    | --- | --- | --- |
    | Hygiene scan of the staged change | `.githooks/pre-commit` | A person or an interactive agent committing a leak |
    | Hygiene scan of the exact head, as a standing check of the verifier | Engine, before examine and before any push | A loop branch carrying a leak ever reaching GitHub |
-   | Issue commands, locked tests and adopted probes; zones; protected paths; tamper and skip accounting | Engine verifier, in the sandbox | A false "done" by the builder |
+   | Issue commands and adopted probes; protected paths; skip accounting | Engine verifier, in the sandbox | A false "done" by the builder |
    | Examination, probes and certificate of the exact head | Examiner, in the sandbox | What tests do not express |
-   | `ruff`, `ty`, unit tests, CDK assertion and policy tests, cdk-nag, `cdk synth` without credentials, engine tests, hygiene scan, loop guard, skill-pair identity; aggregated as `required` | GitHub Actions, on every pull request, with no AWS credentials | A head that is not green on a clean machine |
+   | `ruff`, `ty`, unit tests, CDK assertion and policy tests, cdk-nag, `cdk synth` without credentials, engine tests, hygiene scan, skill-pair identity; aggregated as `required` | GitHub Actions, on every pull request, with no AWS credentials | A head that is not green on a clean machine |
    | PR-only `main`, `required` green on the merged head, no force-push, no deletion, no bypass | GitHub ruleset | Anything landing around the gates |
    | Deployment and post-deployment smoke result as commit statuses on the merge commit | CodePipeline, read by the engine (point 5) | "Merged" being mistaken for "works in AWS" |
 
@@ -355,9 +355,10 @@ are recorded here as proposed and are part of what the owner approves.
    `protected_change` request, the examiner's certificate, `required` on the merged head (CI runs
    every test on each pull request and on each push to `main`), and the deployment verdict of
    point 5 with its fix-forward and revert. In the gate table of point 4, the verifier's row now
-   reads "Issue commands and adopted probes; protected paths; skip accounting". An acceptance-checks
-   commit an earlier engine made on a branch still binds CI's loop guard, so before the builder
-   works on such a branch the engine releases what it locked, once.
+   reads "Issue commands and adopted probes; protected paths; skip accounting". CI's loop guard
+   (`scripts/check-loop-guard.sh`), which held what an earlier engine's acceptance-checks commits
+   locked, was removed on 2026-12-10, once no open branch carried one; CI's row in that table no
+   longer lists it.
 11. **No supervision deadline, no fault issue for a stall, no re-run of CI (2026-11-21).** A
     supervision is bounded by its 10 engine runs and the per-issue ceilings, which keep it
     finite; it has no deadline of its own, and what sequences supervisions over time runs

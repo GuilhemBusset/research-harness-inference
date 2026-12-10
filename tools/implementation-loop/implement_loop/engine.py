@@ -406,7 +406,7 @@ class Engine:
     def _adopt_deliveries(self) -> None:
         """A work item another root's run already delivered (its issue stays open for the owner's
         items) is delivered here too, with that run's record, instead of being built again on the
-        branch that run merged, whose history CI's loop guard then refuses (#122, 2026-11-19).
+        branch that run merged, whose history CI's loop guard then refused (#122, 2026-11-19).
         Once per issue: a round this run starts after that, after an edit, is its own."""
         adopted = self.store.state.get("adopted", {})
         for n in self.plan.work:
@@ -497,8 +497,8 @@ class Engine:
 
     def _migrate(self, st: IssueState) -> None:
         """State an earlier engine wrote (ADR 0008/0011): a parked issue resumes; a design becomes
-        the starting point of a plan, its locked checks become the builder's tests (released in
-        the CI guard at the next build, `_release_locks`), and nothing already written is lost."""
+        the starting point of a plan, its locked checks become the builder's tests, and nothing
+        already written is lost."""
         legacy = st.wait or {}
         design = legacy.get("design") or {}
         st.wait = None
@@ -1328,7 +1328,6 @@ class Engine:
         if not self._restore_branch(n):
             return
         self._recover_worktree(n, wt)
-        self._release_locks(n, wt)
         self.ws.fetch()
         sync: UpdateResult | None = None
         held = self._uncommittable(n, wt) if self.ws.uncommitted(wt) else []
@@ -1538,22 +1537,6 @@ class Engine:
             f"builds on a new branch from main, `{st.branch}`. Delete `{old}` once you have read it (`git branch -D`)"
             + (f", and close its pull request #{pr}" if pr else "") + f". Found: {said}.{owed}"))
 
-    def _release_locks(self, n: int, wt: Path) -> None:
-        """The loop no longer locks tests, but a branch an earlier engine worked on may hold
-        acceptance-checks commits, and CI's loop guard (`scripts/check-loop-guard.sh`) refuses any
-        later commit that changes what they locked. Before the builder works on such a branch, one
-        acceptance-checks commit releases every file still locked there (`Loop-Unlocks`)."""
-        locked = locked_on_branch(self.ws, wt)
-        if locked:
-            sha = self.ws.commit_unlocks(wt, f"Release the locked tests of #{n}", n, locked)
-            self.store.event("locks_released", issue=n, sha=sha, files=locked)
-        st = self.store.issue(n)
-        pending = [r for r in st.requests if r.get("kind") == "legacy_unlock" and r.get("status") == "pending"]
-        for r in pending:   # an earlier engine's checks, released with the rest
-            r["status"], r["reason"] = "approved", "the builder takes over tests an earlier engine locked"
-        if pending:
-            self.store.put(st)
-
     def _build_round(self, n: int, wt: Path, sync: UpdateResult) -> None:
         st = self.store.issue(n)
         assert st.plan is not None   # an issue without one goes back to pending at startup
@@ -1680,7 +1663,7 @@ class Engine:
         engine enforces its own rules first: no safety surface in a repair run, `owner` only for
         a capability the host lacks."""
         st = self.store.issue(n)
-        pending = [r for r in st.requests if r.get("status") == "pending" and r.get("kind") != "legacy_unlock"]
+        pending = [r for r in st.requests if r.get("status") == "pending"]
         if not pending:
             return
         for r in pending:
@@ -3624,27 +3607,6 @@ class Engine:
             self._upsert_comment(self.plan.root, report.RUN_MARKER, report.render_run_summary(self.plan.root, states))
         except RedactionUnavailable as e:   # no issue's state depends on it; the next run writes its own
             self.store.event("run_summary_not_published", error=str(e)[:300])
-
-
-ACCEPTANCE_CHECKS = "^Loop-Phase: acceptance-checks$"   # the trailer of a commit CI's loop guard reads
-
-
-def locked_on_branch(ws: Workspace, wt: Path) -> list[str]:
-    """The files CI's loop guard (`scripts/check-loop-guard.sh`) holds locked at the head of the
-    branch in `wt`, read as it reads them: what each acceptance-checks commit since main wrote or
-    named in `Loop-Locks`, less what that commit or a later one named in `Loop-Unlocks`. Merge
-    commits count for nothing."""
-    locked: set[str] = set()
-    commits = ws.git("rev-list", "--reverse", "--no-merges", f"--grep={ACCEPTANCE_CHECKS}", f"{ws.base_ref()}..HEAD",
-                     cwd=wt).split()
-    for sha in commits:
-        lines = ws.git("log", "-1", "--format=%B", sha, cwd=wt).splitlines()
-        unlocks = {line.removeprefix("Loop-Unlocks: ") for line in lines if line.startswith("Loop-Unlocks: ")}
-        locks = {line.removeprefix("Loop-Locks: ") for line in lines if line.startswith("Loop-Locks: ")}
-        written = set(ws.git("diff-tree", "--no-commit-id", "--name-only", "--diff-filter=d", "-r", sha,
-                             cwd=wt).splitlines())
-        locked = (locked - unlocks) | ({f for f in written | locks if f} - unlocks)
-    return sorted(locked)
 
 
 def has_conflict_markers(path: Path) -> bool:
