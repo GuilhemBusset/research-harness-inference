@@ -180,7 +180,19 @@ def files(value):
         else:
             word = (word or "") + char
         at += 1
-    return [expanded(each) for each in ([*words, word] if word is not None else words)]
+    return [variables(expanded(each)) for each in ([*words, word] if word is not None else words)]
+
+
+def variables(text):
+    # As OpenSSH reads `${NAME}` in such a value: the variable of its environment, which must be set.
+    read, rest = "", text
+    while "${" in rest and "}" in rest.partition("${")[2]:
+        before, _, rest = rest.partition("${")
+        name, _, rest = rest.partition("}")
+        if name not in os.environ:
+            fail("env var ${" + name + "} has no value")
+        read += before + os.environ[name]
+    return read + rest
 
 
 if program == "ssh-keygen":
@@ -208,7 +220,13 @@ else:
     if len(identities) == 1 and os.path.exists(identities[0] + ".pub"):
         with open(identities[0] + ".pub") as file:
             offered = file.read().strip()
-    seen(known_hosts=known, offered=offered, known_hosts_files=hosts_files, identities=identities)
+    # The files as `ssh` found them, from the folder it was started in.
+    seen(
+        known_hosts=known,
+        offered=offered,
+        known_hosts_files=[os.path.abspath(name) for name in hosts_files],
+        identities=[os.path.abspath(name) for name in identities],
+    )
     # The proxy command is the rest of its option's line, which a shell reads, in `ssh`'s environment.
     answer = subprocess.run(
         ["/bin/sh", "-c", "exec " + expanded(options["ProxyCommand"])], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE
@@ -221,6 +239,10 @@ else:
         fail(options["User"] + "@" + arguments[-3] + ": Permission denied (publickey).")
     if options.get("LogLevel") == "VERBOSE":
         sys.stderr.write("Authenticated to " + options["HostKeyAlias"] + " (via proxy) using \"publickey\".\r\n")
+    if host["refuses"]:
+        # A host that admitted the key and refuses to start the command: `ssh` says so, and ends.
+        sys.stderr.write(host["refuses"] + "\r\n")
+        sys.exit(255)
     sys.stdout.write(host["output"])
     sys.stderr.write(host["ssh_errors"] + host["errors"])
     sys.exit(host["status"])
@@ -237,12 +259,16 @@ def refusal(code: str, status: int = 400, message: str = MESSAGE) -> ClientError
     return ClientError(answer, "RunInstances")
 
 
-def invocation(status: str, details: str | None = None, *, code: int = -1, output: str = "") -> dict[str, Any]:
-    """What a read of an enrolment's invocation answers."""
+def invocation(
+    status: str, details: str | None = None, *, code: int = -1, output: str = "", started: bool = False
+) -> dict[str, Any]:
+    """What a read of an enrolment's invocation answers: with no exit code and no moment at which
+    its execution started, unless given, as of a command that has not run."""
     return {
         "Status": status,
         "StatusDetails": status if details is None else details,
         "ResponseCode": code,
+        "ExecutionStartDateTime": "2026-01-01T00:00:00Z" if started else "",
         "StandardOutputContent": output,
         "StandardErrorContent": ERRORS,
     }
@@ -609,6 +635,7 @@ class World:
             output=OUTPUT,
             errors=COMMAND_ERRORS,
             status=0,
+            refuses="",
         )
         self.ssm = Ssm()
         self.connect = InstanceConnect(self)
@@ -1245,21 +1272,33 @@ def test_the_two_lines(programs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         assert (enrolment.ok, enrolment.key_hash, enrolment.host_key) == (False, "", ""), output
 
     # Each end of an invocation, as its status details give it, and a script that failed, with its
-    # exit code: the two lines of an invocation that did not end in success are not read. An end is
-    # a delivery to the agent, but for the two that say the command never reached it.
+    # exit code, whether the details say so or nothing: the two lines of an invocation that did not
+    # end in success are not read. An end is a delivery to the agent only when the read shows one:
+    # an execution that timed out, an exit code, or the moment an execution started. The two ends
+    # that say the command never reached the agent show none, and neither does a command cancelled
+    # or ended otherwise before it ran.
     for answer, cause, exit_code, delivered in (
         (invocation("Failed", "Undeliverable"), EnrolCause.UNDELIVERABLE, None, False),
         (invocation("TimedOut", "Delivery Timed Out"), EnrolCause.DELIVERY_TIMED_OUT, None, False),
         (invocation("TimedOut", "Execution Timed Out", output=TWO_LINES), EnrolCause.EXECUTION_TIMED_OUT, None, True),
-        (invocation("Cancelled"), EnrolCause.CANCELLED, None, True),
+        (invocation("Cancelled"), EnrolCause.CANCELLED, None, False),
+        (invocation("Cancelled", started=True), EnrolCause.CANCELLED, None, True),
         (invocation("Failed", code=1), EnrolCause.SCRIPT_FAILED, 1, True),
         (invocation("Failed", code=3, output=TWO_LINES), EnrolCause.SCRIPT_FAILED, 3, True),
-        (invocation("Failed", "Terminated"), EnrolCause.OTHER, None, True),
-        (invocation("TimedOut"), EnrolCause.OTHER, None, True),
+        (invocation("Failed", "", code=5), EnrolCause.SCRIPT_FAILED, 5, True),
+        (invocation("Failed", "Terminated"), EnrolCause.OTHER, None, False),
+        (invocation("Failed", "Terminated", code=5), EnrolCause.OTHER, None, True),
+        (invocation("TimedOut"), EnrolCause.OTHER, None, False),
+        (invocation("TimedOut", started=True), EnrolCause.OTHER, None, True),
     ):
         enrolment, _ = ending(answer)
         assert (enrolment.cause, enrolment.exit_code, enrolment.key_hash) == (cause, exit_code, ""), answer
         assert enrolment.delivered == (enrolment.sent if delivered else None), answer
+    # A command cancelled while it was pending was never read delivered.
+    world = World(programs)
+    world.ssm.reads = [invocation("Pending"), invocation("Cancelled")]
+    enrolment = enrolled(world)
+    assert (enrolment.cause, enrolment.delivered) == (EnrolCause.CANCELLED, None)
     # A read that showed the invocation in progress showed its delivery, whatever it ended with.
     world = World(programs)
     world.ssm.reads = [
@@ -1300,6 +1339,25 @@ def test_the_two_lines(programs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     world.ssm.during["get_command_invocation"] = lambda: world.sleep(5.0)
     enrolment = enrolled(world, wait=4.0)
     assert (enrolment.cause, enrolment.delivered, enrolment.key_hash) == (EnrolCause.NO_RESULT, None, "")
+
+    # Nor is a read started after the wait when the send itself outlasted it, or when a second
+    # between two reads lasted longer than a second.
+    world = World(programs)
+    world.ssm.reads = [invocation("Success", code=0, output=TWO_LINES)]
+    world.ssm.during["send_command"] = lambda: world.sleep(2.0)
+    enrolment = enrolled(world, wait=1.0)
+    assert (enrolment.cause, enrolment.sent, enrolment.key_hash) == (EnrolCause.NO_RESULT, 0.0, "")
+    assert not world.ssm.calls("get_command_invocation")
+
+    world = World(programs)
+    world.ssm.reads = [invocation("Pending"), invocation("Success", code=0, output=TWO_LINES)]
+    late = hosts_fixture.Script(
+        "S12", session=world, clock=world.clock, sleep=lambda seconds: world.sleep(seconds + 0.1)
+    )
+    with late as script:
+        enrolment = script.enrol(script.launch(), 1.0)
+    assert (enrolment.cause, enrolment.key_hash) == (EnrolCause.NO_RESULT, "")
+    assert (len(world.ssm.calls("get_command_invocation")), world.now) == (1, 1.1)
 
     # A send that is refused, because the instance is not one Run Command can reach, and one that
     # fails otherwise: nothing is read.
@@ -1440,6 +1498,10 @@ def test_the_connection(programs: Path, tmp_path: Path, monkeypatch: pytest.Monk
         # wrote before it that the host admitted the key.
         (lambda world: world.set(errors="Permission denied (publickey).", status=1), Outcome.RAN),
         (lambda world: world.set(errors="Permission denied (publickey).", status=255), Outcome.RAN),
+        # A host that admitted the key and then refused the channel, or to start the command, ran
+        # nothing: that is no `ran`.
+        (lambda world: world.set(refuses="exec request failed on channel 0"), Outcome.NOT_CONNECTED),
+        (lambda world: world.set(refuses="channel 0: open failed: connect failed: refused"), Outcome.NOT_CONNECTED),
     ):
         connection = outcome(change)
         assert connection.outcome is ended
@@ -1473,9 +1535,10 @@ def test_the_connection(programs: Path, tmp_path: Path, monkeypatch: pytest.Monk
     assert len(world.connect.pushed) == 2
 
     # A temporary folder whose path holds what `ssh` reads as its own in an option that names files,
-    # a space, a quote, a backslash and `%`: the known-hosts file and the identity are still each
-    # the one file of the folder.
-    odd = tmp_path / 'a  folder "of" the\\ owner\'s %h 100%'
+    # a space, a quote, a backslash, `%` and a variable of its environment: the known-hosts file
+    # and the identity are still each the one file of the folder.
+    monkeypatch.setenv("RHI_TEST_ELSEWHERE", str(tmp_path / "elsewhere"))
+    odd = tmp_path / 'a  folder "of" the\\ owner\'s %h 100% ${RHI_TEST_ELSEWHERE} ${RHI_TEST_UNSET}'
     odd.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(odd))
     world = World(programs)
@@ -1490,7 +1553,9 @@ def test_the_connection(programs: Path, tmp_path: Path, monkeypatch: pytest.Monk
     assert ssh["identities"] == [str(folder / "key-1")]
 
 
-def test_nothing_of_an_enrolment_or_a_connection_is_printed(programs: Path, capfd: pytest.CaptureFixture[str]) -> None:
+def test_nothing_of_an_enrolment_or_a_connection_is_printed(
+    programs: Path, capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     def folders(world: World) -> list[Path]:
         return list(world.temporary.iterdir())
 
@@ -1584,6 +1649,10 @@ def test_nothing_of_an_enrolment_or_a_connection_is_printed(programs: Path, capf
         (lambda world: world.set(relays=False), "connect: not_connected in 0.0 s"),
         (lambda world: world.set(status=1), "connect: ran in 0.0 s"),
         (
+            lambda world: world.set(refuses="exec request failed on channel 0"),
+            "connect: not_connected in 0.0 s",
+        ),
+        (
             lambda world: world.connect.answers.append(refusal("AuthException", 403)),
             "connect: not_connected in 0.0 s (ClientError)",
         ),
@@ -1623,6 +1692,17 @@ def test_nothing_of_an_enrolment_or_a_connection_is_printed(programs: Path, capf
     assert not folders(world)
     assert not world.ec2.alive()
     assert said(capfd, world)[-2:] == ["hosts: 1 ended in 0.0 s", hosts_fixture.INTERRUPTED]
+
+    # A temporary folder that cannot be made is a connection that cannot be: its step and outcome,
+    # the check failed and the host ended, and nothing of what the system said of it.
+    def denied(*_given: object, **_named: object) -> NoReturn:
+        raise PermissionError(13, MESSAGE, str(world.temporary))
+
+    world = World(programs)
+    monkeypatch.setattr(tempfile, "mkdtemp", denied)
+    assert world.main() == 1
+    assert said(capfd, world)[-2:] == ["connect: not_connected in 0.0 s", "hosts: 1 ended in 0.0 s"]
+    assert not world.ec2.alive()
 
 
 def test_an_mfa_code_is_asked_hidden_or_not_at_all(
