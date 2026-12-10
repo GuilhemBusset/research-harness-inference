@@ -78,10 +78,10 @@ module alone reads again, a second later and only within the wait. A read answer
 invocation does not exist is the ordinary answer before Run Command shows it (evidence, E43): the
 next read is a second later, as after a read that failed. A read may take long, and the wait bounds
 only when one starts. A spike whose next step has a moment of its own (S14) gives the seconds one
-read may take, `read_within`: no read is then started with fewer of the wait left, and a read that
-has not answered within them is left to end by itself, in a thread that keeps nothing from ending,
-and counted as one that failed. So the attempt ends within its wait, whatever a read does, and its
-last read starts that many seconds before the wait's end. Only the invocation's standard output is
+read may take, `read_within`: a read is then waited for that long, or for what is left of the wait
+when that is less, and one that has not answered by then is left to end by itself, in a thread that
+keeps nothing from ending, and counted as one that failed. So the attempt reads until its wait's
+end and ends by then, whatever a read does. Only the invocation's standard output is
 read. The program may write to its error stream, which is no fault: that field is never looked at.
 The output is accepted only when it is exactly two lines, each ended by one newline: 64 lower-case
 hexadecimal characters, the hash of the host's inference key, then `ssh-ed25519`, one space and a
@@ -146,7 +146,8 @@ once `Script.require_keys_in_memory` has told it that its `ssh` knows the option
 be given the moment its `ssh` starts, `at`, a reading of the script's clock: the session is opened
 at once, which takes the time it takes, and `ssh` is started at that moment and not before. The
 `Connection` holds the moment `ssh` was started, `began`, so that a spike whose login has a moment
-can tell one that began late.
+can tell one that began late. That moment is read once everything `ssh` is started with is ready,
+the program found on the `PATH` included: nothing but the start itself comes after it.
 
 The outcome is one of `Outcome`. `ssh` exits with 255 for an error of its own and with the
 command's status otherwise, so any other status is `ran`. At 255, what `ssh` and the plugin wrote
@@ -204,7 +205,9 @@ errors it meets, with their text, to Python's logging, on loggers of its own tha
 set on at any depth, and Python prints a warning with the path of the file that gave it. So inside
 the `with` block logging and warnings are off, the whole process's and whatever their
 configuration, as `spikes/s15_image_build.py` has them while it reads: a script says what it has to
-with `print`. The exceptions raised here carry a refusal or a cause, and no text of AWS's either.
+with `print`. A read that an enrolment left (`read_within`) may still be sending and reading when
+the block ends, so logging stays off until the last such read has ended, and is then as it was
+before the block (`QUIET`). The exceptions raised here carry a refusal or a cause, and no text of AWS's either.
 The command takes no argument, and one it is given is refused with a sentence that does not repeat
 it.
 
@@ -684,10 +687,41 @@ def knows_command() -> bool:
     return asked.returncode == 0
 
 
+class Quiet:
+    """Python's logging, off for the whole process while anything holds it: a script's block, and
+    each call a script made in a thread of its own, until that call has ended, however much later
+    than the block. The first to hold turns logging off, whatever its configuration, and the last
+    to let go puts it back as it was. What could go wrong goes the quiet way: a hold that is never
+    let go leaves logging off."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._holders = 0
+        self._was = logging.NOTSET
+
+    def hold(self) -> None:
+        with self._lock:
+            if self._holders == 0:
+                self._was = logging.root.manager.disable
+                logging.disable(logging.CRITICAL)
+            self._holders += 1
+
+    def release(self) -> None:
+        with self._lock:
+            self._holders -= 1
+            if self._holders == 0:
+                logging.disable(self._was)
+
+
+QUIET = Quiet()
+
+
 def answered_within(call: Callable[[], Any], seconds: float) -> Any:
     """What `call` answers or raises, when it does within `seconds`: `TimeoutError` otherwise. The
     call is made in a thread of its own, which is then left to end by itself and keeps the script
-    from nothing, its exit included."""
+    from nothing, its exit included. A call that is left still sends, signs and reads, after the
+    script's block has ended too: the thread holds logging off (`QUIET`) from before it starts
+    until its call has ended, so that nothing of the call is logged whenever it ends."""
     ended: queue.SimpleQueue[tuple[Any, BaseException | None]] = queue.SimpleQueue()
 
     def run() -> None:
@@ -695,7 +729,11 @@ def answered_within(call: Callable[[], Any], seconds: float) -> Any:
             ended.put((call(), None))
         except BaseException as error:  # noqa: BLE001 - whatever the call raised is the caller's to take
             ended.put((None, error))
+        finally:
+            QUIET.release()
 
+    # Held here and let go by the thread alone: one that could not be started leaves logging off.
+    QUIET.hold()
     threading.Thread(target=run, daemon=True).start()
     try:
         answer, error = ended.get(timeout=max(seconds, 0.0))
@@ -1137,8 +1175,8 @@ class Script:
         # it, and how many pairs have been put in it.
         self.folder: Path | None = None
         self._pairs = 0
-        # What logging and warnings were before the block turned them off.
-        self._logging: int | None = None
+        # Whether the block holds logging off, and what warnings were before it turned them off.
+        self._quiet = False
         self._warnings: warnings.catch_warnings[None] | None = None
 
     @property
@@ -1199,9 +1237,10 @@ class Script:
         """Turn Python's logging and its warnings off until the block ends, whatever their
         configuration. The SDK logs each request it sends, with the session's credentials, each
         answer, and its errors with their text, on loggers that may each have a handler and a level
-        of their own: turning off the process's logging reaches them all, those made later too."""
-        self._logging = logging.root.manager.disable
-        logging.disable(logging.CRITICAL)
+        of their own: turning off the process's logging reaches them all, those made later too.
+        Logging is held off with `QUIET`, as each read the block may leave holds it."""
+        QUIET.hold()
+        self._quiet = True
         self._warnings = warnings.catch_warnings()
         self._warnings.__enter__()
         warnings.simplefilter("ignore")
@@ -1210,9 +1249,10 @@ class Script:
         if self._warnings is not None:
             self._warnings.__exit__(None, None, None)
             self._warnings = None
-        if self._logging is not None:
-            logging.disable(self._logging)
-            self._logging = None
+        if self._quiet:
+            # Logging is back as it was once no read that the block left is still running.
+            self._quiet = False
+            QUIET.release()
         for number, handler in self._handlers.items():
             signal.signal(number, handler)
         self._handlers = {}
@@ -1357,11 +1397,9 @@ class Script:
         """One attempt of the enrolment of `host`: the document sent to its instance, once, and the
         invocation read every second until it ends or `wait` seconds have passed since the send.
         The two lines or the cause, never an exception for an attempt that failed. The instance
-        need not be running. With `read_within`, the seconds one read may take, no read is started
-        with fewer of the wait left and none is waited for longer: the attempt ends within the
-        wait, whatever a read does."""
-        # The last moment of the wait at which a read starts: its end, or the seconds of a read before it.
-        last = wait - (read_within or 0.0)
+        need not be running. With `read_within`, the seconds one read may take, a read is waited
+        for that long, or for what is left of the wait when that is less: the attempt reads until
+        the wait's end and ends by then, whatever a read does."""
         one_request(self.clients.ssm, SEND_RETRY)
         # Nor does the SDK read again by itself: it would after the wait, which it knows nothing of.
         one_request(self.clients.ssm, READ_RETRY)
@@ -1377,12 +1415,15 @@ class Script:
         while True:
             # The wait is the caller's: no read is started after it, whatever took the time, the
             # send itself or a second that lasted longer.
-            if self._clock() - sent > last:
+            passed = self._clock() - sent
+            # A read that is given its seconds is given no more than are left of the wait.
+            within = None if read_within is None else min(read_within, wait - passed)
+            if passed > wait or (within is not None and within <= 0):
                 return self._enrolled(Enrolment(sent, delivered, EnrolCause.NO_RESULT), failure)
             invocation: Mapping[str, Any] = {}
             failure = None
             try:
-                invocation = self._read(command, host.instance, read_within)
+                invocation = self._read(command, host.instance, within)
             except CALL_ERRORS as error:
                 # An invocation that is not shown yet is no failure: like one, it is read again.
                 failure = None if code_of(error) in NOT_THERE_YET else type(error).__name__
@@ -1396,7 +1437,7 @@ class Script:
             if status in ENDED:
                 break
             # The next read would start after the wait: the attempt ends now, not a second later.
-            if now + POLL_SECONDS - sent > last:
+            if now + POLL_SECONDS - sent > wait:
                 return self._enrolled(Enrolment(sent, delivered, EnrolCause.NO_RESULT), failure)
             self._sleep(POLL_SECONDS)
         if status != SUCCESS:
@@ -1590,19 +1631,27 @@ class Script:
             return nothing, type(error).__name__
         # A host's key that is in no file is the one known-hosts line, in the environment of `ssh`.
         in_memory = {KNOWN_HOSTS_VARIABLE: f"{ALIAS} {host_key}"} if known_hosts is None else {}
+        # What `ssh` is started with is made ready first, the program looked for on the `PATH`
+        # included: whatever time that takes is before the moment `ssh` starts, not part of it.
+        try:
+            words = ssh_command(identity=pair.name, known_hosts=known_hosts, proxy=proxy, command=command)
+        except (OSError, ValueError):
+            return nothing, None
+        # The session is in the environment of `ssh`, and so of the plugin, and on no command line.
+        given_to = {**(os.environ if environment is None else environment), SESSION_VARIABLE: session, **in_memory}
         # The session is open: `ssh` starts at its moment, when it has one.
         while at is not None and (left := at - self._clock()) > 0:
             self._sleep(left)
+        # Nothing is done between this reading of the clock and the start of `ssh`.
         began = self._clock()
         try:
             ended = subprocess.run(
-                ssh_command(identity=pair.name, known_hosts=known_hosts, proxy=proxy, command=command),
+                words,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 # `ssh` is started in the folder, and finds the two files by their names alone.
                 cwd=folder,
-                # The session is in the environment of `ssh`, and so of the plugin, and on no command line.
-                env={**(os.environ if environment is None else environment), SESSION_VARIABLE: session, **in_memory},
+                env=given_to,
                 check=False,
             )
         except (OSError, ValueError):

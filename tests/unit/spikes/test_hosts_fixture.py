@@ -1480,33 +1480,52 @@ def test_the_two_lines(programs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def test_an_attempt_that_gives_a_read_its_seconds_ends_within_its_wait(
     programs: Path, capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def attempt(slow_from: float, ends_at: float = math.inf) -> tuple[hosts_fixture.Enrolment, World, list[float]]:
-        """An attempt read for two minutes, each read given ten seconds, of an invocation that is
-        pending until `ends_at`: a read that starts at `slow_from` or later takes six seconds."""
-        world, reads = World(programs), []
+    def attempt(
+        wait: float, slow_from: float = math.inf, ends_at: float = math.inf
+    ) -> tuple[hosts_fixture.Enrolment, World, dict[float, float]]:
+        """An attempt read for `wait` seconds, each read given ten, of an invocation that is pending
+        until `ends_at`: a read that starts at `slow_from` or later takes six seconds. The seconds
+        each read was given, by the moment it started. A read is waited for on the test's clock,
+        and left as the module leaves one that has not answered within its seconds."""
+        world, given = World(programs), {}
         read = world.ssm.get_command_invocation
 
-        def slow(**asked: Any) -> dict[str, Any]:
-            reads.append(world.now)
-            if world.now >= slow_from:
-                world.sleep(6.0)
+        def answer(**asked: Any) -> dict[str, Any]:
             ended = invocation("Success", code=0, output=TWO_LINES) if world.now >= ends_at else invocation("Pending")
             world.ssm.reads = [ended]
             return read(**asked)
 
-        monkeypatch.setattr(world.ssm, "get_command_invocation", slow)
-        with world.script() as script:
-            return script.enrol(script.launch(), 120.0, read_within=10.0), world, reads
+        def waited(call: Any, seconds: float) -> Any:
+            given[world.now] = seconds
+            takes = 6.0 if world.now >= slow_from else 0.0
+            if takes > seconds:
+                world.sleep(seconds)
+                raise TimeoutError
+            world.sleep(takes)
+            return call()
 
-    # No read starts with fewer than its ten seconds left, so a read that takes six of them cannot
-    # carry the attempt past its two minutes: the caller's next step begins by then.
-    enrolment, world, reads = attempt(slow_from=105.0)
-    assert enrolment.cause is EnrolCause.NO_RESULT
-    assert reads[-1] <= 110.0 < reads[-1] + 6.0 + hosts_fixture.POLL_SECONDS
-    assert world.now <= 120.0
-    # A read that started in time is taken, whenever within its seconds it answers.
-    enrolment, world, reads = attempt(slow_from=110.0, ends_at=115.0)
-    assert (enrolment.cause, enrolment.host_key, world.now) == (None, HOST_KEY, 116.0)
+        with monkeypatch.context() as patched, world.script() as script:
+            patched.setattr(world.ssm, "get_command_invocation", answer)
+            patched.setattr(hosts_fixture, "answered_within", waited)
+            return script.enrol(script.launch(), wait, read_within=10.0), world, given
+
+    # The attempt reads until its wait's end: a read is given its ten seconds, or what is left of
+    # the wait when that is less, so a read that takes six seconds cannot carry the attempt past
+    # its two minutes. The caller's next step begins by then.
+    enrolment, world, given = attempt(120.0, slow_from=105.0)
+    assert (enrolment.cause, world.now) == (EnrolCause.NO_RESULT, 120.0)
+    assert (given[0.0], given[105.0], given[112.0], given[119.0]) == (10.0, 10.0, 8.0, 1.0)
+    assert all(0.0 < seconds <= min(10.0, 120.0 - started) for started, seconds in given.items())
+    assert "enrol: no_result in 120.0 s (TimeoutError)" in said(capfd, world)
+    # An invocation that ends five seconds before the wait does is read then, and taken.
+    enrolment, world, given = attempt(120.0, ends_at=115.0)
+    assert (enrolment.cause, enrolment.host_key, world.now, given[115.0]) == (None, HOST_KEY, 115.0, 5.0)
+    # So is one that a slow read shows within the seconds it was given.
+    enrolment, world, given = attempt(120.0, slow_from=112.0, ends_at=115.0)
+    assert (enrolment.cause, world.now, given[112.0]) == (None, 118.0, 8.0)
+    # A wait shorter than a read's seconds is read all the same, for the seconds it has.
+    enrolment, world, given = attempt(4.0, ends_at=0.0)
+    assert (enrolment.cause, enrolment.host_key, given) == (None, HOST_KEY, {0.0: 4.0})
     # Without those seconds a read starts until the wait's end, as before.
     world = World(programs)
     world.ssm.reads = [invocation("Pending")]
@@ -1523,13 +1542,60 @@ def test_an_attempt_that_gives_a_read_its_seconds_ends_within_its_wait(
         raise AssertionError("the read was waited for")
 
     monkeypatch.setattr(world.ssm, "get_command_invocation", hung)
-    began = time.monotonic()
+    began, others = time.monotonic(), set(threading.enumerate())
     with world.script() as script:
         enrolment = script.enrol(script.launch(), 2.0, read_within=0.05)
     released.set()
+    # The reads that were left end now: none is still running when the next test begins.
+    for left in set(threading.enumerate()) - others:
+        left.join(30.0)
     assert enrolment.cause is EnrolCause.NO_RESULT
     assert time.monotonic() - began < 10.0
-    assert "enrol: no_result in 1.0 s (TimeoutError)" in said(capfd, world)
+    assert "enrol: no_result in 2.0 s (TimeoutError)" in said(capfd, world)
+
+
+def test_a_read_that_was_left_logs_nothing_when_it_ends(programs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A read that an attempt left is still the SDK's: it signs with the session's token and reads
+    # the two lines whenever it ends, after the script's block too, and the SDK logs both. Here
+    # each read waits, before it is signed, until the block has ended.
+    world, released, carried = World(programs), threading.Event(), []
+    session = Session()
+    session.set_credentials("a-stand-in-key", "a-stand-in-for-what-signs", TOKEN)
+    # The stand-ins' IDs are not AWS's: the SDK is not asked to check their form.
+    sdk = session.create_client("ssm", region_name=REGION, config=Config(parameter_validation=False))
+    sdk.meta.events.register("before-sign.ssm.GetCommandInvocation", lambda **_: released.wait(30.0))
+
+    def answer(_transport: object, request: Any) -> AWSResponse:
+        carried.append(request.headers["X-Amz-Security-Token"])
+        ended = json.dumps(invocation("Success", code=0, output=TWO_LINES))
+        return AWSResponse(request.url, 200, {}, Body(ended.encode()))
+
+    monkeypatch.setattr(URLLib3Session, "send", answer)
+    monkeypatch.setattr(world.ssm, "get_command_invocation", sdk.get_command_invocation)
+    logged = StringIO()
+    handler, sdk_logger = logging.StreamHandler(logged), logging.getLogger("botocore")
+    level = sdk_logger.level
+    sdk_logger.setLevel(logging.DEBUG)
+    sdk_logger.addHandler(handler)
+    others = set(threading.enumerate())
+    try:
+        with world.script() as script:
+            enrolment = script.enrol(script.launch(), 2.0, read_within=0.05)
+        assert enrolment.cause is EnrolCause.NO_RESULT
+        assert not carried, "no read was signed or answered inside the block"
+        left = set(threading.enumerate()) - others
+        released.set()
+        for read in left:
+            read.join(30.0)
+        sdk_logger.debug("a line of the script's own, after the reads")
+    finally:
+        sdk_logger.removeHandler(handler)
+        sdk_logger.setLevel(level)
+    # Each read left was signed as the session and answered with the two lines, and nothing of it
+    # was logged. Once the last has ended, logging is as the script had it.
+    assert len(left) == len(carried) == 2
+    assert {token.decode() if isinstance(token, bytes) else token for token in carried} == {TOKEN}
+    assert logged.getvalue().splitlines() == ["a line of the script's own, after the reads"]
 
 
 def options_of(arguments: list[str]) -> dict[str, str]:
@@ -1785,10 +1851,18 @@ def test_a_connection_taken_apart(programs: Path, capfd: pytest.CaptureFixture[s
 
 
 def test_a_login_starts_ssh_at_its_moment(programs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def login(opens_in: float, ahead: float) -> tuple[hosts_fixture.Connection, float, list[float]]:
+    def login(
+        opens_in: float, ahead: float, finds_in: float = 0.0
+    ) -> tuple[hosts_fixture.Connection, float, list[float]]:
         """A login asked `ahead` seconds before its moment, whose session takes `opens_in` seconds
-        to open: the connection, the moment, and the moments at which `ssh` was started."""
-        world, started, run = World(programs), [], subprocess.run
+        to open and whose `ssh` takes `finds_in` seconds to find on the `PATH`: the connection, the
+        moment, and the moments at which `ssh` was started."""
+        world, started, run, find = World(programs), [], subprocess.run, shutil.which
+
+        def which(name: str, *more: Any, **named: Any) -> str | None:
+            if name == "ssh":
+                world.sleep(finds_in)
+            return find(name, *more, **named)
 
         def ssh(arguments: list[str], **given: Any) -> Any:
             if Path(arguments[0]).name == "ssh":
@@ -1805,7 +1879,9 @@ def test_a_login_starts_ssh_at_its_moment(programs: Path, monkeypatch: pytest.Mo
             world.sleep(60.0)
             world.ssm.during["start_session"] = lambda: world.sleep(opens_in)
             at = world.now + ahead
-            connection = script.login(host, HOST_KEY, pair, "true", at=at)
+            with monkeypatch.context() as patched:
+                patched.setattr(shutil, "which", which)
+                connection = script.login(host, HOST_KEY, pair, "true", at=at)
         return connection, at, started
 
     # The session is opened at once, however long that takes, and `ssh` started at the moment given,
@@ -1816,6 +1892,14 @@ def test_a_login_starts_ssh_at_its_moment(programs: Path, monkeypatch: pytest.Mo
     # A session that took longer to open than the caller allowed: `ssh` starts once it is open, and
     # the connection tells the caller how late.
     connection, at, started = login(opens_in=9.0, ahead=5.0)
+    assert started == [at + 4.0] == [connection.began]
+    # What `ssh` is started with is made ready before its moment, the program found on the `PATH`
+    # included: a search that takes nine seconds does not make `ssh` late, and one that takes
+    # longer than the caller allowed is in the moment the connection holds, which is the start's.
+    connection, at, started = login(opens_in=0.0, ahead=10.0, finds_in=9.0)
+    assert connection.outcome is Outcome.RAN
+    assert started == [at] == [connection.began]
+    connection, at, started = login(opens_in=0.0, ahead=5.0, finds_in=9.0)
     assert started == [at + 4.0] == [connection.began]
     # A login with no moment starts `ssh` as soon as its session is open.
     world = World(programs)

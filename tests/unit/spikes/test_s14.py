@@ -2,7 +2,9 @@
 on each and the outcome each gives, the host keys counted, the run recorded, and what stops the
 script or leaves nothing recorded. `Hosts` stands in for the spikes' shared module: it answers as
 ten hosts would, each by its `Plan`, on a clock that only it and the script's sleeps move. The
-checkout is a temporary git repository. Nothing here opens a connection, and no number is a
+checkout is a temporary git repository. What a case asks of the module's own timing, a result read
+late in its wait and a login's moment, runs through the module itself, on the stand-in for the
+account that its tests have (`World`). Nothing here opens a connection, and no number is a
 measurement.
 """
 
@@ -13,6 +15,7 @@ import hashlib
 import itertools
 import math
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -23,6 +26,7 @@ from typing import Any, NamedTuple, Self
 import pytest
 
 import s14_enrolment as s14
+import test_hosts_fixture
 from hosts_fixture import (
     Cause,
     Connection,
@@ -36,6 +40,10 @@ from hosts_fixture import (
     Refusal,
     Refused,
 )
+from test_hosts_fixture import TWO_LINES, World, invocation
+
+# The fixture a `World` needs: a folder of stand-in programs that is the whole `PATH`.
+programs = test_hosts_fixture.programs
 
 REPO = Path(__file__).resolve().parents[3]
 RECORD = Path("docs") / "measurements" / "s14.md"
@@ -463,8 +471,8 @@ def test_the_early_command(checkout: Path, cause: EnrolCause | None) -> None:
     assert taken.rows()["early_command", EARLY[cause]] == (10 if cause is EnrolCause.SEND_REFUSED else 1)
     assert sum(count for key, count in taken.rows().items() if key[0] == "early_command") == 10
     # It is the first thing after the launch call returned, before the script waits for the
-    # instance to run, and is read for two minutes at most: a read is given ten seconds of them, so
-    # that the module starts none that could end later (its own tests hold that it does not).
+    # instance to run, and is read for two minutes at most: a read is given ten seconds, and the
+    # module gives it no more than are left of the two minutes (its own tests hold that).
     for number in range(1, 11):
         launch, early, running = [call for call in taken.hosts.log if call.host == number][:3]
         assert (launch.name, early.name, running.name) == ("launch", "enrol", "wait_running")
@@ -650,6 +658,78 @@ def test_a_last_login_that_does_not_begin_at_its_moment_is_not_counted(checkout:
     taken, began = last_login(68.5)
     assert began is None
     assert taken.verdict == "fail"
+
+
+def one_host(world: World) -> dict[str, str]:
+    """The six cases on one host, through the shared module itself."""
+    with world.script("S14") as script:
+        outcomes, _ = s14.one_host(script, world.clock, world.sleep)
+    return outcomes
+
+
+def test_a_result_that_comes_late_in_its_wait_is_read(programs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def early(ends_at: float) -> dict[str, str]:
+        """A host whose command sent too early waits for the agent, and ends with the two lines
+        that many seconds after it was sent. Its later commands end at once."""
+        world = World(programs)
+        read = world.ssm.get_command_invocation
+
+        def answer(**asked: Any) -> dict[str, Any]:
+            waits = len(world.ssm.calls("send_command")) == 1 and world.now < ends_at
+            world.ssm.reads = [invocation("Pending") if waits else invocation("Success", code=0, output=TWO_LINES)]
+            return read(**asked)
+
+        monkeypatch.setattr(world.ssm, "get_command_invocation", answer)
+        return one_host(world)
+
+    # The early command is read until its two minutes have passed: two lines that come five seconds
+    # before their end are `ran`, and only what comes after them is `no_result`.
+    assert early(115.0)["early_command"] == "ran"
+    assert early(121.0)["early_command"] == "no_result"
+
+    # An instance that runs four seconds before the ten minutes end is enrolled in those four: the
+    # attempt is read for what is left, less than the seconds one read is given.
+    world = World(programs)
+    world.ec2.reads_before_running = 596
+    world.ssm.reads = [invocation("Success", code=0, output=TWO_LINES)]
+    assert one_host(world)["enrolment"] == "two_lines"
+
+
+def test_the_last_login_is_judged_by_the_moment_ssh_starts(programs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def last_login(finds_in: float, keeps: float) -> str:
+        """The outcome of the last login on a host that keeps a pushed key for `keeps` seconds,
+        from a machine that takes `finds_in` seconds to find `ssh` for that login."""
+        world, pushed = World(programs), []
+        find, run, push = shutil.which, subprocess.run, world.connect.send_ssh_public_key
+
+        def pushing(**asked: Any) -> dict[str, Any]:
+            answer = push(**asked)
+            pushed.append(world.now)
+            return answer
+
+        def which(name: str, *more: Any, **named: Any) -> str | None:
+            if name == "ssh" and len(world.ssm.calls("start_session")) == 3:
+                world.sleep(finds_in)
+            return find(name, *more, **named)
+
+        def ssh(arguments: list[str], **given: Any) -> Any:
+            if Path(arguments[0]).name == "ssh" and pushed and world.now - pushed[0] >= keeps:
+                world.set(admitted=[])
+            return run(arguments, **given)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(world.connect, "send_ssh_public_key", pushing)
+            patched.setattr(shutil, "which", which)
+            patched.setattr(subprocess, "run", ssh)
+            return one_host(world)["pushed_key_after_60s"]
+
+    # Finding `ssh` takes nine of the ten seconds the login is asked ahead: `ssh` still starts 70
+    # seconds after the push. A host that keeps the key for 75 seconds admits it then, and is not
+    # taken for one that refused it, as it would refuse an `ssh` started nine seconds later.
+    assert last_login(finds_in=9.0, keeps=75.0) == "admitted"
+    assert last_login(finds_in=9.0, keeps=60.0) == "refused"
+    # A search slower than that starts `ssh` late, and what the host answered it is not counted.
+    assert last_login(finds_in=12.0, keeps=60.0) == "not_tried"
 
 
 def test_a_run_that_does_not_finish_records_nothing(checkout: Path) -> None:

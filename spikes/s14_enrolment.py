@@ -27,12 +27,11 @@ take about forty minutes, an estimate.
 
 1. `early_command`: one enrolment command, sent as soon as the launch call returns and before the
    script waits for the instance to run, while EC2 reports the instance pending, so that its agent
-   cannot have registered, and read until it ends or `EARLY_WAIT` seconds have passed. The next
-   case begins by then, whatever a read of the invocation does: one read is given `READ_WITHIN`
-   seconds, the last one starts that long before the end, and one that has not answered within
-   them is left. What EC2
-   reports is the state its answer to the launch holds: the command is sent only when that is
-   pending. The module's cause gives the outcome (`EARLY`): `refused` for a send that Run Command
+   cannot have registered, and read until it ends or `EARLY_WAIT` seconds have passed. It is read
+   until then, and the next case begins by then, whatever a read of the invocation does: one read
+   is given `READ_WITHIN` seconds, or what is left of the `EARLY_WAIT` when that is less, and one
+   that has not answered within them is left. What EC2 reports is the state its answer to the
+   launch holds: the command is sent only when that is pending. The module's cause gives the outcome (`EARLY`): `refused` for a send that Run Command
    refused; `failed_otherwise` for an end the host issuer can tell from the script's;
    `failed_as_script` for an end it cannot; `ran` for a command that waited for the agent and gave
    the two lines; `no_result` for none within the wait.
@@ -40,9 +39,9 @@ take about forty minutes, an estimate.
    `ENROL_EVERY` seconds apart, until one gives the two lines or `ENROL_WITHIN` seconds have passed
    since the launch call began. The instance has until then to run, and the attempts what is left.
    An attempt is read for `ENROL_WAIT` seconds, or for what is left of those `ENROL_WITHIN` if
-   that is less, each read given `READ_WITHIN` seconds as the early command's, so that two lines
-   that come later are not taken: `two_lines`, or the cause of the last attempt, `no_result` when
-   there was time for none. An instance that EC2 does not report running within those
+   that is less, however little that is, each read given its seconds as the early command's, so
+   that two lines that come later are not taken: `two_lines`, or the cause of the last attempt,
+   `no_result` when there was time for none. An instance that EC2 does not report running within those
    `ENROL_WITHIN` seconds, or that ended before it ran, is a host all the same: the module ends it,
    its `enrolment` is `no_result`, and the run goes on to the next host.
 3. `enrolment_again`: one more command once the first gave the two lines: `same`, `different`
@@ -58,8 +57,10 @@ take about forty minutes, an estimate.
    the next begins and shares no connection, so none reuses one that is open. The login is the
    moment `ssh` starts, and a session takes time to open: the script begins `KEY_LEAD` seconds
    ahead, the module opens the session at once and starts `ssh` at the moment, not before
-   (`Script.login`, `at`). An `ssh` that started more than `KEY_SLACK` seconds after its moment,
-   because the session took longer to open than that lead, is not the login the case asks for, and
+   (`Script.login`, `at`). The module reads the moment `ssh` started once all it starts `ssh` with
+   is ready, the program found on the `PATH` included. An `ssh` that started more than `KEY_SLACK`
+   seconds after its moment, because the session took longer to open or `ssh` longer to make ready
+   than that lead, is not the login the case asks for, and
    what the host answered it is not counted: a refusal later still would say nothing of the key at
    `KEY_AFTER` seconds. Nor is a login made when the logins before it ended that late.
 
@@ -112,7 +113,8 @@ SEAT = 1
 COMMAND = "true"
 
 # Seconds: how long the command sent too early is read; how long one read of an invocation may
-# take, so that an attempt ends within its wait; the least between the starts of two attempts of
+# take, or what is left of its attempt's wait if less, so that an attempt ends within its wait; the
+# least between the starts of two attempts of
 # the enrolment (design, section 17); how long after the launch call began the enrolment may give
 # its two lines; how long one attempt is read, as the shared module reads its own; how long after
 # its push the first pair is tried again, 60 seconds and the call's latency; how long before that
