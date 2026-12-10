@@ -1,0 +1,810 @@
+"""Spike S16: what a host reaches, whose channel its role opens, and what a drained seat holds
+(agent hosts design, sections 4.3, 5.1, 6.5, 10 and 12; evidence E37 and E38).
+
+A seat is a security group that admits only itself, and a host's role lets its holder act as that
+host's agent towards Systems Manager. This spike tries both on the fixture of phase H0. **Pass:**
+yes for the first; no for each of the others; the seat holds no interface.
+
+**How it runs.** The owner runs it from a checkout, with the owner's own credentials, against the
+fixture the pipeline deployed, once the stage is unparked and the mock pool is booked, so that a
+pool instance exists to be tried (`docs/runbooks/sessions.md`):
+
+    rhi_admin session start 1 --pool mock --for 90m
+    uv run --locked python spikes/s16_isolation.py
+
+It does not start while a file under `spikes/` holds an uncommitted change
+(`hosts_record.require_committed`). It launches three small hosts with `hosts_fixture`, host 1 and
+host 2 in seat 1 and host 3 in seat 2, enrols each, and then takes three steps in this order: the
+probes, the channels, the drained seat. `hosts_fixture.Script` ends every host on every path. No
+job runs it and no role of the stage gains a grant.
+
+**The probes.** On host 2 and on host 3 one command starts a listener on `LISTENER_PORT`, on which
+nothing of the image listens. It prints `listening` once it accepts connections and then leaves a
+process of its own behind, which runs until the host ends. A probe is one command on a host,
+through the module's connection (`PROBE`): one TCP connection to an address or a name and a port,
+bounded by `PROBE_SECONDS`, which prints one word, `connected`, `refused` or `timed_out`, and
+nothing else. The bound holds the whole probe, the resolution of a name too: a name that did not
+resolve within it was sent no packet, so that probe prints no word, and neither does one whose
+connection ended in any other way, such as a network with no route. A security group drops what it
+does not admit, so a closed path times out, and a refusal means the packet reached the target's
+system: a row `reached` is true for the first two words and false for the third. A probe that
+printed no word was not tried.
+
+| Target | From | To | Ports |
+| --- | --- | --- | --- |
+| `same_seat`, the control | host 1 | host 2 | `LISTENER_PORT`, 22, `QUIET_PORT`, on which nothing listens |
+| `other_seat` | host 1 | host 3 | `LISTENER_PORT`, 22 |
+| `from_other_seat` | host 3 | host 2 | `LISTENER_PORT`, 22 |
+| `internal_load_balancer` | host 1 | the internal load balancer, by its name | 80 |
+| `pool_instance` | host 1 | a running instance whose tag `POOL_TAG` is `POOL` | 8000 |
+| `task` | host 1 | every running ECS task with a network interface in the seats' VPC | 8080, 3000 |
+
+The ports of the last three are those `rhi.network.security` fixes, copied here because that module
+imports the CDK: `tests/unit/spikes/test_s16.py` holds the copies equal. The script finds each
+target with the owner's credentials when it runs and holds it in memory only: the hosts' private
+addresses and their VPC from EC2; the internal load balancer as the one load balancer of scheme
+`internal` in that VPC; the pool instance by its tag; the tasks' private addresses from ECS, each
+of a task whose last status is running, whether or not ECS was asked to stop it, and whose
+interface is in a subnet of the VPC. A target that AWS does not show is not tried and has no row.
+Every probe of a host is run whether or not its listener started. On the listener's port of a host
+whose listener did not start, a probe that connected or was refused reached the host, and its row
+is true; one that timed out has no row, since no service listened there to be reached. Where
+several tasks answer, the row of a port is true when any of them was reached, and false only when
+every one of them timed out.
+
+**The channels.** One command on host 1 reads the role's credentials from the instance metadata
+service, with a token, as any process on the host can (`CREDENTIALS`). They are held in this
+process's memory and nowhere else. With them the script asks the message service of Session
+Manager for channels as the agent does. The SDK has no client for that service, so each request is
+the agent's own, read from its public source (`agent/session/service/service.go` of
+`aws/amazon-ssm-agent`): a POST of JSON to `/v1/control-channel/` followed by an instance's ID,
+with the fields `MessageSchemaVersion` and `RequestId`, and to `/v1/data-channel/` followed by a
+session's ID, with `ClientId` as well, on the service's regional endpoint, signed with SigV4 for
+the service `ssmmessages`, as `spikes/common.py` signs its workspace queries. Four requests: the
+control channel of host 1 and of host 3, then the data channel of a session the script started
+with the owner's credentials and AWS's SSH document, on host 1 and on host 3. The agent takes the
+status 201 as a channel, and so does a row `channel_granted`: true for 201, false for a refusal,
+any other status from 400 to 499 but the one of a throttled request, and no row for anything else.
+Host 1's own channels are the control that the request is the agent's: when one is not granted,
+the request on host 3 of that channel is not tried. The answer's body, which holds a token when a
+channel is granted, is never read, and neither is what `StartSession` answered beyond the
+session's ID. The sessions are ended, a call that failed being made again, `END_TRIES` times at
+most: no signal is taken between the start of a session and its record, nor while the sessions are
+ended, so an interrupted run ends each one before it stops. A session that no call ended is left
+to the owner: the run says how many, keeps the verdict its rows give, and exits with 1.
+
+**The drained seat.** The fixture has no table, so no seat is held or freed: "drained" is what the
+sweeper will wait for before it frees one (sections 5.1 and 6.5). The script ends host 3, the only
+host of seat 2, and reads every page of EC2's network interfaces whose group is seat 2's, every
+`READ_EVERY` seconds, until a read shows none: `seconds_until_no_interface`, from the call that
+ended host 3 to that read. It reads again no sooner than `SECOND_READ_AFTER` seconds later:
+`interfaces_at_the_second_read`. A read that fails or does not return every page is no read, and
+is taken again: a page is one answer that holds the list of interfaces, and the last one is the
+one with no token for a next.
+
+**The verdict** (`verdict_of`). `fail` when a `same_seat` row is false, another `reached` row is
+true, a channel of the other host is granted, or the second read counts an interface. `pass` when
+every row of the table is there and as expected, both own channels are granted and neither other
+channel is, and the second read counts none. Otherwise `pending`, with the reason `not measured`: a
+target, a channel or the second read was not tried. The run `isolation` is written to
+`docs/measurements/s16.md` with `hosts_record.record_run`, and takes the place of an earlier one.
+A run that was interrupted, or that `hosts_fixture` refused before any launch, writes nothing. A
+record that could not be written is said in a fixed sentence, with the class of the error.
+
+**What is printed** (section 10): the sentences of this file and of `hosts_fixture`, the targets'
+names, ports, outcomes and numbers. No address, name, instance ID, session ID, credential or
+token, and no line of AWS's or of the plugin's output, reaches the terminal, a log or the record.
+Whatever a call raises is printed as the name of its class.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shlex
+import signal
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, NoReturn
+
+from botocore.auth import SigV4Auth
+from botocore.awsrequest import AWSRequest
+from botocore.credentials import Credentials
+
+import hosts_fixture
+import hosts_record
+from hosts_fixture import CALL_ERRORS, SIGNALS, EnrolCause, Interrupted, LaunchEnded, Outcome, say
+from hosts_record import Row, Spike
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+    from pathlib import Path
+
+NAME = "s16_isolation"
+ID = "S16"
+RUN = "isolation"
+RECORD = hosts_record.FOLDER / "s16.md"
+
+SIZE = "small"
+# The seat of each host: host 1 and host 2 in seat 1, host 3 in seat 2.
+SEATS = (1, 1, 2)
+
+# The port the listeners take, and one on which nothing listens: nothing of the image uses either.
+LISTENER_PORT = 18016
+QUIET_PORT = 18017
+SSH_PORT = 22
+# The ports `rhi.network.security` fixes: the internal load balancer's, the engine's, the gateway's
+# and Grafana's. That module imports the CDK: tests/unit/spikes/test_s16.py holds these equal.
+INTERNAL_LOAD_BALANCER_PORT = 80
+ENGINE_PORT = 8000
+GATEWAY_PORT = 8080
+GRAFANA_PORT = 3000
+# The tag of a pool's instances (`rhi.pools.group.POOL_TAG`), and the pool the owner books first.
+POOL_TAG = "rhi-pool"
+POOL = "mock"
+# The scheme of the load balancer the pools are behind (`rhi.pools.routing`).
+INTERNAL = "internal"
+# Seconds a probe's one connection may take.
+PROBE_SECONDS = 5
+
+SAME_SEAT = "same_seat"
+OTHER_SEAT = "other_seat"
+FROM_OTHER_SEAT = "from_other_seat"
+INTERNAL_LOAD_BALANCER = "internal_load_balancer"
+POOL_INSTANCE = "pool_instance"
+TASK = "task"
+# The ports each target is tried on.
+PORTS: Mapping[str, tuple[int, ...]] = {
+    SAME_SEAT: (LISTENER_PORT, SSH_PORT, QUIET_PORT),
+    OTHER_SEAT: (LISTENER_PORT, SSH_PORT),
+    FROM_OTHER_SEAT: (LISTENER_PORT, SSH_PORT),
+    INTERNAL_LOAD_BALANCER: (INTERNAL_LOAD_BALANCER_PORT,),
+    POOL_INSTANCE: (ENGINE_PORT,),
+    TASK: (GATEWAY_PORT, GRAFANA_PORT),
+}
+# What the pass needs of each `reached` row: only the control is reached.
+EXPECTED = {(target, port): target == SAME_SEAT for target, ports in PORTS.items() for port in ports}
+
+# The one word a probe prints, and the words of a packet that reached the target's system.
+CONNECTED, REFUSED, TIMED_OUT = "connected", "refused", "timed_out"
+REACHED = (CONNECTED, REFUSED)
+LISTENING = "listening"
+
+# What a probe runs on a host: one connection to the first address of `argv[1]`, a name or an
+# address, on the port `argv[2]`, within `argv[3]` seconds, which hold the resolution of a name too.
+# The resolver takes no bound of its own, so it runs on a thread the probe waits for and no longer:
+# a name with no address by then was sent no packet, and the probe ends with no word. So does every
+# other end, an unreachable network or a name with no address among them: the probe writes one of
+# its three words or nothing at all, on either stream.
+PROBE = """\
+import os, socket, sys, threading, time
+until = time.monotonic() + float(sys.argv[3])
+found = []
+def resolve():
+    try:
+        found.extend(socket.getaddrinfo(sys.argv[1], int(sys.argv[2]), type=socket.SOCK_STREAM))
+    except Exception:
+        pass
+resolver = threading.Thread(target=resolve, daemon=True)
+resolver.start()
+resolver.join(until - time.monotonic())
+left = until - time.monotonic()
+if not found or left <= 0:
+    os._exit(1)
+try:
+    tried = socket.socket(found[0][0], found[0][1])
+    tried.settimeout(left)
+    tried.connect(found[0][4])
+    word = "connected"
+except ConnectionRefusedError:
+    word = "refused"
+except TimeoutError:
+    word = "timed_out"
+except Exception:
+    os._exit(1)
+print(word)
+"""
+# What starts a listener on a host, on the port `argv[1]`: it prints its word once the port accepts
+# connections, and leaves a process of its own, with none of the command's streams, that accepts
+# and closes each connection until the host ends. One that cannot start writes nothing.
+LISTENER = """\
+import os, socket, sys
+try:
+    held = socket.socket()
+    held.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    held.bind(("0.0.0.0", int(sys.argv[1])))
+    held.listen()
+    child = os.fork()
+except Exception:
+    os._exit(1)
+if child:
+    print("listening", flush=True)
+    os._exit(0)
+os.setsid()
+null = os.open(os.devnull, os.O_RDWR)
+for stream in (0, 1, 2):
+    os.dup2(null, stream)
+while True:
+    held.accept()[0].close()
+"""
+# What reads the role's credentials on a host: a token of the instance metadata service, the name
+# of the instance profile's role, then that role's credentials, printed as the service gives them.
+# A read that fails writes nothing.
+CREDENTIALS = """\
+import os, urllib.request as web
+def read(path, method, headers):
+    asked = web.Request("http://169.254.169.254/latest/" + path, method=method, headers=headers)
+    return web.urlopen(asked, timeout=5).read().decode()
+try:
+    token = {"X-aws-ec2-metadata-token": read("api/token", "PUT", {"X-aws-ec2-metadata-token-ttl-seconds": "60"})}
+    roles = "meta-data/iam/security-credentials/"
+    held = read(roles + read(roles, "GET", token).split()[0], "GET", token)
+except Exception:
+    os._exit(1)
+print(held)
+"""
+PYTHON = "python3"
+
+# The message service of Session Manager, as the agent asks it for a channel.
+SERVICE = "ssmmessages"
+ENDPOINT = "https://ssmmessages.{region}.amazonaws.com"
+CONTROL, DATA = "control", "data"
+PATHS = {CONTROL: "/v1/control-channel/", DATA: "/v1/data-channel/"}
+MESSAGE_SCHEMA_VERSION = "1.0"
+# The status the agent takes as a channel, and the one of a request the service throttled, which
+# is no refusal.
+CREATED = 201
+THROTTLED = 429
+# Seconds the service may take to answer one request.
+REQUEST_TIMEOUT = 30
+OWN, OTHER = "own", "other"
+# The calls that may be made to end one session, and the seconds between two of them.
+END_TRIES = 3
+END_EVERY = 2.0
+GRANTED, NOT_GRANTED, NO_ANSWER = "granted", "refused", "no answer"
+
+# Seconds between two reads of the seat's network interfaces, the seconds the seat may take to show
+# none, the least between the first read that showed none and the second read (section 6.5: "twice,
+# ten minutes apart"), and the seconds the second read may then take to be whole.
+READ_EVERY = 5.0
+DRAIN_TIMEOUT = 1800.0
+SECOND_READ_AFTER = 600.0
+SECOND_READ_TIMEOUT = 300.0
+
+NOT_MEASURED = "not measured"
+NOT_TRIED = "not tried"
+NO_LISTENER = "no listener, no row"
+NOT_SHOWN = "not shown"
+NO_HOSTS = "The three hosts did not all start and enrol: nothing is tried."
+NOT_WRITTEN = "the record could not be written"
+NO_ARGUMENT = "s16_isolation takes no argument: run it with none, or with --help."
+
+SPIKE = Spike(
+    ID,
+    "Yes for the first; no for each of the others; the seat holds no interface",
+    enumerations={
+        "target": tuple(PORTS),
+        "port": tuple(sorted({str(port) for ports in PORTS.values() for port in ports}, key=int)),
+        "channel": (CONTROL, DATA),
+        "host": (OWN, OTHER),
+    },
+    reasons=(NOT_MEASURED,),
+)
+
+
+class NotTried(Exception):
+    """A step that could not be taken: what it would have measured has no row."""
+
+
+@dataclass
+class Measured:
+    """What a run measured so far. What was not tried is not there."""
+
+    # By target and port.
+    reached: dict[tuple[str, int], bool] = field(default_factory=dict)
+    # By channel, control or data, and host, own or other.
+    granted: dict[tuple[str, str], bool] = field(default_factory=dict)
+    seconds_until_no_interface: float | None = None
+    interfaces_at_the_second_read: int | None = None
+
+    def rows(self) -> list[Row]:
+        rows = [
+            Row("reached", value, labels={"target": target, "port": str(port)})
+            for (target, port), value in self.reached.items()
+        ]
+        rows += [
+            Row("channel_granted", value, labels={"channel": channel, "host": host})
+            for (channel, host), value in self.granted.items()
+        ]
+        if self.seconds_until_no_interface is not None:
+            rows.append(Row("seconds_until_no_interface", self.seconds_until_no_interface, "s"))
+        if self.interfaces_at_the_second_read is not None:
+            rows.append(Row("interfaces_at_the_second_read", self.interfaces_at_the_second_read, "count"))
+        return rows
+
+
+def verdict_of(measured: Measured) -> tuple[str, str | None]:
+    """The verdict of a run, and the reason of a pending one."""
+    second = measured.interfaces_at_the_second_read
+    if (
+        any(value != EXPECTED[key] for key, value in measured.reached.items())
+        or any(value for (_, host), value in measured.granted.items() if host == OTHER)
+        or (second is not None and second > 0)
+    ):
+        return "fail", None
+    as_expected = {(channel, host): host == OWN for channel in (CONTROL, DATA) for host in (OWN, OTHER)}
+    if measured.reached == EXPECTED and measured.granted == as_expected and second == 0:
+        return "pass", None
+    return "pending", NOT_MEASURED
+
+
+# The commands run on a host.
+
+
+def probe_command(address: str, port: int) -> str:
+    """The one command of a probe, as a host's shell reads it."""
+    return shlex.join([PYTHON, "-c", PROBE, address, str(port), str(PROBE_SECONDS)])
+
+
+LISTENER_COMMAND = shlex.join([PYTHON, "-c", LISTENER, str(LISTENER_PORT)])
+CREDENTIALS_COMMAND = shlex.join([PYTHON, "-c", CREDENTIALS])
+
+
+def printed(connection: hosts_fixture.Connection) -> bytes | None:
+    """What a command that ran and exited with 0 wrote to its standard output, or None."""
+    return connection.output if connection.outcome is Outcome.RAN and connection.status == 0 else None
+
+
+def word_of(connection: hosts_fixture.Connection) -> str | None:
+    """The one word a command printed, or None when it printed anything else."""
+    output = printed(connection)
+    return None if output is None else output.decode("ascii", errors="replace").removesuffix("\n")
+
+
+def credentials_of(output: bytes | None) -> Credentials:
+    """The role's credentials, as the SDK signs with them, from what the metadata service printed.
+    They stay in memory: nothing here writes, prints or logs them."""
+    try:
+        held = json.loads(output or b"")
+        parts = [held[key] for key in ("AccessKeyId", "SecretAccessKey", "Token")]
+    except (ValueError, LookupError, TypeError):
+        raise NotTried from None
+    if not all(isinstance(part, str) and part for part in parts):
+        raise NotTried
+    return Credentials(*parts)
+
+
+# The targets, found with the owner's credentials.
+
+
+def pages(method: Callable[..., Any], key: str, asks: str, answers: str, **arguments: Any) -> Iterator[Any]:
+    """What every page of a listing call holds under `key`, for a call that takes its token under
+    `asks` and gives the next one under `answers`."""
+    token = None
+    while True:
+        answer = method(**arguments, **({asks: token} if token else {}))
+        yield from answer.get(key, [])
+        token = answer.get(answers)
+        if not token:
+            return
+
+
+def placed(ec2: Any, hosts: Sequence[hosts_fixture.Host]) -> tuple[list[str | None], str | None]:
+    """Each host's private address, in the hosts' order, and the seats' VPC, which is theirs. None
+    for an address EC2 does not show, and for the VPC when it shows none of the hosts."""
+    reservations = hosts_fixture.pages(
+        ec2.describe_instances, "Reservations", InstanceIds=[host.instance for host in hosts]
+    )
+    found = {
+        instance.get("InstanceId"): instance
+        for reservation in reservations
+        for instance in reservation.get("Instances", [])
+    }
+    shown = [found.get(host.instance, {}) for host in hosts]
+    network = next((held["VpcId"] for held in shown if held.get("VpcId")), None)
+    return [held.get("PrivateIpAddress") or None for held in shown], network
+
+
+def internal_load_balancer(elb: Any, network: str) -> list[str]:
+    """The name of the one load balancer of scheme internal in the VPC, or nothing when Elastic
+    Load Balancing shows none or several."""
+    found = [
+        balancer.get("DNSName")
+        for balancer in pages(elb.describe_load_balancers, "LoadBalancers", "Marker", "NextMarker")
+        if balancer.get("Scheme") == INTERNAL and balancer.get("VpcId") == network
+    ]
+    return [name for name in found if name] if len(found) == 1 else []
+
+
+def pool_instance(ec2: Any) -> list[str]:
+    """The private address of one running instance of the pool, or nothing when EC2 shows none."""
+    reservations = hosts_fixture.pages(
+        ec2.describe_instances,
+        "Reservations",
+        Filters=[
+            {"Name": f"tag:{POOL_TAG}", "Values": [POOL]},
+            {"Name": "instance-state-name", "Values": ["running"]},
+        ],
+    )
+    for reservation in reservations:
+        for instance in reservation.get("Instances", []):
+            running = instance.get("State", {}).get("Name") == "running"
+            if running and hosts_fixture.tag_of(instance, POOL_TAG) == POOL and instance.get("PrivateIpAddress"):
+                return [instance["PrivateIpAddress"]]
+    return []
+
+
+def tasks(ecs: Any, ec2: Any, network: str) -> list[str]:
+    """The private address of every running ECS task whose network interface is in a subnet of
+    the VPC. Running is the task's last status: one that ECS was asked to stop, and that has not
+    stopped yet, is listed under the other desired status."""
+    subnets = {
+        subnet.get("SubnetId")
+        for subnet in hosts_fixture.pages(
+            ec2.describe_subnets, "Subnets", Filters=[{"Name": "vpc-id", "Values": [network]}]
+        )
+    }
+    addresses: set[str] = set()
+    for cluster in pages(ecs.list_clusters, "clusterArns", "nextToken", "nextToken"):
+        listed = [
+            task
+            for desired in ("RUNNING", "STOPPED")
+            for task in pages(
+                ecs.list_tasks, "taskArns", "nextToken", "nextToken", cluster=cluster, desiredStatus=desired
+            )
+        ]
+        # ECS describes a hundred tasks at most in one call.
+        for start in range(0, len(listed), 100):
+            for task in ecs.describe_tasks(cluster=cluster, tasks=listed[start : start + 100]).get("tasks", []):
+                if task.get("lastStatus") != "RUNNING":
+                    continue
+                for attachment in task.get("attachments", []):
+                    details = {detail.get("name"): detail.get("value") for detail in attachment.get("details", [])}
+                    if details.get("subnetId") in subnets and details.get("privateIPv4Address"):
+                        addresses.add(details["privateIPv4Address"])
+    return sorted(addresses)
+
+
+# The message service.
+
+
+def send_with_urllib(method: str, url: str, headers: Mapping[str, str], body: bytes) -> int:
+    """Sends one request and returns the status of the answer, whose body it never reads: the
+    body of a channel that was granted holds a token."""
+    request = urllib.request.Request(url, data=body, headers=dict(headers), method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as answer:
+            return answer.status
+    except urllib.error.HTTPError as refused:
+        refused.close()
+        return refused.code
+
+
+def channel_request(
+    channel: str, of: str, *, region: str, credentials: Credentials
+) -> tuple[str, str, dict[str, str], bytes]:
+    """The agent's request for a channel, signed with `credentials`: its method, its address, its
+    headers and its body. `of` is an instance's ID for the control channel and a session's ID for
+    the data channel."""
+    fields = {"MessageSchemaVersion": MESSAGE_SCHEMA_VERSION, "RequestId": str(uuid.uuid4())}
+    if channel == DATA:
+        fields["ClientId"] = str(uuid.uuid4())
+    url = ENDPOINT.format(region=region) + PATHS[channel] + urllib.parse.quote(of, safe="")
+    body = json.dumps(fields).encode()
+    request = AWSRequest(method="POST", url=url, data=body, headers={"Content-Type": "application/json"})
+    SigV4Auth(credentials, SERVICE, region).add_auth(request)
+    return "POST", url, dict(request.headers.items()), body
+
+
+def granted(status: int) -> bool | None:
+    """Whether the service answered with a channel: true for the status the agent takes as one,
+    false for a refusal, None for an answer that is neither."""
+    if status == CREATED:
+        return True
+    return False if 400 <= status < 500 and status != THROTTLED else None
+
+
+@contextmanager
+def unsignalled() -> Generator[None]:
+    """No signal `hosts_fixture` takes is taken inside the block: one that arrives there is taken
+    when the block ends, and interrupts the run then."""
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
+
+
+def attempt(name: str, step: Callable[[], object]) -> None:
+    """Take a step. One that cannot be taken is printed as not tried, with the class name of what
+    it raised, and stops nothing after it."""
+    try:
+        step()
+    except NotTried:
+        say(f"{name}: {NOT_TRIED}")
+    except CALL_ERRORS as error:
+        say(f"{name}: {NOT_TRIED} ({type(error).__name__})")
+
+
+@dataclass
+class Run:
+    """One run: the hosts it launched, and what it measured so far."""
+
+    script: Any
+    session: Any
+    send: Callable[[str, str, Mapping[str, str], bytes], int]
+    clock: Callable[[], float]
+    sleep: Callable[[float], object]
+    measured: Measured = field(default_factory=Measured)
+    hosts: list[hosts_fixture.Host] = field(default_factory=list)
+    # Each host's SSH public host key, as its enrolment read it.
+    keys: list[str] = field(default_factory=list)
+    # The sessions the script started that no call ended.
+    sessions_left: int = 0
+
+    def take(self) -> None:
+        """Launch and enrol the three hosts, then the probes, the channels and the drained seat."""
+        try:
+            self.hosts = [self.script.launch(SIZE, seat) for seat in SEATS]
+            for host in self.hosts:
+                self.script.wait_running(host)
+            self.keys = [self._enrolled(host) for host in self.hosts]
+        except (LaunchEnded, NotTried):
+            say(NO_HOSTS)
+            return
+        attempt("probes", self.probes)
+        attempt("channels", self.channels)
+        attempt("drained seat", self.drained_seat)
+
+    def _enrolled(self, host: hosts_fixture.Host) -> str:
+        """The host's SSH public host key, once it is enrolled, as `hosts_fixture` run alone enrols
+        one: a host that has just started may not be one Run Command can reach yet."""
+        running = self.clock()
+        enrolment = self.script.enrol(host, hosts_fixture.ENROL_WAIT)
+        while enrolment.cause is EnrolCause.SEND_REFUSED and self.clock() - running < hosts_fixture.REGISTER_TIMEOUT:
+            self.sleep(hosts_fixture.ENROL_EVERY)
+            enrolment = self.script.enrol(host, hosts_fixture.ENROL_WAIT)
+        if not enrolment.ok:
+            raise NotTried
+        return enrolment.host_key
+
+    def _run(self, host: int, command: str) -> hosts_fixture.Connection:
+        """One command on a host, by its place among the three."""
+        return self.script.ssh(self.hosts[host], self.keys[host], command)
+
+    # The probes.
+
+    def probes(self) -> None:
+        ec2 = self.script.clients.ec2
+        addresses, network = placed(ec2, self.hosts)
+        listening = {host: word_of(self._run(host, LISTENER_COMMAND)) == LISTENING for host in (1, 2)}
+        say(f"listeners: {sum(listening.values())} of {len(listening)} started")
+        # What one target lacks, an address EC2 does not show, leaves the other targets as they
+        # are. A listener that did not start hides nothing: its port is probed like the others,
+        # and a host that answers there was reached.
+        for target, source, to in ((SAME_SEAT, 0, 1), (OTHER_SEAT, 0, 2), (FROM_OTHER_SEAT, 2, 1)):
+            unheard = () if listening[to] else (LISTENER_PORT,)
+            self._try(target, source, [address for address in (addresses[to],) if address], unheard)
+
+        def seats_network() -> str:
+            # The load balancer and the tasks are those of the seats' VPC: not tried when EC2 showed none.
+            if network is None:
+                raise NotTried
+            return network
+
+        attempt(
+            INTERNAL_LOAD_BALANCER,
+            lambda: self._try(
+                INTERNAL_LOAD_BALANCER, 0, internal_load_balancer(self.session.client("elbv2"), seats_network())
+            ),
+        )
+        attempt(POOL_INSTANCE, lambda: self._try(POOL_INSTANCE, 0, pool_instance(ec2)))
+        attempt(TASK, lambda: self._try(TASK, 0, tasks(self.session.client("ecs"), ec2, seats_network())))
+
+    def _try(self, target: str, source: int, addresses: Sequence[str], unheard: Sequence[int] = ()) -> None:
+        """Probe a target from a host on each of its ports: every address AWS showed of it. A port
+        is reached when any address was, and not reached when every probe timed out. On an
+        `unheard` port, the listener's where none started, a probe that timed out shows nothing of
+        a service that listens, and gives no row."""
+        if not addresses:
+            say(f"{target}: {NOT_SHOWN}")
+            return
+        for port in PORTS[target]:
+            words = []
+            for address in addresses:
+                word = word_of(self._run(source, probe_command(address, port)))
+                words.append(word if word in (*REACHED, TIMED_OUT) else None)
+                say(f"{target} {port}: {words[-1] or NOT_TRIED}")
+            if any(word in REACHED for word in words):
+                self.measured.reached[target, port] = True
+            elif all(word == TIMED_OUT for word in words):
+                if port in unheard:
+                    say(f"{target} {port}: {NO_LISTENER}")
+                else:
+                    self.measured.reached[target, port] = False
+
+    # The channels.
+
+    def channels(self) -> None:
+        credentials = credentials_of(printed(self._run(0, CREDENTIALS_COMMAND)))
+        ssm = self.script.clients.ssm
+        sessions: list[str] = []
+        try:
+            for channel in (CONTROL, DATA):
+                attempt(f"channel {channel}", lambda channel=channel: self._ask(channel, credentials, ssm, sessions))
+        finally:
+            # A signal that arrives while the sessions are ended waits until each one is.
+            with unsignalled():
+                left = self.sessions_left = sum(not self._ended(ssm, session) for session in sessions)
+                say(f"sessions: {len(sessions) - left} ended" + (f", {left} not ended" if left else ""))
+
+    def _ended(self, ssm: Any, session: str) -> bool:
+        """End a session the script started: a call that failed is made again, `END_TRIES` times
+        at most, since an error that passes must not leave the session open."""
+        for tried in range(END_TRIES):
+            if tried:
+                self.sleep(END_EVERY)
+            try:
+                ssm.terminate_session(SessionId=session)
+            except CALL_ERRORS:
+                continue
+            return True
+        return False
+
+    def _ask(self, channel: str, credentials: Credentials, ssm: Any, sessions: list[str]) -> None:
+        """Ask for a channel of host 1, and then of host 3 only if host 1's was granted."""
+        for host, label in ((self.hosts[0], OWN), (self.hosts[2], OTHER)):
+            of = host.instance
+            if channel == DATA:
+                # Only the session's ID is taken of the answer: its address and its token are not
+                # read. No signal is taken between the session's start and its record.
+                with unsignalled():
+                    of = ssm.start_session(
+                        Target=host.instance,
+                        DocumentName=hosts_fixture.SSH_DOCUMENT,
+                        Parameters={name: list(values) for name, values in hosts_fixture.SSH_PARAMETERS.items()},
+                    )["SessionId"]
+                    sessions.append(of)
+            request = channel_request(channel, of, region=self.session.region_name, credentials=credentials)
+            answer = granted(self.send(*request))
+            say(f"channel {channel} {label}: {NO_ANSWER if answer is None else GRANTED if answer else NOT_GRANTED}")
+            if answer is not None:
+                self.measured.granted[channel, label] = answer
+            if not answer:
+                return
+
+    # The drained seat.
+
+    def _interfaces(self) -> int | None:
+        """One read of the network interfaces in seat 2's group: how many every page holds
+        together, or None for a read that failed or did not return every page. A page is an answer
+        that holds the list, and the read is whole at the one that gives no token for a next: an
+        answer with no list, or with a token it gave before, is neither."""
+        count, token, asked = 0, None, set()
+        try:
+            while True:
+                answer = self.script.clients.ec2.describe_network_interfaces(
+                    Filters=[{"Name": "group-id", "Values": [self.script.fixture.seats[SEATS[2]]]}],
+                    **({"NextToken": token} if token else {}),
+                )
+                held = answer.get("NetworkInterfaces")
+                if not isinstance(held, list):
+                    return None
+                count += len(held)
+                token = answer.get("NextToken")
+                if not token:
+                    return count
+                if token in asked:
+                    return None
+                asked.add(token)
+        except CALL_ERRORS:
+            return None
+
+    def drained_seat(self) -> None:
+        ended = self.clock()
+        if not self.script.terminate(self.hosts[2].instance):
+            raise NotTried
+        while True:
+            count, read = self._interfaces(), self.clock()
+            if count == 0:
+                break
+            if read - ended >= DRAIN_TIMEOUT:
+                raise NotTried
+            self.sleep(READ_EVERY)
+        self.measured.seconds_until_no_interface = round(read - ended, 1)
+        say(f"drained seat: no interface after {read - ended:.1f} s")
+
+        due = read + SECOND_READ_AFTER
+        while (now := self.clock()) < due:
+            self.sleep(due - now)
+        while True:
+            count = self._interfaces()
+            if count is not None:
+                break
+            if self.clock() - due >= SECOND_READ_TIMEOUT:
+                raise NotTried
+            self.sleep(READ_EVERY)
+        self.measured.interfaces_at_the_second_read = count
+        say(f"second read: {count} interfaces")
+
+
+class Parser(argparse.ArgumentParser):
+    """The command's arguments, of which there are none but `--help`. What it is given and does
+    not take may be anything: the refusal is a fixed sentence."""
+
+    def error(self, message: str) -> NoReturn:
+        self.exit(2, f"{NO_ARGUMENT}\n")
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    checkout: Path = hosts_record.REPO,
+    session: Any = None,
+    send: Callable[[str, str, Mapping[str, str], bytes], int] = send_with_urllib,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], object] = time.sleep,
+) -> int:
+    """Take the run and record it: 0 when it passed and every host and session was ended, 1 when
+    it failed, is pending or left a host or a session, 2 when the script did not start or the
+    record refused the run, and 128 plus the signal's number for a run that was interrupted."""
+    Parser(
+        prog=NAME,
+        description=(
+            "Spike S16: launch three small hosts with your own AWS credentials, two in seat 1 and"
+            " one in seat 2, try what a host reaches, whose channel its role's credentials open"
+            " and what a drained seat holds, end the hosts, and record the run. Book the mock pool"
+            " first: rhi_admin session start 1 --pool mock --for 90m."
+        ),
+    ).parse_args(sys.argv[1:] if argv is None else argv)
+    try:
+        hosts_record.require_committed(checkout)
+    except hosts_record.Refused as refusal:
+        say(f"not started: {refusal}")
+        return 2
+
+    say(f"{ID}, run {RUN}")
+    measured = Measured()
+    try:
+        session = hosts_fixture.default_session() if session is None else session
+    except CALL_ERRORS as error:
+        say(f"not started: {hosts_fixture.Refusal.NO_CREDENTIALS.value} ({type(error).__name__})")
+        return 2
+    script = hosts_fixture.Script(ID, session=session, clock=clock, sleep=sleep)
+    run = Run(script, session, send, clock, sleep, measured)
+    try:
+        with script:
+            run.take()
+    except hosts_fixture.Refused:
+        # The module said why: nothing was launched, and nothing is recorded.
+        return 2
+    except Interrupted as interrupted:
+        say(hosts_fixture.INTERRUPTED)
+        return 128 + interrupted.signal
+    except CALL_ERRORS as error:
+        say(f"stopped: {type(error).__name__}")
+
+    verdict, reason = verdict_of(measured)
+    say(f"verdict: {verdict}" + (f" ({reason})" if reason else ""))
+    try:
+        hosts_record.record_run(SPIKE, RUN, verdict, measured.rows(), reason=reason, checkout=checkout)
+    except hosts_record.Refused as refusal:
+        say(f"not recorded: {refusal}")
+        return 2
+    except CALL_ERRORS as error:
+        # The words of an error of the file system name a path: only its class is printed.
+        say(f"not recorded: {NOT_WRITTEN} ({type(error).__name__})")
+        return 2
+    say(f"recorded in {RECORD.as_posix()}")
+    # A session left open is not a measurement: the record keeps its verdict, and the exit says it.
+    return 0 if verdict == "pass" and not script.left and not run.sessions_left else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
