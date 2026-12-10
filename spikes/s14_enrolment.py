@@ -18,13 +18,19 @@ spikes' shared module (`hosts_fixture`), so that the run needs the vCPUs of one 
 host is terminated, and reported terminated by EC2, before the next is launched: a host that EC2
 does not report terminated within the module's wait stops the run. It does not start while a file
 under `spikes/` holds an uncommitted change (`hosts_record.require_committed`), since the run is
-recorded with the checkout's commit. Ten hosts take about forty minutes, an estimate.
+recorded with the checkout's commit. Nor does it launch anything with an `ssh` that does not know
+the option `KnownHostsCommand`, as OpenSSH before 8.5 (`Script.require_keys_in_memory`): its logins
+give `ssh` the host's key with that option, so that no host key is written to a file. Ten hosts
+take about forty minutes, an estimate.
 
 **The cases**, on each host in this order, each with one outcome of its list in `CASES`:
 
 1. `early_command`: one enrolment command, sent as soon as the launch call returns and before the
    script waits for the instance to run, while EC2 reports the instance pending, so that its agent
-   cannot have registered, and read until it ends or `EARLY_WAIT` seconds have passed. What EC2
+   cannot have registered, and read until it ends or `EARLY_WAIT` seconds have passed. The next
+   case begins by then, whatever a read of the invocation does: one read is given `READ_WITHIN`
+   seconds, the last one starts that long before the end, and one that has not answered within
+   them is left. What EC2
    reports is the state its answer to the launch holds: the command is sent only when that is
    pending. The module's cause gives the outcome (`EARLY`): `refused` for a send that Run Command
    refused; `failed_otherwise` for an end the host issuer can tell from the script's;
@@ -34,8 +40,11 @@ recorded with the checkout's commit. Ten hosts take about forty minutes, an esti
    `ENROL_EVERY` seconds apart, until one gives the two lines or `ENROL_WITHIN` seconds have passed
    since the launch call began. The instance has until then to run, and the attempts what is left.
    An attempt is read for `ENROL_WAIT` seconds, or for what is left of those `ENROL_WITHIN` if
-   that is less, so that two lines that come later are not taken: `two_lines`, or the cause of the
-   last attempt, `no_result` when there was time for none.
+   that is less, each read given `READ_WITHIN` seconds as the early command's, so that two lines
+   that come later are not taken: `two_lines`, or the cause of the last attempt, `no_result` when
+   there was time for none. An instance that EC2 does not report running within those
+   `ENROL_WITHIN` seconds, or that ended before it ran, is a host all the same: the module ends it,
+   its `enrolment` is `no_result`, and the run goes on to the next host.
 3. `enrolment_again`: one more command once the first gave the two lines: `same`, `different`
    or `failed`.
 4. `pushed_key`: a key pair made, its public half pushed for `ubuntu`, and a login with it at
@@ -46,14 +55,17 @@ recorded with the checkout's commit. Ten hosts take about forty minutes, an esti
 6. `pushed_key_after_60s`: a new login with the first pair, through a new session, `KEY_AFTER`
    seconds after its push call returned: the same outcomes. Instance Connect keeps a key for 60
    seconds; the 10 more cover the call's own latency. Each login is one `ssh` that has ended before
-   the next begins and shares no connection, so none reuses one that is open. The script waits for
-   that moment and begins the login then. When the logins before it ended later than that moment,
-   by more than `KEY_SLACK` seconds, no login is made: one that the host refused later still would
-   say nothing of the key at `KEY_AFTER` seconds, and is not counted as if it did.
+   the next begins and shares no connection, so none reuses one that is open. The login is the
+   moment `ssh` starts, and a session takes time to open: the script begins `KEY_LEAD` seconds
+   ahead, the module opens the session at once and starts `ssh` at the moment, not before
+   (`Script.login`, `at`). An `ssh` that started more than `KEY_SLACK` seconds after its moment,
+   because the session took longer to open than that lead, is not the login the case asks for, and
+   what the host answered it is not counted: a refusal later still would say nothing of the key at
+   `KEY_AFTER` seconds. Nor is a login made when the logins before it ended that late.
 
 A case that cannot run because an earlier one gave it nothing to run with is `not_tried`: the last
 four without the two lines of `enrolment`, whose host key a login trusts, and the last without a
-push that Instance Connect took, or when its moment had passed before it could begin.
+push that Instance Connect took, or when its `ssh` did not start at its moment.
 
 **The host keys.** The SSH public host keys that the ten `enrolment` cases read are held in memory,
 in a set, and only their number leaves it: no key and no hash is printed or recorded. A login
@@ -67,7 +79,8 @@ every case (`PASSING`) and the host keys are as many as the hosts; it fails othe
 does not finish its ten hosts writes nothing: its host is ended by the module, and it is run again
 from the start. That is a run a signal interrupted, at any moment until the module has ended the
 last host, a signal that came while it ended it included; one whose launch ended with no host, or
-with an instance that EC2 did not report pending, which the early command cannot be tried on; and
+with an instance that EC2 did not report pending, which the early command cannot be tried on; one
+whose host ran somewhere else than the launch asked, a fault of the fixture and not of a host; and
 one whose host was not reported terminated.
 
 **What is printed** (section 10): the module's steps, and each case's outcome from its list.
@@ -83,7 +96,7 @@ from typing import TYPE_CHECKING, Any, NoReturn
 
 import hosts_fixture
 import hosts_record
-from hosts_fixture import EnrolCause, Enrolment, Host, Interrupted, LaunchEnded, Outcome
+from hosts_fixture import Cause, Connection, EnrolCause, Enrolment, Host, Interrupted, LaunchEnded, Outcome
 from hosts_record import Refused, Row, Spike
 
 if TYPE_CHECKING:
@@ -98,16 +111,20 @@ SEAT = 1
 # What a login runs on the host.
 COMMAND = "true"
 
-# Seconds: how long the command sent too early is read; the least between the starts of two
-# attempts of the enrolment (design, section 17); how long after the launch call began the
-# enrolment may give its two lines; how long one attempt is read, as the shared module reads its
-# own; how long after its push the first pair is tried again, 60 seconds and the call's latency;
-# and how much later than that the login may begin and still be the one at that moment.
+# Seconds: how long the command sent too early is read; how long one read of an invocation may
+# take, so that an attempt ends within its wait; the least between the starts of two attempts of
+# the enrolment (design, section 17); how long after the launch call began the enrolment may give
+# its two lines; how long one attempt is read, as the shared module reads its own; how long after
+# its push the first pair is tried again, 60 seconds and the call's latency; how long before that
+# the session of that login is opened; and how much later than that moment its `ssh` may start and
+# still be the login at that moment.
 EARLY_WAIT = 120.0
+READ_WITHIN = 10.0
 ENROL_EVERY = 5.0
 ENROL_WITHIN = 600.0
 ENROL_WAIT = hosts_fixture.ENROL_WAIT
 KEY_AFTER = 70.0
+KEY_LEAD = 10.0
 KEY_SLACK = 1.0
 
 EARLY_COMMAND = "early_command"
@@ -209,7 +226,7 @@ def enrolment(
         began = clock()
         if began >= deadline:
             return last
-        attempt: Enrolment = script.enrol(host, min(ENROL_WAIT, deadline - began))
+        attempt: Enrolment = script.enrol(host, min(ENROL_WAIT, deadline - began), read_within=READ_WITHIN)
         if attempt.cause is None:
             return attempt if clock() <= deadline else EnrolCause.NO_RESULT
         last = attempt.cause
@@ -224,18 +241,28 @@ def one_host(script: Any, clock: Callable[[], float], sleep: Callable[[float], o
     """Launch one host, run the six cases on it in their order, and end it. Each case's outcome,
     and the SSH public host key its enrolment read, empty when it read none. The host is reported
     terminated when this returns: `NotTerminated` otherwise. `NotPending`, with nothing sent, for a
-    launch that EC2 did not answer with an instance that is pending."""
+    launch that EC2 did not answer with an instance that is pending, and `LaunchEnded` for a launch
+    that gave no host or one placed elsewhere than asked."""
     outcomes = dict.fromkeys(CASES, NOT_TRIED)
     launched = clock()
     host: Host = script.launch(SIZE, SEAT)
     if host.state != hosts_fixture.PENDING:
         raise NotPending
     # At once: EC2 has just answered the launch with an instance that is pending.
-    outcomes[EARLY_COMMAND] = EARLY[script.enrol(host, EARLY_WAIT).cause]
+    outcomes[EARLY_COMMAND] = EARLY[script.enrol(host, EARLY_WAIT, read_within=READ_WITHIN).cause]
     # The instance has what is left of the ten minutes to run, and the enrolment what is left then.
     deadline = launched + ENROL_WITHIN
-    script.wait_running(host, max(deadline - clock(), 0.0))
-    first = enrolment(script, host, deadline, clock, sleep)
+    first: Enrolment | EnrolCause
+    try:
+        script.wait_running(host, max(deadline - clock(), 0.0))
+    except LaunchEnded as ended:
+        if ended.cause is not Cause.LAUNCH_FAILED:
+            raise
+        # An instance that did not run by then, or that ended first: a host that gave no enrolment.
+        # The module asked EC2 to end it, and the script waits below until it is reported so.
+        first = EnrolCause.NO_RESULT
+    else:
+        first = enrolment(script, host, deadline, clock, sleep)
     host_key = ""
     if isinstance(first, Enrolment):
         outcomes[ENROLMENT], host_key = TWO_LINES, first.host_key
@@ -261,12 +288,16 @@ def one_host(script: Any, clock: Callable[[], float], sleep: Callable[[float], o
         )
         if pair is not None and pushed_at is not None:
             due = pushed_at + KEY_AFTER
-            while (left := due - clock()) > 0:
+            # The session is opened ahead of the moment, and `ssh` started at it.
+            while (left := due - KEY_LEAD - clock()) > 0:
                 sleep(left)
             # A login that begins later than its moment says nothing of the key at that moment: a
-            # refusal then is not the one the case asks for, so none is made and none is counted.
+            # refusal then is not the one the case asks for. So none is made when the moment has
+            # passed, and one whose `ssh` started late, behind a session slow to open, is not counted.
             if clock() - due <= KEY_SLACK:
-                outcomes[PUSHED_KEY_AFTER_60S] = LOGIN[script.login(host, host_key, pair, COMMAND).outcome]
+                last: Connection = script.login(host, host_key, pair, COMMAND, at=due)
+                if last.began is None or last.began - due <= KEY_SLACK:
+                    outcomes[PUSHED_KEY_AFTER_60S] = LOGIN[last.outcome]
     else:
         outcomes[ENROLMENT] = first.value
     if not (script.terminate(host.instance) and script.wait_terminated(host)):
@@ -338,6 +369,8 @@ def main(
     host_keys: set[str] = set()
     try:
         with script(SPIKE.id, out=out, clock=clock, sleep=sleep) as run:
+            # Before any launch: a login gives `ssh` the host's key in no file, which an old one cannot take.
+            run.require_keys_in_memory()
             for number in range(1, HOSTS + 1):
                 out(f"host {number} of {HOSTS}")
                 outcomes, host_key = one_host(run, clock, sleep)
@@ -347,7 +380,7 @@ def main(
                 if host_key:
                     host_keys.add(host_key)
     except (hosts_fixture.Refused, LaunchEnded):
-        # The module printed the refusal, or the launch's cause.
+        # The module printed the refusal, or the cause of a launch that gave no host of the fixture.
         out(NOT_FINISHED)
         return 1
     except NotTerminated:

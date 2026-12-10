@@ -15,9 +15,10 @@ on the import path, so a script imports it as `hosts_fixture`:
 
 **The machine.** Two programs that nothing here installs (`setup/README.md`): AWS's Session Manager
 plugin, `session-manager-plugin`, at `MINIMUM_PLUGIN` or later, and an OpenSSH client, `ssh` and
-`ssh-keygen`, whose `ssh` knows the option `KnownHostsCommand`, as OpenSSH 8.5 and later do. A
-script refuses to start without them, so that a spike fails before its first launch rather than
-after it.
+`ssh-keygen`. A script refuses to start without them, so that a spike fails before its first launch
+rather than after it. A spike whose logins keep a host's key in memory (S14) needs more, an `ssh`
+that knows the option `KnownHostsCommand`, as OpenSSH 8.5 and later do: it asks for that itself,
+with `Script.require_keys_in_memory`, and no other script is refused for it.
 
 **The fixture.** A script cannot refer to a resource of the stage, so it finds each by what the
 stage fixed: the launch template by its name, `LAUNCH_TEMPLATE_NAME`; the seats, the security
@@ -31,8 +32,9 @@ no launch template and no document.
 
 **The refusals.** Before any launch a script refuses with one sentence of `Refusal`: no credentials
 or no region; a part of the fixture missing; the plugin missing or too old; `ssh` or `ssh-keygen`
-missing, or an `ssh` that does not know that option (`KNOWS_COMMAND`); a fixture that cannot be
-read; a host of an earlier run that cannot be ended; an MFA code that the terminal cannot hide.
+missing; a fixture that cannot be read; a host of an earlier run that cannot be ended; an MFA code
+that the terminal cannot hide. A spike that asked for it is refused too with an `ssh` that does not
+know the option `KnownHostsCommand` (`KNOWS_COMMAND`).
 
 **The launch** (section 5.1, step 3) is `Script.launch`: one `RunInstances` call per attempt, with
 the launch template at its latest version, the size's instance type (`SIZES`), the tags `HOST_TAG`,
@@ -74,7 +76,12 @@ hold two commands, so `one_request` turns that off for this call too. A read is 
 well: the SDK would send again by itself a read that failed, after the wait as within it, so the
 module alone reads again, a second later and only within the wait. A read answered that the
 invocation does not exist is the ordinary answer before Run Command shows it (evidence, E43): the
-next read is a second later, as after a read that failed. Only the invocation's standard output is
+next read is a second later, as after a read that failed. A read may take long, and the wait bounds
+only when one starts. A spike whose next step has a moment of its own (S14) gives the seconds one
+read may take, `read_within`: no read is then started with fewer of the wait left, and a read that
+has not answered within them is left to end by itself, in a thread that keeps nothing from ending,
+and counted as one that failed. So the attempt ends within its wait, whatever a read does, and its
+last read starts that many seconds before the wait's end. Only the invocation's standard output is
 read. The program may write to its error stream, which is no fault: that field is never looked at.
 The output is accepted only when it is exactly two lines, each ended by one newline: 64 lower-case
 hexadecimal characters, the hash of the host's inference key, then `ssh-ed25519`, one space and a
@@ -113,16 +120,12 @@ of `src/sessionmanagerplugin/session/session.go`). `ssh` is started with that va
 its environment, which only the owner can read, and the plugin, its child, with it. `ssh` reads no
 configuration file (`-F none`), runs in
 batch mode, offers that key only, with no agent, shares no connection (no master, no control path),
-and trusts only the SSH public host key the enrolment read: one known-hosts line, the key under the
-alias `ALIAS`, checked strictly, with no known-hosts file at all. The line is in no file: `ssh`
-asks a command for the keys it knows (`KnownHostsCommand`, which OpenSSH has since 8.5), and that
-command, `KNOWN_HOSTS_COMMAND`, prints the variable `KNOWN_HOSTS_VARIABLE` of its environment, in
-which the module put the line when it started `ssh`. So a host's key stays in memory, the module's
-and then that of `ssh` and of the command it starts, and is written to no folder, the temporary
-one included. `ssh` reads the value of an option that names files as words, `%` in it as its own,
-and `${...}` in it as a variable of its environment, which nothing written in the value prevents.
-So `ssh` is started in the temporary folder and given the identity by its name in it, which holds
-none of those: it reads the file the module made, whatever the folder's path holds. Three things
+and trusts only the SSH public host key the enrolment read: it is written to a known-hosts file of
+its own under the alias `ALIAS`, and checked strictly, with no other known-hosts file. `ssh` reads
+the value of an option that names files as words, `%` in it as its own, and `${...}` in it as a
+variable of its environment, which nothing written in the value prevents. So `ssh` is started in
+the temporary folder and given the two files by their names in it, which hold none of those: it
+reads the files the module wrote, whatever the folder's path holds. Three things
 are the caller's to give: the Systems Manager client that opens the session, the owner's unless
 given; the document and its parameters; and the environment `ssh` starts with, and so the plugin,
 its child, the process's own unless given: the session's variable is added to either.
@@ -132,6 +135,18 @@ made (`Script.key_pair`), its public half is pushed (`Script.push`), and a login
 one `ssh` with a pair, which pushes nothing (`Script.login`). Each login opens a session of its own
 and is given the host's key anew, so a spike can log in with a pair it never pushed, and
 again with one it pushed a while ago. `Script.ssh` is the three, once each.
+
+A login differs from `Script.ssh` in two things. It writes the host's key to no file: the one
+known-hosts line is given to `ssh` with no known-hosts file at all. `ssh` asks a command for the
+keys it knows (`KnownHostsCommand`, which OpenSSH has since 8.5), and that command,
+`KNOWN_HOSTS_COMMAND`, prints the variable `KNOWN_HOSTS_VARIABLE` of its environment, in which the
+module put the line when it started `ssh`. So the key stays in memory, the module's and then that
+of `ssh` and of the command it starts, and a spike that must write no host key anywhere logs in so,
+once `Script.require_keys_in_memory` has told it that its `ssh` knows the option. And a login can
+be given the moment its `ssh` starts, `at`, a reading of the script's clock: the session is opened
+at once, which takes the time it takes, and `ssh` is started at that moment and not before. The
+`Connection` holds the moment `ssh` was started, `began`, so that a spike whose login has a moment
+can tell one that began late.
 
 The outcome is one of `Outcome`. `ssh` exits with 255 for an error of its own and with the
 command's status otherwise, so any other status is `ran`. At 255, what `ssh` and the plugin wrote
@@ -149,10 +164,10 @@ folder or a key that could not be made, a key that could not be pushed and a ses
 be opened included. The command's standard output goes to the caller, in the `Connection`. Its
 error stream is dropped with `ssh`'s own.
 
-**The temporary folder.** The key pairs are in one folder that only the owner can read (mode 0700),
-made the first time a script connects and removed when its `with` block ends, with the hosts: after
-success, after an error and on the three signals. Nothing of it is written anywhere else. A script
-killed with SIGKILL leaves it, in the system's temporary folder.
+**The temporary folder.** The key pairs and the known-hosts files are in one folder that only the
+owner can read (mode 0700), made the first time a script connects and removed when its `with` block
+ends, with the hosts: after success, after an error and on the three signals. Nothing of it is
+written anywhere else. A script killed with SIGKILL leaves it, in the system's temporary folder.
 
 **Ending.** Every instance a script launched is terminated when its `with` block ends: after
 success, after an error, and on SIGINT, SIGTERM and SIGHUP, which raise `Interrupted` in the block.
@@ -237,6 +252,7 @@ import binascii
 import json
 import logging
 import os
+import queue
 import re
 import secrets
 import shlex
@@ -246,6 +262,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 import warnings
 from dataclasses import dataclass, field
@@ -330,13 +347,13 @@ SSH_PARAMETERS = {"portNumber": ["22"]}
 # from: it takes the session itself as its first argument, or the name of a variable that begins so.
 START_SESSION = "StartSession"
 SESSION_VARIABLE = "AWS_SSM_START_SESSION_RESPONSE"
-# The alias a host's key is under in the one known-hosts line, and that `ssh` is told to look for.
+# The alias a host's key is written under in a known-hosts file, and that `ssh` is told to look for.
 ALIAS = "rhi-host"
 KEY_TYPE = "ed25519"
 # The status `ssh` exits with for an error of its own: any other is the command's.
 SSH_ERROR = 255
 # The level `ssh` writes at, and what it then writes once the host admitted it, when the host's key
-# is not the one its known-hosts line holds, whichever the difference, and when `sshd` admitted none
+# is not the one its known-hosts file holds, whichever the difference, and when `sshd` admitted none
 # of the keys offered. They tell an outcome and no more.
 LOG_LEVEL = "DEBUG2"
 AUTHENTICATED = f"Authenticated to {ALIAS} "
@@ -346,14 +363,14 @@ KEY_SENTENCE = "Permission denied ("
 # which a host answers when it has started it (the function `client_status_confirm` of OpenSSH's
 # `clientloop.c`). Without it nothing was started.
 ACCEPTED = re.compile(r"^debug2: exec request accepted on channel \d+\r?$", re.MULTILINE)
-# The name of a pair's private half in the temporary folder: nothing that `ssh` reads as its own in
-# the value of an option that names files.
+# The name of a pair's private half and of a known-hosts file, in the temporary folder: nothing
+# that `ssh` reads as its own in the value of an option that names files.
 FILE_NAME = re.compile(r"[a-z]+(-[a-z]+)*-\d+")
-# The variable of the environment of `ssh` that holds the one known-hosts line it trusts, and the
-# command `ssh` is told to ask for the keys it knows, which prints that variable: `ssh` starts it
-# itself, by its path and with its own environment, and reads `%` and `${...}` in it as its own,
-# of which it holds none. The line is then in no file. The module puts there a key that
-# `is_host_key` read, which holds nothing a shell or its `echo` reads as its own.
+# For a login, which writes a host's key to no file: the variable of the environment of `ssh` that
+# holds the one known-hosts line it trusts, and the command `ssh` is told to ask for the keys it
+# knows, which prints that variable. `ssh` starts it itself, by its path and with its own
+# environment, and reads `%` and `${...}` in it as its own, of which it holds none. The module puts
+# there a key that `is_host_key` read, which holds nothing a shell or its `echo` reads as its own.
 KNOWN_HOSTS_VARIABLE = "RHI_KNOWN_HOSTS"
 KNOWN_HOSTS_COMMAND = "/bin/sh -c 'echo \"$" + KNOWN_HOSTS_VARIABLE + "\"'"
 # What `ssh` is asked to tell whether it knows that option: it reads its options, connects nowhere
@@ -439,7 +456,8 @@ class Refusal(StrEnum):
         " or the private subnets. A parked stage has no launch template and no document."
     )
     NO_PLUGIN = "session-manager-plugin is missing or older than 1.2.764.0."
-    NO_SSH = "ssh or ssh-keygen is missing, or ssh is older than OpenSSH 8.5: install a current OpenSSH client."
+    NO_SSH = "ssh or ssh-keygen is missing: install an OpenSSH client."
+    OLD_SSH = "ssh does not know the option KnownHostsCommand: this spike needs OpenSSH 8.5 or later."
     UNREAD = "The fixture could not be read with these credentials in this region."
     NOT_SWEPT = "A host that an earlier run left could not be ended: nothing is launched."
     # It names neither the thing asked for nor a prompt: a program that types at a prompt reads it.
@@ -594,11 +612,13 @@ class Enrolment:
 @dataclass(frozen=True)
 class Connection:
     """How a connection ended, and for one that `ran` the command's exit status and what it wrote to
-    its standard output, which is the caller's alone: its representation does not show it."""
+    its standard output, which is the caller's alone: its representation does not show it. `began`
+    is the moment `ssh` was started, a reading of the script's clock, None when it never was."""
 
     outcome: Outcome
     status: int | None = None
     output: bytes = field(default=b"", repr=False)
+    began: float | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -625,21 +645,8 @@ def version_of(printed: str) -> tuple[int, ...]:
 
 
 def require_programs() -> None:
-    """Refuse unless `ssh`, `ssh-keygen` and a plugin of `MINIMUM_PLUGIN` or later are on the `PATH`,
-    and `ssh` knows the option that gives it a host's key with no file."""
+    """Refuse unless `ssh`, `ssh-keygen` and a plugin of `MINIMUM_PLUGIN` or later are on the `PATH`."""
     if any(shutil.which(program) is None for program in SSH_PROGRAMS):
-        raise Refused(Refusal.NO_SSH)
-    try:
-        knows = subprocess.run(
-            [shutil.which("ssh") or "ssh", *KNOWS_COMMAND],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=PLUGIN_TIMEOUT,
-            check=False,
-        ).returncode
-    except (OSError, subprocess.SubprocessError):
-        raise Refused(Refusal.NO_SSH) from None
-    if knows != 0:
         raise Refused(Refusal.NO_SSH)
     plugin = shutil.which(PLUGIN)
     if plugin is None:
@@ -660,6 +667,43 @@ def require_programs() -> None:
 
 
 # The fixture.
+
+
+def knows_command() -> bool:
+    """Whether the `ssh` on the `PATH` knows the option that gives it a host's key with no file."""
+    try:
+        asked = subprocess.run(
+            [shutil.which("ssh") or "ssh", *KNOWS_COMMAND],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=PLUGIN_TIMEOUT,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return asked.returncode == 0
+
+
+def answered_within(call: Callable[[], Any], seconds: float) -> Any:
+    """What `call` answers or raises, when it does within `seconds`: `TimeoutError` otherwise. The
+    call is made in a thread of its own, which is then left to end by itself and keeps the script
+    from nothing, its exit included."""
+    ended: queue.SimpleQueue[tuple[Any, BaseException | None]] = queue.SimpleQueue()
+
+    def run() -> None:
+        try:
+            ended.put((call(), None))
+        except BaseException as error:  # noqa: BLE001 - whatever the call raised is the caller's to take
+            ended.put((None, error))
+
+    threading.Thread(target=run, daemon=True).start()
+    try:
+        answer, error = ended.get(timeout=max(seconds, 0.0))
+    except queue.Empty:
+        raise TimeoutError from None
+    if error is not None:
+        raise error
+    return answer
 
 
 def ask_code(_asked: object = None) -> str:
@@ -1003,16 +1047,17 @@ def proxy_command(region: str) -> str:
     return shlex.join(words).replace("%", "%%")
 
 
-def ssh_command(*, identity: str, proxy: str, command: str) -> list[str]:
+def ssh_command(*, identity: str, known_hosts: str | None, proxy: str, command: str) -> list[str]:
     """The command line of `ssh` for one command on a host: no configuration file, batch mode, one
-    identity and no agent, no shared connection, no known-hosts file, and the one line of
-    `KNOWN_HOSTS_VARIABLE` alone, checked strictly under `ALIAS`. It writes that it authenticated
-    and that the host accepted the command: `outcome_of` reads both. The identity is named as the
-    folder `ssh` is started in holds it (`FILE_NAME`): `ssh` reads a path's spaces, its `%` and its
-    `${...}` as its own, and that name holds none. The host's key is in no file: `ssh` asks
-    `KNOWN_HOSTS_COMMAND` for it."""
-    if not FILE_NAME.fullmatch(identity):
-        raise ValueError("ssh is given the name of a file of the folder it is started in")
+    identity and no agent, no shared connection, and the known-hosts file `known_hosts` alone,
+    checked strictly under `ALIAS`. It writes that it authenticated and that the host accepted the
+    command: `outcome_of` reads both. The two files are named as the folder `ssh` is started in holds them (`FILE_NAME`): `ssh` reads a
+    path's spaces, its `%` and its `${...}` as its own, and those names hold none. With no
+    `known_hosts`, a login's, the host's key is in no file: `ssh` has no known-hosts file and asks
+    `KNOWN_HOSTS_COMMAND` for the one line of `KNOWN_HOSTS_VARIABLE`."""
+    if not all(FILE_NAME.fullmatch(name) for name in (identity, known_hosts) if name is not None):
+        raise ValueError("ssh is given the names of two files of the folder it is started in")
+    in_memory = {"KnownHostsCommand": KNOWN_HOSTS_COMMAND} if known_hosts is None else {}
     options = {
         "BatchMode": "yes",
         "IdentityFile": identity,
@@ -1022,9 +1067,9 @@ def ssh_command(*, identity: str, proxy: str, command: str) -> list[str]:
         "ControlMaster": "no",
         "ControlPath": "none",
         "StrictHostKeyChecking": "yes",
-        "UserKnownHostsFile": os.devnull,
+        "UserKnownHostsFile": os.devnull if known_hosts is None else known_hosts,
         "GlobalKnownHostsFile": os.devnull,
-        "KnownHostsCommand": KNOWN_HOSTS_COMMAND,
+        **in_memory,
         "UpdateHostKeys": "no",
         "HostKeyAlias": ALIAS,
         "User": USER,
@@ -1088,8 +1133,8 @@ class Script:
         # The first signal that came once the ending had begun: it is raised when the ending is done.
         self._late: int | None = None
         self._handlers: dict[signal.Signals, Any] = {}
-        # The temporary folder of the key pairs, once a connection needed it, and how many pairs
-        # have been put in it.
+        # The temporary folder of the key pairs and the known-hosts files, once a connection needed
+        # it, and how many pairs have been put in it.
         self.folder: Path | None = None
         self._pairs = 0
         # What logging and warnings were before the block turned them off.
@@ -1308,11 +1353,15 @@ class Script:
             raise LaunchEnded(Cause.PLACEMENT_WRONG)
         self._step(Step.RUNNING, OK, started)
 
-    def enrol(self, host: Host, wait: float) -> Enrolment:
+    def enrol(self, host: Host, wait: float, *, read_within: float | None = None) -> Enrolment:
         """One attempt of the enrolment of `host`: the document sent to its instance, once, and the
         invocation read every second until it ends or `wait` seconds have passed since the send.
         The two lines or the cause, never an exception for an attempt that failed. The instance
-        need not be running."""
+        need not be running. With `read_within`, the seconds one read may take, no read is started
+        with fewer of the wait left and none is waited for longer: the attempt ends within the
+        wait, whatever a read does."""
+        # The last moment of the wait at which a read starts: its end, or the seconds of a read before it.
+        last = wait - (read_within or 0.0)
         one_request(self.clients.ssm, SEND_RETRY)
         # Nor does the SDK read again by itself: it would after the wait, which it knows nothing of.
         one_request(self.clients.ssm, READ_RETRY)
@@ -1328,12 +1377,12 @@ class Script:
         while True:
             # The wait is the caller's: no read is started after it, whatever took the time, the
             # send itself or a second that lasted longer.
-            if self._clock() - sent > wait:
+            if self._clock() - sent > last:
                 return self._enrolled(Enrolment(sent, delivered, EnrolCause.NO_RESULT), failure)
             invocation: Mapping[str, Any] = {}
             failure = None
             try:
-                invocation = self.clients.ssm.get_command_invocation(CommandId=command, InstanceId=host.instance)
+                invocation = self._read(command, host.instance, read_within)
             except CALL_ERRORS as error:
                 # An invocation that is not shown yet is no failure: like one, it is read again.
                 failure = None if code_of(error) in NOT_THERE_YET else type(error).__name__
@@ -1347,7 +1396,7 @@ class Script:
             if status in ENDED:
                 break
             # The next read would start after the wait: the attempt ends now, not a second later.
-            if now + POLL_SECONDS - sent > wait:
+            if now + POLL_SECONDS - sent > last:
                 return self._enrolled(Enrolment(sent, delivered, EnrolCause.NO_RESULT), failure)
             self._sleep(POLL_SECONDS)
         if status != SUCCESS:
@@ -1359,6 +1408,14 @@ class Script:
         if lines is None:
             return self._enrolled(Enrolment(sent, delivered, EnrolCause.MALFORMED))
         return self._enrolled(Enrolment(sent, delivered, key_hash=lines[0], host_key=lines[1]))
+
+    def _read(self, command: str, instance: str, within: float | None) -> Mapping[str, Any]:
+        """One read of an invocation: waited for, or for `within` seconds when given, after which it
+        is a read that failed (`TimeoutError`)."""
+        read = self.clients.ssm.get_command_invocation
+        if within is None:
+            return read(CommandId=command, InstanceId=instance)
+        return answered_within(lambda: read(CommandId=command, InstanceId=instance), within)
 
     def _enrolled(self, enrolment: Enrolment, error: str | None = None) -> Enrolment:
         self._step(Step.ENROL, OK if enrolment.cause is None else enrolment.cause.value, enrolment.sent, error)
@@ -1383,16 +1440,21 @@ class Script:
         if not is_host_key(host_key):
             raise ValueError("a host's key is the one its enrolment read")
         started = self._clock()
-        connection = Connection(Outcome.NOT_CONNECTED)
+        connection, error = Connection(Outcome.NOT_CONNECTED), None
         pair = self.key_pair()
-        # A pair that could not be made or pushed is a connection that cannot be: an outcome.
-        pushed, error = (False, None) if pair is None else self._push(host, pair)
-        if pair is not None and pushed:
+        # A pair or a file that could not be made, and a pair that could not be pushed, are a
+        # connection that cannot be: an outcome, not an error.
+        known_hosts = None if pair is None else self._known_hosts(host_key)
+        pushed = False
+        if pair is not None and known_hosts is not None:
+            pushed, error = self._push(host, pair)
+        if pair is not None and known_hosts is not None and pushed:
             connection, error = self._login(
                 host,
                 host_key,
                 pair,
                 command,
+                known_hosts=known_hosts,
                 opener=self.clients.ssm if ssm is None else ssm,
                 document=document,
                 parameters=SSH_PARAMETERS if parameters is None else parameters,
@@ -1400,6 +1462,24 @@ class Script:
             )
         self._step(Step.CONNECT, connection.outcome.value, started, error)
         return connection
+
+    def _known_hosts(self, host_key: str) -> str | None:
+        """The name, in the temporary folder, of a known-hosts file made for the last pair, which
+        holds `host_key` under `ALIAS` and nothing else. None when it could not be made."""
+        try:
+            known_hosts = self._private() / f"known-hosts-{self._pairs}"
+            known_hosts.touch(mode=0o600, exist_ok=False)
+            known_hosts.write_text(f"{ALIAS} {host_key}\n", encoding="ascii")
+        except (OSError, UnicodeError):
+            return None
+        return known_hosts.name
+
+    def require_keys_in_memory(self) -> None:
+        """Refuse unless `ssh` knows the option with which a login gives it a host's key in no
+        file: a spike that must write no host key anywhere asks before its first launch."""
+        started = self._clock()
+        if not knows_command():
+            raise self._refuse(Step.MACHINE, started, Refused(Refusal.OLD_SSH))
 
     def key_pair(self) -> KeyPair | None:
         """Make a key pair in the script's temporary folder, pushed nowhere. None when the folder
@@ -1426,6 +1506,7 @@ class Script:
         pair: KeyPair,
         command: str,
         *,
+        at: float | None = None,
         ssm: Any = None,
         document: str = SSH_DOCUMENT,
         parameters: Mapping[str, Sequence[str]] | None = None,
@@ -1433,7 +1514,10 @@ class Script:
     ) -> Connection:
         """Log in to `host` once with `pair` and run `command` on it, as `ssh` does and through a
         session of its own, pushing nothing: whether the host admits the pair is what the caller
-        asks. The outcome, and the command's status and output."""
+        asks. The host's key is written to no file. With `at`, a reading of the script's clock, the
+        session is opened at once and `ssh` started at that moment, not before: the time the session
+        took to open is then not the login's. The outcome, the command's status and output, and the
+        moment `ssh` was started."""
         if not is_host_key(host_key):
             raise ValueError("a host's key is the one its enrolment read")
         started = self._clock()
@@ -1442,6 +1526,8 @@ class Script:
             host_key,
             pair,
             command,
+            known_hosts=None,
+            at=at,
             opener=self.clients.ssm if ssm is None else ssm,
             document=document,
             parameters=SSH_PARAMETERS if parameters is None else parameters,
@@ -1479,12 +1565,16 @@ class Script:
         pair: KeyPair,
         command: str,
         *,
+        known_hosts: str | None,
         opener: Any,
         document: str,
         parameters: Mapping[str, Sequence[str]],
         environment: Mapping[str, str] | None,
+        at: float | None = None,
     ) -> tuple[Connection, str | None]:
-        """The connection, and the class name of the SDK's error that ended it, if one did."""
+        """The connection, and the class name of the SDK's error that ended it, if one did. The
+        host's key is in the file `known_hosts` of the folder, or with none in the environment of
+        `ssh` alone. `ssh` is not started before `at`."""
         nothing = Connection(Outcome.NOT_CONNECTED)
         try:
             folder = self._private()
@@ -1498,20 +1588,21 @@ class Script:
             proxy = proxy_command(opener.meta.region_name)
         except CALL_ERRORS as error:
             return nothing, type(error).__name__
+        # A host's key that is in no file is the one known-hosts line, in the environment of `ssh`.
+        in_memory = {KNOWN_HOSTS_VARIABLE: f"{ALIAS} {host_key}"} if known_hosts is None else {}
+        # The session is open: `ssh` starts at its moment, when it has one.
+        while at is not None and (left := at - self._clock()) > 0:
+            self._sleep(left)
+        began = self._clock()
         try:
             ended = subprocess.run(
-                ssh_command(identity=pair.name, proxy=proxy, command=command),
+                ssh_command(identity=pair.name, known_hosts=known_hosts, proxy=proxy, command=command),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
-                # `ssh` is started in the folder, and finds the identity by its name alone.
+                # `ssh` is started in the folder, and finds the two files by their names alone.
                 cwd=folder,
-                # The session is in the environment of `ssh`, and so of the plugin, and on no command
-                # line. The host's key is there too, as the one known-hosts line, and in no file.
-                env={
-                    **(os.environ if environment is None else environment),
-                    SESSION_VARIABLE: session,
-                    KNOWN_HOSTS_VARIABLE: f"{ALIAS} {host_key}",
-                },
+                # The session is in the environment of `ssh`, and so of the plugin, and on no command line.
+                env={**(os.environ if environment is None else environment), SESSION_VARIABLE: session, **in_memory},
                 check=False,
             )
         except (OSError, ValueError):
@@ -1520,8 +1611,8 @@ class Script:
         # The error stream, `ssh`'s and the plugin's, tells the outcome and goes no further.
         outcome = outcome_of(ended.returncode, ended.stderr.decode(errors="replace"))
         if outcome is not Outcome.RAN:
-            return Connection(outcome), None
-        return Connection(outcome, ended.returncode, ended.stdout), None
+            return Connection(outcome, began=began), None
+        return Connection(outcome, ended.returncode, ended.stdout, began), None
 
     def terminate(self, instance: str) -> bool:
         """Terminate one instance, by its ID. Whether EC2 took the call."""

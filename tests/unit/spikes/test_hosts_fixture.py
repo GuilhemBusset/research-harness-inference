@@ -27,6 +27,7 @@ import hashlib
 import itertools
 import json
 import logging
+import math
 import os
 import pty
 import re
@@ -898,8 +899,6 @@ def test_the_launch_call(programs: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     assert missing(plugin="no version") is Refusal.NO_PLUGIN
     assert missing(without="ssh") is Refusal.NO_SSH
     assert missing(without="ssh-keygen") is Refusal.NO_SSH
-    # An `ssh` that does not know the option that gives it a host's key with no file is none.
-    assert missing(lambda world: world.set(knows_command=False)) is Refusal.NO_SSH
     assert missing(lambda world: setattr(world, "credentials", None)) is Refusal.NO_CREDENTIALS
     assert missing(lambda world: setattr(world, "region", None)) is Refusal.NO_CREDENTIALS
     # A later plugin is compared number by number, and is not missing.
@@ -1478,6 +1477,61 @@ def test_the_two_lines(programs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         assert world.now == max(taking, wait)
 
 
+def test_an_attempt_that_gives_a_read_its_seconds_ends_within_its_wait(
+    programs: Path, capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def attempt(slow_from: float, ends_at: float = math.inf) -> tuple[hosts_fixture.Enrolment, World, list[float]]:
+        """An attempt read for two minutes, each read given ten seconds, of an invocation that is
+        pending until `ends_at`: a read that starts at `slow_from` or later takes six seconds."""
+        world, reads = World(programs), []
+        read = world.ssm.get_command_invocation
+
+        def slow(**asked: Any) -> dict[str, Any]:
+            reads.append(world.now)
+            if world.now >= slow_from:
+                world.sleep(6.0)
+            ended = invocation("Success", code=0, output=TWO_LINES) if world.now >= ends_at else invocation("Pending")
+            world.ssm.reads = [ended]
+            return read(**asked)
+
+        monkeypatch.setattr(world.ssm, "get_command_invocation", slow)
+        with world.script() as script:
+            return script.enrol(script.launch(), 120.0, read_within=10.0), world, reads
+
+    # No read starts with fewer than its ten seconds left, so a read that takes six of them cannot
+    # carry the attempt past its two minutes: the caller's next step begins by then.
+    enrolment, world, reads = attempt(slow_from=105.0)
+    assert enrolment.cause is EnrolCause.NO_RESULT
+    assert reads[-1] <= 110.0 < reads[-1] + 6.0 + hosts_fixture.POLL_SECONDS
+    assert world.now <= 120.0
+    # A read that started in time is taken, whenever within its seconds it answers.
+    enrolment, world, reads = attempt(slow_from=110.0, ends_at=115.0)
+    assert (enrolment.cause, enrolment.host_key, world.now) == (None, HOST_KEY, 116.0)
+    # Without those seconds a read starts until the wait's end, as before.
+    world = World(programs)
+    world.ssm.reads = [invocation("Pending")]
+    with world.script() as script:
+        assert script.enrol(script.launch(), 120.0).cause is EnrolCause.NO_RESULT
+    assert world.now == 120.0
+
+    # A read that does not answer is left after its seconds, the machine's own, and is a read that
+    # failed: the attempt goes on to its next read and ends within its wait.
+    world, released = World(programs), threading.Event()
+
+    def hung(**_asked: Any) -> NoReturn:
+        released.wait(30.0)
+        raise AssertionError("the read was waited for")
+
+    monkeypatch.setattr(world.ssm, "get_command_invocation", hung)
+    began = time.monotonic()
+    with world.script() as script:
+        enrolment = script.enrol(script.launch(), 2.0, read_within=0.05)
+    released.set()
+    assert enrolment.cause is EnrolCause.NO_RESULT
+    assert time.monotonic() - began < 10.0
+    assert "enrol: no_result in 1.0 s (TimeoutError)" in said(capfd, world)
+
+
 def options_of(arguments: list[str]) -> dict[str, str]:
     """The options of an `ssh` command line, each given once as `-o name=value`."""
     given = [word.split("=", 1) for flag, word in itertools.pairwise(arguments) if flag == "-o"]
@@ -1498,21 +1552,20 @@ def test_the_connection(programs: Path, tmp_path: Path, monkeypatch: pytest.Monk
     assert (connection.outcome, connection.status, connection.output) == (Outcome.RAN, 0, OUTPUT.encode())
 
     # The command line of `ssh`: no configuration file, batch mode, one identity, no shared
-    # connection, no known-hosts file, and the enrolment's key alone as the one line it knows, which
-    # it has from the command it asks and from no file.
+    # connection, and a known-hosts file of the folder that holds the enrolment's key and no other.
     (ssh,) = world.seen("ssh")
     arguments, options = ssh["arguments"], options_of(ssh["arguments"])
     assert arguments[:2] == ["-F", "none"]
     assert arguments[-3:] == ["rhi-host", "--", "-v uname"]
-    # One identity, the option's, as `ssh` read its option.
+    # One identity, the option's, and one known-hosts file, each as `ssh` read its option.
     assert "-i" not in arguments
-    (identity,) = map(Path, ssh["identities"])
+    (identity,), (known_hosts,) = map(Path, ssh["identities"]), map(Path, ssh["known_hosts_files"])
     assert (options["BatchMode"], options["IdentitiesOnly"], options["IdentityAgent"]) == ("yes", "yes", "none")
     assert (options["ControlMaster"], options["ControlPath"]) == ("no", "none")
     assert (options["StrictHostKeyChecking"], options["HostKeyAlias"], options["User"]) == ("yes", "rhi-host", "ubuntu")
     assert options["GlobalKnownHostsFile"] == os.devnull
-    assert ssh["known_hosts_files"] == [os.devnull]
-    assert identity.parent == folder
+    assert identity.parent == known_hosts.parent == folder
+    assert "KnownHostsCommand" not in options
     assert ssh["known_hosts"] == f"rhi-host {HOST_KEY}\n"
 
     # The pair is one `ssh-keygen` made, of type ed25519 and with no passphrase, and its public half
@@ -1620,8 +1673,8 @@ def test_the_connection(programs: Path, tmp_path: Path, monkeypatch: pytest.Monk
             assert script.ssh(script.launch(), HOST_KEY, "true").outcome is Outcome.NOT_CONNECTED
         assert not world.seen("ssh")
 
-    # Each connection has a pair of its own, in the one folder, and a key that is not one an
-    # enrolment read is no host's.
+    # Each connection has a pair and a known-hosts file of its own, in the one folder, and a key
+    # that is not one an enrolment read is no host's.
     world = World(programs)
     with world.script() as script:
         host = script.launch()
@@ -1629,15 +1682,15 @@ def test_the_connection(programs: Path, tmp_path: Path, monkeypatch: pytest.Monk
         script.ssh(host, HOST_KEY, "true")
         with pytest.raises(ValueError, match="enrolment"):
             script.ssh(host, f"{HOST_KEY}\nrhi-host {OTHER_KEY}", "true")
-    (first,), (second,) = (map(Path, seen["identities"]) for seen in world.seen("ssh"))
+    (first,), (second,) = (map(Path, seen["known_hosts_files"]) for seen in world.seen("ssh"))
     assert first != second
     assert first.parent == second.parent
     assert len({push["InstanceId"] for push in world.connect.pushed}) == 1
     assert len(world.connect.pushed) == 2
 
     # A temporary folder whose path holds what `ssh` reads as its own in an option that names files,
-    # a space, a quote, a backslash, `%` and a variable of its environment: the identity is still
-    # the one file of the folder, and the host's key is still the one `ssh` knows.
+    # a space, a quote, a backslash, `%` and a variable of its environment: the known-hosts file
+    # and the identity are still each the one file of the folder.
     monkeypatch.setenv("RHI_TEST_ELSEWHERE", str(tmp_path / "elsewhere"))
     odd = tmp_path / 'a  folder "of" the\\ owner\'s %h 100% ${RHI_TEST_ELSEWHERE} ${RHI_TEST_UNSET}'
     odd.mkdir()
@@ -1650,8 +1703,15 @@ def test_the_connection(programs: Path, tmp_path: Path, monkeypatch: pytest.Monk
         assert folder.parent == odd
     assert connection.outcome is Outcome.RAN
     (ssh,) = world.seen("ssh")
-    assert ssh["known_hosts"] == f"rhi-host {HOST_KEY}\n"
+    assert ssh["known_hosts_files"] == [str(folder / "known-hosts-1")]
     assert ssh["identities"] == [str(folder / "key-1")]
+
+    # An `ssh` that does not know the option `KnownHostsCommand`, as OpenSSH before 8.5: a
+    # connection needs none of it, and a script is not refused for it.
+    world = World(programs)
+    world.set(knows_command=False)
+    with world.script() as script:
+        assert script.ssh(script.launch(), HOST_KEY, "true").outcome is Outcome.RAN
 
 
 def test_a_connection_taken_apart(programs: Path, capfd: pytest.CaptureFixture[str]) -> None:
@@ -1676,6 +1736,9 @@ def test_a_connection_taken_apart(programs: Path, capfd: pytest.CaptureFixture[s
         later = script.login(host, HOST_KEY, pushed, "true")
         with pytest.raises(ValueError, match="enrolment"):
             script.login(host, f"{HOST_KEY}\nrhi-host {OTHER_KEY}", pushed, "true")
+        # The folder holds the two pairs and nothing else: a login wrote the host's key to no file.
+        assert sorted(held.name for held in folder.iterdir()) == ["key-1", "key-1.pub", "key-2", "key-2.pub"]
+        assert not [held for held in world.temporary.rglob("*") if held.is_file() and HOST_KEY in held.read_text()]
     assert [each.outcome for each in (first, never, later)] == [Outcome.RAN, Outcome.KEY_REFUSED, Outcome.KEY_REFUSED]
     # One push, of the first pair's public half. A login pushes nothing: it offers the pair it was
     # given, through a session of its own, and trusts the enrolment's key, which is in no file.
@@ -1706,6 +1769,66 @@ def test_a_connection_taken_apart(programs: Path, capfd: pytest.CaptureFixture[s
         assert pair is not None
         assert not script.push(host, pair)
     assert "push: not_pushed in 0.0 s (ClientError)" in said(capfd, world)
+
+    # A spike whose logins keep the host's key in memory asks, before it launches, whether its
+    # `ssh` knows the option that takes it: one that does not is refused with a sentence of its own.
+    world = World(programs)
+    with world.script() as script:
+        script.require_keys_in_memory()
+    world = World(programs)
+    world.set(knows_command=False)
+    with pytest.raises(Refused) as old, world.script() as script:
+        script.require_keys_in_memory()
+    assert old.value.refusal is Refusal.OLD_SSH
+    assert not world.ec2.calls("run_instances")
+    assert said(capfd, world)[-3:-1] == ["machine: refused in 0.0 s", Refusal.OLD_SSH.value]
+
+
+def test_a_login_starts_ssh_at_its_moment(programs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def login(opens_in: float, ahead: float) -> tuple[hosts_fixture.Connection, float, list[float]]:
+        """A login asked `ahead` seconds before its moment, whose session takes `opens_in` seconds
+        to open: the connection, the moment, and the moments at which `ssh` was started."""
+        world, started, run = World(programs), [], subprocess.run
+
+        def ssh(arguments: list[str], **given: Any) -> Any:
+            if Path(arguments[0]).name == "ssh":
+                assert len(world.ssm.calls("start_session")) == 1, "the session is open when ssh starts"
+                started.append(world.now)
+            return run(arguments, **given)
+
+        monkeypatch.setattr(subprocess, "run", ssh)
+        with world.script() as script:
+            host = script.launch()
+            pair = script.key_pair()
+            assert pair is not None
+            assert script.push(host, pair)
+            world.sleep(60.0)
+            world.ssm.during["start_session"] = lambda: world.sleep(opens_in)
+            at = world.now + ahead
+            connection = script.login(host, HOST_KEY, pair, "true", at=at)
+        return connection, at, started
+
+    # The session is opened at once, however long that takes, and `ssh` started at the moment given,
+    # not before and not after: the connection holds the moment it was.
+    connection, at, started = login(opens_in=9.0, ahead=10.0)
+    assert connection.outcome is Outcome.RAN
+    assert started == [at] == [connection.began]
+    # A session that took longer to open than the caller allowed: `ssh` starts once it is open, and
+    # the connection tells the caller how late.
+    connection, at, started = login(opens_in=9.0, ahead=5.0)
+    assert started == [at + 4.0] == [connection.began]
+    # A login with no moment starts `ssh` as soon as its session is open.
+    world = World(programs)
+    with world.script() as script:
+        host, pair = script.launch(), script.key_pair()
+        assert pair is not None
+        world.sleep(7.0)
+        assert script.login(host, HOST_KEY, pair, "true").began == 7.0
+        # One whose session could not be opened started no `ssh`.
+        world.ssm.opening = refusal("TargetNotConnected")
+        connection = script.login(host, HOST_KEY, pair, "true", at=world.now + 5.0)
+    assert (connection.outcome, connection.began) == (Outcome.NOT_CONNECTED, None)
+    assert world.now == 7.0
 
 
 def test_a_host_is_waited_for_until_it_is_reported_terminated(programs: Path, capfd: pytest.CaptureFixture[str]) -> None:
@@ -1742,10 +1865,9 @@ def test_nothing_of_an_enrolment_or_a_connection_is_printed(
     def folders(world: World) -> list[Path]:
         return list(world.temporary.iterdir())
 
-    # An enrolment and a connection by a spike's script. While it runs, the key pairs are in one
-    # folder that only the owner can read; afterwards it is gone. The SSH public host key that the
-    # enrolment read is in no file: `ssh` had it, and the folder never did. What an enrolment and a
-    # connection return does not show what they hold.
+    # An enrolment and a connection by a spike's script. While it runs, the key pairs and the
+    # known-hosts file are in one folder that only the owner can read; afterwards it is gone. What
+    # an enrolment and a connection return does not show what they hold.
     world = World(programs)
     with world.script() as script:
         host = script.launch()
@@ -1756,9 +1878,7 @@ def test_nothing_of_an_enrolment_or_a_connection_is_printed(
         (folder,) = folders(world)
         assert folder == script.folder
         assert stat.S_IMODE(folder.stat().st_mode) == 0o700
-        assert sorted(held.name for held in folder.iterdir()) == ["key-1", "key-1.pub", "key-2", "key-2.pub"]
-        assert not [held for held in world.temporary.rglob("*") if held.is_file() and HOST_KEY in held.read_text()]
-        assert {seen["known_hosts"] for seen in world.seen("ssh")} == {f"rhi-host {HOST_KEY}\n"}
+        assert len(list(folder.iterdir())) == 6, "two pairs and two known-hosts files"
     assert connection.output == OUTPUT.encode()
     assert not [held for held in (HASH, HOST_KEY) if held in repr(enrolment)]
     assert OUTPUT.strip() not in repr(connection)
@@ -1855,7 +1975,7 @@ def test_nothing_of_an_enrolment_or_a_connection_is_printed(
         assert not folders(world), step
 
     # The folder is removed after a script that raises too, and after one a signal interrupts while
-    # the session is opened, once the pair is made: here a real SIGINT.
+    # the session is opened, once the pair and the known-hosts file are made: here a real SIGINT.
     world = World(programs)
     with pytest.raises(ZeroDivisionError), world.script() as script:
         script.ssh(script.launch(), HOST_KEY, "true")
@@ -1874,7 +1994,7 @@ def test_nothing_of_an_enrolment_or_a_connection_is_printed(
 
     world.ssm.during["start_session"] = interrupt
     assert world.main() == 128 + signal.SIGINT
-    assert held == [0o700, 2], "the folder held the pair when the signal came"
+    assert held == [0o700, 3], "the folder held the pair and the known-hosts file when the signal came"
     assert not folders(world)
     assert not world.ec2.alive()
     assert said(capfd, world)[-2:] == ["hosts: 1 ended in 0.0 s", hosts_fixture.INTERRUPTED]

@@ -23,7 +23,19 @@ from typing import Any, NamedTuple, Self
 import pytest
 
 import s14_enrolment as s14
-from hosts_fixture import Cause, Connection, EnrolCause, Enrolment, Host, Interrupted, KeyPair, LaunchEnded, Outcome
+from hosts_fixture import (
+    Cause,
+    Connection,
+    EnrolCause,
+    Enrolment,
+    Host,
+    Interrupted,
+    KeyPair,
+    LaunchEnded,
+    Outcome,
+    Refusal,
+    Refused,
+)
 
 REPO = Path(__file__).resolve().parents[3]
 RECORD = Path("docs") / "measurements" / "s14.md"
@@ -76,15 +88,19 @@ class Plan:
     presents_another: bool = False
     relays: bool = True
     # Whether a launch finds capacity, the state EC2 answers the launch with, the seconds the
-    # instance takes to run once the script waits for it, whether EC2 reports it terminated, and the
-    # call a signal interrupts, `ending` for one that comes while the module ends the hosts.
+    # instance takes to run once the script waits for it, whether it then runs where the launch
+    # asked, whether EC2 reports it terminated, and the call a signal interrupts, `ending` for one
+    # that comes while the module ends the hosts.
     capacity: bool = True
     answered: str = "pending"
     runs_after: float = 20.0
+    placed: bool = True
     terminates: bool = True
     interrupted_in: str = ""
-    # The seconds its login with a pair never pushed takes.
+    # The seconds its login with a pair never pushed takes, and the seconds the session of its last
+    # login takes to open.
     unpushed_takes: float = 3.0
+    last_opens_in: float = 0.0
 
 
 @dataclass
@@ -105,10 +121,14 @@ class Call(NamedTuple):
 
 class Hosts:
     """Stands in for `hosts_fixture.Script`, and holds the clock. `log` holds each call the script
-    made, with the host it was for and the moment it began."""
+    made, with the host it was for and the moment it began. `old_ssh` is a machine whose `ssh` does
+    not know the option a login gives it a host's key with."""
 
-    def __init__(self, plans: list[Plan]) -> None:
+    def __init__(self, plans: list[Plan], *, old_ssh: bool = False) -> None:
         self.plans = plans
+        self.old_ssh = old_ssh
+        # The launches made when the script asked whether its `ssh` keeps a host's key in memory.
+        self.asked_before: list[int] = []
         self.now = 0.0
         self.log: list[Call] = []
         self.states: dict[int, State] = {}
@@ -140,6 +160,11 @@ class Hosts:
         assert seconds > 0
         self.now += seconds
 
+    def require_keys_in_memory(self) -> None:
+        self.asked_before.append(len(self.states))
+        if self.old_ssh:
+            raise Refused(Refusal.OLD_SSH)
+
     def key_of(self, number: int) -> str:
         return a_key(self.plans[number - 1].key or f"host {number}")
 
@@ -167,14 +192,22 @@ class Hosts:
         _, plan, state = self._called("wait_running", host, wait=wait)
         if plan.runs_after > wait:
             self.now += wait
+            state.state = "shutting-down"
             raise LaunchEnded(Cause.LAUNCH_FAILED)
         self.now += plan.runs_after
+        if not plan.placed:
+            state.state = "shutting-down"
+            raise LaunchEnded(Cause.PLACEMENT_WRONG)
         state.state = "running"
 
-    def enrol(self, host: Host, wait: float) -> Enrolment:
+    def enrol(self, host: Host, wait: float, *, read_within: float | None = None) -> Enrolment:
         """One attempt, as the module reads it: the wait counts from the send, and an answer that
         would come after it is `no_result` at its end."""
-        details: dict[str, Any] = {"wait": wait, "state": self.states[int(host.instance.removeprefix("host-"))].state}
+        details: dict[str, Any] = {
+            "wait": wait,
+            "read_within": read_within,
+            "state": self.states[int(host.instance.removeprefix("host-"))].state,
+        }
         number, plan, state = self._called("enrol", host, **details)
         self.now += plan.send_takes
         sent = self.now
@@ -213,18 +246,23 @@ class Hosts:
             state.pushed[pair.name] = self.now
         return plan.pushes
 
-    def login(self, host: Host, host_key: str, pair: KeyPair, command: str) -> Connection:
-        """One login through a session of its own, as the module's: the host admits a pair for
-        `keeps` seconds after its push returned."""
-        number, plan, state = self._called("login", host, pair=pair.name, command=command)
+    def login(self, host: Host, host_key: str, pair: KeyPair, command: str, *, at: float | None = None) -> Connection:
+        """One login through a session of its own, as the module's: the session is opened at once,
+        `ssh` is started at the moment `at` and not before, and the host admits a pair for `keeps`
+        seconds after its push returned. `ssh` in the call's details is the moment it started."""
+        number, plan, state = self._called("login", host, pair=pair.name, command=command, at=at)
+        if at is not None:
+            self.now += plan.last_opens_in
+        self.now = began = self.now if at is None else max(self.now, at)
+        self.log[-1].details["ssh"] = began
         pushed = state.pushed.get(pair.name)
-        admitted = plan.standing or (pushed is not None and self.now - pushed < plan.keeps)
+        admitted = plan.standing or (pushed is not None and began - pushed < plan.keeps)
         self.now += 3.0 if pushed is not None else plan.unpushed_takes
         if not plan.relays:
-            return Connection(Outcome.NOT_CONNECTED)
+            return Connection(Outcome.NOT_CONNECTED, began=began)
         if plan.presents_another or host_key != self.key_of(number):
-            return Connection(Outcome.HOST_KEY_CHANGED)
-        return Connection(Outcome.RAN, 0) if admitted else Connection(Outcome.KEY_REFUSED)
+            return Connection(Outcome.HOST_KEY_CHANGED, began=began)
+        return Connection(Outcome.RAN, 0, began=began) if admitted else Connection(Outcome.KEY_REFUSED, began=began)
 
     def terminate(self, instance: str) -> bool:
         number = int(instance.removeprefix("host-"))
@@ -315,7 +353,11 @@ def take(checkout: Path, given: list[Plan] | None = None, /, **changed: Plan) ->
     plans = [Plan() for _ in range(10)] if given is None else given
     for name, plan in changed.items():
         plans[int(name.removeprefix("host_")) - 1] = plan
-    hosts, printed = Hosts(plans), []
+    return run(checkout, Hosts(plans))
+
+
+def run(checkout: Path, hosts: Hosts) -> Taken:
+    printed: list[str] = []
     status = s14.main(
         [], checkout=checkout, script=hosts.script, out=printed.append, clock=hosts.clock, sleep=hosts.sleep
     )
@@ -349,6 +391,7 @@ def test_ten_passing_hosts_pass(checkout: Path) -> None:
     assert hosts.alive_at_launch == [[]] * 10
     assert hosts.entered
     assert hosts.exited
+    assert hosts.asked_before == [0], "asked once, before the first launch, whether ssh keeps a key in memory"
     # The six cases in their order on each host: the early command, the enrolment's attempts, the
     # second enrolment, a pair pushed and a login, a login with a pair never pushed, and the last login.
     for number in range(1, 11):
@@ -420,12 +463,14 @@ def test_the_early_command(checkout: Path, cause: EnrolCause | None) -> None:
     assert taken.rows()["early_command", EARLY[cause]] == (10 if cause is EnrolCause.SEND_REFUSED else 1)
     assert sum(count for key, count in taken.rows().items() if key[0] == "early_command") == 10
     # It is the first thing after the launch call returned, before the script waits for the
-    # instance to run, and is read for two minutes at most.
+    # instance to run, and is read for two minutes at most: a read is given ten seconds of them, so
+    # that the module starts none that could end later (its own tests hold that it does not).
     for number in range(1, 11):
         launch, early, running = [call for call in taken.hosts.log if call.host == number][:3]
         assert (launch.name, early.name, running.name) == ("launch", "enrol", "wait_running")
-        assert early.details == {"wait": 120.0, "state": "pending"}
+        assert early.details == {"wait": 120.0, "read_within": 10.0, "state": "pending"}
         assert early.began == launch.began + 2.0
+        assert running.began <= early.began + 0.1 + 120.0
     # One whose command had not ended after the two minutes is enrolled afterwards like any other.
     if cause is EnrolCause.NO_RESULT:
         assert taken.outcomes()["enrolment"] == "-"
@@ -480,13 +525,35 @@ def test_the_enrolment_is_tried_until_ten_minutes_after_the_launch(checkout: Pat
     assert waited.began + waited.details["wait"] == pytest.approx(launch.began + 600.0)
     assert taken.rows()["enrolment", "two_lines"] == 10
     assert (taken.status, taken.verdict) == (0, "pass")
-    # One that is not running by then is a launch that failed, which the module ends: not a host.
-    # The run stops there and records nothing: the record is still the run before it.
-    recorded = taken.written
+    # One that is not running by then is a host all the same, which was launched and gave no
+    # enrolment: no attempt is made, the script waits until the instance the module ended is
+    # reported terminated, goes on to the seven other hosts, and records a run that failed.
     taken = take(checkout, host_3=Plan(runs_after=601.0))
+    assert [call.name for call in taken.hosts.log if call.host == 3] == [
+        "launch",
+        "enrol",
+        "wait_running",
+        "terminate",
+        "wait_terminated",
+    ]
+    assert taken.outcomes() == {
+        "early_command": "-",
+        "enrolment": "no_result",
+        "enrolment_again": "not_tried",
+        "pushed_key": "not_tried",
+        "unpushed_key": "not_tried",
+        "pushed_key_after_60s": "not_tried",
+    }
+    assert taken.hosts.alive_at_launch == [[]] * 10
+    rows = taken.rows()
+    assert (rows["hosts_tried"], rows["distinct_ssh_host_keys"], rows["enrolment", "two_lines"]) == (10, 9, 9)
+    assert (taken.status, taken.verdict) == (1, "fail")
+    # An instance that runs elsewhere than the launch asked is a fault of the fixture, not a host:
+    # the run stops there and records nothing, so the record is still the run before it.
+    recorded = taken.written
+    taken = take(checkout, host_3=Plan(placed=False))
     assert (taken.status, taken.written) == (1, recorded)
     assert len(taken.hosts.calls("launch")) == 3
-    assert not [call for call in taken.hosts.calls("enrol", 3) if call.details["state"] == "running"]
 
     # A host that answers late, and an attempt is read for 75 seconds: no attempt is read past the
     # ten minutes, so each one's wait is what is left of them when that is less.
@@ -512,9 +579,12 @@ def test_the_second_enrolment_and_the_three_logins(checkout: Path) -> None:
         first, unpushed, last = taken.hosts.calls("login", number)
         assert first.details["pair"] == last.details["pair"] == push.details["pair"] != unpushed.details["pair"]
         assert {call.details["command"] for call in (first, unpushed, last)} == {"true"}
-        assert first.began == push.began + 0.5
+        assert first.began == first.details["ssh"] == push.began + 0.5
         assert unpushed.began < push.began + 60.0
-        assert last.began == push.began + 0.5 + 70.0
+        # The last login is asked ten seconds ahead, for its session to be open, and its `ssh`
+        # starts at the moment: 70 seconds after the push returned.
+        assert last.began == push.began + 0.5 + 60.0
+        assert last.details["at"] == last.details["ssh"] == push.began + 0.5 + 70.0
 
     # What else a host may do, each with the outcomes it gives the cases after the enrolment.
     passing = dict(zip(CASES, PASSING, strict=True))
@@ -535,14 +605,33 @@ def test_the_second_enrolment_and_the_three_logins(checkout: Path) -> None:
         assert (taken.status, taken.verdict) == (1, "fail")
 
 
-def test_a_last_login_that_cannot_begin_at_its_moment_is_not_made(checkout: Path) -> None:
-    def last_login(unpushed_takes: float, keeps: float = 60.0) -> tuple[Taken, float | None]:
+def test_a_last_login_that_does_not_begin_at_its_moment_is_not_counted(checkout: Path) -> None:
+    def last_login(
+        unpushed_takes: float = 3.0, keeps: float = 60.0, opens_in: float = 0.0
+    ) -> tuple[Taken, float | None]:
         """A run whose seventh host takes that long over its login with the pair never pushed, and
-        how long after its push returned its last login began, None when none was made."""
-        taken = take(checkout, host_7=Plan(unpushed_takes=unpushed_takes, keeps=keeps))
+        whose last session takes that long to open: how long after its push returned the `ssh` of
+        its last login started, None when no login was made."""
+        taken = take(checkout, host_7=Plan(unpushed_takes=unpushed_takes, keeps=keeps, last_opens_in=opens_in))
         (push,) = taken.hosts.calls("push", 7)
         logins = taken.hosts.calls("login", 7)
-        return taken, logins[2].began - (push.began + 0.5) if len(logins) == 3 else None
+        return taken, logins[2].details["ssh"] - (push.began + 0.5) if len(logins) == 3 else None
+
+    # A session that takes nine seconds to open was asked for ten seconds ahead: `ssh` starts at 70
+    # seconds all the same. A host that keeps a pushed key for 75 seconds admits it then, and does
+    # not pass for a refusal it would have given a login nine seconds late.
+    for keeps, outcome in ((60.0, "-"), (75.0, "admitted")):
+        taken, began = last_login(keeps=keeps, opens_in=9.0)
+        assert began == pytest.approx(70.0)
+        assert taken.outcomes()["pushed_key_after_60s"] == outcome
+        assert taken.verdict == ("pass" if outcome == "-" else "fail")
+    # A session slower than that: `ssh` started two seconds late, and what the host answered it,
+    # a refusal here, is not counted as the one at 70 seconds.
+    taken, began = last_login(keeps=71.0, opens_in=12.0)
+    assert began == pytest.approx(72.0)
+    assert taken.outcomes()["pushed_key_after_60s"] == "not_tried"
+    assert taken.rows()["pushed_key_after_60s", "refused"] == 9
+    assert (taken.status, taken.verdict) == (1, "fail")
 
     # The logins before it ended after the 70 seconds: the last one could only begin late, and a
     # host that refused it then would have said nothing of the key at 70 seconds. So none is made
@@ -589,6 +678,12 @@ def test_a_run_that_does_not_finish_records_nothing(checkout: Path) -> None:
     assert (taken.status, taken.written) == (1, "")
     assert len(taken.hosts.calls("launch")) == 2
     assert not (checkout / RECORD).exists()
+
+    # An `ssh` that cannot be given a host's key in memory: the module refuses, and nothing is launched.
+    taken = run(checkout, Hosts([Plan() for _ in range(10)], old_ssh=True))
+    assert (taken.status, taken.written) == (1, "")
+    assert taken.hosts.exited
+    assert not taken.hosts.log
 
 
 def test_uncommitted_spikes_stop_the_script(checkout: Path) -> None:
