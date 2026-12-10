@@ -7,9 +7,10 @@ Stand-ins answer for EC2, Systems Manager, EC2 Instance Connect and the SDK's se
 small programs on a temporary `PATH` for `ssh`, `ssh-keygen` and `session-manager-plugin`
 (`STAND_IN`). They record their arguments and, of their environment, the variables these tests set
 and nothing the machine holds, and behave as a host would whose state the `World` holds: the
-stand-in `ssh` reads the options that name files and runs its proxy command as OpenSSH does, checks
-the host's key against its known-hosts files and the key it offers against those pushed, and the
-stand-in plugin reads the session where AWS's does. What the programs write to their error stream
+stand-in `ssh` reads the options that name files and runs its proxy command and the command that
+gives the keys it knows as OpenSSH does, checks the host's key against its known-hosts files and
+what that command printed, and the key it offers against those pushed, and the stand-in plugin
+reads the session where AWS's does. What the programs write to their error stream
 goes to the process's own unless the module takes it, so what is printed is read from the file
 descriptors (`capfd`). The stand-ins have no
 method the module should not call, so such a call fails the test, and no request leaves the
@@ -26,6 +27,7 @@ import hashlib
 import itertools
 import json
 import logging
+import math
 import os
 import pty
 import re
@@ -210,12 +212,26 @@ elif program == "session-manager-plugin":
     sys.stdout.write("SSH-2.0-a-stand-in\r\n" if host["relays"] else host["plugin_says"])
 else:
     options = dict(word.split("=", 1) for flag, word in zip(arguments, arguments[1:]) if flag == "-o")
+    if "-G" in arguments:
+        # Asked to read its options and no more: an OpenSSH older than 8.5 does not know one of them.
+        sys.exit(255 if "KnownHostsCommand" in options and not host["knows_command"] else 0)
     # A known-hosts file that is not there holds no key, and an identity is one file.
     hosts_files, known = files(options["UserKnownHostsFile"]), ""
     for name in hosts_files:
         if os.path.exists(name):
             with open(name) as file:
                 known += file.read()
+    # After the files, what the command that gives the keys printed: OpenSSH reads the option as
+    # words, starts the program itself, by a path that is absolute, with its own environment, and
+    # ends the connection when the command fails.
+    asked = files(options.get("KnownHostsCommand", ""))
+    if asked:
+        if not os.path.isabs(asked[0]):
+            fail("KnownHostsCommand path is not absolute")
+        gave = subprocess.run(asked, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+        if gave.returncode != 0:
+            fail("KnownHostsCommand failed")
+        known += gave.stdout.decode()
     identities, offered = files(options["IdentityFile"]), ""
     if len(identities) == 1 and os.path.exists(identities[0] + ".pub"):
         with open(identities[0] + ".pub") as file:
@@ -344,6 +360,8 @@ class Ec2:
         self.answers: list[Any] = []
         self.reported: Any = lambda instance: instance
         self.reads_before_running = 2
+        # The reads by ID of an instance that is shutting down before EC2 reports it terminated.
+        self.reads_before_terminated = 2
         # The seconds for which EC2 does not show yet, to a read or to a termination, an instance
         # it has just started, by the clock of the `World`.
         self.shown_after = 0.0
@@ -459,6 +477,10 @@ class Ec2:
             instance["reads"] = instance.get("reads", 0) + 1
             if instance["reads"] > self.reads_before_running:
                 instance["State"] = {"Name": "running"}
+        elif instance["State"]["Name"] == "shutting-down":
+            instance["reads_ending"] = instance.get("reads_ending", 0) + 1
+            if instance["reads_ending"] > self.reads_before_terminated:
+                instance["State"] = {"Name": "terminated"}
         return {"Reservations": [{"Instances": [self.reported(dict(instance))]}]}
 
     def terminate_instances(self, *, InstanceIds: list[str]) -> dict[str, Any]:
@@ -643,6 +665,7 @@ class World:
             errors=COMMAND_ERRORS,
             status=0,
             refuses="",
+            knows_command=True,
         )
         self.ssm = Ssm()
         self.connect = InstanceConnect(self)
@@ -732,6 +755,8 @@ def test_the_launch_call(programs: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         assert script.fixture == hosts_fixture.Fixture(seats=SEATS, subnets=SUBNETS)
         host = script.launch("medium", seat=2)
         assert world.ec2.calls("describe_instances")[-1]["InstanceIds"] is None, "the launch does not wait"
+        # The host holds the state EC2 answered the launch with, for a spike that acts before it runs.
+        assert host.state == "pending"
         script.wait_running(host)
         assert world.ec2.instances[host.instance]["State"]["Name"] == "running"
     assert re.fullmatch(r"spike-s12-[0-9a-f]{32}", host.launch_id)
@@ -820,6 +845,22 @@ def test_the_launch_call(programs: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     world.ec2.reads_before_running = 10**6
     assert ended(world).cause is Cause.LAUNCH_FAILED
     assert world.now >= hosts_fixture.RUNNING_TIMEOUT
+    assert not world.ec2.alive()
+
+    # The wait is the caller's when it gives one. A host that runs after six minutes is waited for
+    # by a spike that gives it ten, and one that does not run within the wait given is ended then.
+    world = World(programs)
+    world.ec2.reads_before_running = 350
+    with world.script() as script:
+        script.wait_running(script.launch(), 600.0)
+        assert 350.0 <= world.now < 600.0
+        assert len(world.ec2.alive()) == 1
+    world = World(programs)
+    world.ec2.reads_before_running = 350
+    with pytest.raises(LaunchEnded) as late, world.script() as script:
+        script.wait_running(script.launch(), 60.0)
+    assert late.value.cause is Cause.LAUNCH_FAILED
+    assert 60.0 <= world.now < 61.0
     assert not world.ec2.alive()
 
     # No launch at all, and the refusal's sentence, when anything a script needs is missing.
@@ -911,6 +952,26 @@ def test_every_launched_instance_is_terminated(programs: Path) -> None:
         world.ec2.during["terminate_instances"] = lambda: os.kill(os.getpid(), signal.SIGINT)
         send(signal.SIGTERM)
     assert len(world.ec2.instances) == 2
+    assert not world.ec2.alive()
+
+    # Nor does a signal that comes once the ending has begun, after a block that ended by itself:
+    # every host is ended, and then the signal is raised from the block, so that a script does not
+    # go on, to record a run for one, as if no signal had come. The handlers are then as before.
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        world = World(programs)
+        before = signal.getsignal(number)
+        with pytest.raises(Interrupted) as came_late, world.script() as script:
+            script.launch()
+            script.launch()
+            world.ec2.during["terminate_instances"] = lambda number=number: os.kill(os.getpid(), number)
+        assert came_late.value.signal == number
+        assert len(world.ec2.calls("terminate_instances")) == 2
+        assert not world.ec2.alive()
+        assert signal.getsignal(number) is before
+    # Run alone, the module then exits as one a signal ended, with its host ended.
+    world = World(programs)
+    world.ec2.during["terminate_instances"] = lambda: os.kill(os.getpid(), signal.SIGINT)
+    assert world.main() == 128 + signal.SIGINT
     assert not world.ec2.alive()
 
     # A call EC2 accepted while the SDK reported a timeout: the script holds no ID, makes no other
@@ -1018,6 +1079,8 @@ STEP = re.compile(
     r"(ok|refused|capacity_unavailable|launch_failed|placement_wrong|\d+ ended) in \d+\.\d s( \([A-Za-z]+\))?"
     rf"|enrol: (ok|{'|'.join(EnrolCause)}) in \d+\.\d s( \([A-Za-z]+\))?"
     rf"|connect: ({'|'.join(Outcome)}) in \d+\.\d s( \([A-Za-z]+\))?"
+    r"|push: (ok|not_pushed) in \d+\.\d s( \([A-Za-z]+\))?"
+    r"|terminated: (ok|not_confirmed) in \d+\.\d s( \([A-Za-z]+\))?"
 )
 
 
@@ -1414,6 +1477,127 @@ def test_the_two_lines(programs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         assert world.now == max(taking, wait)
 
 
+def test_an_attempt_that_gives_a_read_its_seconds_ends_within_its_wait(
+    programs: Path, capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def attempt(
+        wait: float, slow_from: float = math.inf, ends_at: float = math.inf
+    ) -> tuple[hosts_fixture.Enrolment, World, dict[float, float]]:
+        """An attempt read for `wait` seconds, each read given ten, of an invocation that is pending
+        until `ends_at`: a read that starts at `slow_from` or later takes six seconds. The seconds
+        each read was given, by the moment it started. A read is waited for on the test's clock,
+        and left as the module leaves one that has not answered within its seconds."""
+        world, given = World(programs), {}
+        read = world.ssm.get_command_invocation
+
+        def answer(**asked: Any) -> dict[str, Any]:
+            ended = invocation("Success", code=0, output=TWO_LINES) if world.now >= ends_at else invocation("Pending")
+            world.ssm.reads = [ended]
+            return read(**asked)
+
+        def waited(call: Any, seconds: float) -> Any:
+            given[world.now] = seconds
+            takes = 6.0 if world.now >= slow_from else 0.0
+            if takes > seconds:
+                world.sleep(seconds)
+                raise TimeoutError
+            world.sleep(takes)
+            return call()
+
+        with monkeypatch.context() as patched, world.script() as script:
+            patched.setattr(world.ssm, "get_command_invocation", answer)
+            patched.setattr(hosts_fixture, "answered_within", waited)
+            return script.enrol(script.launch(), wait, read_within=10.0), world, given
+
+    # The attempt reads until its wait's end: a read is given its ten seconds, or what is left of
+    # the wait when that is less, so a read that takes six seconds cannot carry the attempt past
+    # its two minutes. The caller's next step begins by then.
+    enrolment, world, given = attempt(120.0, slow_from=105.0)
+    assert (enrolment.cause, world.now) == (EnrolCause.NO_RESULT, 120.0)
+    assert (given[0.0], given[105.0], given[112.0], given[119.0]) == (10.0, 10.0, 8.0, 1.0)
+    assert all(0.0 < seconds <= min(10.0, 120.0 - started) for started, seconds in given.items())
+    assert "enrol: no_result in 120.0 s (TimeoutError)" in said(capfd, world)
+    # An invocation that ends five seconds before the wait does is read then, and taken.
+    enrolment, world, given = attempt(120.0, ends_at=115.0)
+    assert (enrolment.cause, enrolment.host_key, world.now, given[115.0]) == (None, HOST_KEY, 115.0, 5.0)
+    # So is one that a slow read shows within the seconds it was given.
+    enrolment, world, given = attempt(120.0, slow_from=112.0, ends_at=115.0)
+    assert (enrolment.cause, world.now, given[112.0]) == (None, 118.0, 8.0)
+    # A wait shorter than a read's seconds is read all the same, for the seconds it has.
+    enrolment, world, given = attempt(4.0, ends_at=0.0)
+    assert (enrolment.cause, enrolment.host_key, given) == (None, HOST_KEY, {0.0: 4.0})
+    # Without those seconds a read starts until the wait's end, as before.
+    world = World(programs)
+    world.ssm.reads = [invocation("Pending")]
+    with world.script() as script:
+        assert script.enrol(script.launch(), 120.0).cause is EnrolCause.NO_RESULT
+    assert world.now == 120.0
+
+    # A read that does not answer is left after its seconds, the machine's own, and is a read that
+    # failed: the attempt goes on to its next read and ends within its wait.
+    world, released = World(programs), threading.Event()
+
+    def hung(**_asked: Any) -> NoReturn:
+        released.wait(30.0)
+        raise AssertionError("the read was waited for")
+
+    monkeypatch.setattr(world.ssm, "get_command_invocation", hung)
+    began, others = time.monotonic(), set(threading.enumerate())
+    with world.script() as script:
+        enrolment = script.enrol(script.launch(), 2.0, read_within=0.05)
+    released.set()
+    # The reads that were left end now: none is still running when the next test begins.
+    for left in set(threading.enumerate()) - others:
+        left.join(30.0)
+    assert enrolment.cause is EnrolCause.NO_RESULT
+    assert time.monotonic() - began < 10.0
+    assert "enrol: no_result in 2.0 s (TimeoutError)" in said(capfd, world)
+
+
+def test_a_read_that_was_left_logs_nothing_when_it_ends(programs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A read that an attempt left is still the SDK's: it signs with the session's token and reads
+    # the two lines whenever it ends, after the script's block too, and the SDK logs both. Here
+    # each read waits, before it is signed, until the block has ended.
+    world, released, carried = World(programs), threading.Event(), []
+    session = Session()
+    session.set_credentials("a-stand-in-key", "a-stand-in-for-what-signs", TOKEN)
+    # The stand-ins' IDs are not AWS's: the SDK is not asked to check their form.
+    sdk = session.create_client("ssm", region_name=REGION, config=Config(parameter_validation=False))
+    sdk.meta.events.register("before-sign.ssm.GetCommandInvocation", lambda **_: released.wait(30.0))
+
+    def answer(_transport: object, request: Any) -> AWSResponse:
+        carried.append(request.headers["X-Amz-Security-Token"])
+        ended = json.dumps(invocation("Success", code=0, output=TWO_LINES))
+        return AWSResponse(request.url, 200, {}, Body(ended.encode()))
+
+    monkeypatch.setattr(URLLib3Session, "send", answer)
+    monkeypatch.setattr(world.ssm, "get_command_invocation", sdk.get_command_invocation)
+    logged = StringIO()
+    handler, sdk_logger = logging.StreamHandler(logged), logging.getLogger("botocore")
+    level = sdk_logger.level
+    sdk_logger.setLevel(logging.DEBUG)
+    sdk_logger.addHandler(handler)
+    others = set(threading.enumerate())
+    try:
+        with world.script() as script:
+            enrolment = script.enrol(script.launch(), 2.0, read_within=0.05)
+        assert enrolment.cause is EnrolCause.NO_RESULT
+        assert not carried, "no read was signed or answered inside the block"
+        left = set(threading.enumerate()) - others
+        released.set()
+        for read in left:
+            read.join(30.0)
+        sdk_logger.debug("a line of the script's own, after the reads")
+    finally:
+        sdk_logger.removeHandler(handler)
+        sdk_logger.setLevel(level)
+    # Each read left was signed as the session and answered with the two lines, and nothing of it
+    # was logged. Once the last has ended, logging is as the script had it.
+    assert len(left) == len(carried) == 2
+    assert {token.decode() if isinstance(token, bytes) else token for token in carried} == {TOKEN}
+    assert logged.getvalue().splitlines() == ["a line of the script's own, after the reads"]
+
+
 def options_of(arguments: list[str]) -> dict[str, str]:
     """The options of an `ssh` command line, each given once as `-o name=value`."""
     given = [word.split("=", 1) for flag, word in itertools.pairwise(arguments) if flag == "-o"]
@@ -1447,6 +1631,7 @@ def test_the_connection(programs: Path, tmp_path: Path, monkeypatch: pytest.Monk
     assert (options["StrictHostKeyChecking"], options["HostKeyAlias"], options["User"]) == ("yes", "rhi-host", "ubuntu")
     assert options["GlobalKnownHostsFile"] == os.devnull
     assert identity.parent == known_hosts.parent == folder
+    assert "KnownHostsCommand" not in options
     assert ssh["known_hosts"] == f"rhi-host {HOST_KEY}\n"
 
     # The pair is one `ssh-keygen` made, of type ed25519 and with no passphrase, and its public half
@@ -1586,6 +1771,176 @@ def test_the_connection(programs: Path, tmp_path: Path, monkeypatch: pytest.Monk
     (ssh,) = world.seen("ssh")
     assert ssh["known_hosts_files"] == [str(folder / "known-hosts-1")]
     assert ssh["identities"] == [str(folder / "key-1")]
+
+    # An `ssh` that does not know the option `KnownHostsCommand`, as OpenSSH before 8.5: a
+    # connection needs none of it, and a script is not refused for it.
+    world = World(programs)
+    world.set(knows_command=False)
+    with world.script() as script:
+        assert script.ssh(script.launch(), HOST_KEY, "true").outcome is Outcome.RAN
+
+
+def test_a_connection_taken_apart(programs: Path, capfd: pytest.CaptureFixture[str]) -> None:
+    # A spike that asks what each act of a connection does takes them apart: two pairs, one of them
+    # pushed, and three logins. The host admits the pair that was pushed, refuses the one that never
+    # was, and refuses the first once it no longer holds it, as after its 60 seconds.
+    world = World(programs)
+    with world.script() as script:
+        host = script.launch()
+        pushed = script.key_pair()
+        world.set(pair=a_key("a pair that is never pushed").split()[1])
+        other = script.key_pair()
+        folder = script.folder
+        assert pushed is not None
+        assert other is not None
+        assert folder is not None
+        assert PAIR not in repr(pushed)
+        assert script.push(host, pushed)
+        first = script.login(host, HOST_KEY, pushed, "true")
+        never = script.login(host, HOST_KEY, other, "true")
+        world.set(admitted=[])
+        later = script.login(host, HOST_KEY, pushed, "true")
+        with pytest.raises(ValueError, match="enrolment"):
+            script.login(host, f"{HOST_KEY}\nrhi-host {OTHER_KEY}", pushed, "true")
+        # The folder holds the two pairs and nothing else: a login wrote the host's key to no file.
+        assert sorted(held.name for held in folder.iterdir()) == ["key-1", "key-1.pub", "key-2", "key-2.pub"]
+        assert not [held for held in world.temporary.rglob("*") if held.is_file() and HOST_KEY in held.read_text()]
+    assert [each.outcome for each in (first, never, later)] == [Outcome.RAN, Outcome.KEY_REFUSED, Outcome.KEY_REFUSED]
+    # One push, of the first pair's public half. A login pushes nothing: it offers the pair it was
+    # given, through a session of its own, and trusts the enrolment's key, which is in no file.
+    assert world.connect.pushed == [
+        {"InstanceId": host.instance, "InstanceOSUser": "ubuntu", "SSHPublicKey": f"ssh-ed25519 {PAIR}"}
+    ]
+    logins = world.seen("ssh")
+    assert [seen["identities"] for seen in logins] == [[str(folder / f"key-{pair}")] for pair in (1, 2, 1)]
+    assert [seen["known_hosts_files"] for seen in logins] == [[os.devnull]] * 3
+    assert {seen["known_hosts"] for seen in logins} == {f"rhi-host {HOST_KEY}\n"}
+    assert len(world.ssm.calls("start_session")) == len(world.seen(hosts_fixture.PLUGIN)) == 3
+    assert len(world.seen("ssh-keygen")) == 2
+    assert [line.partition(" in ")[0] for line in said(capfd, world)][3:] == [
+        "launch: ok",
+        "push: ok",
+        "connect: ran",
+        "connect: key_refused",
+        "connect: key_refused",
+        "hosts: 1 ended",
+    ]
+
+    # A push that Instance Connect does not take is said so, by the name of the SDK's error alone.
+    world = World(programs)
+    world.connect.answers.append(refusal("AuthException", 403))
+    with world.script() as script:
+        host = script.launch()
+        pair = script.key_pair()
+        assert pair is not None
+        assert not script.push(host, pair)
+    assert "push: not_pushed in 0.0 s (ClientError)" in said(capfd, world)
+
+    # A spike whose logins keep the host's key in memory asks, before it launches, whether its
+    # `ssh` knows the option that takes it: one that does not is refused with a sentence of its own.
+    world = World(programs)
+    with world.script() as script:
+        script.require_keys_in_memory()
+    world = World(programs)
+    world.set(knows_command=False)
+    with pytest.raises(Refused) as old, world.script() as script:
+        script.require_keys_in_memory()
+    assert old.value.refusal is Refusal.OLD_SSH
+    assert not world.ec2.calls("run_instances")
+    assert said(capfd, world)[-3:-1] == ["machine: refused in 0.0 s", Refusal.OLD_SSH.value]
+
+
+def test_a_login_starts_ssh_at_its_moment(programs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def login(
+        opens_in: float, ahead: float, finds_in: float = 0.0
+    ) -> tuple[hosts_fixture.Connection, float, list[float]]:
+        """A login asked `ahead` seconds before its moment, whose session takes `opens_in` seconds
+        to open and whose `ssh` takes `finds_in` seconds to find on the `PATH`: the connection, the
+        moment, and the moments at which `ssh` was started."""
+        world, started, run, find = World(programs), [], subprocess.run, shutil.which
+
+        def which(name: str, *more: Any, **named: Any) -> str | None:
+            if name == "ssh":
+                world.sleep(finds_in)
+            return find(name, *more, **named)
+
+        def ssh(arguments: list[str], **given: Any) -> Any:
+            if Path(arguments[0]).name == "ssh":
+                assert len(world.ssm.calls("start_session")) == 1, "the session is open when ssh starts"
+                started.append(world.now)
+            return run(arguments, **given)
+
+        monkeypatch.setattr(subprocess, "run", ssh)
+        with world.script() as script:
+            host = script.launch()
+            pair = script.key_pair()
+            assert pair is not None
+            assert script.push(host, pair)
+            world.sleep(60.0)
+            world.ssm.during["start_session"] = lambda: world.sleep(opens_in)
+            at = world.now + ahead
+            with monkeypatch.context() as patched:
+                patched.setattr(shutil, "which", which)
+                connection = script.login(host, HOST_KEY, pair, "true", at=at)
+        return connection, at, started
+
+    # The session is opened at once, however long that takes, and `ssh` started at the moment given,
+    # not before and not after: the connection holds the moment it was.
+    connection, at, started = login(opens_in=9.0, ahead=10.0)
+    assert connection.outcome is Outcome.RAN
+    assert started == [at] == [connection.began]
+    # A session that took longer to open than the caller allowed: `ssh` starts once it is open, and
+    # the connection tells the caller how late.
+    connection, at, started = login(opens_in=9.0, ahead=5.0)
+    assert started == [at + 4.0] == [connection.began]
+    # What `ssh` is started with is made ready before its moment, the program found on the `PATH`
+    # included: a search that takes nine seconds does not make `ssh` late, and one that takes
+    # longer than the caller allowed is in the moment the connection holds, which is the start's.
+    connection, at, started = login(opens_in=0.0, ahead=10.0, finds_in=9.0)
+    assert connection.outcome is Outcome.RAN
+    assert started == [at] == [connection.began]
+    connection, at, started = login(opens_in=0.0, ahead=5.0, finds_in=9.0)
+    assert started == [at + 4.0] == [connection.began]
+    # A login with no moment starts `ssh` as soon as its session is open.
+    world = World(programs)
+    with world.script() as script:
+        host, pair = script.launch(), script.key_pair()
+        assert pair is not None
+        world.sleep(7.0)
+        assert script.login(host, HOST_KEY, pair, "true").began == 7.0
+        # One whose session could not be opened started no `ssh`.
+        world.ssm.opening = refusal("TargetNotConnected")
+        connection = script.login(host, HOST_KEY, pair, "true", at=world.now + 5.0)
+    assert (connection.outcome, connection.began) == (Outcome.NOT_CONNECTED, None)
+    assert world.now == 7.0
+
+
+def test_a_host_is_waited_for_until_it_is_reported_terminated(programs: Path, capfd: pytest.CaptureFixture[str]) -> None:
+    def state(world: World, host: hosts_fixture.Host) -> str:
+        return world.ec2.instances[host.instance]["State"]["Name"]
+
+    # A termination that EC2 took leaves the instance shutting down: the wait reads its state every
+    # second until EC2 reports it terminated.
+    world = World(programs)
+    with world.script() as script:
+        host = script.launch()
+        assert script.terminate(host.instance)
+        assert state(world, host) == "shutting-down"
+        assert script.wait_terminated(host)
+        assert state(world, host) == "terminated"
+        assert world.sleeps == [1.0, 1.0]
+    assert "terminated: ok in 2.0 s" in said(capfd, world)
+
+    # An instance that EC2 does not report terminated within the wait is not one that is.
+    world = World(programs)
+    world.ec2.reads_before_terminated = 10**6
+    with world.script() as script:
+        host = script.launch()
+        script.terminate(host.instance)
+        assert not script.wait_terminated(host, 30.0)
+        assert world.now == 30.0
+        assert state(world, host) == "shutting-down"
+    assert "terminated: not_confirmed in 30.0 s" in said(capfd, world)
 
 
 def test_nothing_of_an_enrolment_or_a_connection_is_printed(
