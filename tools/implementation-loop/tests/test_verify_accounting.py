@@ -541,7 +541,8 @@ class RunCheckTests(TempTree):
         information: `-rV` and `-k-V`, where `V` and `-V` are the values of `-r` and `-k`,
         `--deselect=--version`, and `--version` after `--`, a file or directory, also when the `--`
         comes from a file of arguments (`@args`), the configuration or PYTEST_ADDOPTS and the
-        version from the configuration."""
+        version from the configuration, or when the configuration or PYTEST_ADDOPTS asks for help
+        before its `--`: pytest stops at that help, and never takes the request for a file."""
         self.write("tests/test_a.py", "def test_a():\n    pass\n")
         self.write("quiet/pytest.ini", "[pytest]\naddopts = --version\n")
         self.write("quiet/test_q.py", "def test_q():\n    assert False\n")
@@ -586,7 +587,11 @@ class RunCheckTests(TempTree):
                                    ("A10", (f"{PY} -m pytest -q tests/test_a.py && "
                                             f"{PY} -m pytest -o \"addopts=--version --\" --version")),
                                    ("A11", (f"{PY} -m pytest -q tests/test_a.py && "
-                                            f"PYTEST_ADDOPTS=\"$PYTEST_ADDOPTS --version --\" {PY} -m pytest --version"))):
+                                            f"PYTEST_ADDOPTS=\"$PYTEST_ADDOPTS --version --\" {PY} -m pytest --version")),
+                                   ("A12", (f"{PY} -m pytest -q tests/test_a.py && "
+                                            f"{PY} -m pytest -o \"addopts=--help --\" --version")),
+                                   ("A13", (f"{PY} -m pytest -q tests/test_a.py && "
+                                            f"PYTEST_ADDOPTS=\"$PYTEST_ADDOPTS --help --\" {PY} -m pytest --help"))):
             with self.subTest(command=command):
                 ev, cases = self.check(command, criterion)
                 self.assertEqual(ev.exit_code, 0)
