@@ -5,6 +5,7 @@ source, and the hygiene scan of the repository passes."""
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import sys
@@ -46,7 +47,9 @@ def test_the_step_gives_the_tests_a_work_tree_of_the_source(tmp_path: Path, monk
     (source / "cdk.context.json").write_text("{}\n", encoding="utf-8")
 
     [init] = [command for command in synth.COMMANDS if command.startswith("git init")]
-    assert synth.COMMANDS.index(init) < synth.COMMANDS.index("uv run --locked pytest")
+    # The tests' command, whatever arguments it gives pytest.
+    [tests] = [command for command in synth.COMMANDS if re.fullmatch(r"uv run --locked pytest( .*)?", command)]
+    assert synth.COMMANDS.index(init) < synth.COMMANDS.index(tests)
     subprocess.run(init, shell=True, cwd=source, check=True)
 
     assert _git_files(source) == files
