@@ -1680,10 +1680,13 @@ def test_a_call_that_does_not_answer_is_left_when_its_seconds_are_over(
     assert (enrolment.cause, enrolment.delivered) == (EnrolCause.SEND_FAILED, None)
     assert "enrol: send_failed in 0.0 s (TimeoutError)" in said(capfd, world)
     # The push of a connection's key, and its request for a session: nothing more of it is started.
+    # The connection's seconds are also those of what answers before the call that does not: the
+    # making of the pair, by a program that takes more than 0.05 seconds to start on a machine
+    # whose cores are all busy, and the push before the request. Hence a second, not 0.05.
     for client, operation, asked in (("connect", "send_ssh_public_key", 0), ("ssm", "start_session", 1)):
         world = world_with(client, operation)
         with world.script() as script:
-            connection = script.ssh(script.launch(), HOST_KEY, "true", timeout=0.05)
+            connection = script.ssh(script.launch(), HOST_KEY, "true", timeout=1.0)
         assert (connection.outcome, connection.opened) == (Outcome.NOT_CONNECTED, None)
         assert len(world.connect.pushed) == asked and not world.seen("ssh")
         assert "connect: not_connected in 0.0 s (TimeoutError)" in said(capfd, world)

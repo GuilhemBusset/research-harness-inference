@@ -84,7 +84,13 @@ do_types() {
 }
 
 do_tests() {
-  uv run --locked pytest
+  # Four workers, fixed, not `-n auto`: GitHub's runner has 4 vCPUs and 16 GB, and four workers
+  # peak near 8 GB, while auto on the implement loop's 24-core host would start 24 workers and
+  # need about 36 GB. `--dist loadfile` keeps a test file whole on one worker, so a module-scoped
+  # fixture is built once: under `--dist load`, tests/unit/hosts/test_image_test_script.py re-ran
+  # its cache in each worker. The options are on the command line, not in PYTEST_ADDOPTS, which
+  # every pytest a test starts would inherit.
+  uv run --locked pytest -n 4 --dist loadfile
 }
 
 skip_report() {   # skip_report <step> <junit file>: what pytest collected and what it skipped
