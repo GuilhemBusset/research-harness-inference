@@ -1539,11 +1539,18 @@ def test_the_run_tries_the_cases_in_the_table_s_order(
     assert not list(world.temporary.iterdir())
     left = [path for folder in (world.state, tmp_path / "home") for path in folder.rglob("*") if path.is_file()]
     kept_by_test = {"stand-in", "proxy"}
+    # The stand-in host's home holds the two copies, which are random bytes: a megabyte of them
+    # holds a marker of four letters by chance once in some thousands of runs. Those two files are
+    # searched for every whole value, an instance, an address, a session, a credential, and not
+    # for the two markers that are the start of one.
+    copies = {path for path in left if path.parent == world.state / "host"}
+    assert {path.name for path in copies} == {s13_hand_off.REMOTE_ROUND_TRIP, s13_hand_off.REMOTE_COPY}
+    starts = {"arn:", "wss://"}
     assert not [
         (path.name, value)
         for path in left
         if path.name not in kept_by_test
-        for value in identifying - {"X-Amz-", REGION}
+        for value in identifying - {"X-Amz-", REGION} - (starts if path in copies else set())
         if value.encode() in path.read_bytes()
     ]
 
