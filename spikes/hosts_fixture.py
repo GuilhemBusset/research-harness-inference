@@ -58,7 +58,10 @@ SDK cannot read included, and no other zone is tried: a call whose result is unk
 started an instance. So does a request EC2 calls unsupported: that answer does not say the zone
 lacks capacity. An attempt is one request: the SDK would send a call again by itself after an error
 of the service, which is how EC2 answers that a zone has no capacity, and would ask the same zone
-again. `one_request` turns that off for this call alone.
+again. `one_request` turns that off for this call alone. A spike whose launch has a deadline (S12)
+gives the launch its seconds, `within`: a call that has not answered when they have passed is left
+to end by itself, as a read of an enrolment is, and the launch ends with `launch_failed`. Its
+result is unknown, so the ending looks for the instance it may have started, as below.
 
 **The wait** is `Script.wait_running`, apart from the launch so that a spike can act between the
 two. It reads the instance's state every second until EC2 reports it running, then checks that EC2
@@ -89,7 +92,11 @@ when that is less, and one that has not answered by then is left to end by itsel
 keeps nothing from ending, and counted as one that failed. So the attempt reads until its wait's
 end and ends by then, whatever a read does. A spike whose launch has a deadline (S12) gives the
 send its seconds too, `send_within`: a send that has not answered by then is left in the same way,
-and the attempt ends with `send_failed`. Only the invocation's standard output is
+and the attempt ends with `send_failed`. A send that is given its seconds is made in a thread of
+its own, which may start late, so the moment an attempt was sent, `sent`, is read when the call
+itself is made, not when the attempt began: a script that keeps its attempts apart counts from the
+call before, as it was made (`Once`). A send that was left before it was made is never made. Only
+the invocation's standard output is
 read. The program may write to its error stream, which is no fault: that field is never looked at.
 The output is accepted only when it is exactly two lines, each ended by one newline: 64 lower-case
 hexadecimal characters, the hash of the host's inference key, then `ssh-ed25519`, one space and a
@@ -182,7 +189,9 @@ command and on `ssh`, which is in no part of it. A script
 that has a deadline gives the connection the seconds it may take (`timeout`): `ssh` is given what
 is left of them once the session is opened and is killed when they have passed, which is
 `not_connected`. A connection whose seconds are over starts nothing more: no key is pushed, no
-session is asked for and no `ssh` is started once they have passed. Nor does it wait longer for a
+session is asked for and no `ssh` is started once they have passed. `ssh-keygen` has those seconds
+too, when they are fewer than its own `KEYGEN_TIMEOUT`, and is killed when they have passed, which
+is `not_connected` as well. Nor does the connection wait longer for a
 call: a push or a request for a session that has not answered when they have passed is left to end
 by itself, as a read of an enrolment is (`answered_within`), and the connection is `not_connected`.
 
@@ -203,7 +212,9 @@ design's launch grace: a termination EC2 answers with `NOT_SHOWN` is tried again
 that long. A launch whose call never answered (a timeout, an error of the service, a signal during
 the call) may have started an instance the script holds no ID of: the ending looks for an instance
 that carries that launch ID, every second until `LAUNCH_GRACE` seconds after the call ended,
-however long the call took, and terminates it. A script killed with SIGKILL ends nothing, so before
+however long the call took, and terminates it. A call the script left before it answered (`within`)
+counts as ended when it was left, or when it did end, if the ending sees that it has since. A script
+killed with SIGKILL ends nothing, so before
 its first launch a script terminates every instance that is not terminated and whose tag `HOST_TAG`
 begins with its own prefix: what an earlier run left. One run of a script at a time. Behind both, a
 host powers itself off eight hours and five minutes after its launch, and the launch template makes
@@ -621,7 +632,8 @@ class Host:
 
 @dataclass(frozen=True)
 class Enrolment:
-    """One attempt of an enrolment: `sent`, the moment it was sent, and `delivered`, the moment of
+    """One attempt of an enrolment: `sent`, the moment its send was made, the call itself and not
+    the request for it, and `delivered`, the moment of
     the first read that showed its invocation delivered to the agent, in progress or ended otherwise
     than by a delivery that failed, None when no read did, both readings of the script's clock, as
     is `ended`, the moment of the read that showed the invocation ended, None when none did.
@@ -788,6 +800,38 @@ def answered(call: Callable[[], Any], within: float | None) -> Any:
     if within <= 0:
         raise TimeoutError
     return answered_within(call, within)
+
+
+class Once:
+    """A call a script may leave (`answered`), and when it was made. A call that is given its
+    seconds is made in a thread of its own, which may start late: `made` is the moment the call
+    itself began, in whatever thread makes it, and `ended` the moment it answered or raised, both
+    readings of the script's clock and None until then. A call the script has left before it was
+    made is never made (`leave`): what was not sent by then is not sent later."""
+
+    def __init__(self, call: Callable[[], Any], clock: Callable[[], float]) -> None:
+        self._call, self._clock = call, clock
+        self._lock = threading.Lock()
+        self._left = False
+        self.made: float | None = None
+        self.ended: float | None = None
+
+    def __call__(self) -> Any:
+        with self._lock:
+            if self._left:
+                raise TimeoutError
+            self.made = self._clock()
+        try:
+            return self._call()
+        finally:
+            self.ended = self._clock()
+
+    def leave(self) -> float | None:
+        """Wait for the call no longer: the moment it was made, or None for one that was not made,
+        and now never is."""
+        with self._lock:
+            self._left = True
+            return self.made
 
 
 def ask_code(_asked: object = None) -> str:
@@ -1096,15 +1140,15 @@ def reached(invocation: Mapping[str, Any]) -> bool:
 # The connection.
 
 
-def make_key_pair(private: Path) -> str:
+def make_key_pair(private: Path, timeout: float = KEYGEN_TIMEOUT) -> str:
     """Make with `ssh-keygen` a key pair of type ed25519, with no passphrase and no comment: the
     private half in the file `private`, the public half beside it, and returned. What the program
-    writes is dropped."""
+    writes is dropped. The program is killed when it has not ended after `timeout` seconds."""
     subprocess.run(
         [shutil.which("ssh-keygen") or "ssh-keygen", "-q", "-t", KEY_TYPE, "-N", "", "-C", "", "-f", str(private)],
         stdin=subprocess.DEVNULL,
         capture_output=True,
-        timeout=KEYGEN_TIMEOUT,
+        timeout=timeout,
         check=True,
     )
     return Path(f"{private}.pub").read_text(encoding="ascii").strip()
@@ -1215,6 +1259,9 @@ class Script:
         # Those of the ended that EC2 has reported terminated.
         self._terminated: set[str] = set()
         self._unsettled: dict[str, float | None] = {}
+        # The launch calls the run left before they answered, each by its launch ID: one may end,
+        # and start its instance, after the run stopped waiting for it.
+        self._left_calls: dict[str, Once] = {}
         self._ending = False
         # The first signal that came once the ending had begun: it is raised when the ending is done.
         self._late: int | None = None
@@ -1346,11 +1393,16 @@ class Script:
             raise self._refuse(Step.EARLIER, started, Refused(Refusal.NOT_SWEPT, errors[-1])) from None
         self._step(Step.EARLIER, f"{len(earlier)} ended", started)
 
-    def launch(self, size: str = "small", seat: int | None = None, *, first: int = 0) -> Host:
+    def launch(
+        self, size: str = "small", seat: int | None = None, *, first: int = 0, within: float | None = None
+    ) -> Host:
         """Launch one host of `size` in a seat, the first unless one is named: the `RunInstances`
         call, once for each private subnet until one has capacity, from the subnet at the place
         `first` of the list, counted around it, and in the list's order from there. The host, which
-        is not running yet, or `LaunchEnded` with its cause."""
+        is not running yet, or `LaunchEnded` with its cause. `within` is the seconds the launch may
+        take, when the script has a deadline: a call is waited for until they have passed, and one
+        that has not answered by then is left to end by itself. The launch then ends with
+        `launch_failed`, and the ending looks for the instance that call may have started."""
         instance_type = SIZES[size]
         number = min(self.fixture.seats) if seat is None else seat
         group = self.fixture.seats[number]
@@ -1371,19 +1423,25 @@ class Script:
                 group=group,
                 seat=number,
             )
+            call = Once(lambda given=parameters: self.clients.ec2.run_instances(**given), self._clock)
             try:
-                answer = self.clients.ec2.run_instances(**parameters)
+                answer = answered(call, None if within is None else within - (self._clock() - started))
             except CALL_ERRORS as error:
+                # A call that is left before it was made is never made.
+                made = call.leave()
                 code = code_of(error)
                 if code in NO_CAPACITY:
                     # A definite refusal: this attempt's token started nothing.
                     refused = error
                     continue
-                if code in QUOTA or is_refusal(error):
+                if code in QUOTA or is_refusal(error) or made is None:
                     self._unsettled.pop(launch_id, None)
                 else:
                     # The result is unknown, from now: the ending looks for what the call started.
                     self._unsettled[launch_id] = self._clock()
+                    if call.ended is None:
+                        # Left before it answered: the ending counts from its end, if it sees it.
+                        self._left_calls[launch_id] = call
                 cause = Cause.CAPACITY_UNAVAILABLE if code in QUOTA else Cause.LAUNCH_FAILED
                 ended = LaunchEnded(cause, error)
                 self._step(Step.LAUNCH, cause.value, started, ended.error)
@@ -1456,7 +1514,8 @@ class Script:
         self, host: Host, wait: float, *, read_within: float | None = None, send_within: float | None = None
     ) -> Enrolment:
         """One attempt of the enrolment of `host`: the document sent to its instance, once, and the
-        invocation read every second until it ends or `wait` seconds have passed since the send.
+        invocation read every second until it ends or `wait` seconds have passed since the send
+        began.
         The two lines or the cause, never an exception for an attempt that failed. The instance
         need not be running. With `read_within`, the seconds one read may take, a read is waited
         for that long, or for what is left of the wait when that is less: the attempt reads until
@@ -1466,20 +1525,25 @@ class Script:
         one_request(self.clients.ssm, SEND_RETRY)
         # Nor does the SDK read again by itself: it would after the wait, which it knows nothing of.
         one_request(self.clients.ssm, READ_RETRY)
-        sent = self._clock()
+        began = self._clock()
+        send = self.clients.ssm.send_command
+        call = Once(lambda: send(DocumentName=DOCUMENT_NAME, InstanceIds=[host.instance]), self._clock)
         try:
-            send = self.clients.ssm.send_command
-            answer = answered(lambda: send(DocumentName=DOCUMENT_NAME, InstanceIds=[host.instance]), send_within)
+            answer = answered(call, send_within)
             command = answer["Command"]["CommandId"]
         except CALL_ERRORS as error:
+            # A send that is left before it was made is never made: the attempt sent nothing.
+            made = call.leave()
             cause = EnrolCause.SEND_REFUSED if code_of(error) in NOT_REACHABLE else EnrolCause.SEND_FAILED
-            return self._enrolled(Enrolment(sent, None, cause), type(error).__name__)
+            return self._enrolled(Enrolment(began if made is None else made, None, cause), type(error).__name__)
+        # The attempt was sent when its call was made, which a thread that started late made late.
+        sent = began if call.made is None else call.made
         delivered: float | None = None
         failure: str | None = None
         while True:
             # The wait is the caller's: no read is started after it, whatever took the time, the
             # send itself or a second that lasted longer.
-            passed = self._clock() - sent
+            passed = self._clock() - began
             # A read that is given its seconds is given no more than are left of the wait.
             within = None if read_within is None else min(read_within, wait - passed)
             if passed > wait or (within is not None and within <= 0):
@@ -1493,7 +1557,7 @@ class Script:
                 failure = None if code_of(error) in NOT_THERE_YET else type(error).__name__
             now = self._clock()
             # An answer that comes after the wait is not taken either.
-            if now - sent > wait:
+            if now - began > wait:
                 return self._enrolled(Enrolment(sent, delivered, EnrolCause.NO_RESULT), failure)
             status = invocation.get("Status")
             if delivered is None and reached(invocation):
@@ -1501,7 +1565,7 @@ class Script:
             if status in ENDED:
                 break
             # The next read would start after the wait: the attempt ends now, not a second later.
-            if now + POLL_SECONDS - sent > wait:
+            if now + POLL_SECONDS - began > wait:
                 return self._enrolled(Enrolment(sent, delivered, EnrolCause.NO_RESULT), failure)
             self._sleep(POLL_SECONDS)
         if status != SUCCESS:
@@ -1547,7 +1611,8 @@ class Script:
             raise ValueError("a host's key is the one its enrolment read")
         started = self._clock()
         connection, error = Connection(Outcome.NOT_CONNECTED), None
-        pair = self.key_pair()
+        # The making of the pair is given the connection's seconds too.
+        pair = self.key_pair(within=timeout)
         # A pair or a file that could not be made, and a pair that could not be pushed, are a
         # connection that cannot be: an outcome, not an error.
         known_hosts = None if pair is None else self._known_hosts(host_key)
@@ -1589,13 +1654,18 @@ class Script:
         if not knows_command():
             raise self._refuse(Step.MACHINE, started, Refused(Refusal.OLD_SSH))
 
-    def key_pair(self) -> KeyPair | None:
+    def key_pair(self, *, within: float | None = None) -> KeyPair | None:
         """Make a key pair in the script's temporary folder, pushed nowhere. None when the folder
-        or the pair could not be made."""
+        or the pair could not be made. `ssh-keygen` is given `KEYGEN_TIMEOUT` seconds, or `within`
+        when that is less, as a connection with a deadline gives it: it is killed when they have
+        passed, and no pair is made."""
         self._connections += 1
+        seconds = KEYGEN_TIMEOUT if within is None else min(KEYGEN_TIMEOUT, within)
+        if seconds <= 0:
+            return None
         try:
             identity = self._private() / f"key-{self._connections}"
-            return KeyPair(identity.name, make_key_pair(identity))
+            return KeyPair(identity.name, make_key_pair(identity, seconds))
         except (OSError, subprocess.SubprocessError, UnicodeError):
             return None
 
@@ -1867,7 +1937,12 @@ class Script:
                         self._launched.append(instance)
                     failure = self._terminate(instance) or failure
                     del self._unsettled[launch_id]
-            # A launch is looked for until the grace after its call ended, and once at least.
+            # A launch is looked for until the grace after its call ended, and once at least. A
+            # call that was left counts as ended when it was, or when it has ended since.
+            for launch_id, call in self._left_calls.items():
+                called = self._unsettled.get(launch_id)
+                if called is not None and call.ended is not None:
+                    self._unsettled[launch_id] = max(called, call.ended)
             now = self._clock()
             if all(called is not None and now - called >= LAUNCH_GRACE for called in self._unsettled.values()):
                 break

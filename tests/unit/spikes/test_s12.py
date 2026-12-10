@@ -176,9 +176,10 @@ class Script:
     def __exit__(self, *_: object) -> None:
         self.world.current = None
 
-    def launch(self, size: str, seat: int | None = None, *, first: int = 0) -> hosts_fixture.Host:
+    def launch(self, size: str, seat: int | None = None, *, first: int = 0, within: float) -> hosts_fixture.Host:
         world = self.world
         assert world.current is None, "the hosts of a launch are ended before the next launch"
+        assert math.isclose(within, 600.0), "the launch call has the ten minutes"
         assert not world.lingers, "nothing is launched while a host an earlier run left is not terminated"
         assert seat is None, "every host is in the same seat, the first"
         place = world.made.get(size, 0)
@@ -795,10 +796,12 @@ def test_a_prompt_is_a_command_that_ran_within_ten_minutes(checkout: Path, tmp_p
         Tape(prompt=601.0),
         # A command that ended after them all the same, with an answer that holds no time.
         Tape(prompt=600.5, overruns=True, answer=unread),
+        # One that ended as late on a host whose clock is 700 seconds ahead: what it read is kept.
+        Tape(prompt=600.5, overruns=True, sshd_up=712.5),
         # No connection runs the command: the session was opened, and there is no prompt.
         Tape(unconnected=10**6),
         # No socket unit on the host: `sshd`'s own unit is the one that listens.
-        Tape(answer=answer(None, EPOCH + 1000.0 + 4 * INTERVAL + 9.0)),
+        Tape(answer=answer(None, EPOCH + 1000.0 + 5 * INTERVAL + 9.0)),
         # The command ran in time, and its answer holds no time.
         Tape(answer=unread),
     ]
@@ -806,18 +809,20 @@ def test_a_prompt_is_a_command_that_ran_within_ten_minutes(checkout: Path, tmp_p
     ran = run(world, checkout, tmp_path / "state", "--sizes", "small")
     # The run stops at the answer it cannot read, and does not count that launch.
     assert (ran.status, ran.printed[-1]) == (1, s12.UNREAD)
-    assert len(world.calls) == 6 and world.current is None
+    assert len(world.calls) == 7 and world.current is None
     state = json.loads(state_file(tmp_path / "state").read_text())
-    # A failed start keeps the stages it reached: only the command reads `sshd_up`.
+    # A failed start keeps the stages it reached: only the command reads `sshd_up`, on the host's
+    # clock, and the ten minutes of the machine's do not bound what it read.
     no_prompt = PLAYED | {"sshd_up": 600.0, "prompt": 600.0}
     assert state["launches"]["small"] == [
         PLAYED,
         no_prompt,
         no_prompt,
+        pytest.approx(no_prompt | {"sshd_up": 712.5}),
         no_prompt,
         pytest.approx(PLAYED | {"sshd_up": 9.0}),
     ]
-    assert (state["failed_starts"], state["rounds_done"]) == ({"small": 3}, 5)
+    assert (state["failed_starts"], state["rounds_done"]) == ({"small": 4}, 6)
 
 
 def test_a_host_that_cannot_be_ended_stops_the_run(
@@ -1051,6 +1056,7 @@ def test_a_stage_is_timed_when_it_is_reached_not_when_its_line_is_printed(
 @pytest.mark.parametrize(
     ("client", "operation"),
     [
+        ("ec2", "run_instances"),
         ("ssm", "send_command"),
         ("ssm", "get_command_invocation"),
         ("connect", "send_ssh_public_key"),
@@ -1064,7 +1070,8 @@ def test_a_call_that_does_not_answer_does_not_keep_a_failed_start_waiting(
     operation: str,
 ) -> None:
     # Through the shared module and on the machine's own clock: the ten minutes are one second
-    # here, and one call of the start does not answer until the test lets it.
+    # here, and one call of the start is taken by the service, whose answer does not come until
+    # the test lets it.
     account = Account(programs)
     account.ec2.reads_before_running = account.ec2.reads_before_terminated = 0
     account.ssm.reads = [invocation("Success", code=0, output=TWO_LINES)]
@@ -1072,9 +1079,10 @@ def test_a_call_that_does_not_answer_does_not_keep_a_failed_start_waiting(
     answers = getattr(getattr(account, client), operation)
 
     def hung(**given: Any) -> Any:
+        answer = answers(**given)
         asked.set()
         released.wait(30.0)
-        return answers(**given)
+        return answer
 
     monkeypatch.setattr(getattr(account, client), operation, hung)
     monkeypatch.setattr(s12, "READY_TIMEOUT", 1.0)
@@ -1087,7 +1095,13 @@ def test_a_call_that_does_not_answer_does_not_keep_a_failed_start_waiting(
             # The launch is a failed start when its seconds are over, not when the call comes back,
             # and its host is ended while the call is still out.
             assert asked.is_set() and not released.is_set()
-            assert outcome == s12.FAILED_START and stages is not None and stages["prompt"] == 1.0
+            if operation == "run_instances":
+                # The launch call itself: the module ended the launch, which gives no sample, and
+                # its ending finds the instance the call started, of which the script has no ID.
+                assert (outcome, stages) == (s12.LAUNCH_ERROR, None)
+                assert len(account.ec2.alive()) == 1
+            else:
+                assert outcome == s12.FAILED_START and stages is not None and stages["prompt"] == 1.0
             assert 1.0 <= took < 3.0
             assert script.end_hosts() and not account.ec2.alive()
     finally:
@@ -1095,6 +1109,69 @@ def test_a_call_that_does_not_answer_does_not_keep_a_failed_start_waiting(
         # The call that was left ends now: it is not running when the next test begins.
         for left in set(threading.enumerate()) - others:
             left.join(30.0)
+
+
+def test_the_making_of_a_key_pair_does_not_keep_a_failed_start_waiting(
+    programs: Path,  # noqa: F811 - the fixture of that name
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # As above, with an `ssh-keygen` that does not end: it has what is left of the one second.
+    account = Account(programs)
+    account.ec2.reads_before_running = account.ec2.reads_before_terminated = 0
+    account.ssm.reads = [invocation("Success", code=0, output=TWO_LINES)]
+    started = programs.parent / "keygen-started"
+    (programs / "ssh-keygen").write_text(
+        f"#!/bin/sh\n: > '{started}'\nexec '{sys.executable}' -I -S -c 'import time; time.sleep(30)'\n"
+    )
+    monkeypatch.setattr(s12, "READY_TIMEOUT", 1.0)
+    with hosts_fixture.Script("S12", session=account, out=lambda _: None) as script:
+        began = time.monotonic()
+        outcome, stages = s12.measure(script, "small", 0, clock=time.monotonic, utc=time.time, sleep=time.sleep)
+        took = time.monotonic() - began
+        assert started.exists()
+        # The two lines were read, and no key was pushed: the start failed at its second.
+        assert outcome == s12.FAILED_START and stages is not None
+        assert stages["enrolment_read"] < 1.0 and (stages["session_started"], stages["prompt"]) == (1.0, 1.0)
+        assert 1.0 <= took < 3.0 and not account.connect.pushed
+        assert script.end_hosts() and not account.ec2.alive()
+
+
+def test_two_attempts_are_five_seconds_apart_as_their_calls_were_made(
+    programs: Path,  # noqa: F811 - the fixture of that name
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Through the shared module: a send is made in a thread of its own, which here starts late, by
+    # the seconds of `late` in turn. The agent never registers, so every attempt is refused.
+    account = Account(programs)
+    account.ec2.reads_before_running = 0
+    late, made, running = [1.0, 0.0, 2.5, 0.0, 0.5], [], []
+    wait_for = hosts_fixture.answered_within
+
+    def send_command(**_asked: Any) -> Any:
+        made.append(account.now)
+        raise hosts_fixture.ClientError({"Error": {"Code": "InvalidInstanceId"}}, "SendCommand")
+
+    def starting_late(call: Any, seconds: float) -> Any:
+        # Once the instance runs, the calls of this start are its sends: none is ever taken.
+        if running and late:
+            account.sleep(late.pop(0))
+        return wait_for(call, seconds)
+
+    def out(line: str) -> None:
+        if line.startswith("running:"):
+            running.append(line)
+
+    monkeypatch.setattr(account.ssm, "send_command", send_command)
+    monkeypatch.setattr(hosts_fixture, "answered_within", starting_late)
+    monkeypatch.setattr(s12, "READY_TIMEOUT", 30.0)
+    with hosts_fixture.Script("S12", session=account, clock=account.clock, sleep=account.sleep, out=out) as script:
+        outcome, _ = s12.measure(
+            script, "small", 0, clock=account.clock, utc=lambda: EPOCH + account.now, sleep=account.sleep
+        )
+    assert outcome == s12.FAILED_START and len(made) >= 5
+    # Each call was made five seconds after the one before was, and no sooner, however late that was.
+    assert [after - before for before, after in pairwise(made)][:4] == [5.0, 7.5, 5.0, 5.5]
+    assert all(after - before >= 5.0 for before, after in pairwise(made))
 
 
 def test_the_stand_in_has_the_shared_module_s_methods() -> None:

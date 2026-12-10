@@ -1705,6 +1705,47 @@ def test_a_call_that_does_not_answer_is_left_when_its_seconds_are_over(
         left.join(30.0)
 
 
+def test_the_instance_of_a_launch_call_that_was_left_is_looked_for_after_the_call_ended(
+    programs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A launch with a deadline leaves a call that has not answered, and ends. EC2 takes that call
+    # 100 seconds later, and shows the instance it started 110 seconds after that: outside the
+    # grace counted from the moment the call was left, and inside the one counted from its end.
+    world, released, others = World(programs), threading.Event(), set(threading.enumerate())
+    world.ec2.shown_after, world.ec2.reads_before_terminated = 110.0, 0
+    launch = world.ec2.run_instances
+
+    def hung(**asked: Any) -> dict[str, Any]:
+        released.wait(30.0)
+        return launch(**asked)
+
+    def sleep(seconds: float) -> None:
+        world.sleep(seconds)
+        if world.now >= 100.0 and not released.is_set():
+            released.set()
+            for left in set(threading.enumerate()) - others:
+                left.join(30.0)
+
+    monkeypatch.setattr(world.ec2, "run_instances", hung)
+    with hosts_fixture.Script("S12", session=world, clock=world.clock, sleep=sleep) as script:
+        with pytest.raises(LaunchEnded) as ended:
+            script.launch(within=0.25)
+        assert (ended.value.cause, world.now) == (Cause.LAUNCH_FAILED, 0.0)
+        # The ending looks until it finds the instance, by its launch ID, and ends it.
+        assert script.end_hosts()
+        assert 210.0 <= world.now < 220.0
+    assert len(world.ec2.instances) == 1 and not world.ec2.alive()
+
+    # A launch whose seconds are over makes no call: nothing was started, and nothing is looked for.
+    world = World(programs)
+    with world.script() as script:
+        with pytest.raises(LaunchEnded) as ended:
+            script.launch(within=0.0)
+        assert ended.value.cause is Cause.LAUNCH_FAILED
+        assert script.end_hosts() and world.now == 0.0
+    assert not world.ec2.calls("run_instances")
+
+
 def test_a_read_that_was_left_logs_nothing_when_it_ends(programs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # A read that an attempt left is still the SDK's: it signs with the session's token and reads
     # the two lines whenever it ends, after the script's block too, and the SDK logs both. Here

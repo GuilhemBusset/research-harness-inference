@@ -42,15 +42,22 @@ two lines. An attempt's invocation is read for `ENROL_WAIT` seconds at most. The
 a second later if the command did not run, and runs one fixed command, `COMMAND`. A launch with no
 prompt within `READY_TIMEOUT` seconds of the launch call is a failed start: no attempt and no
 connection is given longer than what is left of them, a connection pushes no key and asks for no
-session once they have passed, and `ssh` is killed then. Nor is a call to AWS waited for longer.
-Each one a start makes once its instance is launched, the read of the instance's state, the send of
-an attempt, the read of its invocation, the push of the key and the request for the session, is
-given what is left too: one that has not answered by then is left to end by itself, in a thread
-that keeps nothing from ending (`hosts_fixture.answered_within`), and the launch is a failed start
-at the ten minutes, not when the call comes back. Its host is then ended as any other. The launch
-call itself is waited for: what it answers tells whether there is a host at all. A
+session once they have passed, and `ssh-keygen` and `ssh` are killed then. Nor is a call to AWS
+waited for longer. Each one a start makes, the launch call, the read of the instance's state, the
+send of an attempt, the read of its invocation, the push of the key and the request for the session,
+is given what is left of them: one that has not answered by then is left to end by itself, in a
+thread that keeps nothing from ending (`hosts_fixture.answered_within`), and the launch ends at the
+ten minutes, not when the call comes back: as a failed start, whose host is then ended as any
+other, unless the call left is the launch call. A
 launch the module ends with `capacity_unavailable` is a capacity refusal, and one it ends with
-`launch_failed` or `placement_wrong` a launch error: neither gives a sample.
+`launch_failed` or `placement_wrong` a launch error: neither gives a sample. A launch call that has
+not answered at the ten minutes is one the module ends with `launch_failed`, so a launch error and
+not a failed start: no instance is known of it, and the module's ending looks, by the launch ID,
+for the one it may have started.
+
+The five seconds between two attempts are counted from the moment the call that sent the first was
+made, `Enrolment.sent`, which the module reads as the call begins, in the thread that makes it: an
+attempt whose call was made late moves the next one as much.
 
 **Before a launch**, the first of a run too, the script ends every host of the run with
 `Script.end_hosts`, which also looks, for the launch grace, for the instance of a launch whose call
@@ -86,7 +93,9 @@ clocks gave them, and nothing rounds them: not in the state, not before a percen
 row.
 
 A failed start counts as `READY_TIMEOUT` seconds at each stage it did not reach in that time. Only
-the command reads `sshd_up`, so a start that never ran it has 600 there too. A command that ran in
+the command reads `sshd_up`, so a start that never ran it has 600 there too. One whose command ran
+too late and answered keeps the `sshd_up` it read, whatever it is: that stage is on the host's
+clock, which the ten minutes of the machine's do not bound. A command that ran in
 time and whose answer holds no such time is not a sample of anything: the run stops with `UNREAD`,
 the launch is not counted, and the fault is the script's or the image's to repair. That the command
 reads the image so is the owner's first launch to show. A command that ended after the ten minutes
@@ -426,7 +435,8 @@ def measure(
     called, called_utc = (clock(), utc()) if at is None else at
     deadline = called + READY_TIMEOUT
     try:
-        host = script.launch(size, first=first)
+        # The launch call has the ten minutes, as every call of the start has what is left of them.
+        host = script.launch(size, first=first, within=deadline - clock())
         # The instance runs within the module's own wait, and within what is left of the ten minutes.
         wait = min(hosts_fixture.RUNNING_TIMEOUT, deadline - clock())
         # Each stage is the moment the module read it: its line is printed before the call returns.
@@ -434,7 +444,8 @@ def measure(
     except hosts_fixture.LaunchEnded as ended:
         return (CAPACITY_REFUSAL if ended.cause is Cause.CAPACITY_UNAVAILABLE else LAUNCH_ERROR), None
 
-    # The enrolment: an attempt, and the next no sooner than `ENROL_EVERY` after it was sent.
+    # The enrolment: an attempt, and the next no sooner than `ENROL_EVERY` after the call that sent
+    # it was made.
     host_key: str | None = None
     send_at = clock()
     while send_at < deadline:
@@ -475,7 +486,12 @@ def measure(
 
     if reached.get(PROMPT, math.inf) <= READY_TIMEOUT:
         return SAMPLE, {stage: reached[stage] for stage in STAGES}
-    return FAILED_START, {stage: min(reached.get(stage, READY_TIMEOUT), READY_TIMEOUT) for stage in STAGES}
+    # A failed start: the ten minutes at each stage it did not reach in them, by the machine's clock.
+    stages = {stage: min(reached.get(stage, READY_TIMEOUT), READY_TIMEOUT) for stage in STAGES}
+    if SSHD_UP in reached:
+        # What the command read is on the host's clock, and is kept as it was read.
+        stages[SSHD_UP] = reached[SSHD_UP]
+    return FAILED_START, stages
 
 
 # The rounds.
