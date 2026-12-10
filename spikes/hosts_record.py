@@ -50,7 +50,7 @@ label. A run the record already holds, whatever its verdict, stays as it is.
 
 The new record takes the old one's place in one step, so a write that fails leaves the record as
 it was, and one writer at a time holds a record's folder, so two scripts that write at once each
-keep the other's run.
+keep the other's run. Windows has no such hold: there the owner runs one script at a time.
 
 **What reaches a record** (section 10). Numbers and outcomes from fixed lists, and nothing else a
 spike observed:
@@ -73,7 +73,6 @@ guarantee: a script still gives this module only what it declared.
 
 from __future__ import annotations
 
-import fcntl
 import importlib.util
 import marshal
 import math
@@ -87,6 +86,12 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
+
+try:
+    import fcntl
+except ImportError:
+    # Only a POSIX system has it: on another, a record's folder is not held (`_alone`).
+    fcntl = None
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Generator, Iterable, Mapping
@@ -182,7 +187,8 @@ def _cached(top: Path, path: str, tracked: Collection[str]) -> bool:
     """Whether an untracked file is the bytecode that this Python keeps of a tracked source, and is
     what that source compiles to: such a file runs nothing that `HEAD` does not hold."""
     try:
-        source = importlib.util.source_from_cache(path)
+        # git names a file with `/` on every system, and Python its source with the system's own.
+        source = importlib.util.source_from_cache(path).replace(os.sep, "/")
         if source not in tracked:
             return False
         tags = PurePosixPath(path).name.split(".")[2:-1]  # `opt-1` in `name.cpython-313.opt-1.pyc`
@@ -358,7 +364,11 @@ def _held(identity: str, condition: str, path: Path) -> tuple[dict[str, Any], st
 @contextmanager
 def _alone(folder: Path) -> Generator[None]:
     """One writer at a time in a folder of records: a second one waits here, then reads what the
-    first one wrote."""
+    first one wrote. On a system that is not POSIX, Windows, a folder cannot be held so: nothing
+    is, and one script at a time writes there because the owner runs one at a time."""
+    if fcntl is None:
+        yield
+        return
     held = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(held, fcntl.LOCK_EX)

@@ -27,6 +27,14 @@ and, when it holds a session's credentials, that those credentials started (`lax
 The connect role's credentials are answered each other call with the code the world gives it
 (`EXPECTED_CODES`). The clock is the test's: the hour of the quiet connection costs nothing.
 
+The client run is driven whole too, with the platform given as each system (`World`'s
+`platform`). As Windows, the programs on the `PATH` have their Windows names, the names without
+`.exe` being stubs that only the shared module's machine check finds, as it does there through the
+system's own lookup; the stand-in `ssh` starts its proxy command as Windows' OpenSSH does, with no
+shell, each word read as a Windows program reads its command line; and the proxy is told its
+platform. The owner's answer about the editor is a stand-in that first connects through the stanza
+the run wrote, with the stand-in `ssh`.
+
 Two more things have a test each. The plugin's logging configuration is a file of the test's
 folder (`World.logging`): a run on a machine that has one is refused before its first session. And
 the SDK's own session, with credentials it renews between two readings, shows that form 1's
@@ -38,6 +46,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import importlib.util
 import io
 import json
 import logging
@@ -98,6 +107,8 @@ REPO = Path(__file__).resolve().parents[3]
 WORLD = "RHI_TEST_WORLD"
 # The variable in which the stand-in `ssh` names its known-hosts file to what its proxy command starts.
 KNOWN_HOSTS = "RHI_TEST_KNOWN_HOSTS"
+# The variable that tells the proxy's process the platform a test gives, when it gives one.
+PLATFORM = "RHI_TEST_PLATFORM"
 SWITCH = "SSM_PLUGIN_SKIP_CLIENT_CONFIGURE"
 # Where git is on the machine, before a `World` makes its folder the whole `PATH`.
 GIT = shutil.which("git")
@@ -174,6 +185,14 @@ MACHINE = {
     SWITCH: "false",
 }
 
+# What `ssh -V` writes on each system, as the platform names it: Windows' OpenSSH names itself.
+OPENSSH = {
+    "linux": "OpenSSH_9.6p1 a-stand-in-3, OpenSSL 3.0.13 30 Jan 2024",
+    "darwin": "OpenSSH_9.9p2, LibreSSL 3.3.6",
+    "win32": "OpenSSH_for_Windows_9.5p1, LibreSSL 3.8.2",
+    "freebsd14": "OpenSSH_9.7p1, OpenSSL 3.0.13 30 Jan 2024",
+}
+
 # The three programs: `python stand-in <program> <arguments>`.
 STAND_IN = r"""
 import hashlib
@@ -207,11 +226,36 @@ def fail(said):
     sys.exit(255)
 
 
+def words_of(line):
+    # A command line as a program of Windows reads its own: words between double quotes, where
+    # backslashes count only before a quote, two for one, and one more makes the quote a character.
+    words, word, quoted, slashes = [], None, False, 0
+    for character in line + " ":
+        if character == "\\":
+            slashes += 1
+            continue
+        if character == '"':
+            word = (word or "") + "\\" * (slashes // 2) + ('"' if slashes % 2 else "")
+            quoted = quoted if slashes % 2 else not quoted
+        elif character in " \t" and not quoted:
+            if word is not None or slashes:
+                words.append((word or "") + "\\" * slashes)
+            word = None
+        else:
+            word = (word or "") + "\\" * slashes + character
+        slashes = 0
+    return words
+
+
 def opens(session):
     # The service that opens a data channel, as section 6.2 expects it: for a session that
     # `StartSession` answered with, with its own address, before any signature, and its own token,
     # that was not ended; and, signed by the credentials the plugin holds, only for those that
-    # started it. Credentials of no session sign nothing the service knows.
+    # started it. Credentials of no session sign nothing the service knows. A world may close it
+    # to a signed address, form 1's, or to a session's credentials, form 2's.
+    form = "session" if "AWS_SESSION_TOKEN" in os.environ else "signed" if "&X-Amz-" in session["StreamUrl"] else None
+    if form in world["closed"]:
+        return False
     if world["lax"]:
         return True
     with open(os.path.join(world["state"], "log")) as log:
@@ -249,6 +293,9 @@ elif program == "session-manager-plugin":
         },
         known_hosts=digest(known),
         input=sys.stdin.buffer.read().decode(),
+        # The process that started the plugin: the one that started the proxy, when the proxy
+        # became the plugin.
+        parent=os.getppid(),
     )
     sys.stderr.write(world["plugin_errors"])
     if world["relays"] and opens(session):
@@ -259,16 +306,22 @@ else:
     line = options["ProxyCommand"].replace("%%", "%")
     # The file as `ssh` is given it, which it keeps open, and the folder it is started in.
     held, before = open(known_hosts), os.stat(known_hosts).st_ino
+    # On Linux and on macOS the proxy command is a line a shell reads. Windows' OpenSSH starts
+    # the line itself, the program between double quotes first.
+    if world["windows"] and not line.startswith('"'):
+        fail("posix_spawnp: No such file or directory")
+    started = words_of(line) if world["windows"] else ["/bin/sh", "-c", "exec " + line]
     seen(
         arguments=arguments,
         known_hosts=digest(held.read()),
         modes=[oct(os.stat(name).st_mode & 0o777) for name in (".", known_hosts, shlex.split(line)[-1])],
+        pid=os.getpid(),
     )
     offered = read(options["IdentityFile"] + ".pub").strip()
-    # The proxy command is a line a shell reads, in `ssh`'s environment and folder, with `ssh`'s
-    # first line already on its input. `ssh` reads the known-hosts file once it has answered.
+    # The proxy command is started in `ssh`'s environment and folder, with `ssh`'s first line
+    # already on its input. `ssh` reads the known-hosts file once it has answered.
     proxy = subprocess.run(
-        ["/bin/sh", "-c", "exec " + line],
+        started,
         input=b"SSH-2.0-a-client\r\n",
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -288,7 +341,7 @@ else:
     sys.stderr.write(proxy.stderr.decode(errors="replace"))
     if not proxy.stdout.startswith(b"SSH-2.0-"):
         fail("Connection closed by UNKNOWN port 65535")
-    if known != options["HostKeyAlias"] + " " + world["key"] + "\n":
+    if world["checks"] and known != options["HostKeyAlias"] + " " + world["key"] + "\n":
         fail("@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\r\nHost key verification failed.")
     admitted = os.path.join(world["state"], "admitted")
     if not os.path.exists(admitted) or digest(offered) not in read(admitted).split():
@@ -337,6 +390,7 @@ else:
 
 # The proxy's command line in these tests: the script's `main`, given the stand-in for the session.
 PROXY = """
+import os
 import sys
 
 sys.path[:0] = {paths!r}
@@ -344,7 +398,8 @@ sys.path[:0] = {paths!r}
 import s13_hand_off
 import test_s13
 
-sys.exit(s13_hand_off.main(sys.argv[1:], session=test_s13.Account()))
+platform = os.environ.get("RHI_TEST_PLATFORM", sys.platform)
+sys.exit(s13_hand_off.main(sys.argv[1:], session=test_s13.Account(), platform=platform))
 """
 
 
@@ -532,32 +587,48 @@ class Account:
 
 class World:
     """One machine and one account: the programs on the `PATH`, the proxy's command line, the
-    machine's own environment, and how the host and the account behave, which `changes` alter."""
+    machine's own environment, and how the host and the account behave, which `changes` alter.
+    One of them, `platform`, is the system the machine is given as: this one's unless named."""
 
     def __init__(self, folder: Path, monkeypatch: pytest.MonkeyPatch, **changes: Any) -> None:
-        self.state, self.temporary = folder / "state", folder / "temporary"
-        # Where this machine's plugin reads its logging configuration: no file until a test makes it.
+        platform: str = changes.pop("platform", sys.platform)
+        self.state, self.temporary, self.platform = folder / "state", folder / "temporary", platform
+        windows = platform == "win32"
+        # Where this machine's plugin reads its logging configuration: no file until a test makes
+        # it. On Windows, the installer's folder, under the one `ProgramFiles` names.
         self.logging = folder / "plugin" / "seelog.xml"
-        for emptied in (self.state, self.logging.parent):
+        self.installed = folder / "Program Files" / "Amazon" / "SessionManagerPlugin" / "seelog.xml"
+        for emptied in (self.state, self.logging.parent, folder / "Program Files"):
             shutil.rmtree(emptied, ignore_errors=True)
         for made in (self.state, self.logging.parent, self.temporary, folder / "programs", folder / "home"):
             made.mkdir(exist_ok=True)
         monkeypatch.setattr(s13_hand_off, "PLUGIN_LOGGING", self.logging)
+        monkeypatch.setenv("ProgramFiles", str(folder / "Program Files"))
         (self.state / "stand-in").write_text(STAND_IN)
         versions = {
             hosts_fixture.PLUGIN: '[ "$1" = --version ] && echo 1.2.764.0 && exit 0\n',
-            "ssh": '[ "$1" = -V ] && echo "OpenSSH_9.6p1 a-stand-in-3, OpenSSL 3.0.13 30 Jan 2024" >&2 && exit 0\n',
+            "ssh": f'[ "$1" = -V ] && echo "{OPENSSH[platform]}" >&2 && exit 0\n',
         }
         for name in ("ssh", "scp", "ssh-keygen", hosts_fixture.PLUGIN):
             version = versions.get(name, "")
             run = f"exec '{sys.executable}' -I -S '{self.state}/stand-in' {name} \"$@\""
-            (folder / "programs" / name).write_text(f"#!/bin/sh\n{version}{run}\n")
-            (folder / "programs" / name).chmod(0o755)
+            for other in (folder / "programs" / name, folder / "programs" / f"{name}.exe"):
+                other.unlink(missing_ok=True)
+            program = folder / "programs" / (f"{name}.exe" if windows else name)
+            program.write_text(f"#!/bin/sh\n{version}{run}\n")
+            program.chmod(0o755)
+            if windows:
+                # What the shared module's machine check finds there by the name alone, through
+                # Windows' own lookup: here a stub, which answers the check and runs nothing.
+                stub = folder / "programs" / name
+                stub.write_text(f"#!/bin/sh\n{version if name == hosts_fixture.PLUGIN else ''}exit 97\n")
+                stub.chmod(0o755)
         (self.state / "proxy").write_text(PROXY.format(paths=[str(REPO / "spikes"), str(REPO / "tests/unit/spikes")]))
         monkeypatch.setattr(s13_hand_off, "PROXY", (sys.executable, str(self.state / "proxy"), "proxy"))
         monkeypatch.setattr(tempfile, "tempdir", str(self.temporary))
         monkeypatch.setenv("PATH", str(folder / "programs"))
         monkeypatch.setenv("HOME", str(folder / "home"))
+        monkeypatch.setenv(PLATFORM, platform)
         for name, value in MACHINE.items():
             monkeypatch.setenv(name, value)
         behaviour = {
@@ -578,6 +649,11 @@ class World:
             "codes": {},
             "corrupts": False,
             "forwards": True,
+            # The client run's: a service closed to a form (`signed`, `session`), an `ssh` that
+            # checks no host key, and an `ssh` that starts its proxy command as Windows' does.
+            "closed": [],
+            "checks": True,
+            "windows": windows,
         }
         monkeypatch.setenv(WORLD, json.dumps(behaviour | changes))
         self.account = Account()
@@ -588,7 +664,9 @@ class World:
         self, form: Form = Form.UNSIGNED, credentials: Credentials = Credentials.NONE, **given: Any
     ) -> hosts_fixture.Connection:
         """One run of the script, with one connection to a host of its own."""
-        with s13_hand_off.Run(session=self.account, clock=lambda: 0.0, sleep=lambda _: None) as run:
+        with s13_hand_off.Run(
+            session=self.account, clock=lambda: 0.0, sleep=lambda _: None, platform=self.platform
+        ) as run:
             self.host, self.unrelated = run.launch(), run.unrelated
             return run.connect(self.host, HOST_KEY, "true", form=form, credentials=credentials, **given)
 
@@ -644,6 +722,8 @@ def test_the_proxy_writes_the_host_key_first(tmp_path: Path, monkeypatch: pytest
     # was still whole on its input: the proxy relayed no byte before it wrote, and read none.
     assert plugin["known_hosts"] == WRITTEN
     assert plugin["input"] == "SSH-2.0-a-client\r\n"
+    # The proxy became the plugin: the plugin is the process `ssh` started.
+    assert plugin["parent"] == started["pid"]
 
     # It was written as a new file renamed over the old: the file `ssh` held open from its start is
     # another one, still empty, the name now leads to the key, and no other file is left beside it.
@@ -1038,7 +1118,7 @@ OWN_LABELS = {
 LOCAL_PORT = 40022
 # A line the run prints of its own: a case with its labels and its value, and its fixed sentences.
 RUN_LINE = re.compile(
-    r"S13, run linux"
+    r"S13, run (linux|macos|windows)"
     r"|[a-z_0-9]+( [A-Za-z0-9:-]+)*: (true|false|\d+(\.\d+)? (s|min|MB/s)|not tried( \([A-Za-z]+\))?)"
     r"|copy: (copied|not copied|not tried)"
     r"|sessions: \d+ ended(, \d+ not ended)?"
@@ -1135,7 +1215,13 @@ def take(monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> 
     stand-ins for this machine's loopback. The record writer is a stand-in that keeps what it is
     given, unless a checkout is named: the script then starts and records as the owner's run does."""
 
-    def take(world: World, clock: Clock, checkout: Path | None = None) -> Taken:
+    def take(
+        world: World,
+        clock: Clock,
+        checkout: Path | None = None,
+        *arguments: str,
+        ask: Callable[[str], str] | None = None,
+    ) -> Taken:
         given: list[SimpleNamespace] = []
         unrelated: list[dict[str, str]] = []
         make = s13_hand_off.made_up
@@ -1151,6 +1237,9 @@ def take(monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> 
             forwarded = world.state / f"forwarded-{port}"
             return forwarded.read_bytes()[:size] if forwarded.exists() else b""
 
+        def no_question(_question: str) -> str:
+            raise AssertionError("the run asks nothing unless it is given --editor")
+
         capfd.readouterr()
         with monkeypatch.context() as patch:
             patch.setattr(s13_hand_off, "COPY_BYTES", 3000)
@@ -1161,11 +1250,13 @@ def take(monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> 
                 patch.setattr(hosts_record, "require_committed", lambda _checkout: None)
                 patch.setattr(hosts_record, "record_run", record_run)
             status = s13_hand_off.main(
-                ["--idle-limit-minutes", "20"],
+                list(arguments) or ["--idle-limit-minutes", "20"],
                 session=world.account,
                 checkout=checkout or REPO,
                 clock=clock,
                 sleep=clock.sleep,
+                platform=world.platform,
+                ask=ask or no_question,
             )
         captured = capfd.readouterr()
         return Taken(status, captured.out + captured.err, given, unrelated)
@@ -1191,7 +1282,14 @@ def own_lines(taken: Taken) -> list[str]:
     """The lines a run printed, each one a step or a sentence of the shared module's, or a line
     of the run's own."""
     printed = taken.printed.splitlines()
-    sentences = {*SENTENCES, s13_hand_off.NO_HOSTS}
+    sentences = {
+        *SENTENCES,
+        s13_hand_off.NO_HOSTS,
+        s13_hand_off.NO_HOST,
+        *(f"not started: {refusal}" for refusal in (s13_hand_off.NOT_CLIENT, s13_hand_off.EDITOR_FILE)),
+        s13_hand_off.EDITOR_ALIAS.format(alias="rhi-host"),
+        s13_hand_off.EDITOR_HOW,
+    }
     assert not [
         line for line in printed if line not in sentences and not (STEP.fullmatch(line) or RUN_LINE.fullmatch(line))
     ]
@@ -1543,7 +1641,7 @@ def test_an_answer_is_read_by_its_code(
 def test_a_connection_that_was_not_tried_has_no_row(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
-    def no_key_pair(_private: Path) -> str:
+    def no_key_pair(_private: Path, _platform: str) -> str:
         raise OSError(MESSAGE)
 
     connections = ("connects", *FORM_OF)
@@ -1553,7 +1651,7 @@ def test_a_connection_that_was_not_tried_has_no_row(
     # connection answers has a row. The sessions the script started for them are ended.
     world = World(tmp_path, monkeypatch)
     with cases_of(world) as tried, monkeypatch.context() as patch:
-        patch.setattr(hosts_fixture, "make_key_pair", no_key_pair)
+        patch.setattr(s13_hand_off, "make_key_pair", no_key_pair)
         for name in connections:
             tried.attempt(name, tried.cases()[name])
     assert not world.log("ssh") and not world.log(hosts_fixture.PLUGIN)
@@ -1771,3 +1869,314 @@ def test_help_needs_no_credentials(tmp_path: Path) -> None:
     ended = run("proxy", str(hand_off), HOME=str(tmp_path), AWS_EC2_METADATA_DISABLED="true", **nowhere)
     assert (ended.returncode, ended.stdout, ended.stderr) == (1, "", "")
     assert (tmp_path / "known-hosts-1").read_text() == ""
+
+
+# The client run.
+
+# What the stand-in programs report of themselves on the two systems of a client run.
+MACOS = {"system": "macos", "plugin": "1.2.764.0", "openssh": "9.9p2"}
+WINDOWS = {"system": "windows", "plugin": "1.2.764.0", "openssh": "9.5p1"}
+# The rows of a client run, in the table's order, and the connections of its `connects`.
+CLIENT_TABLE = ["connects", "refuses_a_wrong_host_key", "scp_round_trip", "port_forwarding", "form_meets_its_row"]
+CLIENT_CONNECTIONS = [("form-1", "aws-ssh", "none"), ("form-1", "aws-ssh", "unrelated"), ("form-2", "aws-ssh", "session")]
+
+
+def test_a_client_run_tries_the_client_s_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, checkout: Path, take: Callable[..., Taken]
+) -> None:
+    # On Linux, whose cases the run `linux` holds, and on a system that is none of the three, it
+    # does not start: nothing is launched, and nothing is recorded.
+    for platform in ("linux", "freebsd14"):
+        world = World(tmp_path, monkeypatch, platform=platform)
+        taken = take(world, Clock(world.state, []), None, "client")
+        assert (taken.status, own_lines(taken)) == (2, [f"not started: {s13_hand_off.NOT_CLIENT}"])
+        assert not world.account.ec2.calls("run_instances") and not taken.given
+
+    # On macOS, from a checkout, against an account and a service as section 6.2 expects them.
+    world = World(tmp_path, monkeypatch, platform="darwin")
+    taken = take(world, Clock(world.state, []), checkout, "client")
+    assert taken.status == 0, taken.printed
+    assert "S13, run macos" in own_lines(taken)
+
+    # One small host, in seat 1, enrolled and ended.
+    ec2 = world.account.ec2
+    (launched,) = ec2.calls("run_instances")
+    assert (launched["InstanceType"], launched["TagSpecifications"][0]["Tags"][1]["Value"]) == ("m7i-flex.large", "1")
+    assert [call["InstanceIds"] for call in world.account.ssm.calls("send_command")] == [[HOST_1]]
+    assert (list(ec2.instances), ec2.alive()) == ([HOST_1], [])
+
+    # The record writer wrote the run under the system's name, and the two other runs of the pass
+    # condition wait: the run `linux` too, when a client run is the first.
+    record, _ = hosts_record._FORMAT.read((checkout / s13_hand_off.RECORD).read_text(encoding="utf-8"))
+    assert [(run["run"], run["verdict"], run.get("reason")) for run in record["runs"]] == [
+        ("macos", "pass", None),
+        ("linux", "pending", "not taken yet"),
+        ("windows", "pending", "not taken yet"),
+    ]
+    assert record["verdict"] == "pending"
+
+    # Only the client run's cases, each row labelled with the run, the system and the two versions.
+    rows = record["rows"]
+    assert list(dict.fromkeys(row["name"] for row in rows)) == CLIENT_TABLE
+    for row in rows:
+        assert {name: row["labels"][name] for name in ("run", *MACOS)} == {"run": "macos"} | MACOS
+    assert values(rows, "connects", "form", "document", "credentials") == dict.fromkeys(CLIENT_CONNECTIONS, True)
+    for name in CLIENT_TABLE[1:4]:
+        assert values(rows, name, "form") == {("form-1",): True}, name
+    assert values(rows, "form_meets_its_row", "form") == {("form-1",): True, ("form-2",): True}
+    # No call with the role's credentials outside what form 2 is for, no session of the script's
+    # own, no connection held: those are the run `linux`'s.
+    assert not world.log("role")
+    assert {line["process"] for line in world.log("start")} == {"proxy"}
+    assert len(world.account.sts.calls) == 1
+    assert not (world.state / "held").exists()
+
+
+@pytest.mark.parametrize(
+    ("platform", "changes", "no_pair", "verdict", "forms", "wrong_key"),
+    [
+        # The service opens no signed address: form 2 alone connects, and the later cases with it.
+        ("win32", {"closed": ["signed"]}, None, ("pass", None), {"form-1": False, "form-2": True}, {"form-2": True}),
+        # The plugin relays nothing: no form connects, and no later case is tried.
+        ("darwin", {"relays": False}, None, ("fail", None), {"form-1": False, "form-2": False}, {}),
+        # An `ssh` that takes whatever key the host shows: both forms connect, and so does a wrong key.
+        ("darwin", {"checks": False}, None, ("fail", None), {"form-1": True, "form-2": True}, {"form-1": False}),
+        # No key pair for form 1's second connection, and a service closed to a session's
+        # credentials: form 1 is undetermined, with no row, and form 2 fails.
+        ("win32", {"closed": ["session"]}, 2, ("pending", "not measured"), {"form-2": False}, {"form-1": True}),
+    ],
+)
+def test_the_client_run_s_verdict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    take: Callable[..., Taken],
+    platform: str,
+    changes: dict[str, Any],
+    no_pair: int | None,
+    verdict: tuple[str, str | None],
+    forms: dict[str, bool],
+    wrong_key: dict[str, bool],
+) -> None:
+    world = World(tmp_path, monkeypatch, platform=platform, **changes)
+    make, made = s13_hand_off.make_key_pair, [0]
+
+    def make_key_pair(private: Path, given: str) -> str:
+        made[0] += 1
+        if made[0] == no_pair:
+            raise OSError(MESSAGE)
+        return make(private, given)
+
+    monkeypatch.setattr(s13_hand_off, "make_key_pair", make_key_pair)
+    taken = take(world, Clock(world.state, []), None, "client")
+    printed, run = own_lines(taken), taken.run
+    system = {"darwin": "macos", "win32": "windows"}[platform]
+
+    assert (run.run, run.verdict, run.reason) == (system, *verdict)
+    assert taken.status == (0 if verdict[0] == "pass" else 1)
+    assert f"S13, run {system}" in printed
+    assert {row.labels["system"] for row in run.rows} == {system}
+    rows = {name: values(run.rows, name, "form") for name in ("form_meets_its_row", "refuses_a_wrong_host_key")}
+    assert rows == {
+        "form_meets_its_row": {(form,): met for form, met in forms.items()},
+        "refuses_a_wrong_host_key": {(form,): refused for form, refused in wrong_key.items()},
+    }
+    connected = values(run.rows, "connects", "form", "credentials")
+    if no_pair:
+        assert connected == {("form-1", "none"): True, ("form-2", "session"): False}
+        assert "connects form-1 aws-ssh unrelated: not tried" in printed
+    else:
+        assert set(connected) == {(form, credentials) for form, _, credentials in CLIENT_CONNECTIONS}
+    assert not {row.name for row in run.rows} - set(CLIENT_TABLE)
+    assert not world.account.ec2.alive()
+
+
+def test_the_command_lines_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, take: Callable[..., Taken]
+) -> None:
+    world = World(tmp_path, monkeypatch, platform="win32")
+    programs, plugin = tmp_path / "programs", hosts_fixture.PLUGIN
+
+    # The four programs are found on the `PATH` by the names Windows gives them, and on the two
+    # other systems by their names alone.
+    for name in ("ssh", "scp", "ssh-keygen", plugin):
+        assert s13_hand_off.program(name, "win32") == str(programs / f"{name}.exe")
+        assert s13_hand_off.program(name, "darwin") == s13_hand_off.program(name, "linux") == str(programs / name)
+
+    # The proxy command as Windows' OpenSSH starts it, with no shell: each word between double
+    # quotes, the program first, a backslash doubled only before a quote, and `%` doubled for `ssh`.
+    with monkeypatch.context() as patch:
+        script = (r"C:\Program Files\uv\python.exe", r"C:\a 100%\spikes\s13_hand_off.py", "proxy")
+        patch.setattr(s13_hand_off, "PROXY", script)
+        hand_off = Path(r"C:\Temp\hosts_fixture-0\hand-off-1")
+        assert s13_hand_off.proxy_command(hand_off, "win32") == (
+            r'"C:\Program Files\uv\python.exe" "C:\a 100%%\spikes\s13_hand_off.py" "proxy"'
+            r' "C:\Temp\hosts_fixture-0\hand-off-1"'
+        )
+        assert s13_hand_off.proxy_command(hand_off, "darwin").startswith("'C:\\Program Files\\uv\\python.exe' ")
+    assert s13_hand_off.windows_word('a\\"b c\\') == r'"a\\\"b c\\"'
+
+    # A client run on Windows: its programs are those of the Windows names, since the others run
+    # nothing, and the version in what Windows' `ssh -V` writes is read as on the two other systems.
+    taken = take(world, Clock(world.state, []), None, "client")
+    assert (taken.status, taken.run.run, taken.run.verdict) == (0, "windows", "pass"), taken.printed
+    own_lines(taken)
+    assert all(row.labels.items() >= WINDOWS.items() for row in taken.run.rows)
+    assert values(taken.run.rows, "connects", "form", "document", "credentials") == dict.fromkeys(CLIENT_CONNECTIONS, True)
+    assert values(taken.run.rows, "scp_round_trip", "form") == {("form-1",): True}
+
+    # The arguments of `ssh` and of `scp`: the proxy command as above, for this script and the
+    # connection's hand-off file, Windows' null device as its OpenSSH names it, and the two files
+    # by their names in the folder `ssh` is started in, which Python's `tempfile` made.
+    for by in ("ssh", "scp"):
+        first = world.log(by)[0]
+        # The options come before the host's name, and for `scp` before the two files.
+        words = first["arguments"]
+        options = options_of(words[: words.index("rhi-host")] if by == "ssh" else words[:-2])
+        *script, hand_off = (word.strip('"') for word in options["ProxyCommand"].split('" "'))
+        assert options["ProxyCommand"] == " ".join(f'"{word}"' for word in (*script, hand_off))
+        assert script == [sys.executable, str(world.state / "proxy"), "proxy"]
+        assert Path(hand_off).parent.parent == world.temporary and Path(hand_off).name.startswith("hand-off-")
+        assert options["GlobalKnownHostsFile"] == "NUL"
+        assert re.fullmatch(r"key-\d+", options["IdentityFile"])
+        assert re.fullmatch(r"known-hosts-\d+", options["UserKnownHostsFile"])
+        assert (options["StrictHostKeyChecking"], options["User"], options["ServerAliveInterval"]) == ("yes", "ubuntu", "60")
+        assert first["modes"] == ["0o700", "0o600", "0o600"]
+
+    # Windows cannot replace the proxy with the plugin: the proxy started the plugin as a child,
+    # with the plugin's environment and the proxy's input, of which it had read nothing, and after
+    # the host's key was written.
+    started = {line["pid"] for line in world.log() if "pid" in line}
+    plugins = world.log(plugin)
+    assert plugins and not {line["parent"] for line in plugins} & started
+    assert [set(line["environment"]) for line in plugins[:3]] == [
+        {SWITCH},
+        {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"},
+        {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"},
+    ]
+    assert {(line["input"], line["known_hosts"]) for line in plugins[:3]} == {("SSH-2.0-a-client\r\n", WRITTEN)}
+
+    # A plugin the system cannot start: the proxy ends, and takes back the entry it wrote.
+    world = World(tmp_path, monkeypatch, platform="win32")
+    with s13_hand_off.Run(session=world.account, clock=lambda: 0.0, sleep=lambda _: None, platform="win32") as run:
+        host = run.launch()
+        (programs / f"{plugin}.exe").write_text("#!/no-such-interpreter\n")
+        attempt = run.attempt(host, HOST_KEY, "true", form=Form.SIGNED_ADDRESS)
+    assert attempt is not None and (attempt.connection.outcome, attempt.handed) == (Outcome.NOT_CONNECTED, False)
+    assert world.log("push") and not world.log(plugin)
+
+    # Where the plugin reads its logging configuration on Windows: a run is refused with one there.
+    world = World(tmp_path, monkeypatch, platform="win32")
+    assert s13_hand_off.plugin_logging("win32") == [programs / "seelog.xml", world.installed]
+    world.installed.parent.mkdir(parents=True)
+    world.installed.write_text("<seelog/>")
+    taken = take(world, Clock(world.state, []), None, "client")
+    assert taken.status == 2 and s13_hand_off.PLUGIN_LOGS in taken.printed
+    assert not world.account.ec2.calls("run_instances") and not taken.given
+
+    # The shared module on a system with no SIGHUP, no signal mask and no `termios`: it is imported,
+    # takes the two signals that system has, makes and removes its temporary folder, and refuses to
+    # ask for a code it could not hide.
+    world = World(tmp_path, monkeypatch, platform="win32")
+    with monkeypatch.context() as patch:
+        patch.delattr(signal, "SIGHUP")
+        patch.delattr(signal, "pthread_sigmask")
+        patch.setitem(sys.modules, "termios", None)
+        spec = importlib.util.spec_from_file_location("hosts_fixture_on_windows", REPO / "spikes" / "hosts_fixture.py")
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        patch.setitem(sys.modules, spec.name, module)
+        spec.loader.exec_module(module)
+        assert module.SIGNALS == (signal.SIGINT, signal.SIGTERM)
+        before = signal.getsignal(signal.SIGTERM)
+        with module.Script("S13", session=world.account, out=lambda _line: None) as script:
+            folder = script._private()
+            assert folder.is_dir() and folder.parent == world.temporary
+            assert signal.getsignal(signal.SIGTERM) == script._interrupt
+        assert not folder.exists() and signal.getsignal(signal.SIGTERM) == before
+        with pytest.raises(module.Refused):
+            module.ask_code()
+        with s13_hand_off.unsignalled():
+            pass
+    assert hosts_fixture.SIGNALS == (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+def stanza_of(text: str) -> tuple[str, dict[str, str]]:
+    """A stanza of a configuration file of `ssh`: its first line, and its options."""
+    head, *lines = text.splitlines()
+    assert all(line.startswith("    ") for line in lines)
+    return head, dict(line.strip().split(" ", 1) for line in lines)
+
+
+@pytest.mark.parametrize("answer", ["yes", "no", "skip", "a signal"])
+def test_the_editor_stanza(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, take: Callable[..., Taken], answer: str
+) -> None:
+    world = World(tmp_path, monkeypatch, platform="darwin")
+    file = tmp_path / "home" / "editor-config"
+    asked: list[str] = []
+
+    def connects_through(text: str) -> None:
+        # The one stanza, while the run waits: the alias, the user, strict checking and the
+        # keepalive, and the run's identity and known-hosts file, in the run's folder.
+        head, options = stanza_of(text)
+        (folder,) = world.temporary.iterdir()
+        (hand_off,) = folder.glob("hand-off-*")
+        identity, known_hosts = (Path(options[name].strip('"')) for name in ("IdentityFile", "UserKnownHostsFile"))
+        assert (head, options["HostKeyAlias"], options["User"]) == ("Host rhi-host", "rhi-host", "ubuntu")
+        assert (options["StrictHostKeyChecking"], options["ServerAliveInterval"]) == ("yes", "60")
+        assert (identity.parent, known_hosts.parent) == (folder, folder)
+        assert identity.with_name(f"{identity.name}.pub").exists() and known_hosts.read_text() == ""
+        # The proxy command is the script's, for a hand-off file the run keeps while it waits.
+        assert options["ProxyCommand"] == s13_hand_off.proxy_command(hand_off)
+        # Nothing of a session, a credential or the host is in the file.
+        assert not [value for value in (HOST_1, *OWNER, *ASSUMED.values(), *SESSION.values()) if value in text]
+        # An editor opens several connections through the one stanza: each one runs the proxy,
+        # which writes the host's key before `ssh` checks it, and runs its command on the host.
+        given = options | {"IdentityFile": str(identity), "UserKnownHostsFile": str(known_hosts)}
+        words = [word for name, value in given.items() for word in ("-o", f"{name}={value}")]
+        for _ in range(2):
+            ran = subprocess.run(
+                [str(tmp_path / "programs" / "ssh"), *words, "rhi-host", "--", "true"],
+                cwd=tmp_path,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert (ran.returncode, ran.stdout) == (0, OUTPUT)
+            assert known_hosts.read_text() == f"rhi-host {HOST_KEY}\n"
+
+    def ask(question: str) -> str:
+        asked.append(question)
+        if len(asked) == 1:
+            connects_through(file.read_text(encoding="utf-8"))
+            assert oct(file.stat().st_mode & 0o777) == "0o600"
+            # An answer that is none of the three is asked again.
+            return "perhaps"
+        if answer == "a signal":
+            send(signal.SIGINT)
+        return f" {answer.upper()}\n"
+
+    taken = take(world, Clock(world.state, []), None, "client", "--editor", str(file), ask=ask)
+    printed = own_lines(taken)
+
+    # The alias was printed, the question asked twice, and the file is gone when the run ends,
+    # with the run's folder and the hand-off file in it, after a signal too.
+    assert s13_hand_off.EDITOR_ALIAS.format(alias="rhi-host") in printed
+    assert asked == [s13_hand_off.EDITOR_QUESTION] * 2
+    assert not file.exists() and not list(world.temporary.iterdir())
+    assert not world.account.ec2.alive()
+    if answer == "a signal":
+        assert (taken.status, taken.given) == (128 + signal.SIGINT, [])
+        return
+    # A row for yes and for no, labelled with the system, and none for skip.
+    assert (taken.status, taken.run.run, taken.run.verdict) == (0, "macos", "pass")
+    expected = {"yes": {("form-1", "macos"): True}, "no": {("form-1", "macos"): False}, "skip": {}}[answer]
+    assert values(taken.run.rows, "editor_over_ssh", "form", "system") == expected
+
+    # A file that is there is the owner's: the run does not start, and leaves it as it is.
+    file.write_text("Host another\n", encoding="utf-8")
+    world = World(tmp_path, monkeypatch, platform="darwin")
+    taken = take(world, Clock(world.state, []), None, "client", "--editor", str(file), ask=ask)
+    assert (taken.status, own_lines(taken)) == (2, [f"not started: {s13_hand_off.EDITOR_FILE}"])
+    assert file.read_text(encoding="utf-8") == "Host another\n"
+    assert not world.account.ec2.calls("run_instances")

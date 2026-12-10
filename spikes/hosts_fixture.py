@@ -264,7 +264,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import termios
 import threading
 import time
 import warnings
@@ -276,6 +275,12 @@ from typing import TYPE_CHECKING, Any, NoReturn, Self
 import boto3
 import botocore.session
 from botocore.exceptions import ClientError
+
+try:
+    import termios
+except ImportError:
+    # Only a POSIX system has it: on another, `ask_code` refuses before it asks.
+    termios = None
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -402,7 +407,8 @@ TERMINATED = "terminated"
 NOT_TERMINATED = ("pending", "running", "shutting-down", "stopping", "stopped")
 
 # The signals that end a script, each after its hosts.
-SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+# SIGHUP is a POSIX system's: where the system has none, the two others are taken.
+SIGNALS = (signal.SIGINT, signal.SIGTERM, *((signal.SIGHUP,) if hasattr(signal, "SIGHUP") else ()))
 
 # The id under which the module, run alone, launches its one host.
 CHECK = "fixture"
@@ -747,7 +753,10 @@ def answered_within(call: Callable[[], Any], seconds: float) -> Any:
 def ask_code(_asked: object = None) -> str:
     """Ask for an MFA code on the terminal, with `MFA_PROMPT` and with what is typed hidden. It
     stands in for the SDK's own prompt, which it is given and does not use: that one names the
-    device. Refuses, before it asks, without a terminal whose echo it has turned off."""
+    device. Refuses, before it asks, without a terminal whose echo it has turned off: so on a
+    system that is not POSIX, which has no such terminal."""
+    if termios is None:
+        raise Refused(Refusal.NO_HIDDEN_ENTRY)
     try:
         terminal = os.open(TERMINAL, os.O_RDWR | os.O_NOCTTY)
     except OSError:
@@ -1582,11 +1591,14 @@ class Script:
         """The script's temporary folder, made at its first use, for its owner alone. No signal is
         taken between its making and its record: the ending removes what the script recorded."""
         if self.folder is None:
-            held = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+            # Only a POSIX system holds signals back: on another, the folder is made without it.
+            masks = hasattr(signal, "pthread_sigmask")
+            held = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS) if masks else None
             try:
                 self.folder = Path(tempfile.mkdtemp(prefix=f"{NAME}-"))
             finally:
-                signal.pthread_sigmask(signal.SIG_SETMASK, held)
+                if held is not None:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, held)
         return self.folder
 
     def _push(self, host: Host, pair: KeyPair) -> tuple[bool, str | None]:

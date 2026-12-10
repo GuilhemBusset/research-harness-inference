@@ -1,8 +1,9 @@
 """The records of the spikes run by hand (`spikes/hosts_record.py`): the format a record is written
 in, what a record refuses, a run replaced, the runs a spike waits for, the uncommitted spikes that
 stop a script and a record,
-and the record kept whole by a write that fails or that overlaps another. The checkout is a
-temporary git repository; no number here is a measurement.
+and the record kept whole by a write that fails or that overlaps another, and the module on a
+system that is not POSIX, as S13's client run needs it on Windows. The checkout is a temporary git
+repository; no number here is a measurement.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import py_compile
 import resource
 import signal
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, date, datetime
@@ -347,3 +349,28 @@ def test_overlapping_writes_keep_each_run(checkout: Path) -> None:
     assert measurement_format().file_problems(path.read_text(encoding="utf-8"), path.name) == []
     assert sorted(run["run"] for run in record["runs"]) == labels
     assert sorted(row["labels"]["run"] for row in record["rows"]) == labels
+
+
+def test_a_system_that_is_not_posix_starts_and_records(checkout: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Windows, where S13's client run records: there is no `fcntl`, and Python names the source
+    # of a bytecode file with the system's separator, where git names every file with `/`.
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    spec = importlib.util.spec_from_file_location("hosts_record_on_windows", REPO / "spikes" / "hosts_record.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    source_from_cache = importlib.util.source_from_cache
+    monkeypatch.setattr(importlib.util, "source_from_cache", lambda path: source_from_cache(path).replace("/", "\\"))
+    monkeypatch.setattr(os, "sep", "\\")
+
+    # The bytecode Python keeps of the tracked script stops nothing there either.
+    assert git(checkout, "ls-files", "--others", "--", "spikes").strip().endswith(".pyc")
+    module.require_committed(checkout)
+    spike = module.Spike(SPIKE.id, SPIKE.pass_condition, enumerations=SPIKE.enumerations, patterns=SPIKE.patterns)
+    path = module.record_run(spike, "windows", "pass", [module.Row("scp", True)], checkout=checkout)
+    assert [(run["run"], run["verdict"]) for run in record_of(path)["runs"]] == [("windows", "pass")]
+    # An untracked script still stops it.
+    (checkout / "spikes" / "new_s13.py").write_text("# not committed\n", encoding="utf-8")
+    with pytest.raises(module.Refused):
+        module.require_committed(checkout)
