@@ -23,9 +23,11 @@ nothing of the image listens. It prints `listening` once it accepts connections 
 process of its own behind, which runs until the host ends. A probe is one command on a host,
 through the module's connection (`PROBE`): one TCP connection to an address or a name and a port,
 bounded by `PROBE_SECONDS`, which prints one word, `connected`, `refused` or `timed_out`, and
-nothing else. A security group drops what it does not admit, so a closed path times out, and a
-refusal means the packet reached the target's system: a row `reached` is true for the first two
-words and false for the third. A probe that printed no word was not tried.
+nothing else. The bound holds the whole probe, the resolution of a name too: a name that did not
+resolve within it was sent no packet, so that probe prints no word. A security group drops what it
+does not admit, so a closed path times out, and a refusal means the packet reached the target's
+system: a row `reached` is true for the first two words and false for the third. A probe that
+printed no word was not tried.
 
 | Target | From | To | Ports |
 | --- | --- | --- | --- |
@@ -41,9 +43,11 @@ imports the CDK: `tests/unit/spikes/test_s16.py` holds the copies equal. The scr
 target with the owner's credentials when it runs and holds it in memory only: the hosts' private
 addresses and their VPC from EC2; the internal load balancer as the one load balancer of scheme
 `internal` in that VPC; the pool instance by its tag; the tasks' private addresses from ECS, each
-of a task that is running and whose interface is in a subnet of the VPC. A target that AWS does
-not show is not tried and has no row. Where several tasks answer, the row of a port is true when
-any of them was reached, and false only when every one of them timed out.
+of a task whose last status is running, whether or not ECS was asked to stop it, and whose
+interface is in a subnet of the VPC. A target that AWS does not show is not tried and has no row,
+and neither is a host whose listener did not start: every other probe is still run. Where several
+tasks answer, the row of a port is true when any of them was reached, and false only when every
+one of them timed out.
 
 **The channels.** One command on host 1 reads the role's credentials from the instance metadata
 service, with a token, as any process on the host can (`CREDENTIALS`). They are held in this
@@ -61,7 +65,8 @@ any other status from 400 to 499 but the one of a throttled request, and no row 
 Host 1's own channels are the control that the request is the agent's: when one is not granted,
 the request on host 3 of that channel is not tried. The answer's body, which holds a token when a
 channel is granted, is never read, and neither is what `StartSession` answered beyond the
-session's ID. The sessions are ended.
+session's ID. The sessions are ended: no signal is taken between the start of a session and its
+record, nor while the sessions are ended, so an interrupted run ends each one before it stops.
 
 **The drained seat.** The fixture has no table, so no seat is held or freed: "drained" is what the
 sweeper will wait for before it frees one (sections 5.1 and 6.5). The script ends host 3, the only
@@ -69,7 +74,8 @@ host of seat 2, and reads every page of EC2's network interfaces whose group is 
 `READ_EVERY` seconds, until a read shows none: `seconds_until_no_interface`, from the call that
 ended host 3 to that read. It reads again no sooner than `SECOND_READ_AFTER` seconds later:
 `interfaces_at_the_second_read`. A read that fails or does not return every page is no read, and
-is taken again.
+is taken again: a page is one answer that holds the list of interfaces, and the last one is the
+one with no token for a next.
 
 **The verdict** (`verdict_of`). `fail` when a `same_seat` row is false, another `reached` row is
 true, a channel of the other host is granted, or the second read counts an interface. `pass` when
@@ -77,7 +83,8 @@ every row of the table is there and as expected, both own channels are granted a
 channel is, and the second read counts none. Otherwise `pending`, with the reason `not measured`: a
 target, a channel or the second read was not tried. The run `isolation` is written to
 `docs/measurements/s16.md` with `hosts_record.record_run`, and takes the place of an earlier one.
-A run that was interrupted, or that `hosts_fixture` refused before any launch, writes nothing.
+A run that was interrupted, or that `hosts_fixture` refused before any launch, writes nothing. A
+record that could not be written is said in a fixed sentence, with the class of the error.
 
 **What is printed** (section 10): the sentences of this file and of `hosts_fixture`, the targets'
 names, ports, outcomes and numbers. No address, name, instance ID, session ID, credential or
@@ -90,12 +97,14 @@ from __future__ import annotations
 import argparse
 import json
 import shlex
+import signal
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NoReturn
 
@@ -105,11 +114,11 @@ from botocore.credentials import Credentials
 
 import hosts_fixture
 import hosts_record
-from hosts_fixture import CALL_ERRORS, EnrolCause, Interrupted, LaunchEnded, Outcome, say
+from hosts_fixture import CALL_ERRORS, SIGNALS, EnrolCause, Interrupted, LaunchEnded, Outcome, say
 from hosts_record import Row, Spike
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
     from pathlib import Path
 
 NAME = "s16_isolation"
@@ -163,14 +172,26 @@ REACHED = (CONNECTED, REFUSED)
 LISTENING = "listening"
 
 # What a probe runs on a host: one connection to the first address of `argv[1]`, a name or an
-# address, on the port `argv[2]`, within `argv[3]` seconds. Any other end prints no word.
+# address, on the port `argv[2]`, within `argv[3]` seconds, which hold the resolution of a name too.
+# The resolver takes no bound of its own, so it runs on a thread the probe waits for and no longer:
+# a name with no address by then was sent no packet, and the probe ends with no word, as any other
+# end does.
 PROBE = """\
-import socket, sys
-found = socket.getaddrinfo(sys.argv[1], int(sys.argv[2]), type=socket.SOCK_STREAM)[0]
-tried = socket.socket(found[0], found[1])
-tried.settimeout(float(sys.argv[3]))
+import os, socket, sys, threading, time
+until = time.monotonic() + float(sys.argv[3])
+found = []
+def resolve():
+    found.extend(socket.getaddrinfo(sys.argv[1], int(sys.argv[2]), type=socket.SOCK_STREAM))
+resolver = threading.Thread(target=resolve, daemon=True)
+resolver.start()
+resolver.join(until - time.monotonic())
+left = until - time.monotonic()
+if not found or left <= 0:
+    os._exit(1)
+tried = socket.socket(found[0][0], found[0][1])
+tried.settimeout(left)
 try:
-    tried.connect(found[4])
+    tried.connect(found[0][4])
 except ConnectionRefusedError:
     print("refused")
 except TimeoutError:
@@ -237,6 +258,7 @@ NOT_MEASURED = "not measured"
 NOT_TRIED = "not tried"
 NOT_SHOWN = "not shown"
 NO_HOSTS = "The three hosts did not all start and enrol: nothing is tried."
+NOT_WRITTEN = "the record could not be written"
 NO_ARGUMENT = "s16_isolation takes no argument: run it with none, or with --help."
 
 SPIKE = Spike(
@@ -349,8 +371,9 @@ def pages(method: Callable[..., Any], key: str, asks: str, answers: str, **argum
             return
 
 
-def placed(ec2: Any, hosts: Sequence[hosts_fixture.Host]) -> tuple[list[str], str]:
-    """Each host's private address, in the hosts' order, and the seats' VPC, which is theirs."""
+def placed(ec2: Any, hosts: Sequence[hosts_fixture.Host]) -> tuple[list[str | None], str | None]:
+    """Each host's private address, in the hosts' order, and the seats' VPC, which is theirs. None
+    for an address EC2 does not show, and for the VPC when it shows none of the hosts."""
     reservations = hosts_fixture.pages(
         ec2.describe_instances, "Reservations", InstanceIds=[host.instance for host in hosts]
     )
@@ -359,12 +382,9 @@ def placed(ec2: Any, hosts: Sequence[hosts_fixture.Host]) -> tuple[list[str], st
         for reservation in reservations
         for instance in reservation.get("Instances", [])
     }
-    try:
-        addresses = [found[host.instance]["PrivateIpAddress"] for host in hosts]
-        network = found[hosts[0].instance]["VpcId"]
-    except LookupError:
-        raise NotTried from None
-    return addresses, network
+    shown = [found.get(host.instance, {}) for host in hosts]
+    network = next((held["VpcId"] for held in shown if held.get("VpcId")), None)
+    return [held.get("PrivateIpAddress") or None for held in shown], network
 
 
 def internal_load_balancer(elb: Any, network: str) -> list[str]:
@@ -398,7 +418,8 @@ def pool_instance(ec2: Any) -> list[str]:
 
 def tasks(ecs: Any, ec2: Any, network: str) -> list[str]:
     """The private address of every running ECS task whose network interface is in a subnet of
-    the VPC."""
+    the VPC. Running is the task's last status: one that ECS was asked to stop, and that has not
+    stopped yet, is listed under the other desired status."""
     subnets = {
         subnet.get("SubnetId")
         for subnet in hosts_fixture.pages(
@@ -407,9 +428,13 @@ def tasks(ecs: Any, ec2: Any, network: str) -> list[str]:
     }
     addresses: set[str] = set()
     for cluster in pages(ecs.list_clusters, "clusterArns", "nextToken", "nextToken"):
-        listed = list(
-            pages(ecs.list_tasks, "taskArns", "nextToken", "nextToken", cluster=cluster, desiredStatus="RUNNING")
-        )
+        listed = [
+            task
+            for desired in ("RUNNING", "STOPPED")
+            for task in pages(
+                ecs.list_tasks, "taskArns", "nextToken", "nextToken", cluster=cluster, desiredStatus=desired
+            )
+        ]
         # ECS describes a hundred tasks at most in one call.
         for start in range(0, len(listed), 100):
             for task in ecs.describe_tasks(cluster=cluster, tasks=listed[start : start + 100]).get("tasks", []):
@@ -459,6 +484,17 @@ def granted(status: int) -> bool | None:
     if status == CREATED:
         return True
     return False if 400 <= status < 500 and status != THROTTLED else None
+
+
+@contextmanager
+def unsignalled() -> Generator[None]:
+    """No signal `hosts_fixture` takes is taken inside the block: one that arrives there is taken
+    when the block ends, and interrupts the run then."""
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
 
 
 def attempt(name: str, step: Callable[[], object]) -> None:
@@ -521,20 +557,30 @@ class Run:
     def probes(self) -> None:
         ec2 = self.script.clients.ec2
         addresses, network = placed(ec2, self.hosts)
-        for host in (1, 2):
-            if word_of(self._run(host, LISTENER_COMMAND)) != LISTENING:
-                say("listener: not started")
+        listening = {host: word_of(self._run(host, LISTENER_COMMAND)) == LISTENING for host in (1, 2)}
+        say(f"listeners: {sum(listening.values())} of {len(listening)} started")
+        # What one target lacks, an address EC2 does not show or a listener that did not start,
+        # leaves the other targets as they are.
+        for target, source, to in ((SAME_SEAT, 0, 1), (OTHER_SEAT, 0, 2), (FROM_OTHER_SEAT, 2, 1)):
+            if listening[to]:
+                self._try(target, source, [address for address in (addresses[to],) if address])
+            else:
+                say(f"{target}: {NOT_TRIED}")
+
+        def seats_network() -> str:
+            # The load balancer and the tasks are those of the seats' VPC: not tried when EC2 showed none.
+            if network is None:
                 raise NotTried
-        say("listeners: 2 started")
-        self._try(SAME_SEAT, 0, [addresses[1]])
-        self._try(OTHER_SEAT, 0, [addresses[2]])
-        self._try(FROM_OTHER_SEAT, 2, [addresses[1]])
+            return network
+
         attempt(
             INTERNAL_LOAD_BALANCER,
-            lambda: self._try(INTERNAL_LOAD_BALANCER, 0, internal_load_balancer(self.session.client("elbv2"), network)),
+            lambda: self._try(
+                INTERNAL_LOAD_BALANCER, 0, internal_load_balancer(self.session.client("elbv2"), seats_network())
+            ),
         )
         attempt(POOL_INSTANCE, lambda: self._try(POOL_INSTANCE, 0, pool_instance(ec2)))
-        attempt(TASK, lambda: self._try(TASK, 0, tasks(self.session.client("ecs"), ec2, network)))
+        attempt(TASK, lambda: self._try(TASK, 0, tasks(self.session.client("ecs"), ec2, seats_network())))
 
     def _try(self, target: str, source: int, addresses: Sequence[str]) -> None:
         """Probe a target from a host on each of its ports: every address AWS showed of it. A port
@@ -563,26 +609,30 @@ class Run:
             for channel in (CONTROL, DATA):
                 attempt(f"channel {channel}", lambda channel=channel: self._ask(channel, credentials, ssm, sessions))
         finally:
-            left = 0
-            for session in sessions:
-                try:
-                    ssm.terminate_session(SessionId=session)
-                except CALL_ERRORS:
-                    left += 1
-            say(f"sessions: {len(sessions) - left} ended" + (f", {left} not ended" if left else ""))
+            # A signal that arrives while the sessions are ended waits until each one is.
+            with unsignalled():
+                left = 0
+                for session in sessions:
+                    try:
+                        ssm.terminate_session(SessionId=session)
+                    except CALL_ERRORS:
+                        left += 1
+                say(f"sessions: {len(sessions) - left} ended" + (f", {left} not ended" if left else ""))
 
     def _ask(self, channel: str, credentials: Credentials, ssm: Any, sessions: list[str]) -> None:
         """Ask for a channel of host 1, and then of host 3 only if host 1's was granted."""
         for host, label in ((self.hosts[0], OWN), (self.hosts[2], OTHER)):
             of = host.instance
             if channel == DATA:
-                # Only the session's ID is taken of the answer: its address and its token are not read.
-                of = ssm.start_session(
-                    Target=host.instance,
-                    DocumentName=hosts_fixture.SSH_DOCUMENT,
-                    Parameters={name: list(values) for name, values in hosts_fixture.SSH_PARAMETERS.items()},
-                )["SessionId"]
-                sessions.append(of)
+                # Only the session's ID is taken of the answer: its address and its token are not
+                # read. No signal is taken between the session's start and its record.
+                with unsignalled():
+                    of = ssm.start_session(
+                        Target=host.instance,
+                        DocumentName=hosts_fixture.SSH_DOCUMENT,
+                        Parameters={name: list(values) for name, values in hosts_fixture.SSH_PARAMETERS.items()},
+                    )["SessionId"]
+                    sessions.append(of)
             request = channel_request(channel, of, region=self.session.region_name, credentials=credentials)
             answer = granted(self.send(*request))
             say(f"channel {channel} {label}: {NO_ANSWER if answer is None else GRANTED if answer else NOT_GRANTED}")
@@ -595,14 +645,26 @@ class Run:
 
     def _interfaces(self) -> int | None:
         """One read of the network interfaces in seat 2's group: how many every page holds
-        together, or None for a read that failed or did not return every page."""
+        together, or None for a read that failed or did not return every page. A page is an answer
+        that holds the list, and the read is whole at the one that gives no token for a next: an
+        answer with no list, or with a token it gave before, is neither."""
+        count, token, asked = 0, None, set()
         try:
-            listed = hosts_fixture.pages(
-                self.script.clients.ec2.describe_network_interfaces,
-                "NetworkInterfaces",
-                Filters=[{"Name": "group-id", "Values": [self.script.fixture.seats[SEATS[2]]]}],
-            )
-            return sum(1 for _ in listed)
+            while True:
+                answer = self.script.clients.ec2.describe_network_interfaces(
+                    Filters=[{"Name": "group-id", "Values": [self.script.fixture.seats[SEATS[2]]]}],
+                    **({"NextToken": token} if token else {}),
+                )
+                held = answer.get("NetworkInterfaces")
+                if not isinstance(held, list):
+                    return None
+                count += len(held)
+                token = answer.get("NextToken")
+                if not token:
+                    return count
+                if token in asked:
+                    return None
+                asked.add(token)
         except CALL_ERRORS:
             return None
 
@@ -695,6 +757,10 @@ def main(
         hosts_record.record_run(SPIKE, RUN, verdict, measured.rows(), reason=reason, checkout=checkout)
     except hosts_record.Refused as refusal:
         say(f"not recorded: {refusal}")
+        return 2
+    except CALL_ERRORS as error:
+        # The words of an error of the file system name a path: only its class is printed.
+        say(f"not recorded: {NOT_WRITTEN} ({type(error).__name__})")
         return 2
     say(f"recorded in {RECORD.as_posix()}")
     return 0 if verdict == "pass" and not script.left else 1

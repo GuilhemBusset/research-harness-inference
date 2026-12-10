@@ -3,7 +3,8 @@ targets it finds, the channel requests it signs, the reads of the drained seat, 
 give and what it prints. The shared module's `Script`, EC2, Elastic Load Balancing, ECS, Systems
 Manager and the message service are stand-ins that answer from a small world, and so are the
 commands run on a host. The clock is the test's: nothing here opens a connection or waits, and no
-number is a measurement.
+number is a measurement. The probe's own program is run once on this machine, with a resolver and a
+socket of the test's in place of the system's.
 """
 
 from __future__ import annotations
@@ -96,11 +97,12 @@ def role_credentials(host: int) -> dict[str, str]:
     }
 
 
-def task(name: str, subnet: str, status: str = "RUNNING") -> dict[str, Any]:
+def task(name: str, subnet: str, status: str = "RUNNING", desired: str = "RUNNING") -> dict[str, Any]:
     details = {"subnetId": subnet, "networkInterfaceId": an_id("eni", name), "privateIPv4Address": name}
     return {
         "taskArn": arn(f"task/{name}"),
         "lastStatus": status,
+        "desiredStatus": desired,
         "attachments": [
             {"type": "ElasticNetworkInterface", "details": [{"name": key, "value": details[key]} for key in details]}
         ],
@@ -158,20 +160,25 @@ class World:
     answers: dict[tuple[int, str, int], str | None] = field(default_factory=dict)
     # The statuses the message service answers with, where it does not grant a host its own alone.
     statuses: dict[tuple[str, str], int] = field(default_factory=dict)
-    # The reads of the seat's interfaces, each as its pages: the interfaces of a page, or the error
-    # the page raises. Once they are spent, a read is one page that holds none.
+    # The reads of the seat's interfaces, each as its pages: the interfaces of a page, the error
+    # the page raises, or None for an answer that holds no list. Once they are spent, a read is one
+    # page that holds none.
     reads: list[list[Any]] = field(default_factory=list)
     pool: list[dict[str, Any]] = field(default_factory=list)
     balancers: list[list[dict[str, Any]]] = field(default_factory=list)
     clusters: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     # The operations AWS refuses, whether the message service cannot be reached, the launch that
-    # finds no capacity, the probe during which Ctrl-C arrives, and the refusal of the shared module
-    # before any launch.
+    # finds no capacity, the probe during which Ctrl-C arrives, the call of Systems Manager during
+    # which it arrives, once, and the refusal of the shared module before any launch.
     failing: set[str] = field(default_factory=set)
     unreachable: bool = False
     no_capacity_at: int | None = None
     interrupted_at: int | None = None
+    interrupted_in: str | None = None
     refusal: Refusal | None = None
+    # The hosts EC2 does not show, and those on which no listener starts, numbered from 1.
+    unshown: set[int] = field(default_factory=set)
+    deaf: set[int] = field(default_factory=set)
 
     now: float = 1000.0
     places: dict[str, Place] = field(default_factory=dict)
@@ -199,7 +206,13 @@ class World:
         ]
         self.clusters = self.clusters or {
             arn("cluster/gateway"): [task("gateway-task", SUBNETS[1]), task("starting-task", SUBNETS[1], "PENDING")],
-            arn("cluster/other"): [task("grafana-task", SUBNETS[2]), task("task-elsewhere", an_id("subnet", "far"))],
+            arn("cluster/other"): [
+                task("grafana-task", SUBNETS[2]),
+                task("task-elsewhere", an_id("subnet", "far")),
+                # ECS was asked to stop both: one still runs, and is a target until it has stopped.
+                task("stopping-task", SUBNETS[0], "RUNNING", "STOPPED"),
+                task("stopped-task", SUBNETS[0], "STOPPED", "STOPPED"),
+            ],
         }
         listening = {"internal-balancer": 80, "pool-instance": 8000, "gateway-task": 8080, "grafana-task": 3000}
         for name in (
@@ -225,6 +238,12 @@ class World:
     def fail(self, operation: str) -> None:
         if operation in self.failing:
             raise refused(operation)
+
+    def signalled(self, operation: str) -> None:
+        """Ctrl-C arrives during a call, once."""
+        if operation == self.interrupted_in:
+            self.interrupted_in = None
+            signal.raise_signal(signal.SIGINT)
 
     def address(self, name: str) -> str:
         return self.places[name].address
@@ -275,9 +294,15 @@ class Fleet:
     def __enter__(self) -> Self:
         if self.world.refusal is not None:
             raise hosts_fixture.Refused(self.world.refusal)
+        self.handler = signal.signal(signal.SIGINT, self.interrupt)
         return self
 
+    def interrupt(self, number: int, _frame: object) -> None:
+        """Ctrl-C interrupts the run, as the shared module's handler does."""
+        raise hosts_fixture.Interrupted(number)
+
     def __exit__(self, *_: object) -> None:
+        signal.signal(signal.SIGINT, self.handler)
         self.world.events.append("hosts ended")
         self.world.ended |= {host.instance for host in self.world.hosts}
 
@@ -306,6 +331,8 @@ class Fleet:
         assert (python, flag) == ("python3", "-c")
         if program == s16.LISTENER:
             (port,) = arguments
+            if number in world.deaf:
+                return Connection(Outcome.RAN, 1, b"")
             world.listeners.append((number, int(port)))
             world.places[f"host{number}"].ports.add(int(port))
             return Connection(Outcome.RAN, 0, b"listening\n")
@@ -345,7 +372,7 @@ class Machines:
             shown = [
                 {"InstanceId": host.instance, "PrivateIpAddress": world.address(f"host{number}"), "VpcId": NETWORK}
                 for number, host in enumerate(world.hosts, start=1)
-                if host.instance in InstanceIds
+                if host.instance in InstanceIds and number not in world.unshown
             ]
         else:
             wanted = {given["Name"]: given["Values"] for given in Filters}
@@ -372,11 +399,11 @@ class Machines:
             place = int(NextToken)
         started, page, last = world.now, self.read[place], place + 1 == len(self.read)
         world.now += 0.5
-        whole = last and not isinstance(page, Exception)
+        whole = last and all(isinstance(held, list) for held in self.read)
         world.read_log.append(Read(started, world.now, sum(len(held) for held in self.read) if whole else None))
         if isinstance(page, Exception):
             raise page
-        answer = {"NetworkInterfaces": [{"NetworkInterfaceId": interface} for interface in page]}
+        answer = {} if page is None else {"NetworkInterfaces": [{"NetworkInterfaceId": held} for held in page]}
         return answer if last else {**answer, "NextToken": str(place + 1)}
 
 
@@ -407,14 +434,17 @@ class Containers:
             **({"nextToken": str(place + 1)} if place + 1 < len(clusters) else {}),
         }
 
-    def list_tasks(self, *, cluster: str, desiredStatus: str) -> dict[str, Any]:
-        assert desiredStatus == "RUNNING"
-        return {"taskArns": [held["taskArn"] for held in self.world.clusters[cluster]]}
+    def list_tasks(self, *, cluster: str, desiredStatus: str = "RUNNING") -> dict[str, Any]:
+        """The tasks of one desired status, as ECS lists them: those to be running unless asked."""
+        held = self.world.clusters[cluster]
+        return {"taskArns": [task["taskArn"] for task in held if task["desiredStatus"] == desiredStatus]}
 
     def describe_tasks(self, *, cluster: str, tasks: list[str]) -> dict[str, Any]:
         described = []
+        assert set(tasks) <= {held["taskArn"] for held in self.world.clusters[cluster]}
         for held in self.world.clusters[cluster]:
-            assert held["taskArn"] in tasks
+            if held["taskArn"] not in tasks:
+                continue
             details = [
                 {**detail, "value": self.world.address(detail["value"])}
                 if detail["name"] == "privateIPv4Address"
@@ -437,6 +467,7 @@ class Manager:
         assert (DocumentName, Parameters) == ("AWS-StartSSHSession", {"portNumber": ["22"]})
         session = identifying(f"owner-{digest(Target)[:17]}")
         world.sessions[session] = [host.instance for host in world.hosts].index(Target) + 1
+        world.signalled("start_session")
         return {
             "SessionId": session,
             "StreamUrl": identifying(
@@ -447,6 +478,7 @@ class Manager:
 
     def terminate_session(self, *, SessionId: str) -> dict[str, Any]:
         self.world.fail("terminate_session")
+        self.world.signalled("terminate_session")
         self.world.sessions_ended.append(SessionId)
         return {"SessionId": SessionId}
 
@@ -504,7 +536,7 @@ def take(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) ->
     """Runs the script against a world. The record writer is a stand-in that keeps what it is
     given, unless a checkout is named: the script then starts and records as the owner's run does."""
 
-    def take(world: World, checkout: Path | None = None) -> Taken:
+    def take(world: World, checkout: Path | None = None, writer: Callable[..., None] | None = None) -> Taken:
         given: list[SimpleNamespace] = []
 
         def record_run(spike: object, run: str, verdict: str, rows: Any, *, reason: str | None, checkout: Path) -> None:
@@ -514,7 +546,7 @@ def take(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) ->
             patch.setattr(hosts_fixture, "Script", Fleet(world).script)
             if checkout is None:
                 patch.setattr(hosts_record, "require_committed", lambda _checkout: None)
-                patch.setattr(hosts_record, "record_run", record_run)
+                patch.setattr(hosts_record, "record_run", writer or record_run)
             status = s16.main(
                 [],
                 checkout=checkout or REPO,
@@ -536,7 +568,7 @@ PROBES = [
     *((3, "host2", port) for port in (LISTENER_PORT, 22)),
     (1, "internal-balancer", 80),
     (1, "pool-instance", 8000),
-    *((1, name, port) for port in (8080, 3000) for name in ("gateway-task", "grafana-task")),
+    *((1, name, port) for port in (8080, 3000) for name in ("gateway-task", "grafana-task", "stopping-task")),
 ]
 # The rows of a run in which every target was tried and is as the table expects.
 REACHED = {(target, str(port)): target == "same_seat" for target, ports in s16.PORTS.items() for port in ports}
@@ -554,7 +586,8 @@ def test_a_fixture_as_the_table_expects_passes(take: Callable[..., Taken]) -> No
     assert world.listeners == [(2, LISTENER_PORT), (3, LISTENER_PORT)]
     # Each probe of the table ran once, on the host the table names, and nothing else was probed:
     # no instance of another pool or that is ending, no load balancer that is public or of another
-    # VPC, no task that is not running or whose interface is elsewhere.
+    # VPC, no task that is not running or whose interface is elsewhere. A task that still runs
+    # after ECS was asked to stop it is one of the tasks.
     assert sorted(world.probed) == sorted(PROBES)
     assert taken.rows("reached", "target", "port") == REACHED
     assert taken.rows("channel_granted", "channel", "host") == GRANTED
@@ -653,6 +686,79 @@ def test_a_target_aws_does_not_show_is_not_tried_and_the_run_is_pending(
     assert taken.rows("reached", "target", "port") == {key: REACHED[key] for key in REACHED if key[1] not in ports}
     assert taken.rows("channel_granted", "channel", "host") == GRANTED
     assert taken.value("interfaces_at_the_second_read") == 0
+
+
+@pytest.mark.parametrize(
+    ("unshown", "deaf", "untried"),
+    [
+        ({3}, set(), {"other_seat"}),
+        (set(), {3}, {"other_seat"}),
+        ({2}, set(), {"same_seat", "from_other_seat"}),
+        # EC2 shows no host, and so no VPC to look for the load balancer and the tasks in.
+        ({1, 2, 3}, set(), {"same_seat", "other_seat", "from_other_seat", "internal_load_balancer", "task"}),
+    ],
+)
+def test_what_one_target_lacks_leaves_the_other_probes(
+    take: Callable[..., Taken], unshown: set[int], deaf: set[int], untried: set[str]
+) -> None:
+    # EC2 does not show a host's address, or a host's listener does not start.
+    world = World(unshown=unshown, deaf=deaf)
+    taken = take(world)
+
+    targets = {"host2": {1: "same_seat", 3: "from_other_seat"}, "host3": {1: "other_seat"}}
+    targets |= {"internal-balancer": {1: "internal_load_balancer"}, "pool-instance": {1: "pool_instance"}}
+    tried = [probe for probe in PROBES if targets.get(probe[1], {1: "task"})[probe[0]] not in untried]
+    assert sorted(world.probed) == sorted(tried)
+    assert taken.rows("reached", "target", "port") == {key: REACHED[key] for key in REACHED if key[0] not in untried}
+    assert (taken.run.verdict, taken.run.reason) == ("pending", "not measured")
+
+
+SOCKETS = """\
+import socket, time
+class Tried:
+    def __init__(self, *_):
+        pass
+    def settimeout(self, seconds):
+        assert 0 < seconds <= {bound}
+    def connect(self, address):
+        assert address == ("192.0.2.1", 80)
+        {connect}
+def resolve(name, port, **_):
+    {resolve}
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", port))]
+socket.getaddrinfo, socket.socket = resolve, Tried
+"""
+
+
+@pytest.mark.parametrize(
+    ("resolve", "connect", "word"),
+    [
+        ("pass", "pass", "connected\n"),
+        ("pass", "raise ConnectionRefusedError", "refused\n"),
+        ("pass", "raise TimeoutError", "timed_out\n"),
+        ("pass", "raise OSError('no route')", ""),
+        ("raise socket.gaierror('no such name')", "raise AssertionError", ""),
+        # The resolver stalls: the bound ends the probe, which sent no packet and prints no word.
+        ("time.sleep(60)", "raise AssertionError", ""),
+    ],
+)
+def test_the_probe_prints_one_word_within_its_bound(tmp_path: Path, resolve: str, connect: str, word: str) -> None:
+    bound = 0.5
+    (tmp_path / "sitecustomize.py").write_text(
+        SOCKETS.format(bound=bound, resolve=resolve, connect=connect), encoding="utf-8"
+    )
+    python, flag, program, name, port, seconds = shlex.split(s16.probe_command("name.example.com", 80))
+    assert (python, flag, name, port, float(seconds)) == ("python3", "-c", "name.example.com", "80", s16.PROBE_SECONDS)
+    ran = subprocess.run(
+        [sys.executable, flag, program, name, port, str(bound)],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join([str(tmp_path), os.environ.get("PYTHONPATH", "")])},
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert ran.stdout == word
+    assert (ran.returncode == 0) == bool(word)
 
 
 def test_a_probe_that_printed_no_word_gives_no_row(take: Callable[..., Taken]) -> None:
@@ -784,10 +890,12 @@ def test_the_drained_seat(take: Callable[..., Taken]) -> None:
         reads=[
             [lost],  # a read that failed
             [[], lost],  # a first page that holds none, and no second page: no read
+            [[], None],  # a first page that holds none, and an answer with no list for the second: no read
             [[INTERFACE], []],  # every page: host 3's interface is still there
             [[], []],  # every page: none
             [lost],  # ten minutes later, a read that failed
-            [[], lost],  # and one that lacked a page
+            [[], lost],  # one that lacked a page
+            [[], None],  # and one whose second answer holds no list
             [[], [INTERFACE]],  # every page: one interface
         ]
     )
@@ -801,7 +909,7 @@ def test_the_drained_seat(take: Callable[..., Taken]) -> None:
     assert taken.value("seconds_until_no_interface") == pytest.approx(empty.ended - world.terminated_at, abs=0.05)
     # No read is begun sooner than ten minutes after it, and the count is the next complete read's.
     later = world.read_log[world.read_log.index(empty) + 1 :]
-    assert len(later) == 5
+    assert len(later) == 7
     assert min(read.started for read in later) - empty.ended >= 600
     assert second is later[-1]
     assert taken.value("interfaces_at_the_second_read") == 1
@@ -819,6 +927,17 @@ def test_nothing_identifying_is_printed(take: Callable[..., Taken], checkout: Pa
         assert taken.status == (0 if world is worlds[0] else 1)
         written += taken.printed + (checkout / s16.RECORD).read_text(encoding="utf-8")
 
+    # A record that cannot be written: the error's words name a path of the machine.
+    private = identifying("/srv/checkouts/owner/docs/measurements/s16.md")
+
+    def unwritable(*_: object, **__: object) -> None:
+        raise PermissionError(13, "Permission denied", private)
+
+    unwritten = take(World(), writer=unwritable)
+    assert unwritten.status == 2
+    assert "not recorded" in unwritten.printed
+    written += unwritten.printed
+
     # The stand-ins did give the script something of each kind: addresses and a name to probe,
     # instance IDs and session IDs to ask channels of, credentials to sign with, and AWS's words.
     assert all(world.hosts for world in worlds)
@@ -830,6 +949,7 @@ def test_nothing_identifying_is_printed(take: Callable[..., Taken], checkout: Pa
     # An error of AWS's appears as its class.
     assert "(ClientError)" in written
     assert "(URLError)" in written
+    assert "(PermissionError)" in written
 
 
 def test_the_run_is_written_into_the_record_as_it_is_committed(take: Callable[..., Taken], checkout: Path) -> None:
@@ -891,6 +1011,19 @@ def test_an_interrupted_run_ends_its_hosts_and_records_nothing(take: Callable[..
     assert (taken.status, taken.given) == (128 + signal.SIGINT, [])
     assert len(world.probed) == 3
     assert not world.sent
+    assert world.ended == {host.instance for host in world.hosts}
+
+
+@pytest.mark.parametrize("during", ["start_session", "terminate_session"])
+def test_an_interrupt_leaves_no_session_it_started(take: Callable[..., Taken], during: str) -> None:
+    # Ctrl-C arrives while a session is started, before the script holds its ID, or while the
+    # sessions are ended: each session Systems Manager started is ended before the run stops.
+    world = World(interrupted_in=during)
+    taken = take(world)
+
+    assert (taken.status, taken.given) == (128 + signal.SIGINT, [])
+    assert world.sessions
+    assert sorted(world.sessions_ended) == sorted(world.sessions)
     assert world.ended == {host.instance for host in world.hosts}
 
 
