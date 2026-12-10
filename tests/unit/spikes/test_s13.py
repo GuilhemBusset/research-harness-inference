@@ -19,8 +19,9 @@ value: a session, a credential, an instance or a key. The tests compare digests,
 no file holds any of those values (`test_nothing_identifying_is_printed`). The values themselves
 are made when the tests run, and reach the three programs through their environment.
 
-The run `linux` is driven whole through the same stand-ins, with `scp` as a fourth program. The
-stand-in plugin then also stands for the service that opens a data channel: it relays only for a
+The run `linux` is driven whole through the same stand-ins, with `scp` as a fourth program, and
+with no socket: this machine's loopback has stand-ins too (`take`), a port that is only a number
+and a fetch that reads what the stand-in `ssh` forwarded to that port. The stand-in plugin then also stands for the service that opens a data channel: it relays only for a
 session that `StartSession` answered with, with its own address and token, that was not ended,
 and, when it holds a session's credentials, that those credentials started (`lax` turns that off).
 The connect role's credentials are answered each other call with the code the world gives it
@@ -35,6 +36,7 @@ leaves.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import json
@@ -89,7 +91,7 @@ from test_hosts_fixture import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Generator, Iterator
 
 REPO = Path(__file__).resolve().parents[3]
 # The variable that tells every stand-in, in whatever process, how the account and the host behave.
@@ -308,20 +310,15 @@ else:
         sys.stderr.write('Authenticated to rhi-host (via proxy) using "publickey".\r\n')
         sys.stderr.write("debug2: exec request accepted on channel 0\r\n")
     if "-L" in arguments:
-        # A forwarded port: the listener on the host gives its first connection the bytes its
-        # command names, or a host on which another program has the port gives that one's.
-        import socket
-
-        held = socket.socket()
-        held.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        held.bind(("127.0.0.1", int(arguments[arguments.index("-L") + 1].split(":")[1])))
-        held.listen()
-        held.settimeout(30)
+        # A forwarded port, with no socket: what a connection to this machine's port would be
+        # given is a file of the test's, named after the port, which the stand-in for the fetch
+        # reads. It holds the bytes the listener's command names, or, for a host on which another
+        # program has the port, that one's.
+        local = arguments[arguments.index("-L") + 1].split(":")[1]
+        with open(os.path.join(world["state"], "forwarded-" + local), "w") as forwarded:
+            forwarded.write(shlex.split(arguments[-1])[-2] if world["forwards"] else "another program's bytes")
         sys.stdout.write("listening\n")
         sys.stdout.flush()
-        tried = held.accept()[0]
-        tried.sendall(shlex.split(arguments[-1])[-2].encode() if world["forwards"] else b"another program's bytes")
-        tried.close()
         sys.exit(0)
     if arguments[-1].startswith("echo held"):
         # A connection that is held until something ends its `ssh`: the test's clock does.
@@ -1037,6 +1034,8 @@ OWN_LABELS = {
     "starts_on_another_port": {"form", "document"},
     "allowed": {"form", "action"},
 }
+# The port of this machine's loopback the stand-in for a free port gives: nothing listens on it.
+LOCAL_PORT = 40022
 # A line the run prints of its own: a case with its labels and its value, and its fixed sentences.
 RUN_LINE = re.compile(
     r"S13, run linux"
@@ -1050,17 +1049,17 @@ RUN_LINE = re.compile(
 
 
 class Clock:
-    """The run's clock. It advances by a millisecond at each reading, so that whatever is timed
-    took some time, and by what a sleep asks. `hang_ups` holds, for each held connection in turn,
+    """The run's clock. It advances by a millisecond at each reading, unless told another `tick`,
+    so that whatever is timed took some time, and by what a sleep asks. `hang_ups` holds, for each held connection in turn,
     the seconds after which its `ssh` ends, None for one that holds until the script ends it."""
 
-    def __init__(self, state: Path, hang_ups: list[float | None]) -> None:
-        self.now, self.state, self.hang_ups = 0.0, state, hang_ups
+    def __init__(self, state: Path, hang_ups: list[float | None], tick: float = 0.001) -> None:
+        self.now, self.state, self.hang_ups, self.tick = 0.0, state, hang_ups, tick
         self.holding: int | None = None
         self.since, self.limit = 0.0, None
 
     def __call__(self) -> float:
-        self.now += 0.001
+        self.now += self.tick
         return self.now
 
     def sleep(self, seconds: float) -> None:
@@ -1132,9 +1131,9 @@ def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 @pytest.fixture
 def take(monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> Callable[..., Taken]:
-    """Runs the script against a world, with the test's clock and a copy of a few bytes. The
-    record writer is a stand-in that keeps what it is given, unless a checkout is named: the
-    script then starts and records as the owner's run does."""
+    """Runs the script against a world, with the test's clock, a copy of a few bytes and the
+    stand-ins for this machine's loopback. The record writer is a stand-in that keeps what it is
+    given, unless a checkout is named: the script then starts and records as the owner's run does."""
 
     def take(world: World, clock: Clock, checkout: Path | None = None) -> Taken:
         given: list[SimpleNamespace] = []
@@ -1148,9 +1147,15 @@ def take(monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> 
             unrelated.append(make())
             return unrelated[-1]
 
+        def fetch(port: int, size: int) -> bytes:
+            forwarded = world.state / f"forwarded-{port}"
+            return forwarded.read_bytes()[:size] if forwarded.exists() else b""
+
         capfd.readouterr()
         with monkeypatch.context() as patch:
             patch.setattr(s13_hand_off, "COPY_BYTES", 3000)
+            patch.setattr(s13_hand_off, "free_port", lambda: LOCAL_PORT)
+            patch.setattr(s13_hand_off, "fetch", fetch)
             patch.setattr(s13_hand_off, "made_up", made_up)
             if checkout is None:
                 patch.setattr(hosts_record, "require_committed", lambda _checkout: None)
@@ -1166,6 +1171,20 @@ def take(monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> 
         return Taken(status, captured.out + captured.err, given, unrelated)
 
     return take
+
+
+@contextlib.contextmanager
+def cases_of(world: World, clock: Clock | None = None) -> Generator[s13_hand_off.Cases]:
+    """The cases of a run whose two hosts are launched and enrolled, for a test that tries a few
+    of them: when the block ends, the sessions they started are ended, and then the hosts."""
+    clock = Clock(world.state, []) if clock is None else clock
+    with s13_hand_off.Run(session=world.account, clock=clock, sleep=clock.sleep) as run:
+        tried = s13_hand_off.Cases(run, LABELS, clock, clock.sleep)
+        assert tried.start()
+        try:
+            yield tried
+        finally:
+            run.end_sessions()
 
 
 def own_lines(taken: Taken) -> list[str]:
@@ -1319,6 +1338,9 @@ def test_the_run_tries_the_cases_in_the_table_s_order(
 
     # The wrong host key is one the script made, in place of the host's, and the copies and the
     # held connections went through the proxy like the others.
+    (forwarded,) = (line["arguments"] for line in world.log("ssh") if "-L" in line.get("arguments", []))
+    assert forwarded[forwarded.index("-L") + 1] == f"127.0.0.1:{LOCAL_PORT}:127.0.0.1:18013"
+    assert options_of(forwarded)["ExitOnForwardFailure"] == "yes"
     reads = [line for line in world.log("ssh") if "held" in line]
     assert [line["known_hosts"] == WRITTEN for line in reads] == [True] * 11 + [False] + [True] * 3
     assert [line["known_hosts"] for line in world.log("scp") if "held" in line] == [WRITTEN] * 3
@@ -1467,44 +1489,140 @@ def test_an_answer_is_read_by_its_code(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
     read, port = s13_hand_off.read, "starts_on_another_port"
-    cases = ("starts_on_another_host", "starts_with_another_document", "allowed", port)
-    for case in cases:
+    calls = [(case, None) for case in ("starts_on_another_host", "starts_with_another_document", port)]
+    calls += [("allowed", action) for action in ACTIONS]
+    for case, action in calls:
         for code in ("AccessDenied", "AccessDeniedException", "UnauthorizedOperation"):
-            assert read(case, refusal(code, 403)) is False
-        assert read(case, None) is True
-        assert read(case, refusal("DryRunOperation", 412)) is True
-        assert read(case, refusal("ParameterNotFound")) is True
+            assert read(case, refusal(code, 403), action) is False
+        assert read(case, None, action) is True
+        assert read(case, refusal("DryRunOperation", 412), action) is True
+        # No parameter has the name the script made up: IAM let that one call through. From any
+        # other call the code says nothing of what IAM allows.
+        assert read(case, refusal("ParameterNotFound"), action) is (True if action == "ssm:GetParameter" else None)
         for code in ("InvalidDocument", "ValidationException"):
-            assert read(case, refusal(code)) is (False if case == port else None)
-        # A throttled call, and an error that is no answer, say nothing of what IAM allows.
-        assert read(case, refusal("ThrottlingException")) is None
-        assert read(case, ConnectionError(MESSAGE)) is None
+            assert read(case, refusal(code), action) is (False if case == port else None)
+        # A throttled call, and an error that is no answer, say nothing of it either.
+        assert read(case, refusal("ThrottlingException"), action) is None
+        assert read(case, ConnectionError(MESSAGE), action) is None
 
-    # A run in which two calls are throttled: neither has a row, and the others have theirs.
+    # A run in which two calls are throttled, and a start is answered that a parameter was not
+    # found: none of the three has a row, and the others have theirs.
     codes = {
+        "starts_on_another_host": "ParameterNotFound",
         "allowed:ssm:SendCommand": "ThrottlingException",
         "allowed:ec2:TerminateInstances": "DryRunOperation",
         "allowed:ssm:GetParameter": "ParameterNotFound",
         "starts_on_another_port:stack-ssh": "ThrottlingException",
     }
     world = World(tmp_path, monkeypatch, codes=codes)
-    clock = Clock(world.state, [])
-    with s13_hand_off.Run(session=world.account, clock=clock, sleep=clock.sleep) as run:
-        tried = s13_hand_off.Cases(run, LABELS, clock, clock.sleep)
-        assert tried.start()
+    with cases_of(world) as tried:
+        tried.starts_on_another_host()
         tried.allowed()
         tried.starts_on_another_port()
-        run.end_sessions()
     assert [line["operation"] for line in world.log("role")] == [f"allowed:{action}" for action in ACTIONS]
     allowed = {"ec2:TerminateInstances", "ssm:GetParameter"}
+    assert {row.name for row in tried.rows} == {"allowed", port}
     assert values(tried.rows, "allowed", "action") == {
         (action,): action in allowed for action in ACTIONS if action != "ssm:SendCommand"
     }
     assert values(tried.rows, port, "document") == {("aws-ssh",): True}
     printed = capfd.readouterr().out.splitlines()
+    assert "starts_on_another_host form-2: not tried (ClientError)" in printed
     assert "allowed form-2 ssm:SendCommand: not tried (ClientError)" in printed
     assert f"{port} form-2 stack-ssh: not tried (ClientError)" in printed
-    assert (run.sessions_ended, run.sessions_left) == (2, 0)
+    assert (tried.run.sessions_ended, tried.run.sessions_left) == (2, 0)
+
+
+def test_a_connection_that_was_not_tried_has_no_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    def no_key_pair(_private: Path) -> str:
+        raise OSError(MESSAGE)
+
+    connections = ("connects", *FORM_OF)
+    opens = [name for name in FORM_OF if name.startswith("opens_")]
+
+    # No key pair can be made on this machine: no `ssh` and no plugin is started, and no case a
+    # connection answers has a row. The sessions the script started for them are ended.
+    world = World(tmp_path, monkeypatch)
+    with cases_of(world) as tried, monkeypatch.context() as patch:
+        patch.setattr(hosts_fixture, "make_key_pair", no_key_pair)
+        for name in connections:
+            tried.attempt(name, tried.cases()[name])
+    assert not world.log("ssh") and not world.log(hosts_fixture.PLUGIN)
+    assert not {row.name for row in tried.rows} & {"connects", *opens}
+    printed = capfd.readouterr().out.splitlines()
+    assert "connects form-1 aws-ssh none: not tried" in printed
+    assert all(f"{name}: not tried" in printed for name in opens)
+    started = [line["issued"]["SessionId"] for line in world.log("start") if line["issued"]]
+    assert len(started) == 4 and set(started) == {line["session"] for line in world.log("end")}
+
+    # EC2 Instance Connect throttles every push: `ssh` starts, and its proxy ends before it starts
+    # a plugin. A connection that does not connect is one that was tried, false. But nothing tried
+    # to open the sessions the script gave: the cases that ask what the plugin opens have no row,
+    # where a false would count for their form.
+    world = World(tmp_path, monkeypatch, push="ThrottlingException")
+    with cases_of(world) as tried:
+        for name in connections:
+            tried.attempt(name, tried.cases()[name])
+    assert world.log("ssh") and not world.log(hosts_fixture.PLUGIN)
+    assert values(tried.rows, "connects", "form", "document", "credentials") == dict.fromkeys(CONNECTIONS, False)
+    assert not {row.name for row in tried.rows} & set(opens)
+
+
+def test_the_copy_is_timed_from_the_start_of_scp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # What the script does before `scp` starts takes 20 seconds, and `scp` itself two: the clock
+    # advances by nothing else.
+    world = World(tmp_path, monkeypatch)
+    clock = Clock(world.state, [], tick=0.0)
+    execute = subprocess.run
+
+    def run_for_two_seconds(command: list[str], *arguments: Any, **more: Any) -> Any:
+        ended = execute(command, *arguments, **more)
+        if Path(command[0]).name == "scp":
+            clock.now += 2
+        return ended
+
+    with cases_of(world, clock) as tried:
+        tried.connects()
+        prepared, file = tried.run._prepared, tried.run.file
+
+        def slow(*arguments: Any, **more: Any) -> Any:
+            clock.now += 20
+            return prepared(*arguments, **more)
+
+        monkeypatch.setattr(tried.run, "_prepared", slow)
+        monkeypatch.setattr(tried.run, "file", lambda _size: file(3000))
+        monkeypatch.setattr(subprocess, "run", run_for_two_seconds)
+        tried.copy()
+    assert len(world.log("scp")) == 2, "one copy, through the proxy"
+    # 1 GiB in two seconds, in millions of bytes.
+    assert values(tried.rows, "copy_seconds", "form") == {("form-1",): 2.0}
+    assert values(tried.rows, "copy_megabytes_per_second", "form") == {("form-1",): 536.9}
+
+
+def test_a_connection_that_closed_before_its_host_was_ended_has_no_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = World(tmp_path, monkeypatch)
+    with cases_of(world) as tried:
+        tried.connects()
+        held = tried.run.held
+
+        @contextlib.contextmanager
+        def closed(*arguments: Any, **more: Any) -> Generator[Any]:
+            # The held connection's `ssh` has exited by the time the case is given it.
+            with held(*arguments, **more) as process:
+                assert process is not None
+                process.terminate()
+                process.wait()
+                yield process
+
+        monkeypatch.setattr(tried.run, "held", closed)
+        tried.attempt("closed_after_host_end", tried.host_end)
+        # The case did not ask for the host's end: nothing would be measured by it.
+        assert world.account.ec2.alive() == [HOST_1, HOST_2]
+    assert not {row.name for row in tried.rows} & {"seconds_until_closed_after_host_end", "closed_after_host_end"}
 
 
 def test_it_does_not_start_while_a_spike_script_is_uncommitted(

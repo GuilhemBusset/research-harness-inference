@@ -107,8 +107,9 @@ host 2 in seat 2, which stands for another student's host, enrols both, and trie
 `CASES` in their order, which is the order of the record's table. `Run` ends both hosts on every
 path.
 
-A case answered by an AWS call is read by the code of its answer alone (`read`): a success,
-`DryRunOperation` and `ParameterNotFound` are an allowed call, true; `AccessDenied`,
+A case answered by an AWS call is read by the code of its answer alone (`read`): a success and
+`DryRunOperation` are an allowed call, true, and so is `ParameterNotFound` for the name the script
+made up, the call of `ssm:GetParameter`, and for no other call; `AccessDenied`,
 `AccessDeniedException` and `UnauthorizedOperation` a refused one, false, and for
 `starts_on_another_port` also `InvalidDocument` and `ValidationException`; anything else leaves
 the case not tried. What an allowed call returns is dropped unread, but for the ID of a session it
@@ -118,18 +119,25 @@ under the session policy of host 1 and AWS's SSH document, and for `starts_on_an
 host 1 and the document the call names. A case answered by a connection is read in the module's
 four outcomes: `ran` is true, and `key_refused`, `not_connected` and a refused host key are false;
 for `refuses_a_wrong_host_key` a refused host key, `host_key_changed`, is true, `ran` is false,
-and a connection that did not come that far leaves the case not tried.
+and a connection that did not come that far leaves the case not tried. An outcome is one of a
+connection that was tried (`Run.attempt`): when `ssh` was not started, because a key pair, a file
+or the role's credentials could not be made, the case is not tried.
 
 For the three cases that give the plugin a session it should not open (`opens_another_session`,
 `opens_an_ended_session`, `opens_a_session_it_did_not_start`), the script starts the session
 itself, with the owner's credentials, and the connection's hand-off file carries it: the proxy
-then starts none, and its three other steps are as for any connection.
+then starts none, and its three other steps are as for any connection. These cases ask what the
+plugin opens, so each needs a plugin that was started: a proxy that failed before it, which leaves
+the known-hosts file with no entry, leaves the case not tried. So does, for the two of form 1, a
+refusal that came once the address's signature had ended.
 
 The cases from `refuses_a_wrong_host_key` on connect as the first `connects` row of forms 1 and 2
 that was true did: with none, they are not tried. `scp` runs with the options of `ssh` and the
-same proxy. A connection that is held is an `ssh` whose command writes one word and then sleeps:
-the hold counts from that word. A case not tried has no row and prints `not tried`, with the class
-name of an error behind it.
+same proxy, and the seconds of the copy are those of `scp` alone, from its start to its end. A
+connection that is held is an `ssh` whose command writes one word and then sleeps: the hold counts
+from that word. The connection of the last case must still be open when the script asks for the
+host's end: one that closed before leaves the case not tried. A case not tried has no row and
+prints `not tried`, with the class name of an error behind it.
 
 Each row is labelled `form`, `system`, `plugin`, `openssh` and, where its case varies them,
 `document`, `credentials` or `action`. `idle_limit_minutes` is the account's and has no form. Then
@@ -495,6 +503,17 @@ class NoConnection(Exception):
         self.error = error
 
 
+@dataclass(frozen=True)
+class Attempt:
+    """A connection that `ssh` was started for: how it ended, and whether its proxy came as far as
+    the plugin. The proxy writes the host's key once the key is pushed and the session started,
+    and then becomes the plugin: `handed` is whether the known-hosts file held an entry when `ssh`
+    ended. Without it, nothing tried to open the session's data channel."""
+
+    connection: Connection
+    handed: bool
+
+
 @contextlib.contextmanager
 def unsignalled() -> Generator[None]:
     """No signal `hosts_fixture` takes is taken inside the block: one that arrives there is taken
@@ -586,39 +605,54 @@ class Run(hosts_fixture.Script):
         With `session`, the proxy starts none: the plugin is given that one, its ID, its address
         and its token as they are. With `keys`, the credentials `session` are those, and the role
         is not assumed again."""
-        started = self._clock()
-        try:
-            folder, hand_off, options = self._prepared(
-                host,
-                host_key,
-                form=form,
-                credentials=credentials,
-                document=document,
-                parameters=parameters,
-                session=session,
-                keys=keys,
-            )
-        except NoConnection as none:
-            self._step(Step.CONNECT, Outcome.NOT_CONNECTED.value, started, none.error)
-            return Connection(Outcome.NOT_CONNECTED)
-        connection = self._ran(folder, hand_off, [hosts_fixture.program("ssh"), *options, ALIAS, "--", command])
-        self._step(Step.CONNECT, connection.outcome.value, started)
-        return connection
+        attempt = self.attempt(
+            host,
+            host_key,
+            command,
+            form=form,
+            credentials=credentials,
+            document=document,
+            parameters=parameters,
+            session=session,
+            keys=keys,
+        )
+        return Connection(Outcome.NOT_CONNECTED) if attempt is None else attempt.connection
 
-    def copy(self, host: Host, host_key: str, source: str, target: str, **how: Any) -> bool | None:
-        """Copy one file with `scp`, which runs with the options of `ssh` and the same proxy, as
-        `connect` connects with `how`. `source` and `target` are the name of a file of the run's
-        folder, or, after the alias and a colon, of one in the user's home on the host. Whether
-        `scp` exited with 0, or None when it could not be started."""
+    def attempt(self, host: Host, host_key: str, command: str, **how: Any) -> Attempt | None:
+        """Connect as `connect` does with `how`, for a case of the run, which must tell a
+        connection that failed from one that was not tried: None when `ssh` was not started,
+        whatever failed before it, and else the connection with how far its proxy came."""
         started = self._clock()
         try:
-            folder, hand_off, options = self._prepared(host, host_key, **how)
+            folder, hand_off, known_hosts, options = self._prepared(host, host_key, **how)
         except NoConnection as none:
             self._step(Step.CONNECT, Outcome.NOT_CONNECTED.value, started, none.error)
             return None
-        copied: bool | None = None
+        attempt = self._ran(
+            folder, hand_off, known_hosts, [hosts_fixture.program("ssh"), *options, ALIAS, "--", command]
+        )
+        self._step(
+            Step.CONNECT, (Outcome.NOT_CONNECTED if attempt is None else attempt.connection.outcome).value, started
+        )
+        return attempt
+
+    def copy(self, host: Host, host_key: str, source: str, target: str, **how: Any) -> tuple[bool, float] | None:
+        """Copy one file with `scp`, which runs with the options of `ssh` and the same proxy, as
+        `connect` connects with `how`. `source` and `target` are the name of a file of the run's
+        folder, or, after the alias and a colon, of one in the user's home on the host. Whether
+        `scp` exited with 0 and the seconds it ran, from its start to its end, the connection it
+        opens included and nothing of what the script does before it; or None when it could not be
+        started."""
+        started = self._clock()
+        try:
+            folder, hand_off, _, options = self._prepared(host, host_key, **how)
+        except NoConnection as none:
+            self._step(Step.CONNECT, Outcome.NOT_CONNECTED.value, started, none.error)
+            return None
+        copied: tuple[bool, float] | None = None
         try:
             # What `scp` and its `ssh` write is dropped unread.
+            began = self._clock()
             ended = subprocess.run(
                 [hosts_fixture.program("scp"), *options, source, target],
                 stdin=subprocess.DEVNULL,
@@ -627,13 +661,13 @@ class Run(hosts_fixture.Script):
                 cwd=folder,
                 check=False,
             )
-            copied = ended.returncode == 0
+            copied = ended.returncode == 0, self._clock() - began
         except (OSError, ValueError):
             pass
         finally:
             with contextlib.suppress(OSError):
                 hand_off.unlink(missing_ok=True)
-        self._out(f"copy: {NOT_TRIED if copied is None else COPIED if copied else NOT_COPIED}")
+        self._out(f"copy: {NOT_TRIED if copied is None else COPIED if copied[0] else NOT_COPIED}")
         return copied
 
     @contextlib.contextmanager
@@ -655,7 +689,7 @@ class Run(hosts_fixture.Script):
         stream is dropped unread."""
         started = self._clock()
         try:
-            folder, hand_off, options = self._prepared(host, host_key, **how)
+            folder, hand_off, _, options = self._prepared(host, host_key, **how)
         except NoConnection as none:
             self._step(Step.CONNECT, Outcome.NOT_CONNECTED.value, started, none.error)
             yield None
@@ -810,12 +844,13 @@ class Run(hosts_fixture.Script):
         parameters: Mapping[str, Sequence[str]] | None = None,
         session: Mapping[str, str] | None = None,
         keys: Mapping[str, str] | None = None,
-    ) -> tuple[Path, Path, list[str]]:
+    ) -> tuple[Path, Path, Path, list[str]]:
         """What one connection starts from: its key pair, its known-hosts file with no entry and
         its hand-off file, written, in the run's folder. The folder, the hand-off file, which the
-        caller removes once the connection has ended, and the options of `ssh` for it, the words
-        of its command line between the program and the host's name. `NoConnection` for what
-        fails here, with the class name of the SDK's error behind it, if one was."""
+        caller removes once the connection has ended, the known-hosts file, and the options of
+        `ssh` for it, the words of its command line between the program and the host's name.
+        `NoConnection` for what fails here, with the class name of the SDK's error behind it, if
+        one was."""
         if not hosts_fixture.is_host_key(host_key):
             raise ValueError("a host's key is the one its enrolment read")
         if (form, credentials) not in PAIRS:
@@ -868,26 +903,33 @@ class Run(hosts_fixture.Script):
             with contextlib.suppress(OSError):
                 hand_off.unlink(missing_ok=True)
             raise NoConnection from None
-        return folder, hand_off, options
+        return folder, hand_off, known_hosts, options
 
-    def _ran(self, folder: Path, hand_off: Path, words: list[str]) -> Connection:
-        """One `ssh` with one command, from its start to its end."""
+    def _ran(self, folder: Path, hand_off: Path, known_hosts: Path, words: list[str]) -> Attempt | None:
+        """One `ssh` with one command, from its start to its end: None when it could not be
+        started."""
         try:
             # `ssh` is started in the folder, as the module starts it, with the script's environment,
             # which the proxy takes the owner's credentials from.
             ended = subprocess.run(words, stdin=subprocess.DEVNULL, capture_output=True, cwd=folder, check=False)
         except (OSError, ValueError):
             # `ssh` could not be started with this command.
-            return Connection(Outcome.NOT_CONNECTED)
+            return None
         finally:
             # The connection has ended: its proxy has read the file, and nothing else will.
             with contextlib.suppress(OSError):
                 hand_off.unlink(missing_ok=True)
+        # The proxy writes the host's key last before it becomes the plugin: a file that still
+        # has no entry is a proxy that started no plugin.
+        try:
+            handed = known_hosts.stat().st_size > 0
+        except OSError:
+            handed = False
         # The error stream of `ssh` tells the outcome and goes no further.
         outcome = hosts_fixture.outcome_of(ended.returncode, ended.stderr.decode(errors="replace"))
         if outcome is not Outcome.RAN:
-            return Connection(outcome)
-        return Connection(outcome, ended.returncode, ended.stdout)
+            return Attempt(Connection(outcome), handed)
+        return Attempt(Connection(outcome, ended.returncode, ended.stdout), handed)
 
 
 # The run `linux`.
@@ -970,7 +1012,10 @@ OTHER_PORT = 2222
 
 # The codes an answer is read by: an allowed call besides a success, a refused one, and a refused
 # one for `starts_on_another_port` alone, where a document that fixes its port takes no parameter.
-ALLOWED_CODES = frozenset({"DryRunOperation", "ParameterNotFound"})
+# `ParameterNotFound` is an allowed call only where the script asked for the name it made up: IAM
+# let the call through, and no parameter has that name.
+ALLOWED_CODES = frozenset({"DryRunOperation"})
+NOT_FOUND, GET_PARAMETER = "ParameterNotFound", "ssm:GetParameter"
 REFUSED_CODES = frozenset({"AccessDenied", "AccessDeniedException", "UnauthorizedOperation"})
 PORT_CODES = frozenset({"InvalidDocument", "ValidationException"})
 
@@ -1076,14 +1121,15 @@ class NotTried(Exception):
     """A case that could not be tried: it has no row."""
 
 
-def read(case: str, error: BaseException | None) -> bool | None:
+def read(case: str, error: BaseException | None, action: str | None = None) -> bool | None:
     """Whether AWS allowed a call, by the code of its answer alone: `error` is what the call
-    raised, None for a success. True for an allowed call, false for a refused one, None for any
-    other answer, which leaves the case not tried."""
+    raised, None for a success, and `action` the action of a call of `allowed`. True for an
+    allowed call, false for a refused one, None for any other answer, which leaves the case not
+    tried."""
     if error is None:
         return True
     code = hosts_fixture.code_of(error)
-    if code in ALLOWED_CODES:
+    if code in ALLOWED_CODES or (code == NOT_FOUND and (case, action) == (ALLOWED, GET_PARAMETER)):
         return True
     if code in REFUSED_CODES or (case == ANOTHER_PORT and code in PORT_CODES):
         return False
@@ -1282,7 +1328,7 @@ class Cases:
             call()
         except CALL_ERRORS as error:
             raised = error
-        allowed = read(name, raised)
+        allowed = read(name, raised, labels.get("action"))
         if allowed is None:
             self._not_tried(name, *labels.values(), error=raised)
         else:
@@ -1301,6 +1347,21 @@ class Cases:
         form, credentials, document = self.chosen
         return {"form": form, "credentials": credentials, "document": DOCUMENTS[document]}
 
+    def _connection(self, host_key: str, *, opens: bool = False, **how: Any) -> Connection:
+        """One connection to host 1 that runs `true`, for a case its outcome answers. A connection
+        `ssh` was not started for answers nothing: the case is not tried. With `opens`, the case
+        asks what the plugin opens, and so is not tried either when the proxy started no plugin."""
+        attempt = self.run.attempt(self.hosts[0], host_key, "true", **how)
+        if attempt is None or (opens and not attempt.handed):
+            raise NotTried
+        return attempt.connection
+
+    def _still_signed(self, signed_at: float) -> None:
+        """A connection that was refused answers for its session only while the signature of its
+        address was valid: after `ADDRESS_SECONDS`, the refusal may be the signature's end."""
+        if self.clock() - signed_at >= ADDRESS_SECONDS:
+            raise NotTried
+
     def _watched(self, process: subprocess.Popen[bytes], started: float, seconds: float) -> tuple[bool, float]:
         """Look at a held connection every `HOLD_EVERY` seconds until its `ssh` has ended or
         `seconds` have passed since `started`: whether it ended, and the seconds until that look."""
@@ -1315,11 +1376,16 @@ class Cases:
 
     def connects(self) -> None:
         for form, credentials, document in CONNECTIONS:
-            connection = self.run.connect(
-                self.hosts[0], self.keys[0], "true", form=form, credentials=credentials, document=DOCUMENTS[document]
-            )
+            labels = {"form": FORMS[form], "document": document, "credentials": credentials.value}
+            try:
+                connection = self._connection(
+                    self.keys[0], form=form, credentials=credentials, document=DOCUMENTS[document]
+                )
+            except NotTried:
+                self._not_tried(CONNECTS, *labels.values())
+                continue
             connected = connection.outcome is Outcome.RAN
-            self._row(CONNECTS, connected, form=FORMS[form], document=document, credentials=credentials.value)
+            self._row(CONNECTS, connected, **labels)
             if connected and self.chosen is None and form is not Form.UNSIGNED:
                 self.chosen = (form, credentials, document)
 
@@ -1327,6 +1393,7 @@ class Cases:
         """The signed address of one session, its session ID replaced by a second session's, with
         the second's token."""
         host = self.hosts[0]
+        signed_at = self.clock()
         first = self.run.open_session(host, sign=True)
         second = self.run.open_session(host)
         address = first["StreamUrl"].replace(first["SessionId"], second["SessionId"])
@@ -1334,23 +1401,23 @@ class Cases:
             # The address does not hold the session's ID, or the two sessions are one.
             raise NotTried
         given = {"SessionId": second["SessionId"], "StreamUrl": address, "TokenValue": second["TokenValue"]}
-        connection = self.run.connect(host, self.keys[0], "true", form=Form.SIGNED_ADDRESS, session=given)
-        self._row(ANOTHER_SESSION, connection.outcome is Outcome.RAN, form=FORM_1)
+        opened = self._connection(self.keys[0], opens=True, form=Form.SIGNED_ADDRESS, session=given).outcome
+        if opened is not Outcome.RAN:
+            self._still_signed(signed_at)
+        self._row(ANOTHER_SESSION, opened is Outcome.RAN, form=FORM_1)
 
     def opens_an_ended_session(self) -> None:
         """The signed address and the token of a session, given again once its connection closed
         and the script terminated it, while the signature is still valid."""
-        host = self.hosts[0]
-        session = self.run.open_session(host, sign=True)
         signed_at = self.clock()
-        first = self.run.connect(host, self.keys[0], "true", form=Form.SIGNED_ADDRESS, session=session)
+        session = self.run.open_session(self.hosts[0], sign=True)
+        first = self._connection(self.keys[0], form=Form.SIGNED_ADDRESS, session=session)
         if first.outcome is not Outcome.RAN or not self.run.end_sessions():
             raise NotTried
-        if self.clock() - signed_at >= ADDRESS_SECONDS:
-            # A refusal would now be the signature's end, not the session's.
-            raise NotTried
-        again = self.run.connect(host, self.keys[0], "true", form=Form.SIGNED_ADDRESS, session=session)
-        self._row(ENDED_SESSION, again.outcome is Outcome.RAN, form=FORM_1)
+        again = self._connection(self.keys[0], opens=True, form=Form.SIGNED_ADDRESS, session=session).outcome
+        if again is not Outcome.RAN:
+            self._still_signed(signed_at)
+        self._row(ENDED_SESSION, again is Outcome.RAN, form=FORM_1)
 
     def starts_on_another_host(self) -> None:
         role = self._role(AWS_SSH)
@@ -1370,10 +1437,9 @@ class Cases:
         host = self.hosts[0]
         keys = self.run.assume(host, hosts_fixture.SSH_DOCUMENT)
         session = self.run.open_session(host)
-        connection = self.run.connect(
-            host,
+        connection = self._connection(
             self.keys[0],
-            "true",
+            opens=True,
             form=Form.SESSION_CREDENTIALS,
             credentials=Credentials.SESSION,
             session=session,
@@ -1426,9 +1492,7 @@ class Cases:
                     DocumentName=SHELL_SCRIPT, InstanceIds=[host], Parameters={"commands": ["true"]}
                 )
             ),
-            "ssm:GetParameter": lambda: (
-                lambda: role("ssm").get_parameter(Name=f"{CONFIG_PATH}s13-{secrets.token_hex(8)}")
-            ),
+            GET_PARAMETER: lambda: lambda: role("ssm").get_parameter(Name=f"{CONFIG_PATH}s13-{secrets.token_hex(8)}"),
             "ssm:TerminateSession": end,
             "sts:AssumeRole": assume,
         }
@@ -1463,7 +1527,7 @@ class Cases:
 
     def refuses_a_wrong_host_key(self) -> None:
         how = self._how()
-        connection = self.run.connect(self.hosts[0], self.run.made_key(), "true", **how)
+        connection = self._connection(self.run.made_key(), **how)
         if connection.outcome not in (Outcome.RAN, Outcome.HOST_KEY_CHANGED):
             # It did not come as far as the host's key.
             raise NotTried
@@ -1475,11 +1539,15 @@ class Cases:
         back = sent.with_name(f"{sent.name}-back")
         there = f"{ALIAS}:{REMOTE_ROUND_TRIP}"
         copies = [self.run.copy(self.hosts[0], self.keys[0], sent.name, there, **how)]
-        if copies[0]:
+        if copies[0] is not None and copies[0][0]:
             copies.append(self.run.copy(self.hosts[0], self.keys[0], there, back.name, **how))
         if None in copies:
             raise NotTried
-        agree = all(copies) and digest_of(sent) is not None and digest_of(sent) == digest_of(back)
+        agree = (
+            all(copy is not None and copy[0] for copy in copies)
+            and digest_of(sent) is not None
+            and digest_of(sent) == digest_of(back)
+        )
         self._row(ROUND_TRIP, agree, form=FORMS[how["form"]])
 
     def port_forwarding(self) -> None:
@@ -1498,13 +1566,13 @@ class Cases:
         how = self._how()
         sent = self.run.file(COPY_BYTES)
         try:
-            started = self.clock()
-            copied = self.run.copy(self.hosts[0], self.keys[0], sent.name, f"{ALIAS}:{REMOTE_COPY}", **how)
-            seconds = self.clock() - started
+            copy = self.run.copy(self.hosts[0], self.keys[0], sent.name, f"{ALIAS}:{REMOTE_COPY}", **how)
         finally:
             sent.unlink(missing_ok=True)
-        if not copied or seconds <= 0:
+        # The seconds are those of `scp` alone: what the script does before it starts is not the copy.
+        if copy is None or not copy[0] or copy[1] <= 0:
             raise NotTried
+        seconds = copy[1]
         self._row(COPY_SECONDS, round(seconds, 1), "s", form=FORMS[how["form"]])
         self._row(COPY_SPEED, round(COPY_BYTES / MEGABYTE / seconds, 1), "MB/s", form=FORMS[how["form"]])
 
@@ -1520,7 +1588,8 @@ class Cases:
     def host_end(self) -> None:
         how = self._how()
         with self.run.held(self.hosts[0], self.keys[0], HOLD_COMMAND, HELD, **how) as process:
-            if process is None:
+            # A connection that closed before its host was asked to end says nothing of that end.
+            if process is None or process.poll() is not None:
                 raise NotTried
             started = self.clock()
             if not self.run.terminate(self.hosts[0].instance):
