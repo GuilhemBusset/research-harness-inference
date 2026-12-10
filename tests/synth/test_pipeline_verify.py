@@ -121,8 +121,7 @@ class Verification:
         deploys it, the output's value and the template that declares it."""
         match = STACK_OUTPUT.fullmatch(self.given_by_the_action()[variable])
         assert match is not None, f"{variable} is not an output of a deployed stack"
-        # The namespace is that of the action that executes the stack's change set; the action that
-        # prepares the change set names the template.
+        # The stack's one deployment action carries the namespace of its outputs and names its template.
         (stack,) = [a["Configuration"]["StackName"] for a in self.deployments() if a.get("Namespace") == match[1]]
         (path,) = [
             a["Configuration"]["TemplatePath"].partition("::")[2]

@@ -158,17 +158,16 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
      execution was updated, since these run before any. There is no rollback to inspect: read the
      action's own details (its CodeBuild log) and fix the cause. A stage's stacks still hold the
      previous deployment.
-   - **A stack's `Prepare` action** (`<stack>.Prepare`, which makes a change set): the change set
-     was refused, so no update of that stack started; the action's error says why.
-   - **A stack's `Deploy` action** (`<stack>.Deploy`, which runs the change set), or an execution
-     stopped while such an action ran: an update of that stack started. When the action failed,
-     the update failed and CloudFormation rolls it back to its previous template. When the
-     execution was stopped, CloudFormation is not told: with **Stop and wait**, the action waits
-     for the update to end, and with **Stop and abandon**, the action is dropped while the update
-     goes on. Either way the update may still be running, may have completed on the new template,
-     or may have failed and rolled back. The failed or stopped status says none of this: it does
-     not say which template is in effect, or that a rollback has finished or succeeded. Establish
-     it from the stack itself before any repair. Its state:
+   - **A stack's `Deploy` action** (`<stack>.Deploy`, the stack's one action, which creates or
+     updates it without a change set), or an execution stopped while such an action ran: an
+     update of that stack started. When the action failed, the update failed and CloudFormation
+     rolls it back to its previous template. When the execution was stopped, CloudFormation is not
+     told: with **Stop and wait**, the action waits for the update to end, and with **Stop and
+     abandon**, the action is dropped while the update goes on. Either way the update may still be
+     running, may have completed on the new template, or may have failed and rolled back. The
+     failed or stopped status says none of this: it does not say which template is in effect, or
+     that a rollback has finished or succeeded. Establish it from the stack itself before any
+     repair. Its state:
 
      ```sh
      aws cloudformation describe-stacks --stack-name <stack> --query 'Stacks[0].StackStatus'
@@ -197,8 +196,8 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
        started: the update finished, and the stack is on the new template, the one the stopped
        execution deployed, whatever the pipeline's status says. Treat it as deployed: when it is
        the bad change, revert or fix it like any deployed change. `UPDATE_COMPLETE` with no update
-       of the stack after the action started: the change set never ran, and the stack holds the
-       previous deployment.
+       of the stack after the action started: the action ended before CloudFormation changed
+       anything, as when it refuses the template, and the stack holds the previous deployment.
      - `UPDATE_ROLLBACK_IN_PROGRESS` or `UPDATE_ROLLBACK_COMPLETE_CLEANUP_IN_PROGRESS`: still
        rolling back; wait and read it again.
      - `UPDATE_ROLLBACK_COMPLETE`: that stack is back on its previous template. A stack that the
