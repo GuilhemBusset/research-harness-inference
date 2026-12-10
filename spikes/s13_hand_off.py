@@ -30,25 +30,16 @@ the proxy wrote it. A step that fails ends the proxy with the status 1 and nothi
 does, from its environment by the SDK's default chain, since `ssh` starts it with the script's
 environment: a profile that asks for an MFA code asks for it at each connection.
 
-**The plugin's own log.** The plugin's source at release 1.2.764.0 (E37) reads a logging
-configuration from the file `PLUGIN_LOGGING` (`src/log/log_unix.go`), and at the level `info` it
-writes the address of each opening, signed or not, to the log that file names
-(`src/websocketutil/websocketutil.go`). It also watches the folder, and takes up a configuration
-made or changed while a session lasts (`src/log/config_watcher.go`). An install of AWS's puts only
-a template there, and with no such file the plugin's own configuration is off. Two things keep an
-address out of a log, and each covers what the other cannot:
-
-- The script starts no session while the file is there, whatever it holds (`plugin_logs`): a
-  level, a list of levels and an exception for one source file each turn a log on, and an output
-  may be something other than a file. A run refuses to start, with the sentence `PLUGIN_LOGS`,
-  before its first launch (`Run`). The proxy looks before its first step, and with the file there
-  does none of the four; it looks again as the last thing before it starts the plugin, since a
-  session takes time to start, and with the file there it starts no plugin.
-- A file made after that last look is one no look can see. So the plugin is started unable to
-  write a byte to any file (`write_no_file`): the proxy sets the greatest size of a file its
-  process may write to 0, and the plugin, which replaces that process, inherits it. The plugin's
-  input, its output and the connection it opens are not files, and it writes no file of its own
-  in a session; a log it is told to write stays empty.
+**The plugin's own log.** The plugin also reads a logging configuration of its own when it starts,
+the file `PLUGIN_LOGGING` at the pinned release (`src/log/log_unix.go`, E37), and with one it can
+write the address of a session to a file or a socket; without one it logs nothing (AWS's
+documentation of the plugin's logging). An install of AWS's puts only a template there. The machine
+the script runs on is the owner's, and the script trusts it. Before its first session, when a run
+starts and before the shared module's own check, it looks once (`plugin_logs`): with such a file
+there, whatever it holds, it starts no session and prints the sentence `PLUGIN_LOGS`, which asks
+the owner to move the file aside. That is all it does about that log. It does not watch for a
+configuration made while the run goes on, and it does not bound what a configuration the owner
+wrote makes the plugin do: both are the machine's.
 
 **`ssh`** runs as the module runs it (`hosts_fixture.ssh_command`): no configuration file, batch
 mode, one identity, no shared connection, strict checking under the alias, and with them a
@@ -95,13 +86,12 @@ or recorded: a session's ID, address and token, the signed address, the credenti
 the made-up ones. It lives in the memory of the script's processes, in the plugin's arguments and
 environment, and, between the script and its proxy, in the connection's hand-off file, which only
 the owner can read (mode 0600, in the module's temporary folder of mode 0700). The script removes
-that file when the connection has ended, and the folder when it ends. The plugin is started only
-while it has no logging configuration, and can write no file (above). What the plugin writes
-reaches only `ssh`; the proxy points its own error stream, and so the plugin's, at the null device,
-since `ssh` would otherwise show it, and turns Python's logging and warnings off. What `ssh` writes
-is read by the script and never shown. Nothing is printed but what the shared module prints, the
-line of a step, with its outcome and its seconds, and fixed sentences: the module's, and
-`PLUGIN_LOGS`.
+that file when the connection has ended, and the folder when it ends. A run starts only on a
+machine whose plugin has no logging configuration (above). What the plugin writes reaches only
+`ssh`; the proxy points its own error stream, and so the plugin's, at the null device, since `ssh`
+would otherwise show it, and turns Python's logging and warnings off. What `ssh` writes is read by
+the script and never shown. Nothing is printed but what the shared module prints, the line of a
+step, with its outcome and its seconds, and fixed sentences: the module's, and `PLUGIN_LOGS`.
 
 Run by hand, the script has nothing to do before the runs are written:
 
@@ -115,10 +105,8 @@ import contextlib
 import json
 import logging
 import os
-import resource
 import secrets
 import shlex
-import signal
 import string
 import subprocess
 import sys
@@ -187,7 +175,7 @@ PLUGIN_LOGGING = Path("/usr/local/sessionmanagerplugin/seelog.xml")
 # What a run that is refused for it prints.
 PLUGIN_LOGS = (
     "session-manager-plugin has a logging configuration, a seelog.xml in its folder, and its log"
-    " would hold the address of a session: remove that file and run again."
+    " could hold the address of a session: move that file aside and run again."
 )
 
 USAGE = "s13_hand_off has no run of its own yet, and takes no argument but --help: ssh runs it as its proxy command."
@@ -235,7 +223,7 @@ class NotPushed(Exception):
 
 
 class PluginLogs(Exception):
-    """The plugin has a logging configuration: no run starts, and no plugin is handed a session."""
+    """The plugin has a logging configuration when a run starts: the run starts no session."""
 
 
 # The three ways.
@@ -315,17 +303,9 @@ def plugin_environment(own: Mapping[str, str], credentials: Credentials, keys: M
 
 def plugin_logs() -> bool:
     """Whether the plugin has a logging configuration at this moment, and so may write a session's
-    address to a log. Whatever the file holds, and whatever it is: with no file there is no log."""
+    address to a log. Whatever the file holds, and whatever it is: with no file there is no log.
+    A run asks once, before its first session."""
     return os.path.lexists(PLUGIN_LOGGING)
-
-
-def write_no_file() -> None:
-    """From here on this process, and the program that replaces it, can write no byte to a file:
-    the greatest size of a file it may write is 0, for good, and the signal the system sends with
-    each refusal is ignored, so that a write fails and nothing ends. A pipe, a socket and a device
-    are not files in this sense."""
-    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
 
 
 # The proxy.
@@ -357,11 +337,7 @@ def hand(given: Mapping[str, Any], session: Any = None) -> tuple[list[str], dict
     """The proxy's first three steps for the connection a hand-off file gives: the key pushed, the
     session started as the form says, the host's key written. What the fourth starts: the plugin's
     command line and its environment. `session` is the SDK's session of the owner's credentials,
-    the default chain's unless given. With a logging configuration of the plugin there before the
-    first step, none is done, and with one there after the third, nothing is given to start."""
-    # Before anything of a session exists: the plugin would write its address to its log.
-    if plugin_logs():
-        raise PluginLogs
+    the default chain's unless given."""
     session = hosts_fixture.default_session() if session is None else session
     clients = hosts_fixture.connect(session)
     form, credentials, keys = Form(given["form"]), Credentials(given["credentials"]), given["keys"]
@@ -387,10 +363,6 @@ def hand(given: Mapping[str, Any], session: Any = None) -> tuple[list[str], dict
     command = [hosts_fixture.program(hosts_fixture.PLUGIN), hosts_fixture.session_of(answer), region]
 
     write_known_hosts(Path(given["known_hosts"]), given["host_key"])
-    # The last look, as late as one can be: the steps above took time, a call to the service among
-    # them, and a configuration made meanwhile is one the plugin would read as it starts.
-    if plugin_logs():
-        raise PluginLogs
     return [*command, hosts_fixture.START_SESSION], environment
 
 
@@ -398,8 +370,7 @@ def proxy(hand_off: Path, *, session: Any = None) -> int:
     """What `ssh` runs as its proxy command: the four steps, the last of which replaces this
     process with the plugin and so never returns. 1 when a step failed, with nothing written: the
     error stream, the plugin's after it, goes to the null device from the start, and the SDK's
-    logging and Python's warnings are off. The plugin is started unable to write a file, once this
-    process has written its last, the known-hosts file."""
+    logging and Python's warnings are off."""
     logging.disable(logging.CRITICAL)
     warnings.simplefilter("ignore")
     # Whatever a step raises: the SDK's errors are of no one class, and each carries text of AWS's.
@@ -408,7 +379,6 @@ def proxy(hand_off: Path, *, session: Any = None) -> int:
         os.dup2(null, 2)
         os.close(null)
         command, environment = hand(json.loads(hand_off.read_text(encoding="utf-8")), session)
-        write_no_file()
         os.execve(command[0], command, environment)
     except Exception:  # noqa: BLE001 - see above; nothing of it is written
         return 1
@@ -421,7 +391,7 @@ class Run(hosts_fixture.Script):
     """One run of S13: the shared module's script, whose `connect` is a connection through the
     proxy. `unrelated` holds the made-up credentials of the run, which are never printed. Entering
     the block refuses as the module's does, and before it, with `PluginLogs` and the sentence
-    `PLUGIN_LOGS`, while the plugin has a logging configuration."""
+    `PLUGIN_LOGS`, while the plugin has a logging configuration: the one look of the run."""
 
     def __init__(
         self,
@@ -438,8 +408,8 @@ class Run(hosts_fixture.Script):
         self._role: str | None = None
 
     def _prepare(self) -> None:
-        """This script's own condition on the machine, then the module's: nothing is launched for a
-        run whose every connection the proxy would refuse."""
+        """This script's own condition on the machine, then the module's: the plugin's logging
+        configuration is looked for once, here, before a host is launched or a session started."""
         started = self._clock()
         if plugin_logs():
             self._step(Step.MACHINE, REFUSED, started)
