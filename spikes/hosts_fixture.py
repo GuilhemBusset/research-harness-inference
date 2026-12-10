@@ -119,6 +119,12 @@ are the caller's to give: the Systems Manager client that opens the session, the
 given; the document and its parameters; and the environment `ssh` starts with, and so the plugin,
 its child, the process's own unless given: the session's variable is added to either.
 
+A connection is three acts, and a spike that asks what each does takes them apart (S14): a pair is
+made (`Script.key_pair`), its public half is pushed (`Script.push`), and a login is one session and
+one `ssh` with a pair, which pushes nothing (`Script.login`). Each login opens a session of its own
+and writes a known-hosts file of its own, so a spike can log in with a pair it never pushed, and
+again with one it pushed a while ago. `Script.ssh` is the three, once each.
+
 The outcome is one of `Outcome`. `ssh` exits with 255 for an error of its own and with the
 command's status otherwise, so any other status is `ran`. At 255, what `ssh` and the plugin wrote
 to their error stream tells which. `ssh` is asked to write there, as it does at its second debug
@@ -153,6 +159,11 @@ its first launch a script terminates every instance that is not terminated and w
 begins with its own prefix: what an earlier run left. One run of a script at a time. Behind both, a
 host powers itself off eight hours and five minutes after its launch, and the launch template makes
 that a termination.
+
+`Script.terminate` returns once EC2 took the call, while the instance is still shutting down. A
+spike that launches its hosts one after another, to hold one at a time, waits with
+`Script.wait_terminated` until EC2 reports the instance terminated, its state read every second, or
+`TERMINATED_TIMEOUT` seconds have passed.
 
 **What is printed** (section 10). Each step as a line of its name, its outcome and its seconds, and
 the sentences of this module: never an instance ID, an address, a launch ID, the region or a line of
@@ -340,6 +351,9 @@ TERMINATE_TRIES = 5
 # For that long a termination answered with `NOT_SHOWN` is tried again, and the ending looks for
 # the instance of a launch whose call never answered.
 LAUNCH_GRACE = 120.0
+# Seconds an instance may take to be reported terminated once EC2 took the call that ends it.
+TERMINATED_TIMEOUT = 300.0
+TERMINATED = "terminated"
 # The states of an instance that is not terminated.
 NOT_TERMINATED = ("pending", "running", "shutting-down", "stopping", "stopped")
 
@@ -357,6 +371,9 @@ ENROL_EVERY = 5.0
 REGISTER_TIMEOUT = 180.0
 OK = "ok"
 REFUSED = "refused"
+# What a push that Instance Connect did not take is printed as, and a wait that saw no host terminated.
+NOT_PUSHED = "not_pushed"
+NOT_CONFIRMED = "not_confirmed"
 
 READY = "The fixture and the machine are ready."
 INTERRUPTED = "Interrupted by a signal."
@@ -462,7 +479,9 @@ class Step(StrEnum):
     LAUNCH = "launch"
     RUNNING = "running"
     ENROL = "enrol"
+    PUSH = "push"
     CONNECT = "connect"
+    TERMINATED = "terminated"
     HOSTS = "hosts"
 
 
@@ -554,6 +573,15 @@ class Connection:
     outcome: Outcome
     status: int | None = None
     output: bytes = field(default=b"", repr=False)
+
+
+@dataclass(frozen=True)
+class KeyPair:
+    """A key pair a script made in its temporary folder: the name there of the file of its private
+    half, which is all its representation shows, and its public half."""
+
+    name: str
+    public: str = field(repr=False)
 
 
 def say(line: str) -> None:
@@ -1017,9 +1045,10 @@ class Script:
         self._ending = False
         self._handlers: dict[signal.Signals, Any] = {}
         # The temporary folder of the key pairs and the known-hosts files, once a connection needed
-        # it, and how many connections have put theirs in it.
+        # it, and how many pairs and how many logins have put theirs in it.
         self.folder: Path | None = None
-        self._connections = 0
+        self._pairs = 0
+        self._logins = 0
         # What logging and warnings were before the block turned them off.
         self._logging: int | None = None
         self._warnings: warnings.catch_warnings[None] | None = None
@@ -1295,9 +1324,64 @@ class Script:
         if not is_host_key(host_key):
             raise ValueError("a host's key is the one its enrolment read")
         started = self._clock()
-        connection, error = self._connect(
+        connection = Connection(Outcome.NOT_CONNECTED)
+        pair = self.key_pair()
+        # A pair that could not be made or pushed is a connection that cannot be: an outcome.
+        pushed, error = (False, None) if pair is None else self._push(host, pair)
+        if pair is not None and pushed:
+            connection, error = self._login(
+                host,
+                host_key,
+                pair,
+                command,
+                opener=self.clients.ssm if ssm is None else ssm,
+                document=document,
+                parameters=SSH_PARAMETERS if parameters is None else parameters,
+                environment=environment,
+            )
+        self._step(Step.CONNECT, connection.outcome.value, started, error)
+        return connection
+
+    def key_pair(self) -> KeyPair | None:
+        """Make a key pair in the script's temporary folder, pushed nowhere. None when the folder
+        or the pair could not be made."""
+        self._pairs += 1
+        try:
+            identity = self._private() / f"key-{self._pairs}"
+            return KeyPair(identity.name, make_key_pair(identity))
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            return None
+
+    def push(self, host: Host, pair: KeyPair) -> bool:
+        """Push the public half of `pair` to `host` through EC2 Instance Connect, for the user
+        `USER`. Whether the service took it."""
+        started = self._clock()
+        pushed, error = self._push(host, pair)
+        self._step(Step.PUSH, OK if pushed else NOT_PUSHED, started, error)
+        return pushed
+
+    def login(
+        self,
+        host: Host,
+        host_key: str,
+        pair: KeyPair,
+        command: str,
+        *,
+        ssm: Any = None,
+        document: str = SSH_DOCUMENT,
+        parameters: Mapping[str, Sequence[str]] | None = None,
+        environment: Mapping[str, str] | None = None,
+    ) -> Connection:
+        """Log in to `host` once with `pair` and run `command` on it, as `ssh` does and through a
+        session of its own, pushing nothing: whether the host admits the pair is what the caller
+        asks. The outcome, and the command's status and output."""
+        if not is_host_key(host_key):
+            raise ValueError("a host's key is the one its enrolment read")
+        started = self._clock()
+        connection, error = self._login(
             host,
             host_key,
+            pair,
             command,
             opener=self.clients.ssm if ssm is None else ssm,
             document=document,
@@ -1318,10 +1402,22 @@ class Script:
                 signal.pthread_sigmask(signal.SIG_SETMASK, held)
         return self.folder
 
-    def _connect(
+    def _push(self, host: Host, pair: KeyPair) -> tuple[bool, str | None]:
+        """Whether Instance Connect took the pair's public half, and the class name of the SDK's
+        error, if it raised one."""
+        try:
+            pushed = self.clients.instance_connect.send_ssh_public_key(
+                InstanceId=host.instance, InstanceOSUser=USER, SSHPublicKey=pair.public
+            )
+        except CALL_ERRORS as error:
+            return False, type(error).__name__
+        return bool(pushed.get("Success")), None
+
+    def _login(
         self,
         host: Host,
         host_key: str,
+        pair: KeyPair,
         command: str,
         *,
         opener: Any,
@@ -1331,23 +1427,15 @@ class Script:
     ) -> tuple[Connection, str | None]:
         """The connection, and the class name of the SDK's error that ended it, if one did."""
         nothing = Connection(Outcome.NOT_CONNECTED)
-        self._connections += 1
+        self._logins += 1
         try:
-            # A folder that cannot be made is a connection that cannot be: an outcome, not an error.
             folder = self._private()
-            identity = folder / f"key-{self._connections}"
-            known_hosts = folder / f"known-hosts-{self._connections}"
-            public = make_key_pair(identity)
+            known_hosts = folder / f"known-hosts-{self._logins}"
             known_hosts.touch(mode=0o600, exist_ok=False)
             known_hosts.write_text(f"{ALIAS} {host_key}\n", encoding="ascii")
-        except (OSError, subprocess.SubprocessError, UnicodeError):
+        except (OSError, UnicodeError):
             return nothing, None
         try:
-            pushed = self.clients.instance_connect.send_ssh_public_key(
-                InstanceId=host.instance, InstanceOSUser=USER, SSHPublicKey=public
-            )
-            if not pushed.get("Success"):
-                return nothing, None
             # An empty set of parameters is none: a document that fixes its port takes none.
             given = {"Parameters": {name: list(values) for name, values in parameters.items()}} if parameters else {}
             answer = opener.start_session(Target=host.instance, DocumentName=document, **given)
@@ -1357,7 +1445,7 @@ class Script:
             return nothing, type(error).__name__
         try:
             ended = subprocess.run(
-                ssh_command(identity=identity.name, known_hosts=known_hosts.name, proxy=proxy, command=command),
+                ssh_command(identity=pair.name, known_hosts=known_hosts.name, proxy=proxy, command=command),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 # `ssh` is started in the folder, and finds the two files by their names alone.
@@ -1378,6 +1466,27 @@ class Script:
     def terminate(self, instance: str) -> bool:
         """Terminate one instance, by its ID. Whether EC2 took the call."""
         return self._terminate(instance) is None
+
+    def wait_terminated(self, host: Host, wait: float = TERMINATED_TIMEOUT) -> bool:
+        """Whether EC2 reports `host` terminated within `wait` seconds, its state read every second.
+        A read that fails, or that does not say so, is read again."""
+        started = self._clock()
+        while True:
+            state, failure = None, None
+            try:
+                found = self.clients.ec2.describe_instances(InstanceIds=[host.instance])
+                for reservation in found.get("Reservations", []):
+                    for reported in reservation.get("Instances", []):
+                        state = reported.get("State", {}).get("Name")
+            except CALL_ERRORS as error:
+                failure = type(error).__name__
+            if state == TERMINATED:
+                self._step(Step.TERMINATED, OK, started)
+                return True
+            if self._clock() - started >= wait:
+                self._step(Step.TERMINATED, NOT_CONFIRMED, started, failure)
+                return False
+            self._sleep(POLL_SECONDS)
 
     def _terminate(self, instance: str) -> Exception | None:
         """Terminate one instance: None once EC2 took the call, or the SDK's last error. The call

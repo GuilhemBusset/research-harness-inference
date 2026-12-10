@@ -344,6 +344,8 @@ class Ec2:
         self.answers: list[Any] = []
         self.reported: Any = lambda instance: instance
         self.reads_before_running = 2
+        # The reads by ID of an instance that is shutting down before EC2 reports it terminated.
+        self.reads_before_terminated = 2
         # The seconds for which EC2 does not show yet, to a read or to a termination, an instance
         # it has just started, by the clock of the `World`.
         self.shown_after = 0.0
@@ -459,6 +461,10 @@ class Ec2:
             instance["reads"] = instance.get("reads", 0) + 1
             if instance["reads"] > self.reads_before_running:
                 instance["State"] = {"Name": "running"}
+        elif instance["State"]["Name"] == "shutting-down":
+            instance["reads_ending"] = instance.get("reads_ending", 0) + 1
+            if instance["reads_ending"] > self.reads_before_terminated:
+                instance["State"] = {"Name": "terminated"}
         return {"Reservations": [{"Instances": [self.reported(dict(instance))]}]}
 
     def terminate_instances(self, *, InstanceIds: list[str]) -> dict[str, Any]:
@@ -1018,6 +1024,8 @@ STEP = re.compile(
     r"(ok|refused|capacity_unavailable|launch_failed|placement_wrong|\d+ ended) in \d+\.\d s( \([A-Za-z]+\))?"
     rf"|enrol: (ok|{'|'.join(EnrolCause)}) in \d+\.\d s( \([A-Za-z]+\))?"
     rf"|connect: ({'|'.join(Outcome)}) in \d+\.\d s( \([A-Za-z]+\))?"
+    r"|push: (ok|not_pushed) in \d+\.\d s( \([A-Za-z]+\))?"
+    r"|terminated: (ok|not_confirmed) in \d+\.\d s( \([A-Za-z]+\))?"
 )
 
 
@@ -1586,6 +1594,88 @@ def test_the_connection(programs: Path, tmp_path: Path, monkeypatch: pytest.Monk
     (ssh,) = world.seen("ssh")
     assert ssh["known_hosts_files"] == [str(folder / "known-hosts-1")]
     assert ssh["identities"] == [str(folder / "key-1")]
+
+
+def test_a_connection_taken_apart(programs: Path, capfd: pytest.CaptureFixture[str]) -> None:
+    # A spike that asks what each act of a connection does takes them apart: two pairs, one of them
+    # pushed, and three logins. The host admits the pair that was pushed, refuses the one that never
+    # was, and refuses the first once it no longer holds it, as after its 60 seconds.
+    world = World(programs)
+    with world.script() as script:
+        host = script.launch()
+        pushed = script.key_pair()
+        world.set(pair=a_key("a pair that is never pushed").split()[1])
+        other = script.key_pair()
+        folder = script.folder
+        assert pushed is not None
+        assert other is not None
+        assert folder is not None
+        assert PAIR not in repr(pushed)
+        assert script.push(host, pushed)
+        first = script.login(host, HOST_KEY, pushed, "true")
+        never = script.login(host, HOST_KEY, other, "true")
+        world.set(admitted=[])
+        later = script.login(host, HOST_KEY, pushed, "true")
+        with pytest.raises(ValueError, match="enrolment"):
+            script.login(host, f"{HOST_KEY}\nrhi-host {OTHER_KEY}", pushed, "true")
+    assert [each.outcome for each in (first, never, later)] == [Outcome.RAN, Outcome.KEY_REFUSED, Outcome.KEY_REFUSED]
+    # One push, of the first pair's public half. A login pushes nothing: it offers the pair it was
+    # given, through a session of its own, and trusts the enrolment's key in a file of its own.
+    assert world.connect.pushed == [
+        {"InstanceId": host.instance, "InstanceOSUser": "ubuntu", "SSHPublicKey": f"ssh-ed25519 {PAIR}"}
+    ]
+    logins = world.seen("ssh")
+    assert [seen["identities"] for seen in logins] == [[str(folder / f"key-{pair}")] for pair in (1, 2, 1)]
+    assert [seen["known_hosts_files"] for seen in logins] == [[str(folder / f"known-hosts-{n}")] for n in (1, 2, 3)]
+    assert {seen["known_hosts"] for seen in logins} == {f"rhi-host {HOST_KEY}\n"}
+    assert len(world.ssm.calls("start_session")) == len(world.seen(hosts_fixture.PLUGIN)) == 3
+    assert len(world.seen("ssh-keygen")) == 2
+    assert [line.partition(" in ")[0] for line in said(capfd, world)][3:] == [
+        "launch: ok",
+        "push: ok",
+        "connect: ran",
+        "connect: key_refused",
+        "connect: key_refused",
+        "hosts: 1 ended",
+    ]
+
+    # A push that Instance Connect does not take is said so, by the name of the SDK's error alone.
+    world = World(programs)
+    world.connect.answers.append(refusal("AuthException", 403))
+    with world.script() as script:
+        host = script.launch()
+        pair = script.key_pair()
+        assert pair is not None
+        assert not script.push(host, pair)
+    assert "push: not_pushed in 0.0 s (ClientError)" in said(capfd, world)
+
+
+def test_a_host_is_waited_for_until_it_is_reported_terminated(programs: Path, capfd: pytest.CaptureFixture[str]) -> None:
+    def state(world: World, host: hosts_fixture.Host) -> str:
+        return world.ec2.instances[host.instance]["State"]["Name"]
+
+    # A termination that EC2 took leaves the instance shutting down: the wait reads its state every
+    # second until EC2 reports it terminated.
+    world = World(programs)
+    with world.script() as script:
+        host = script.launch()
+        assert script.terminate(host.instance)
+        assert state(world, host) == "shutting-down"
+        assert script.wait_terminated(host)
+        assert state(world, host) == "terminated"
+        assert world.sleeps == [1.0, 1.0]
+    assert "terminated: ok in 2.0 s" in said(capfd, world)
+
+    # An instance that EC2 does not report terminated within the wait is not one that is.
+    world = World(programs)
+    world.ec2.reads_before_terminated = 10**6
+    with world.script() as script:
+        host = script.launch()
+        script.terminate(host.instance)
+        assert not script.wait_terminated(host, 30.0)
+        assert world.now == 30.0
+        assert state(world, host) == "shutting-down"
+    assert "terminated: not_confirmed in 30.0 s" in said(capfd, world)
 
 
 def test_nothing_of_an_enrolment_or_a_connection_is_printed(

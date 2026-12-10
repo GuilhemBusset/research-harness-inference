@@ -1,0 +1,541 @@
+"""Spike S14's script (`spikes/s14_enrolment.py`): the ten hosts one after another, the six cases
+on each and the outcome each gives, the host keys counted, the run recorded, and what stops the
+script or leaves nothing recorded. `Hosts` stands in for the spikes' shared module: it answers as
+ten hosts would, each by its `Plan`, on a clock that only it and the script's sleeps move. The
+checkout is a temporary git repository. Nothing here opens a connection, and no number is a
+measurement.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import itertools
+import math
+import os
+import signal
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, NamedTuple, Self
+
+import pytest
+
+import s14_enrolment as s14
+from hosts_fixture import Cause, Connection, EnrolCause, Enrolment, Host, Interrupted, KeyPair, LaunchEnded, Outcome
+
+REPO = Path(__file__).resolve().parents[3]
+RECORD = Path("docs") / "measurements" / "s14.md"
+
+# The cases and the list each one's outcome is from, as the issue gives them.
+LOGINS = ("admitted", "refused", "host_key_changed", "not_connected", "not_tried")
+CASES = {
+    "early_command": ("refused", "failed_otherwise", "failed_as_script", "ran", "no_result"),
+    "enrolment": ("two_lines", *(cause.value for cause in EnrolCause)),
+    "enrolment_again": ("same", "different", "failed", "not_tried"),
+    "pushed_key": LOGINS,
+    "unpushed_key": LOGINS,
+    "pushed_key_after_60s": LOGINS,
+}
+PASSING = ("refused", "two_lines", "same", "admitted", "refused", "refused")
+
+
+def a_key(name: str) -> str:
+    """A stand-in SSH public host key, made when the tests run: it has the shape of an ed25519 key."""
+    body = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00 " + hashlib.sha256(name.encode()).digest()
+    return "ssh-ed25519 " + base64.b64encode(body).decode()
+
+
+def a_hash(name: str) -> str:
+    return hashlib.sha256(name.encode()).hexdigest()
+
+
+@dataclass
+class Plan:
+    """What one host does. By default, what the design expects of it."""
+
+    # How the command sent while the instance is pending ends: None is the two lines.
+    early: EnrolCause | None = EnrolCause.SEND_REFUSED
+    # The attempts Run Command refuses once the instance runs, before the agent has registered;
+    # the seconds after the launch call began from which the host answers, None for never; and the
+    # seconds a send takes before the attempt's own wait begins.
+    refused: int = 2
+    answers_at: float | None = 0.0
+    send_takes: float = 0.1
+    # The second enrolment: a cause it fails with, or other lines than the first.
+    again: EnrolCause | None = None
+    changes: bool = False
+    # The name its SSH host key is made from: the host's number unless given.
+    key: str = ""
+    # The seconds it admits a pushed key for, whether it admits any key, whether a push is taken,
+    # whether it presents its enrolment's key, and whether a session reaches it.
+    keeps: float = 60.0
+    standing: bool = False
+    pushes: bool = True
+    presents_another: bool = False
+    relays: bool = True
+    # Whether a launch finds capacity, whether EC2 reports it terminated, and the call a signal interrupts.
+    capacity: bool = True
+    terminates: bool = True
+    interrupted_in: str = ""
+
+
+@dataclass
+class State:
+    state: str = "pending"
+    launched: float = 0.0
+    refused: int = 0
+    answers: int = 0
+    pushed: dict[str, float] = field(default_factory=dict)
+
+
+class Call(NamedTuple):
+    name: str
+    host: int
+    began: float
+    details: dict[str, Any]
+
+
+class Hosts:
+    """Stands in for `hosts_fixture.Script`, and holds the clock. `log` holds each call the script
+    made, with the host it was for and the moment it began."""
+
+    def __init__(self, plans: list[Plan]) -> None:
+        self.plans = plans
+        self.now = 0.0
+        self.log: list[Call] = []
+        self.states: dict[int, State] = {}
+        # The hosts that were not terminated when each launch was called.
+        self.alive_at_launch: list[list[int]] = []
+        self.pairs = 0
+        self.entered = self.exited = False
+        self.left = 0
+
+    def script(self, spike: str, **_given: object) -> Hosts:
+        assert spike == "S14"
+        return self
+
+    def __enter__(self) -> Self:
+        self.entered = True
+        return self
+
+    def __exit__(self, *_error: object) -> None:
+        # As the module does: every host the run launched is ended when its block ends.
+        self.exited = True
+
+    def clock(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        assert seconds > 0
+        self.now += seconds
+
+    def key_of(self, number: int) -> str:
+        return a_key(self.plans[number - 1].key or f"host {number}")
+
+    def _called(self, name: str, host: Host, **details: Any) -> tuple[int, Plan, State]:
+        number = int(host.instance.removeprefix("host-"))
+        plan = self.plans[number - 1]
+        if plan.interrupted_in == name:
+            raise Interrupted(signal.SIGINT)
+        self.log.append(Call(name, number, self.now, details))
+        return number, plan, self.states[number]
+
+    def launch(self, size: str, seat: int) -> Host:
+        number = len(self.states) + 1
+        self.alive_at_launch.append([held for held, state in self.states.items() if state.state != "terminated"])
+        self.log.append(Call("launch", number, self.now, {"size": size, "seat": seat}))
+        self.states[number] = State(launched=self.now)
+        self.now += 2.0
+        if not self.plans[number - 1].capacity:
+            raise LaunchEnded(Cause.CAPACITY_UNAVAILABLE)
+        return Host(size, seat, f"spike-s14-{number}", f"host-{number}", "a-subnet", "a-group")
+
+    def wait_running(self, host: Host) -> None:
+        _, _, state = self._called("wait_running", host)
+        self.now += 20.0
+        state.state = "running"
+
+    def enrol(self, host: Host, wait: float) -> Enrolment:
+        """One attempt, as the module reads it: the wait counts from the send, and an answer that
+        would come after it is `no_result` at its end."""
+        details: dict[str, Any] = {"wait": wait, "state": self.states[int(host.instance.removeprefix("host-"))].state}
+        number, plan, state = self._called("enrol", host, **details)
+        self.now += plan.send_takes
+        sent = self.now
+        key_hash = a_hash(f"inference key {number}")
+        cause: EnrolCause | None
+        if state.state == "pending":
+            cause, answered = plan.early, sent + (math.inf if plan.early is EnrolCause.NO_RESULT else 0.3)
+        elif state.refused < plan.refused:
+            state.refused += 1
+            cause, answered = EnrolCause.SEND_REFUSED, sent + 0.2
+        elif plan.answers_at is None:
+            cause, answered = EnrolCause.NO_RESULT, math.inf
+        else:
+            cause, answered = None, max(sent + 4.0, state.launched + plan.answers_at)
+            if answered <= sent + wait:
+                state.answers += 1
+                if state.answers > 1:
+                    cause = plan.again
+                    key_hash = a_hash(f"another key {number}") if plan.changes else key_hash
+        if answered > sent + wait:
+            self.now = sent + wait
+            return Enrolment(sent, None, EnrolCause.NO_RESULT)
+        self.now = answered
+        if cause is not None:
+            return Enrolment(sent, None, cause)
+        return Enrolment(sent, answered, key_hash=key_hash, host_key=self.key_of(number))
+
+    def key_pair(self) -> KeyPair:
+        self.pairs += 1
+        return KeyPair(f"key-{self.pairs}", a_key(f"pair {self.pairs}"))
+
+    def push(self, host: Host, pair: KeyPair) -> bool:
+        _, plan, state = self._called("push", host, pair=pair.name)
+        self.now += 0.5
+        if plan.pushes:
+            state.pushed[pair.name] = self.now
+        return plan.pushes
+
+    def login(self, host: Host, host_key: str, pair: KeyPair, command: str) -> Connection:
+        """One login through a session of its own, as the module's: the host admits a pair for
+        `keeps` seconds after its push returned."""
+        number, plan, state = self._called("login", host, pair=pair.name, command=command)
+        pushed = state.pushed.get(pair.name)
+        admitted = plan.standing or (pushed is not None and self.now - pushed < plan.keeps)
+        self.now += 3.0
+        if not plan.relays:
+            return Connection(Outcome.NOT_CONNECTED)
+        if plan.presents_another or host_key != self.key_of(number):
+            return Connection(Outcome.HOST_KEY_CHANGED)
+        return Connection(Outcome.RAN, 0) if admitted else Connection(Outcome.KEY_REFUSED)
+
+    def terminate(self, instance: str) -> bool:
+        number = int(instance.removeprefix("host-"))
+        self.log.append(Call("terminate", number, self.now, {}))
+        self.states[number].state = "shutting-down"
+        return True
+
+    def wait_terminated(self, host: Host) -> bool:
+        _, plan, state = self._called("wait_terminated", host)
+        self.now += 30.0
+        if plan.terminates:
+            state.state = "terminated"
+        return plan.terminates
+
+    def calls(self, name: str, host: int | None = None) -> list[Call]:
+        return [call for call in self.log if call.name == name and host in (None, call.host)]
+
+
+def git(checkout: Path, *arguments: str) -> str:
+    return subprocess.run(["git", *arguments], cwd=checkout, check=True, capture_output=True, text=True).stdout
+
+
+@pytest.fixture
+def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A checkout with one commit, which holds a script under `spikes/`. No git variable of the
+    caller (a hook sets several) and no user or system git configuration reaches it."""
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        monkeypatch.delenv(name)
+    for name in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):
+        monkeypatch.setenv(name, os.devnull)
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "Test")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "test@example.com")
+    path = tmp_path / "checkout"
+    (path / "spikes").mkdir(parents=True)
+    (path / "spikes" / "s14_enrolment.py").write_text("# the script\n", encoding="utf-8")
+    git(path, "init", "--quiet", "--initial-branch=main")
+    git(path, "add", ".")
+    git(path, "commit", "--quiet", "--message=first")
+    return path
+
+
+@dataclass
+class Taken:
+    """One run of the script: its exit status, what it printed, the stand-in, and the record."""
+
+    status: int
+    printed: str
+    hosts: Hosts
+    written: str
+
+    @property
+    def record(self) -> dict[str, Any]:
+        return s14.hosts_record._FORMAT.read(self.written)[0]
+
+    @property
+    def verdict(self) -> str:
+        (run,) = self.record["runs"]
+        assert run["run"] == "ten-hosts"
+        return run["verdict"]
+
+    def rows(self) -> dict[Any, int]:
+        """Each row of the run: a count of hosts by its case and outcome, any other by its name."""
+        rows = {}
+        for row in self.record["rows"]:
+            labels = dict(row["labels"])
+            assert labels.pop("run") == "ten-hosts"
+            assert row["unit"] == "count"
+            key = (labels.pop("case"), labels.pop("outcome")) if row["name"] == "hosts" else row["name"]
+            assert not labels
+            assert key not in rows
+            rows[key] = row["value"]
+        return rows
+
+    def outcomes(self, host_count: int = 1) -> dict[str, str]:
+        """The outcome of each case that exactly `host_count` hosts gave, when one outcome did."""
+        found = {}
+        for case in CASES:
+            (found[case],) = [
+                key[1] for key, count in self.rows().items() if key[0] == case and len(key) == 2 and count == host_count
+            ] or ["-"]
+        return found
+
+
+def take(checkout: Path, given: list[Plan] | None = None, /, **changed: Plan) -> Taken:
+    """Run the script in the checkout over ten hosts: the plans given, or ten that do what the
+    design expects but for the ones named by their number, as `host_3`."""
+    plans = [Plan() for _ in range(10)] if given is None else given
+    for name, plan in changed.items():
+        plans[int(name.removeprefix("host_")) - 1] = plan
+    hosts, printed = Hosts(plans), []
+    status = s14.main(
+        [], checkout=checkout, script=hosts.script, out=printed.append, clock=hosts.clock, sleep=hosts.sleep
+    )
+    path = checkout / RECORD
+    return Taken(status, "\n".join(printed), hosts, path.read_text(encoding="utf-8") if path.exists() else "")
+
+
+def test_ten_passing_hosts_pass(checkout: Path) -> None:
+    # Both ends of an early command that pass: refused, and failed otherwise than the script does.
+    plans = [Plan(early=EnrolCause.SEND_REFUSED if number % 2 else EnrolCause.UNDELIVERABLE) for number in range(10)]
+    taken = take(checkout, plans)
+    assert (taken.status, taken.verdict) == (0, "pass")
+    assert taken.record["verdict"] == "pass"
+
+    # The rows: every outcome of every case, zeros included, and the two counts.
+    rows = taken.rows()
+    assert set(rows) == {(case, outcome) for case, listed in CASES.items() for outcome in listed} | {
+        "hosts_tried",
+        "distinct_ssh_host_keys",
+    }
+    assert (rows["hosts_tried"], rows["distinct_ssh_host_keys"]) == (10, 10)
+    assert (rows["early_command", "refused"], rows["early_command", "failed_otherwise"]) == (5, 5)
+    passing = dict(zip(list(CASES)[1:], PASSING[1:], strict=True))
+    assert {key: count for key, count in rows.items() if count and key[0] in passing} == {
+        (case, outcome): 10 for case, outcome in passing.items()
+    }
+
+    # Ten small hosts in one seat, one at a time: each is reported terminated before the next launch.
+    hosts = taken.hosts
+    assert [call.details for call in hosts.calls("launch")] == [{"size": "small", "seat": 1}] * 10
+    assert hosts.alive_at_launch == [[]] * 10
+    assert hosts.entered
+    assert hosts.exited
+    # The six cases in their order on each host: the early command, the enrolment's attempts, the
+    # second enrolment, a pair pushed and a login, a login with a pair never pushed, and the last login.
+    for number in range(1, 11):
+        assert [call.name for call in hosts.log if call.host == number] == [
+            "launch",
+            "enrol",
+            "wait_running",
+            *["enrol"] * 3,
+            "enrol",
+            "push",
+            *["login"] * 3,
+            "terminate",
+            "wait_terminated",
+        ]
+
+    # The host keys were compared in memory: no key and no hash is printed or written, and the
+    # record is all the run left in the checkout.
+    said = taken.printed + taken.written
+    for number in range(1, 11):
+        assert hosts.key_of(number).split()[1] not in said
+        assert a_hash(f"inference key {number}") not in said
+    assert git(checkout, "status", "--porcelain", "--untracked-files=all").split() == ["??", RECORD.as_posix()]
+
+
+@pytest.mark.parametrize(
+    ("plans", "case", "outcome", "distinct"),
+    [
+        ({"host_3": Plan(early=EnrolCause.SCRIPT_FAILED)}, "early_command", "failed_as_script", 10),
+        ({"host_5": Plan(changes=True)}, "enrolment_again", "different", 10),
+        ({"host_8": Plan(keeps=math.inf)}, "pushed_key_after_60s", "admitted", 10),
+        ({"host_2": Plan(key="shared"), "host_9": Plan(key="shared")}, "", "", 9),
+        # An early command that waited and ran is kept apart, and is not what the pass condition says.
+        ({"host_1": Plan(early=None)}, "early_command", "ran", 10),
+    ],
+)
+def test_one_host_fails_the_run(checkout: Path, plans: dict[str, Plan], case: str, outcome: str, distinct: int) -> None:
+    taken = take(checkout, **plans)
+    assert (taken.status, taken.verdict) == (1, "fail")
+    rows = taken.rows()
+    assert (rows["hosts_tried"], rows["distinct_ssh_host_keys"]) == (10, distinct)
+    # The one host is counted under its outcome, and every other case of every host passed.
+    passing = set(zip(CASES, PASSING, strict=True))
+    failing = {key: count for key, count in rows.items() if len(key) == 2 and count and key not in passing}
+    assert failing == ({(case, outcome): 1} if case else {})
+
+
+EARLY = {
+    EnrolCause.SEND_REFUSED: "refused",
+    EnrolCause.UNDELIVERABLE: "failed_otherwise",
+    EnrolCause.DELIVERY_TIMED_OUT: "failed_otherwise",
+    EnrolCause.CANCELLED: "failed_otherwise",
+    EnrolCause.SEND_FAILED: "failed_otherwise",
+    EnrolCause.OTHER: "failed_otherwise",
+    EnrolCause.SCRIPT_FAILED: "failed_as_script",
+    EnrolCause.EXECUTION_TIMED_OUT: "failed_as_script",
+    EnrolCause.MALFORMED: "failed_as_script",
+    EnrolCause.NO_RESULT: "no_result",
+    None: "ran",
+}
+
+
+def test_every_cause_has_an_early_outcome() -> None:
+    assert set(EARLY) == {*EnrolCause, None}
+
+
+@pytest.mark.parametrize("cause", EARLY)
+def test_the_early_command(checkout: Path, cause: EnrolCause | None) -> None:
+    taken = take(checkout, host_4=Plan(early=cause))
+    assert taken.rows()["early_command", EARLY[cause]] == (10 if cause is EnrolCause.SEND_REFUSED else 1)
+    assert sum(count for key, count in taken.rows().items() if key[0] == "early_command") == 10
+    # It is the first thing after the launch call returned, before the script waits for the
+    # instance to run, and is read for two minutes at most.
+    for number in range(1, 11):
+        launch, early, running = [call for call in taken.hosts.log if call.host == number][:3]
+        assert (launch.name, early.name, running.name) == ("launch", "enrol", "wait_running")
+        assert early.details == {"wait": 120.0, "state": "pending"}
+        assert early.began == launch.began + 2.0
+    # One whose command had not ended after the two minutes is enrolled afterwards like any other.
+    if cause is EnrolCause.NO_RESULT:
+        assert taken.outcomes()["enrolment"] == "-"
+        assert taken.rows()["enrolment", "two_lines"] == 10
+
+
+def test_the_enrolment_is_tried_until_ten_minutes_after_the_launch(checkout: Path) -> None:
+    def attempts(taken: Taken, host: int) -> tuple[float, list[Call]]:
+        launch, _, _, *later = [call for call in taken.hosts.log if call.host == host]
+        return launch.began, [call for call in later if call.name == "enrol"]
+
+    # A host whose agent never registers: an attempt every five seconds from the moment it runs
+    # until ten minutes after the launch call, then the last cause. Nothing else is tried on it, it
+    # is ended, and the run goes on to the next host.
+    taken = take(checkout, host_2=Plan(refused=10**6))
+    launched, tried = attempts(taken, 2)
+    starts = [call.began for call in tried]
+    assert min(later - earlier for earlier, later in itertools.pairwise(starts)) >= 5.0
+    assert launched + 590.0 <= starts[-1] < launched + 600.0
+    assert len(tried) > 100
+    assert taken.outcomes() == {
+        "early_command": "-",
+        "enrolment": "send_refused",
+        "enrolment_again": "not_tried",
+        "pushed_key": "not_tried",
+        "unpushed_key": "not_tried",
+        "pushed_key_after_60s": "not_tried",
+    }
+    assert not taken.hosts.calls("push", 2)
+    assert not taken.hosts.calls("login", 2)
+    assert [call.name for call in taken.hosts.log if call.host == 2][-2:] == ["terminate", "wait_terminated"]
+    assert (taken.status, taken.verdict, taken.rows()["hosts_tried"]) == (1, "fail", 10)
+    assert taken.rows()["distinct_ssh_host_keys"] == 9
+
+    # A host that answers late, and an attempt is read for 75 seconds: no attempt is read past the
+    # ten minutes, so each one's wait is what is left of them when that is less.
+    for answers_at, outcome in ((590.0, "two_lines"), (601.0, "no_result"), (None, "no_result")):
+        taken = take(checkout, host_6=Plan(refused=0, answers_at=answers_at, send_takes=3.0))
+        launched, tried = attempts(taken, 6)
+        in_the_case = tried if outcome != "two_lines" else tried[:-1]
+        assert [call.details["wait"] for call in in_the_case[:3]] == [75.0] * 3
+        assert all(call.began + call.details["wait"] <= launched + 600.0 for call in in_the_case)
+        assert in_the_case[-1].details["wait"] < 75.0
+        # Two lines that the script holds only after the ten minutes are not counted: the send took
+        # three seconds, and the answer came within the attempt's own wait.
+        assert taken.rows()["enrolment", outcome] == (10 if outcome == "two_lines" else 1)
+
+
+def test_the_second_enrolment_and_the_three_logins(checkout: Path) -> None:
+    # On a host that does what the design expects: one pair is pushed, once, and logged in with at
+    # once; a second pair is never pushed; and the first is used again 70 seconds after its push
+    # returned, with no other push. Each login is one of the module's, which opens its own session.
+    taken = take(checkout)
+    for number in range(1, 11):
+        (push,) = taken.hosts.calls("push", number)
+        first, unpushed, last = taken.hosts.calls("login", number)
+        assert first.details["pair"] == last.details["pair"] == push.details["pair"] != unpushed.details["pair"]
+        assert {call.details["command"] for call in (first, unpushed, last)} == {"true"}
+        assert first.began == push.began + 0.5
+        assert unpushed.began < push.began + 60.0
+        assert last.began == push.began + 0.5 + 70.0
+
+    # What else a host may do, each with the outcomes it gives the cases after the enrolment.
+    passing = dict(zip(CASES, PASSING, strict=True))
+    for plan, outcomes in (
+        (Plan(again=EnrolCause.SCRIPT_FAILED), {"enrolment_again": "failed"}),
+        (Plan(again=EnrolCause.NO_RESULT), {"enrolment_again": "failed"}),
+        (Plan(keeps=0.0), {"pushed_key": "refused"}),
+        # A standing key: the host admits a pair that was never pushed, and the first one for ever.
+        (Plan(standing=True), {"unpushed_key": "admitted", "pushed_key_after_60s": "admitted"}),
+        (Plan(presents_another=True), dict.fromkeys(list(CASES)[3:], "host_key_changed")),
+        (Plan(relays=False), dict.fromkeys(list(CASES)[3:], "not_connected")),
+        # A push that Instance Connect does not take: nothing was pushed to try again later.
+        (Plan(pushes=False), {"pushed_key": "not_connected", "pushed_key_after_60s": "not_tried"}),
+    ):
+        taken = take(checkout, host_7=plan)
+        expected = {case: "-" if passing[case] == outcome else outcome for case, outcome in (passing | outcomes).items()}
+        assert taken.outcomes() == expected
+        assert (taken.status, taken.verdict) == (1, "fail")
+
+
+def test_a_run_that_does_not_finish_records_nothing(checkout: Path) -> None:
+    # A signal while the fourth host is logged in to: the module ends the host as its block ends,
+    # and the script exits as one a signal ended.
+    taken = take(checkout, host_4=Plan(interrupted_in="login"))
+    assert (taken.status, taken.written) == (128 + signal.SIGINT, "")
+    assert taken.hosts.exited
+    assert len(taken.hosts.calls("launch")) == 4
+
+    # A launch that finds no capacity.
+    taken = take(checkout, host_5=Plan(capacity=False))
+    assert (taken.status, taken.written) == (1, "")
+    assert taken.hosts.exited
+
+    # A host that EC2 does not report terminated: the next one is not launched.
+    taken = take(checkout, host_2=Plan(terminates=False))
+    assert (taken.status, taken.written) == (1, "")
+    assert len(taken.hosts.calls("launch")) == 2
+    assert not (checkout / RECORD).exists()
+
+
+def test_uncommitted_spikes_stop_the_script(checkout: Path) -> None:
+    (checkout / "spikes" / "s14_enrolment.py").write_text("# changed\n", encoding="utf-8")
+    taken = take(checkout)
+    assert (taken.status, taken.written) == (2, "")
+    assert taken.printed.startswith("not started: ")
+    assert not taken.hosts.entered
+    assert not taken.hosts.log
+
+
+def test_the_record_is_the_spikes() -> None:
+    record = s14.hosts_record._FORMAT.read((REPO / RECORD).read_text(encoding="utf-8"))[0]
+    assert (record["id"], record["pass_condition"]) == (s14.SPIKE.id, s14.SPIKE.pass_condition)
+
+
+def test_help_needs_no_credentials() -> None:
+    environment = {name: value for name, value in os.environ.items() if not name.startswith("AWS_")}
+    asked = subprocess.run(
+        [sys.executable, "spikes/s14_enrolment.py", "--help"],
+        cwd=REPO,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert asked.returncode == 0, asked.stderr
+    assert "S14" in asked.stdout
