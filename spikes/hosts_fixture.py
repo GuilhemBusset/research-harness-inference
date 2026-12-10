@@ -1,5 +1,5 @@
-"""What the spikes run by hand share: the fixture found, a host launched by hand, and every host
-ended (agent hosts design, sections 5.1, 5.4, 10 and 12).
+"""What the spikes run by hand share: the fixture found, a host launched by hand, enrolled and
+connected to, and every host ended (agent hosts design, sections 5.1, 5.4, 6.1, 10 and 12).
 
 Spikes S12 to S16 try on the fixture of phase H0 what the three functions of phase H1 will do. They
 run on the owner's machine, from a checkout, with the owner's own credentials taken from the
@@ -10,6 +10,8 @@ on the import path, so a script imports it as `hosts_fixture`:
     with hosts_fixture.Script("S12") as script:
         host = script.launch("small")
         script.wait_running(host)
+        enrolment = script.enrol(host, wait=30)
+        connection = script.ssh(host, enrolment.host_key, "true")
 
 **The machine.** Two programs that nothing here installs (`setup/README.md`): AWS's Session Manager
 plugin, `session-manager-plugin`, at `MINIMUM_PLUGIN` or later, and an OpenSSH client, `ssh` and
@@ -56,6 +58,88 @@ Otherwise it terminates the instance and ends the launch with the cause `placeme
 instance that ends, or is not running after `RUNNING_TIMEOUT` seconds, is terminated as
 `launch_failed`.
 
+**The enrolment** (section 5.1, steps 3 and 4) is `Script.enrol`, read as the host issuer will read
+it. One attempt is one command of the document `DOCUMENT_NAME`, sent to the instance by its ID
+through Run Command with nothing else, then the invocation read every second until it ends or the
+wait the caller gives has passed, counted from the moment the send began. The wait is the caller's:
+no read is started after it, whatever took the time, the send itself or a second that lasted
+longer, and a read whose answer comes after it is not taken, whatever it holds. An attempt is one
+submission: the SDK
+would send the call again by itself after an answer that was lost, and Systems Manager would then
+hold two commands, so `one_request` turns that off for this call too. A read is one request as
+well: the SDK would send again by itself a read that failed, after the wait as within it, so the
+module alone reads again, a second later and only within the wait. A read answered that the
+invocation does not exist is the ordinary answer before Run Command shows it (evidence, E43): the
+next read is a second later, as after a read that failed. Only the invocation's standard output is
+read. The program may write to its error stream, which is no fault: that field is never looked at.
+The output is accepted only when it is exactly two lines, each ended by one newline: 64 lower-case
+hexadecimal characters, the hash of the host's inference key, then `ssh-ed25519`, one space and a
+base64 body with nothing after it, the host's SSH public host key. The body is read as the host's
+program writes it (`services/hosts/image/rhi_host_enrol.py`): base64 that decodes, to the type's
+name and the 32 bytes of an ed25519 key, and that is written in the one way OpenSSH writes it
+(`is_host_key`). Anything else is a failed
+attempt with one cause of `EnrolCause`: `send_refused`, the send answered that the instance is not
+one Run Command can reach (`NOT_REACHABLE`); `send_failed`, any other error of the send;
+`undeliverable`, `delivery_timed_out`, `execution_timed_out` and `cancelled`, the invocation's end
+as its status details give it; `script_failed`, it ended `Failed` with the script's exit code, its
+details saying so or nothing;
+`malformed`, it ended `Success` and the output is not the two lines; `no_result`, no end within the
+wait; `other`, any other end. An attempt never raises for a failure: it returns an `Enrolment`,
+which also holds the moment the attempt was sent and the moment of the first read that showed the
+invocation delivered to the agent, in progress or ended, both readings of the script's clock. A
+read shows a delivery only by what it holds (`reached`): an invocation in progress, one that ended
+in `Success` or by an execution that timed out, and any other end that holds the moment an
+execution started or an exit code. An end that says the command never reached the agent,
+`undeliverable` or `delivery_timed_out`, shows none, and neither does a command cancelled while it
+was pending: after it that moment is None, unless an earlier read showed the invocation in
+progress. It asks nothing of EC2, so a
+spike can send it while the instance is still pending, between `launch` and `wait_running`.
+
+**The connection** (section 6.1) is `Script.ssh`, done by hand. `ssh-keygen` makes a key pair of
+type ed25519, with no passphrase and no comment, one for each connection. Its public half is pushed
+through EC2 Instance Connect for the user `USER`. A Session Manager session is opened with AWS's
+document `SSH_DOCUMENT`, naming port 22 in the call. Then the system's `ssh` runs the one command
+the caller gives, with the plugin as its proxy command, started as evidence E37 gives it: the
+session, the region and `StartSession`. The session is a credential, and the arguments of a
+process are any local user's to read, so it is on no command line, `ssh`'s or the plugin's. The
+plugin reads it from its environment when its first argument is the name of a variable that begins
+as `SESSION_VARIABLE` does, and then removes the variable: that is how the AWS CLI starts it, and
+the plugin's source at `MINIMUM_PLUGIN` reads it so (the function `ValidateInputAndStartSession`
+of `src/sessionmanagerplugin/session/session.go`). `ssh` is started with that variable added to
+its environment, which only the owner can read, and the plugin, its child, with it. `ssh` reads no
+configuration file (`-F none`), runs in
+batch mode, offers that key only, with no agent, shares no connection (no master, no control path),
+and trusts only the SSH public host key the enrolment read: it is written to a known-hosts file of
+its own under the alias `ALIAS`, and checked strictly, with no other known-hosts file. `ssh` reads
+the value of an option that names files as words, `%` in it as its own, and `${...}` in it as a
+variable of its environment, which nothing written in the value prevents. So `ssh` is started in
+the temporary folder and given the two files by their names in it, which hold none of those: it
+reads the files the module wrote, whatever the folder's path holds. Three things
+are the caller's to give: the Systems Manager client that opens the session, the owner's unless
+given; the document and its parameters; and the environment `ssh` starts with, and so the plugin,
+its child, the process's own unless given: the session's variable is added to either.
+
+The outcome is one of `Outcome`. `ssh` exits with 255 for an error of its own and with the
+command's status otherwise, so any other status is `ran`. At 255, what `ssh` and the plugin wrote
+to their error stream tells which. `ssh` is asked to write there, as it does at its second debug
+level, that it authenticated (`AUTHENTICATED`) and then that the host accepted the request to run
+the command (`ACCEPTED`), which the host answers once it has started it. After both the outcome is
+`ran` too, for a command that itself exits with 255 and for a connection that broke while it ran.
+What the command wrote to its error stream comes on the same stream and changes nothing: only a
+command that started writes there, so no line of it is read as saying that none did. After the
+first alone the outcome is `not_connected`: the host admitted the key and started nothing, because
+it refused the channel or the request, or because the connection ended first. Without either:
+`host_key_changed` when the host's key was not the enrolment's (`HOST_KEY_SENTENCE`), `key_refused`
+when `sshd` refused the key (`KEY_SENTENCE`), and `not_connected` for anything else, a temporary
+folder or a key that could not be made, a key that could not be pushed and a session that could not
+be opened included. The command's standard output goes to the caller, in the `Connection`. Its
+error stream is dropped with `ssh`'s own.
+
+**The temporary folder.** The key pairs and the known-hosts files are in one folder that only the
+owner can read (mode 0700), made the first time a script connects and removed when its `with` block
+ends, with the hosts: after success, after an error and on the three signals. Nothing of it is
+written anywhere else. A script killed with SIGKILL leaves it, in the system's temporary folder.
+
 **Ending.** Every instance a script launched is terminated when its `with` block ends: after
 success, after an error, and on SIGINT, SIGTERM and SIGHUP, which raise `Interrupted` in the block.
 Once the ending has begun, a further signal does not stop it. EC2 may not show at once what it
@@ -72,7 +156,10 @@ that a termination.
 
 **What is printed** (section 10). Each step as a line of its name, its outcome and its seconds, and
 the sentences of this module: never an instance ID, an address, a launch ID, the region or a line of
-AWS's. An error of the SDK is printed as its class name, on the line of the step it failed: the
+AWS's. An enrolment and a connection see more, and none of it is printed: no host key, no hash, no
+session ID, address or token, no output of the command, and no line of the plugin's or of `ssh`'s.
+What the two write to their error stream is read to tell the outcome and then dropped, and the
+results that hold a hash, a key or an output do not show them in their representation. An error of the SDK is printed as its class name, on the line of the step it failed: the
 SDK's errors have no one base class, so whatever a call of the SDK raises is one (`CALL_ERRORS`).
 The SDK also writes what it sends, signed with the session's credentials, what it receives and the
 errors it meets, with their text, to Python's logging, on loggers of its own that a handler can be
@@ -90,13 +177,19 @@ off. So the session a script makes asks with `ask_code` instead: the fixed promp
 the terminal, once its echo is off. Without a terminal whose echo it has turned off, nothing is
 asked and the script refuses. What is typed goes to the SDK and nowhere else.
 
-**Run alone**, it is the owner's first check that the fixture and the machine are ready:
+**Run alone**, it is the owner's whole check, before the spikes, that the fixture and the machine
+are ready:
 
     uv run --locked python spikes/hosts_fixture.py
 
-It launches one small host, waits until it runs and terminates it, and exits 0 only if every step
-passed. Only that run shows that the fixture answers as the tests' stand-ins do, the form of the
-network interface on the deployed template included. Afterwards no host is pending or running:
+It launches one small host, waits until it runs, enrols it, connects once and runs `true`, prints
+each step with its outcome and its seconds, and terminates the host. It exits 0 only if every step
+passed: the enrolment read the two lines and the connection's outcome is `ran`. A host that has
+just started running may not be one Run Command can reach yet, so the check sends the enrolment
+again every `ENROL_EVERY` seconds while the cause is `send_refused`, for `REGISTER_TIMEOUT` seconds
+at most, and prints a line for each attempt. Only that run shows that the fixture answers as the
+tests' stand-ins do, the form of the network interface on the deployed template included.
+Afterwards no host is pending or running:
 
     aws ec2 describe-instances --filters Name=tag-key,Values=rhi-host \\
         Name=instance-state-name,Values=pending,running --query 'Reservations[].Instances[].InstanceId'
@@ -116,19 +209,25 @@ than the launch time of the other.
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
+import json
 import logging
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 import warnings
 from dataclasses import dataclass, field
 from enum import StrEnum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, Self
 
 import boto3
@@ -136,7 +235,7 @@ import botocore.session
 from botocore.exceptions import ClientError
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
     from types import TracebackType
 
 NAME = "hosts_fixture"
@@ -179,8 +278,57 @@ NO_CAPACITY = frozenset({"InsufficientInstanceCapacity"})
 QUOTA = frozenset({"InstanceLimitExceeded", "VcpuLimitExceeded"})
 # What it answers of an instance it has just started and does not show yet.
 NOT_SHOWN = frozenset({"InvalidInstanceID.NotFound"})
-# The event on which the SDK decides to send a launch call again.
+# The events on which the SDK decides to send again a launch call, the send of an enrolment and a
+# read of its invocation.
 LAUNCH_RETRY = "needs-retry.ec2.RunInstances"
+SEND_RETRY = "needs-retry.ssm.SendCommand"
+READ_RETRY = "needs-retry.ssm.GetCommandInvocation"
+
+# What Systems Manager answers a send to an instance that Run Command cannot reach: one whose agent
+# has not registered, among others.
+NOT_REACHABLE = frozenset({"InvalidInstanceId"})
+# What it answers a read of an invocation it does not show yet: the ordinary answer just after a send.
+NOT_THERE_YET = frozenset({"InvocationDoesNotExist"})
+# The statuses of an invocation that has ended, and the one of an end the two lines are read from.
+ENDED = frozenset({"Success", "Cancelled", "TimedOut", "Failed"})
+SUCCESS = "Success"
+FAILED = "Failed"
+CANCELLED = "Cancelled"
+# The status of an invocation that reached the agent and has not ended.
+IN_PROGRESS = "InProgress"
+# The response code of an invocation whose command has not started to run, or never reached the agent.
+NOT_RUN = -1
+
+# The user a host admits, the document of AWS's that carries SSH and the port it is told.
+USER = "ubuntu"
+SSH_DOCUMENT = "AWS-StartSSHSession"
+SSH_PARAMETERS = {"portNumber": ["22"]}
+# The operation the plugin is started for, and the variable of its environment it reads the session
+# from: it takes the session itself as its first argument, or the name of a variable that begins so.
+START_SESSION = "StartSession"
+SESSION_VARIABLE = "AWS_SSM_START_SESSION_RESPONSE"
+# The alias a host's key is written under in a known-hosts file, and that `ssh` is told to look for.
+ALIAS = "rhi-host"
+KEY_TYPE = "ed25519"
+# The status `ssh` exits with for an error of its own: any other is the command's.
+SSH_ERROR = 255
+# The level `ssh` writes at, and what it then writes once the host admitted it, when the host's key
+# is not the one its known-hosts file holds, whichever the difference, and when `sshd` admitted none
+# of the keys offered. They tell an outcome and no more.
+LOG_LEVEL = "DEBUG2"
+AUTHENTICATED = f"Authenticated to {ALIAS} "
+HOST_KEY_SENTENCE = "Host key verification failed"
+KEY_SENTENCE = "Permission denied ("
+# What `ssh` writes at that level, as a line, once the host accepted the request to run the command,
+# which a host answers when it has started it (the function `client_status_confirm` of OpenSSH's
+# `clientloop.c`). Without it nothing was started.
+ACCEPTED = re.compile(r"^debug2: exec request accepted on channel \d+\r?$", re.MULTILINE)
+# The name of a pair's private half and of a known-hosts file, in the temporary folder: nothing
+# that `ssh` reads as its own in the value of an option that names files.
+FILE_NAME = re.compile(r"[a-z]+(-[a-z]+)*-\d+")
+# Seconds: how long `ssh-keygen` may take, and how long `ssh` waits for the host's first answer.
+KEYGEN_TIMEOUT = 30
+CONNECT_TIMEOUT = 60
 
 # Seconds between two reads of an instance's state, and between two tries of anything else.
 POLL_SECONDS = 1.0
@@ -200,6 +348,13 @@ SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 # The id under which the module, run alone, launches its one host.
 CHECK = "fixture"
+# Run alone: the seconds an enrolment's invocation may take to end, a little more than the document
+# gives the program (`rhi.hosts.enrolment`); the seconds between two attempts, the least the design
+# puts between two (section 5.1); and the seconds a host that runs may take to be one Run Command
+# can reach.
+ENROL_WAIT = 75.0
+ENROL_EVERY = 5.0
+REGISTER_TIMEOUT = 180.0
 OK = "ok"
 REFUSED = "refused"
 
@@ -222,6 +377,12 @@ ASSUME_ROLE = "assume-role"
 
 _SPIKE = re.compile(r"[A-Za-z0-9]+")
 _VERSION = re.compile(r"\d+(\.\d+){3}")
+# An SSH public host key as the enrolment gives it, and what its base64 body holds: the type's name
+# then the 32 bytes of the key, each after its length (`services/hosts/image/rhi_host_enrol.py`).
+_HOST_KEY = re.compile(r"ssh-ed25519 ([A-Za-z0-9+/]+={0,2})")
+_KEY_START = (11).to_bytes(4) + b"ssh-ed25519" + (32).to_bytes(4)
+# The enrolment's whole output: the hash, and a line that `is_host_key` reads.
+_TWO_LINES = re.compile(r"([0-9a-f]{64})\n([^\n]+)\n")
 # What a call of the SDK may raise. Its errors have no one base class: an answer of the service is
 # a `ClientError`, most others a `BotoCoreError`, an answer it cannot read neither. So any exception
 # of a call is the SDK's, and is printed as its class name. A signal is not one: `Interrupted`.
@@ -255,6 +416,43 @@ class Cause(StrEnum):
     PLACEMENT_WRONG = "placement_wrong"
 
 
+class EnrolCause(StrEnum):
+    """Why an attempt of an enrolment gave no two lines."""
+
+    SEND_REFUSED = "send_refused"
+    SEND_FAILED = "send_failed"
+    UNDELIVERABLE = "undeliverable"
+    DELIVERY_TIMED_OUT = "delivery_timed_out"
+    EXECUTION_TIMED_OUT = "execution_timed_out"
+    CANCELLED = "cancelled"
+    SCRIPT_FAILED = "script_failed"
+    MALFORMED = "malformed"
+    NO_RESULT = "no_result"
+    OTHER = "other"
+
+
+# An invocation's end as its status details give it, in lower case and with no space: Systems
+# Manager writes them with spaces, and `Cancelled` in two spellings.
+DETAILS = {
+    "undeliverable": EnrolCause.UNDELIVERABLE,
+    "deliverytimedout": EnrolCause.DELIVERY_TIMED_OUT,
+    "executiontimedout": EnrolCause.EXECUTION_TIMED_OUT,
+    "cancelled": EnrolCause.CANCELLED,
+    "canceled": EnrolCause.CANCELLED,
+}
+# The ends that say the command never reached the agent.
+NOT_DELIVERED = frozenset({EnrolCause.UNDELIVERABLE, EnrolCause.DELIVERY_TIMED_OUT})
+
+
+class Outcome(StrEnum):
+    """How a connection ended."""
+
+    RAN = "ran"
+    KEY_REFUSED = "key_refused"
+    HOST_KEY_CHANGED = "host_key_changed"
+    NOT_CONNECTED = "not_connected"
+
+
 class Step(StrEnum):
     """The steps a script prints, each with its outcome and its seconds."""
 
@@ -263,6 +461,8 @@ class Step(StrEnum):
     EARLIER = "earlier hosts"
     LAUNCH = "launch"
     RUNNING = "running"
+    ENROL = "enrol"
+    CONNECT = "connect"
     HOSTS = "hosts"
 
 
@@ -296,10 +496,11 @@ class Interrupted(BaseException):
 
 @dataclass
 class Clients:
-    """The AWS SDK's clients a script calls: EC2 and Systems Manager."""
+    """The AWS SDK's clients a script calls: EC2, Systems Manager and EC2 Instance Connect."""
 
     ec2: Any
     ssm: Any
+    instance_connect: Any
 
 
 @dataclass(frozen=True)
@@ -322,6 +523,37 @@ class Host:
     instance: str = field(repr=False)
     subnet: str = field(repr=False)
     group: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class Enrolment:
+    """One attempt of an enrolment: `sent`, the moment it was sent, and `delivered`, the moment of
+    the first read that showed its invocation delivered to the agent, in progress or ended otherwise
+    than by a delivery that failed, None when no read did, both readings of the script's clock.
+    Then either the two lines, `key_hash` and `host_key`, or the
+    `cause` it failed with, and for `script_failed` the script's `exit_code`. The two lines are
+    never printed, and its representation does not show them."""
+
+    sent: float
+    delivered: float | None
+    cause: EnrolCause | None = None
+    exit_code: int | None = None
+    key_hash: str = field(default="", repr=False)
+    host_key: str = field(default="", repr=False)
+
+    @property
+    def ok(self) -> bool:
+        return self.cause is None
+
+
+@dataclass(frozen=True)
+class Connection:
+    """How a connection ended, and for one that `ran` the command's exit status and what it wrote to
+    its standard output, which is the caller's alone: its representation does not show it."""
+
+    outcome: Outcome
+    status: int | None = None
+    output: bytes = field(default=b"", repr=False)
 
 
 def say(line: str) -> None:
@@ -420,7 +652,15 @@ def connect(session: Any = None) -> Clients:
     try:
         session = default_session() if session is None else session
         signed_in = session.get_credentials() is not None and bool(session.region_name)
-        clients = Clients(ec2=session.client("ec2"), ssm=session.client("ssm")) if signed_in else None
+        clients = (
+            Clients(
+                ec2=session.client("ec2"),
+                ssm=session.client("ssm"),
+                instance_connect=session.client("ec2-instance-connect"),
+            )
+            if signed_in
+            else None
+        )
     except CALL_ERRORS as error:
         raise Refused(Refusal.NO_CREDENTIALS, error) from None
     if clients is None:
@@ -527,18 +767,21 @@ def launch_parameters(
 
 
 def _no_retry(**_event: object) -> bool:
-    """What `one_request` answers the SDK when it asks whether to send a launch call again."""
+    """What `one_request` answers the SDK when it asks whether to send a call again."""
     return False
 
 
-def one_request(ec2: Any) -> None:
-    """Make each `RunInstances` call of a client of the SDK one request. EC2 answers that a zone has
-    no capacity as an error of the service, which the SDK would send again by itself, to the same
-    subnet: here an attempt is one request, and what EC2 answered decides the next. The client's
-    other calls keep the SDK's retries. A stand-in for a client has no events, and no retries."""
-    events = getattr(getattr(ec2, "meta", None), "events", None)
+def one_request(client: Any, event: str = LAUNCH_RETRY) -> None:
+    """Make each call of one operation of a client of the SDK one request: by default
+    `RunInstances`. EC2 answers that a zone has no capacity as an error of the service, which the
+    SDK would send again by itself, to the same subnet: here an attempt is one request, and what
+    EC2 answered decides the next. The send of an enrolment (`SEND_RETRY`) is one request too: sent
+    again after an answer that was lost, it would be a second command. So is a read of its
+    invocation (`READ_RETRY`): the SDK would read again after the caller's wait. The client's other
+    calls keep the SDK's retries. A stand-in for a client has no events, and no retries."""
+    events = getattr(getattr(client, "meta", None), "events", None)
     if events is not None:
-        events.register_first(LAUNCH_RETRY, _no_retry, unique_id=f"{NAME}-one-request")
+        events.register_first(event, _no_retry, unique_id=f"{NAME}-{event}")
 
 
 def code_of(error: BaseException) -> str | None:
@@ -596,12 +839,159 @@ def tagged(ec2: Any, prefix: str) -> list[tuple[str, str]]:
     return found
 
 
+# The enrolment.
+
+
+def is_host_key(line: str) -> bool:
+    """Whether a line is an SSH public host key as a host's enrolment writes it: `ssh-ed25519`, one
+    space and a base64 body with nothing after it, which decodes to the type's name and the 32
+    bytes of a key, and is written in the one way OpenSSH writes those bytes."""
+    found = _HOST_KEY.fullmatch(line)
+    if found is None:
+        return False
+    try:
+        blob = base64.b64decode(found[1], validate=True)
+    except binascii.Error:
+        return False
+    whole = len(blob) == len(_KEY_START) + 32 and blob.startswith(_KEY_START)
+    return whole and base64.b64encode(blob).decode("ascii") == found[1]
+
+
+def two_lines(output: object) -> tuple[str, str] | None:
+    """The hash and the SSH public host key of an enrolment's standard output, when it is exactly
+    the two lines and nothing else. None otherwise."""
+    found = _TWO_LINES.fullmatch(output) if isinstance(output, str) else None
+    return None if found is None or not is_host_key(found[2]) else (found[1], found[2])
+
+
+def cause_of(invocation: Mapping[str, Any]) -> EnrolCause:
+    """Why an invocation that ended otherwise than in `Success` did: what its status details say
+    first, which tell more than its status, then a script that ran and exited with a failure, when
+    the details say that much or nothing: Systems Manager may leave them empty."""
+    details = "".join(str(invocation.get("StatusDetails") or "").split()).lower()
+    if details in DETAILS:
+        return DETAILS[details]
+    status, exit_code = invocation.get("Status"), invocation.get("ResponseCode")
+    if status == CANCELLED:
+        return EnrolCause.CANCELLED
+    if status == FAILED and details in ("", FAILED.lower()) and isinstance(exit_code, int) and exit_code > 0:
+        return EnrolCause.SCRIPT_FAILED
+    return EnrolCause.OTHER
+
+
+def reached(invocation: Mapping[str, Any]) -> bool:
+    """Whether a read shows an invocation delivered to the agent. One in progress is, and one that
+    ended in `Success` or by an execution that timed out, which began. Any other end shows it only
+    by what it holds of an execution: the moment it started, or an exit code, which is `NOT_RUN`
+    for a command that never ran. A command cancelled while it was pending holds neither, and an
+    end by a delivery that failed says that the command never reached the agent."""
+    status = invocation.get("Status")
+    if status in (IN_PROGRESS, SUCCESS):
+        return True
+    if status not in ENDED:
+        return False
+    cause = cause_of(invocation)
+    if cause in NOT_DELIVERED:
+        return False
+    exit_code = invocation.get("ResponseCode")
+    ran = isinstance(exit_code, int) and exit_code > NOT_RUN
+    return cause is EnrolCause.EXECUTION_TIMED_OUT or ran or bool(invocation.get("ExecutionStartDateTime"))
+
+
+# The connection.
+
+
+def make_key_pair(private: Path) -> str:
+    """Make with `ssh-keygen` a key pair of type ed25519, with no passphrase and no comment: the
+    private half in the file `private`, the public half beside it, and returned. What the program
+    writes is dropped."""
+    subprocess.run(
+        [shutil.which("ssh-keygen") or "ssh-keygen", "-q", "-t", KEY_TYPE, "-N", "", "-C", "", "-f", str(private)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=KEYGEN_TIMEOUT,
+        check=True,
+    )
+    return Path(f"{private}.pub").read_text(encoding="ascii").strip()
+
+
+def session_of(answer: Mapping[str, Any]) -> str:
+    """What the plugin is given of what `StartSession` answered: the session's ID, address and
+    token, as the value of `SESSION_VARIABLE`. It is a credential: it goes into the environment of
+    `ssh` and nowhere else."""
+    return json.dumps({key: answer[key] for key in ("SessionId", "StreamUrl", "TokenValue")})
+
+
+def program(name: str) -> str:
+    """Where a program of the `PATH` is, as a path that holds in whatever folder it is started."""
+    found = shutil.which(name)
+    return name if found is None else os.path.abspath(found)
+
+
+def proxy_command(region: str) -> str:
+    """The plugin started for a session, as `ssh` takes a proxy command: one line that a shell
+    reads, each word quoted for it, and each `%` doubled, which `ssh` would otherwise read as its
+    own. The line names the variable the session is in, and holds nothing of the session."""
+    words = [program(PLUGIN), SESSION_VARIABLE, region, START_SESSION]
+    return shlex.join(words).replace("%", "%%")
+
+
+def ssh_command(*, identity: str, known_hosts: str, proxy: str, command: str) -> list[str]:
+    """The command line of `ssh` for one command on a host: no configuration file, batch mode, one
+    identity and no agent, no shared connection, and the known-hosts file `known_hosts` alone,
+    checked strictly under `ALIAS`. It writes that it authenticated and that the host accepted the
+    command: `outcome_of` reads both. The two files are named as the folder `ssh` is started in holds them (`FILE_NAME`): `ssh` reads a
+    path's spaces, its `%` and its `${...}` as its own, and those names hold none."""
+    if not all(FILE_NAME.fullmatch(name) for name in (identity, known_hosts)):
+        raise ValueError("ssh is given the names of two files of the folder it is started in")
+    options = {
+        "BatchMode": "yes",
+        "IdentityFile": identity,
+        "IdentitiesOnly": "yes",
+        "IdentityAgent": "none",
+        "PreferredAuthentications": "publickey",
+        "ControlMaster": "no",
+        "ControlPath": "none",
+        "StrictHostKeyChecking": "yes",
+        "UserKnownHostsFile": known_hosts,
+        "GlobalKnownHostsFile": os.devnull,
+        "UpdateHostKeys": "no",
+        "HostKeyAlias": ALIAS,
+        "User": USER,
+        "ConnectTimeout": str(CONNECT_TIMEOUT),
+        "LogLevel": LOG_LEVEL,
+        "ProxyCommand": proxy,
+    }
+    chosen = [word for name, value in options.items() for word in ("-o", f"{name}={value}")]
+    # After the host's name `ssh` still reads options: `--` ends them, whatever the command begins with.
+    return [program("ssh"), "-F", "none", *chosen, ALIAS, "--", command]
+
+
+def outcome_of(status: int, said: str) -> Outcome:
+    """How a connection ended, from the status `ssh` exited with and what it and the plugin wrote
+    to their error stream. A command ran when `ssh` wrote that it authenticated and, after it, that
+    the host accepted the request to run the command (`ACCEPTED`). What the command wrote comes on
+    that stream too, and only after that line: nothing it wrote makes a command that started one
+    that did not. A host that admitted the key and started nothing, whether it refused or the
+    connection ended first, is no connection."""
+    if 0 <= status != SSH_ERROR:
+        return Outcome.RAN
+    _, authenticated, after = said.partition(AUTHENTICATED)
+    if authenticated:
+        return Outcome.RAN if ACCEPTED.search(after) else Outcome.NOT_CONNECTED
+    if HOST_KEY_SENTENCE in said:
+        return Outcome.HOST_KEY_CHANGED
+    if KEY_SENTENCE in said:
+        return Outcome.KEY_REFUSED
+    return Outcome.NOT_CONNECTED
+
+
 class Script:
     """One run of a spike's script, as the context its launches are made in.
 
     Entering it checks the machine, finds the fixture and ends what an earlier run left, or raises
-    `Refused`. Leaving it, however that happens, ends every host the run launched. `left` then
-    counts the hosts that could not be ended. `out`, `clock` and `sleep` are arguments so that a
+    `Refused`. Leaving it, however that happens, ends every host the run launched and removes its
+    temporary folder. `left` then counts the hosts that could not be ended. `out`, `clock` and `sleep` are arguments so that a
     test reads what is printed and waits for nothing."""
 
     def __init__(
@@ -626,6 +1016,10 @@ class Script:
         self._unsettled: dict[str, float | None] = {}
         self._ending = False
         self._handlers: dict[signal.Signals, Any] = {}
+        # The temporary folder of the key pairs and the known-hosts files, once a connection needed
+        # it, and how many connections have put theirs in it.
+        self.folder: Path | None = None
+        self._connections = 0
         # What logging and warnings were before the block turned them off.
         self._logging: int | None = None
         self._warnings: warnings.catch_warnings[None] | None = None
@@ -667,6 +1061,10 @@ class Script:
                 except Interrupted:
                     continue
         finally:
+            # Whatever came of the hosts, the folder goes, before a signal can interrupt again.
+            self._ending = True
+            if self.folder is not None:
+                shutil.rmtree(self.folder, ignore_errors=True)
             self._restore()
 
     def _interrupt(self, number: int, _frame: object) -> None:
@@ -822,6 +1220,161 @@ class Script:
             raise LaunchEnded(Cause.PLACEMENT_WRONG)
         self._step(Step.RUNNING, OK, started)
 
+    def enrol(self, host: Host, wait: float) -> Enrolment:
+        """One attempt of the enrolment of `host`: the document sent to its instance, once, and the
+        invocation read every second until it ends or `wait` seconds have passed since the send.
+        The two lines or the cause, never an exception for an attempt that failed. The instance
+        need not be running."""
+        one_request(self.clients.ssm, SEND_RETRY)
+        # Nor does the SDK read again by itself: it would after the wait, which it knows nothing of.
+        one_request(self.clients.ssm, READ_RETRY)
+        sent = self._clock()
+        try:
+            answer = self.clients.ssm.send_command(DocumentName=DOCUMENT_NAME, InstanceIds=[host.instance])
+            command = answer["Command"]["CommandId"]
+        except CALL_ERRORS as error:
+            cause = EnrolCause.SEND_REFUSED if code_of(error) in NOT_REACHABLE else EnrolCause.SEND_FAILED
+            return self._enrolled(Enrolment(sent, None, cause), type(error).__name__)
+        delivered: float | None = None
+        failure: str | None = None
+        while True:
+            # The wait is the caller's: no read is started after it, whatever took the time, the
+            # send itself or a second that lasted longer.
+            if self._clock() - sent > wait:
+                return self._enrolled(Enrolment(sent, delivered, EnrolCause.NO_RESULT), failure)
+            invocation: Mapping[str, Any] = {}
+            failure = None
+            try:
+                invocation = self.clients.ssm.get_command_invocation(CommandId=command, InstanceId=host.instance)
+            except CALL_ERRORS as error:
+                # An invocation that is not shown yet is no failure: like one, it is read again.
+                failure = None if code_of(error) in NOT_THERE_YET else type(error).__name__
+            now = self._clock()
+            # An answer that comes after the wait is not taken either.
+            if now - sent > wait:
+                return self._enrolled(Enrolment(sent, delivered, EnrolCause.NO_RESULT), failure)
+            status = invocation.get("Status")
+            if delivered is None and reached(invocation):
+                delivered = now
+            if status in ENDED:
+                break
+            # The next read would start after the wait: the attempt ends now, not a second later.
+            if now + POLL_SECONDS - sent > wait:
+                return self._enrolled(Enrolment(sent, delivered, EnrolCause.NO_RESULT), failure)
+            self._sleep(POLL_SECONDS)
+        if status != SUCCESS:
+            cause = cause_of(invocation)
+            exit_code = invocation.get("ResponseCode") if cause is EnrolCause.SCRIPT_FAILED else None
+            return self._enrolled(Enrolment(sent, delivered, cause, exit_code))
+        # The standard output and nothing else: what the program wrote to its error stream is not read.
+        lines = two_lines(invocation.get("StandardOutputContent"))
+        if lines is None:
+            return self._enrolled(Enrolment(sent, delivered, EnrolCause.MALFORMED))
+        return self._enrolled(Enrolment(sent, delivered, key_hash=lines[0], host_key=lines[1]))
+
+    def _enrolled(self, enrolment: Enrolment, error: str | None = None) -> Enrolment:
+        self._step(Step.ENROL, OK if enrolment.cause is None else enrolment.cause.value, enrolment.sent, error)
+        return enrolment
+
+    def ssh(
+        self,
+        host: Host,
+        host_key: str,
+        command: str,
+        *,
+        ssm: Any = None,
+        document: str = SSH_DOCUMENT,
+        parameters: Mapping[str, Sequence[str]] | None = None,
+        environment: Mapping[str, str] | None = None,
+    ) -> Connection:
+        """Connect to `host` once and run `command` on it, trusting `host_key` alone, the SSH public
+        host key its enrolment read. The session is opened by `ssm`, the owner's Systems Manager
+        client unless given, with `document` and `parameters`, AWS's SSH document and port 22 unless
+        given, and `ssh` starts with `environment`, the process's own unless given. The outcome,
+        and the command's status and output."""
+        if not is_host_key(host_key):
+            raise ValueError("a host's key is the one its enrolment read")
+        started = self._clock()
+        connection, error = self._connect(
+            host,
+            host_key,
+            command,
+            opener=self.clients.ssm if ssm is None else ssm,
+            document=document,
+            parameters=SSH_PARAMETERS if parameters is None else parameters,
+            environment=environment,
+        )
+        self._step(Step.CONNECT, connection.outcome.value, started, error)
+        return connection
+
+    def _private(self) -> Path:
+        """The script's temporary folder, made at its first use, for its owner alone. No signal is
+        taken between its making and its record: the ending removes what the script recorded."""
+        if self.folder is None:
+            held = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+            try:
+                self.folder = Path(tempfile.mkdtemp(prefix=f"{NAME}-"))
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, held)
+        return self.folder
+
+    def _connect(
+        self,
+        host: Host,
+        host_key: str,
+        command: str,
+        *,
+        opener: Any,
+        document: str,
+        parameters: Mapping[str, Sequence[str]],
+        environment: Mapping[str, str] | None,
+    ) -> tuple[Connection, str | None]:
+        """The connection, and the class name of the SDK's error that ended it, if one did."""
+        nothing = Connection(Outcome.NOT_CONNECTED)
+        self._connections += 1
+        try:
+            # A folder that cannot be made is a connection that cannot be: an outcome, not an error.
+            folder = self._private()
+            identity = folder / f"key-{self._connections}"
+            known_hosts = folder / f"known-hosts-{self._connections}"
+            public = make_key_pair(identity)
+            known_hosts.touch(mode=0o600, exist_ok=False)
+            known_hosts.write_text(f"{ALIAS} {host_key}\n", encoding="ascii")
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            return nothing, None
+        try:
+            pushed = self.clients.instance_connect.send_ssh_public_key(
+                InstanceId=host.instance, InstanceOSUser=USER, SSHPublicKey=public
+            )
+            if not pushed.get("Success"):
+                return nothing, None
+            # An empty set of parameters is none: a document that fixes its port takes none.
+            given = {"Parameters": {name: list(values) for name, values in parameters.items()}} if parameters else {}
+            answer = opener.start_session(Target=host.instance, DocumentName=document, **given)
+            session = session_of(answer)
+            proxy = proxy_command(opener.meta.region_name)
+        except CALL_ERRORS as error:
+            return nothing, type(error).__name__
+        try:
+            ended = subprocess.run(
+                ssh_command(identity=identity.name, known_hosts=known_hosts.name, proxy=proxy, command=command),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                # `ssh` is started in the folder, and finds the two files by their names alone.
+                cwd=folder,
+                # The session is in the environment of `ssh`, and so of the plugin, and on no command line.
+                env={**(os.environ if environment is None else environment), SESSION_VARIABLE: session},
+                check=False,
+            )
+        except (OSError, ValueError):
+            # `ssh` could not be started, or not with this command or this environment.
+            return nothing, None
+        # The error stream, `ssh`'s and the plugin's, tells the outcome and goes no further.
+        outcome = outcome_of(ended.returncode, ended.stderr.decode(errors="replace"))
+        if outcome is not Outcome.RAN:
+            return Connection(outcome), None
+        return Connection(outcome, ended.returncode, ended.stdout), None
+
     def terminate(self, instance: str) -> bool:
         """Terminate one instance, by its ID. Whether EC2 took the call."""
         return self._terminate(instance) is None
@@ -904,7 +1457,8 @@ def arguments(argv: Sequence[str]) -> argparse.Namespace:
         prog=NAME,
         description=(
             "Check that the fixture and this machine are ready for spikes S12 to S16: launch one"
-            " small host with your own AWS credentials, wait until it runs, and terminate it."
+            " small host with your own AWS credentials, wait until it runs, enrol it, connect to"
+            " it once with ssh and run `true`, and terminate it."
         ),
     )
     return parser.parse_args(argv)
@@ -918,19 +1472,31 @@ def main(
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], object] = time.sleep,
 ) -> int:
-    """Run the check. 0 once the host ran where it was asked and was ended, 1 otherwise, and 128
-    plus the signal's number for a run that was interrupted."""
+    """Run the check. 0 once the host ran where it was asked, was enrolled, ran `true` over one
+    connection and was ended, 1 otherwise, and 128 plus the signal's number for a run that was
+    interrupted."""
     arguments(sys.argv[1:] if argv is None else argv)
     script = Script(CHECK, session=session, out=out, clock=clock, sleep=sleep)
+    passed = False
     try:
         with script:
-            script.wait_running(script.launch("small"))
+            host = script.launch("small")
+            script.wait_running(host)
+            # A host that has just started may not be one Run Command can reach yet.
+            running = clock()
+            enrolment = script.enrol(host, ENROL_WAIT)
+            while enrolment.cause is EnrolCause.SEND_REFUSED and clock() - running < REGISTER_TIMEOUT:
+                sleep(ENROL_EVERY)
+                enrolment = script.enrol(host, ENROL_WAIT)
+            if enrolment.ok:
+                connection = script.ssh(host, enrolment.host_key, "true")
+                passed = connection.outcome is Outcome.RAN and connection.status == 0
     except (Refused, LaunchEnded):
         return 1
     except Interrupted as interrupted:
         out(INTERRUPTED)
         return 128 + interrupted.signal
-    if script.left:
+    if script.left or not passed:
         return 1
     out(READY)
     return 0
