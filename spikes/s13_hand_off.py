@@ -26,7 +26,8 @@ The module's own connection writes the host's key before `ssh` starts, so it can
 that matters here: each connection of this script starts from a known-hosts file with no entry,
 checked strictly. A connection that runs its command therefore shows that `ssh` read the file after
 the proxy wrote it. A step that fails ends the proxy with the status 1 and nothing written, and
-`ssh` then reports a connection that closed. The proxy takes the owner's credentials as the script
+`ssh` then reports a connection that closed; when it is the fourth that fails, the proxy first
+takes back the entry it wrote (`take_back`). The proxy takes the owner's credentials as the script
 does, from its environment by the SDK's default chain, since `ssh` starts it with the script's
 environment: a profile that asks for an MFA code asks for it at each connection.
 
@@ -127,9 +128,10 @@ For the three cases that give the plugin a session it should not open (`opens_an
 `opens_an_ended_session`, `opens_a_session_it_did_not_start`), the script starts the session
 itself, with the owner's credentials, and the connection's hand-off file carries it: the proxy
 then starts none, and its three other steps are as for any connection. These cases ask what the
-plugin opens, so each needs a plugin that was started: a proxy that failed before it, which leaves
-the known-hosts file with no entry, leaves the case not tried. So does, for the two of form 1, a
-refusal that came once the address's signature had ended.
+plugin opens, so each needs a plugin that was started: a proxy that failed before it, or that the
+system could not start the plugin for, leaves the known-hosts file with no entry (`take_back`),
+and the case not tried. So does, for the two of form 1, a refusal that came once the address's
+signature had ended.
 
 The cases from `refuses_a_wrong_host_key` on connect as the first `connects` row of forms 1 and 2
 that was true did: with none, they are not tried. `scp` runs with the options of `ssh` and the
@@ -405,6 +407,16 @@ def write_known_hosts(known_hosts: Path, host_key: str) -> None:
         raise
 
 
+def take_back(known_hosts: Path) -> None:
+    """Leave a known-hosts file with no entry, or leave none: the proxy that wrote the entry could
+    not become the plugin, and the entry would say it had."""
+    try:
+        os.truncate(known_hosts, 0)
+    except OSError:
+        with contextlib.suppress(OSError):
+            known_hosts.unlink(missing_ok=True)
+
+
 def proxy_command(hand_off: Path) -> str:
     """This script as `ssh` takes a proxy command: one line that a shell reads, each word quoted for
     it, and each `%` doubled, which `ssh` would otherwise read as its own. It names the hand-off
@@ -477,7 +489,9 @@ def proxy(hand_off: Path, *, session: Any = None) -> int:
     """What `ssh` runs as its proxy command: the four steps, the last of which replaces this
     process with the plugin and so never returns. 1 when a step failed, with nothing written: the
     error stream, the plugin's after it, goes to the null device from the start, and the SDK's
-    logging and Python's warnings are off."""
+    logging and Python's warnings are off. When the fourth step failed, the plugin a program the
+    system could not start, the entry the third wrote is taken back: a known-hosts file holds an
+    entry once `ssh` has ended only if its proxy became the plugin."""
     logging.disable(logging.CRITICAL)
     warnings.simplefilter("ignore")
     # Whatever a step raises: the SDK's errors are of no one class, and each carries text of AWS's.
@@ -485,8 +499,13 @@ def proxy(hand_off: Path, *, session: Any = None) -> int:
         null = os.open(os.devnull, os.O_WRONLY)
         os.dup2(null, 2)
         os.close(null)
-        command, environment = hand(json.loads(hand_off.read_text(encoding="utf-8")), session)
-        os.execve(command[0], command, environment)
+        given = json.loads(hand_off.read_text(encoding="utf-8"))
+        command, environment = hand(given, session)
+        try:
+            os.execve(command[0], command, environment)
+        except BaseException:
+            take_back(Path(given["known_hosts"]))
+            raise
     except Exception:  # noqa: BLE001 - see above; nothing of it is written
         return 1
 
@@ -505,10 +524,11 @@ class NoConnection(Exception):
 
 @dataclass(frozen=True)
 class Attempt:
-    """A connection that `ssh` was started for: how it ended, and whether its proxy came as far as
-    the plugin. The proxy writes the host's key once the key is pushed and the session started,
-    and then becomes the plugin: `handed` is whether the known-hosts file held an entry when `ssh`
-    ended. Without it, nothing tried to open the session's data channel."""
+    """A connection that `ssh` was started for: how it ended, and whether its proxy became the
+    plugin. The proxy writes the host's key once the key is pushed and the session started, and
+    then becomes the plugin, or takes the entry back when the system could not start the plugin:
+    `handed` is whether the known-hosts file held an entry when `ssh` ended. Without it, nothing
+    tried to open the session's data channel."""
 
     connection: Connection
     handed: bool
@@ -919,8 +939,8 @@ class Run(hosts_fixture.Script):
             # The connection has ended: its proxy has read the file, and nothing else will.
             with contextlib.suppress(OSError):
                 hand_off.unlink(missing_ok=True)
-        # The proxy writes the host's key last before it becomes the plugin: a file that still
-        # has no entry is a proxy that started no plugin.
+        # The proxy writes the host's key last before it becomes the plugin, and takes it back
+        # if it could not: a file with no entry is a proxy that started no plugin.
         try:
             handed = known_hosts.stat().st_size > 0
         except OSError:

@@ -1569,6 +1569,19 @@ def test_a_connection_that_was_not_tried_has_no_row(
     assert values(tried.rows, "connects", "form", "document", "credentials") == dict.fromkeys(CONNECTIONS, False)
     assert not {row.name for row in tried.rows} & set(opens)
 
+    # The plugin is still on the `PATH` once the machine was checked, but the system can no longer
+    # start it: the proxy pushed the key, took the session and wrote the host's key, and then
+    # became nothing. No plugin tried to open a session here either, and the entry the proxy wrote
+    # does not say one did.
+    world = World(tmp_path, monkeypatch)
+    with cases_of(world) as tried:
+        (tmp_path / "programs" / hosts_fixture.PLUGIN).write_text("#!/no-such-interpreter\n")
+        for name in connections:
+            tried.attempt(name, tried.cases()[name])
+    assert world.log("ssh") and world.log("push") and not world.log(hosts_fixture.PLUGIN)
+    assert values(tried.rows, "connects", "form", "document", "credentials") == dict.fromkeys(CONNECTIONS, False)
+    assert not {row.name for row in tried.rows} & set(opens)
+
 
 def test_the_copy_is_timed_from_the_start_of_scp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # What the script does before `scp` starts takes 20 seconds, and `scp` itself two: the clock
