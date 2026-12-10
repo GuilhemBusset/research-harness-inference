@@ -167,7 +167,9 @@ sys.exit(0 if refusals == 3 else 1)
 """
 
 # A driver that saves a booking intent, forks a process that outlives it, and exits. The child
-# never touches the journal: it waits for the end of its input, says so, and leaves.
+# never touches the journal: it waits for the end of its input, says so, and leaves. The driver
+# exits once its child is past the fork, where the child closes its copy of the lock: a driver
+# that left first would leave the lock to a child the scheduler had not run yet.
 OUTLIVED_DRIVER = """
 import os, sys
 from pathlib import Path
@@ -176,9 +178,13 @@ from evaluate.journal import Action, Journal
 journal = Journal.create(Path(sys.argv[1]))
 journal.adopt_issue(12)
 journal.intend(Action.BOOK, {"minutes": 45})
+forked, past_the_fork = os.pipe()
 if os.fork() == 0:
+    os.write(past_the_fork, b"1")
     os.read(0, 1)
     os.write(1, b"left")
+else:
+    os.read(forked, 1)
 os._exit(0)
 """
 
