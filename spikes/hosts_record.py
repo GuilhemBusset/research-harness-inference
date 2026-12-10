@@ -27,7 +27,9 @@ ignore or not to look at is no exception, for `HEAD` does not hold it either. On
 that the running Python keeps under `__pycache__` is, and only when it is what a tracked source
 compiles to: it then runs nothing that `HEAD` does not hold. Bytecode with no such source, of
 another Python or of other code is refused like any other file: remove it. A change elsewhere in
-the checkout stops neither, so a record written a moment ago does not stop the next.
+the checkout stops neither, so a record written a moment ago does not stop the next. A script whose
+run is long reads `head_of()` at its start and gives it to `record_run` as `commit`: `HEAD` may
+have moved since, and a run is then refused rather than recorded with a commit it did not run on.
 
 **A run.** `record_run(spike, run, verdict, rows)` writes one run: its label, the day in UTC, the
 commit, its verdict (`pass`, `fail` or `pending`, the last with a reason) and its rows, each
@@ -36,6 +38,10 @@ In a record that exists, the run takes the place of the run of its label and of 
 names it; the other runs and their rows, the record's pass condition, a waiver and the prose after
 the front matter stay as they are. The record's verdict is then the one its runs give by the
 README's rule, unless the owner wrote `waived`, which stands.
+
+**Several runs.** A script whose record has one run for each of several things, its sizes say, gives
+them together, each a `Run`, to `record_runs`: they are written in the one step or not at all. A
+record never holds some of them, with a verdict that the others would have changed.
 
 **The runs a spike waits for.** By that rule a record whose every run passed has passed. A spike
 whose pass condition needs several runs, one for each system, say, declares them all in `awaited`,
@@ -48,9 +54,25 @@ its reason, the day and the commit of that write, and no row. So the first run o
 passes leaves the record pending, and the run that is taken later replaces the pending one of its
 label. A run the record already holds, whatever its verdict, stays as it is.
 
+**What the runs say together.** A pass condition may ask of those runs something no one of them
+can say: S13's asks that one form meets its row on the three systems, and three runs that each
+passed with another form have not met it. A spike declares it in `together`, a `Together`: the row
+and the label, the values the label may take, the label of one more run, and the reason that run
+is pending for:
+
+    Spike("S13", ..., together=Together("three-systems", "form_meets_its_row", "form", ("1", "2"), "not measured"))
+
+No script takes that run. Each write makes it again from the rows the record then holds, in the
+same step. For each value, the row is true when it is true in every run the spike waits for,
+false when it is false in one of them, and has no row otherwise. The run passes when the row of
+one value is true, fails when the row of every value is false, and is pending otherwise. So by
+the README's rule the record passes only when each run passed and they agree on one value.
+
 The new record takes the old one's place in one step, so a write that fails leaves the record as
 it was, and one writer at a time holds a record's folder, so two scripts that write at once each
-keep the other's run. Windows has no such hold: there the owner runs one script at a time.
+keep the other's run. On a POSIX system the hold is a lock on the folder itself. Windows has none
+on a folder: there it is a lock on one empty file of the system's temporary folder, named after
+the record's folder, which the module makes and leaves (`_lock_of`).
 
 **What reaches a record** (section 10). Numbers and outcomes from fixed lists, and nothing else a
 spike observed:
@@ -73,6 +95,9 @@ guarantee: a script still gives this module only what it declared.
 
 from __future__ import annotations
 
+import errno
+import hashlib
+import importlib
 import importlib.util
 import marshal
 import math
@@ -81,7 +106,8 @@ import re
 import secrets
 import shutil
 import subprocess
-from contextlib import contextmanager
+import tempfile
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -90,11 +116,24 @@ from typing import TYPE_CHECKING, Any
 try:
     import fcntl
 except ImportError:
-    # Only a POSIX system has it: on another, a record's folder is not held (`_alone`).
+    # Only a POSIX system has it: Windows holds a record's folder with its own module (`_alone`).
     fcntl = None
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Generator, Iterable, Mapping
+
+
+def _by_name(name: str) -> Any:
+    """A module of the standard library that only some systems have, or None."""
+    try:
+        return importlib.import_module(name)
+    except ImportError:
+        return None
+
+
+# Windows' C runtime, which locks a part of a file. It is loaded by its name: its functions are
+# declared for Windows alone.
+msvcrt: Any = None if fcntl is not None else _by_name("msvcrt")
 
 REPO = Path(__file__).resolve().parents[1]
 # Where the scripts are, and where the records are, in a checkout.
@@ -143,11 +182,26 @@ _FORMAT = _measurements()
 
 
 @dataclass(frozen=True)
+class Together:
+    """What a spike's pass condition asks of the runs it waits for together: that the row `row`
+    is true in each of them for one of the `values` of the label `label`. `run` is the label of
+    the run that says so, which each write makes from the record's rows, and `reason` the one of
+    the spike's reasons it is pending for."""
+
+    run: str
+    row: str
+    label: str
+    values: Collection[str]
+    reason: str
+
+
+@dataclass(frozen=True)
 class Spike:
     """A spike as it declares itself: its id, its pass condition, and what each label of its rows
     may hold, as an enumeration of values or as the pattern of a program's version, the reasons a
-    run of its may be pending for, and the runs its pass condition waits for, each with the one of
-    those reasons it is pending for until it is taken."""
+    run of its may be pending for, the runs its pass condition waits for, each with the one of
+    those reasons it is pending for until it is taken, and what the condition asks of those runs
+    together, if it asks something."""
 
     id: str
     pass_condition: str
@@ -155,6 +209,7 @@ class Spike:
     patterns: Mapping[str, str] = field(default_factory=dict)
     reasons: Collection[str] = ()
     awaited: Mapping[str, str] = field(default_factory=dict)
+    together: Together | None = None
 
 
 @dataclass(frozen=True)
@@ -167,20 +222,32 @@ class Row:
     labels: Mapping[str, str] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class Run:
+    """One run as a script gives it: its label, its verdict, its rows and, for a pending one, its
+    reason."""
+
+    label: str
+    verdict: str
+    rows: Iterable[Row] = ()
+    reason: str | None = None
+
+
 def _git(checkout: Path, *arguments: str) -> str:
-    """What a git command that changes nothing prints about the checkout."""
+    """What a git command that changes nothing prints about the checkout. git writes a path in
+    the bytes the file system gives it, UTF-8 on Windows whatever the terminal's code page: it is
+    read as Python reads the name of a file, not in the locale's encoding."""
     environment = {name: value for name, value in os.environ.items() if name not in _ELSEWHERE}
     try:
         ran = subprocess.run(
             ["git", "--no-optional-locks", "-C", str(checkout), *arguments],
             check=True,
             capture_output=True,
-            text=True,
             env=environment,
         )
-    except (OSError, subprocess.CalledProcessError):
+        return os.fsdecode(ran.stdout)
+    except (OSError, subprocess.CalledProcessError, UnicodeError):
         raise Refused("git cannot read the checkout") from None
-    return ran.stdout
 
 
 def _cached(top: Path, path: str, tracked: Collection[str]) -> bool:
@@ -350,6 +417,74 @@ def _replaced(tables: list[dict[str, Any]], new: list[dict[str, Any]], old: list
     return [*tables[:place], *new, *(table for table, gone in zip(tables[place:], old[place:], strict=True) if not gone)]
 
 
+def _put_run(held: dict[str, Any], table: dict[str, Any], rows: list[dict[str, Any]]) -> None:
+    """Puts a run into a record, in the place of the run of its label and of every row that names it."""
+    label, runs_held, rows_held = table["run"], held["runs"], held["rows"]
+    held["runs"] = _replaced(runs_held, [table], [other.get("run") == label for other in runs_held])
+    held["rows"] = _replaced(
+        rows_held,
+        rows,
+        [isinstance(row.get("labels"), dict) and row["labels"].get("run") == label for row in rows_held],
+    )
+
+
+def _asked_together(
+    spike: Spike, taken: Collection[str]
+) -> tuple[dict[str, Any], list[str], list[dict[str, Any]]] | None:
+    """What a spike asks of its runs together, as plain values: the pending run that says so but
+    for its day and its commit, the labels of the runs it is asked of, and its row for each value
+    of the label, here true. None for a spike that asks nothing, and the refusal of what a
+    record does not hold."""
+    asked = spike.together
+    if asked is None:
+        return None
+    pending = _run_table(spike, asked.run, "pending", asked.reason)
+    awaited = [other["run"] for other in _waited_for(spike)]
+    values = asked.values
+    if not awaited or pending["run"] in awaited or pending["run"] in taken or isinstance(values, str):
+        raise Refused("what a spike asks of its runs together names a run of its own and the runs it waits for")
+    rows = _row_tables(spike, pending["run"], [Row(asked.row, True, labels={asked.label: value}) for value in values])
+    if not rows:
+        raise Refused("what a spike asks of its runs together names the values of a label")
+    return pending, awaited, rows
+
+
+def _all_true(values: list[Any]) -> bool | None:
+    """False when one of the values is false, true when each is true, and None otherwise: a
+    number is neither."""
+    if any(value is False for value in values):
+        return False
+    return True if all(value is True for value in values) else None
+
+
+def _said_together(
+    held: Mapping[str, Any], pending: dict[str, Any], awaited: list[str], rows: list[dict[str, Any]]
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """The run that says what a record's runs say together, and its rows: for each value of the
+    label, true when the row is true in each run asked, false when it is false in one, and no row
+    otherwise. It passes when one is true, fails when each is false, and is pending otherwise."""
+
+    def said(row: dict[str, Any], run: str) -> bool | None:
+        wanted = row["labels"] | {"run": run}
+        found = [
+            other.get("value")
+            for other in held["rows"]
+            if other.get("name") == row["name"]
+            and isinstance(other.get("labels"), dict)
+            and all(other["labels"].get(label) == value for label, value in wanted.items())
+        ]
+        return _all_true(found) if found else None
+
+    judged = [(row, _all_true([said(row, run) for run in awaited])) for row in rows]
+    met = [value for _, value in judged]
+    table = pending
+    if any(value is True for value in met):
+        table = {"run": pending["run"], "verdict": "pass"}
+    elif all(value is False for value in met):
+        table = {"run": pending["run"], "verdict": "fail"}
+    return table, [row | {"value": value} for row, value in judged if value is not None]
+
+
 def _held(identity: str, condition: str, path: Path) -> tuple[dict[str, Any], str]:
     """The record a file holds and the prose after it, each byte of it, or a new record of the
     spike, with its pass condition and no prose."""
@@ -361,18 +496,47 @@ def _held(identity: str, condition: str, path: Path) -> tuple[dict[str, Any], st
     return {"id": identity, "pass_condition": condition, "runs": [], "rows": []}, ""
 
 
+def _lock_of(folder: Path) -> Path:
+    """The file that stands for a folder of records where a folder cannot be locked: one of the
+    system's temporary folder, named after the folder's whole path as that system compares it.
+    It is empty and is left there: removing it would let two writers each hold a file of the name."""
+    name = hashlib.sha256(os.path.normcase(str(folder)).encode("utf-8", "surrogatepass")).hexdigest()[:32]
+    return Path(tempfile.gettempdir()) / f"rhi-records-{name}.lock"
+
+
 @contextmanager
 def _alone(folder: Path) -> Generator[None]:
     """One writer at a time in a folder of records: a second one waits here, then reads what the
-    first one wrote. On a system that is not POSIX, Windows, a folder cannot be held so: nothing
-    is, and one script at a time writes there because the owner runs one at a time."""
-    if fcntl is None:
+    first one wrote. A POSIX system locks the folder. Windows locks the first byte of the file
+    that stands for it (`_lock_of`): its lock waits ten seconds and then gives up, so it is asked
+    for again until it is given. A system with neither holds nothing."""
+    if fcntl is not None:
+        held = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(held)
+        return
+    if msvcrt is None:
         yield
         return
-    held = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    held = os.open(_lock_of(folder), os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(held, fcntl.LOCK_EX)
-        yield
+        while True:
+            try:
+                os.lseek(held, 0, os.SEEK_SET)
+                msvcrt.locking(held, msvcrt.LK_LOCK, 1)
+                break
+            except OSError as error:
+                if error.errno not in (errno.EDEADLK, errno.EACCES):
+                    raise
+        try:
+            yield
+        finally:
+            with suppress(OSError):
+                os.lseek(held, 0, os.SEEK_SET)
+                msvcrt.locking(held, msvcrt.LK_UNLCK, 1)
     finally:
         os.close(held)
 
@@ -402,19 +566,42 @@ def record_run(
     reason: str | None = None,
     checkout: Path = REPO,
     record: Path | None = None,
+    commit: str | None = None,
 ) -> Path:
     """Writes one run of a spike into its record, `docs/measurements/<id in lower case>.md` of the
     checkout unless another file is given, and returns the file. `Refused`, with nothing written,
-    for uncommitted spikes and for what the module's text lists."""
+    for uncommitted spikes, for what the module's text lists and, when the script gives the
+    `commit` its run started on, for a checkout whose `HEAD` is another."""
+    return record_runs(spike, [Run(run, verdict, rows, reason)], checkout=checkout, record=record, commit=commit)
+
+
+def record_runs(
+    spike: Spike,
+    runs: Iterable[Run],
+    *,
+    checkout: Path = REPO,
+    record: Path | None = None,
+    commit: str | None = None,
+) -> Path:
+    """Writes the runs of a spike into its record in one step, as `record_run` writes one, and
+    returns the file. `Refused`, with nothing written, when any of them is, when two have one
+    label and when there is none."""
     identity, condition = _plain(spike.id), _text(spike.pass_condition)
     if identity is None or not RECORD_ID.fullmatch(identity):
         raise Refused("the spike's id is not letters, digits and hyphens after a letter")
     if condition is None:
         raise Refused("the spike has no pass condition")
-    table = _run_table(spike, run, verdict, reason)
-    label = table["run"]
-    new_rows = _row_tables(spike, label, list(rows))
+    new: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
+    for run in list(runs):
+        table = _run_table(spike, run.label, run.verdict, run.reason)
+        label = table["run"]
+        if label in new:
+            raise Refused("two runs have one label")
+        new[label] = (table, _row_tables(spike, label, list(run.rows)))
+    if not new:
+        raise Refused("no run is given")
     waited_for = _waited_for(spike)
+    together = _asked_together(spike, new)
     # Everything the script gives is held by now: none of its code runs between this check and the write.
     require_committed(checkout)
 
@@ -425,17 +612,19 @@ def record_run(
         try:
             held, prose = _held(identity, condition, target)
             require_committed(checkout)  # again: the wait for another writer may have been long
-            written = {"date": datetime.now(UTC).date(), "commit": head_of(checkout)}
-            runs, held_rows = held["runs"], held["rows"]
-            runs = _replaced(runs, [table | written], [other.get("run") == label for other in runs])
+            head = head_of(checkout)
+            if commit is not None and head != commit:
+                raise Refused("the checkout's HEAD is not the commit the run started on")
+            stamp = {"date": datetime.now(UTC).date(), "commit": head}
+            for table, new_rows in new.values():
+                _put_run(held, table | stamp, new_rows)
             # The runs the spike waits for and the record does not hold: pending, with no row.
-            labels = {other.get("run") for other in runs}
-            held["runs"] = [*runs, *(other | written for other in waited_for if other["run"] not in labels)]
-            held["rows"] = _replaced(
-                held_rows,
-                new_rows,
-                [isinstance(row.get("labels"), dict) and row["labels"].get("run") == label for row in held_rows],
-            )
+            labels = {other.get("run") for other in held["runs"]}
+            held["runs"] = [*held["runs"], *(other | stamp for other in waited_for if other["run"] not in labels)]
+            # What the runs the record now holds say together, made again at each write.
+            if together is not None:
+                table, said = _said_together(held, *together)
+                _put_run(held, table | stamp, said)
             if held.get("verdict") != "waived":  # only the owner writes a waiver, and it stands
                 held["verdict"] = _FORMAT.verdict_of([other.get("verdict") for other in held["runs"]])
             content = (_FORMAT.written(held) + prose).encode("utf-8")

@@ -1,31 +1,35 @@
 """The records of the spikes run by hand (`spikes/hosts_record.py`): the format a record is written
-in, what a record refuses, a run replaced, the runs a spike waits for, the uncommitted spikes that
-stop a script and a record,
+in, what a record refuses, a run replaced, the runs a spike waits for and what they say together,
+the uncommitted spikes that stop a script and a record,
 and the record kept whole by a write that fails or that overlaps another, and the module on a
-system that is not POSIX, as S13's client run needs it on Windows. The checkout is a temporary git
-repository; no number here is a measurement.
+system that is not POSIX, as S13's client run needs it on Windows: its start check, and its hold
+on a record's folder. The checkout is a temporary git repository; no number here is a measurement.
 """
 
 from __future__ import annotations
 
+import fcntl
 import importlib.util
+import locale
 import os
 import py_compile
 import resource
 import signal
 import subprocess
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from enum import IntEnum
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, BrokenBarrierError
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from hosts_record import Refused, Row, Spike, record_run, require_committed
+from hosts_record import Refused, Row, Run, Spike, Together, record_run, record_runs, require_committed
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -259,6 +263,74 @@ def test_a_record_stays_pending_while_a_run_its_spike_waits_for_is_not_taken(che
         assert path.read_bytes() == written
 
 
+def test_runs_that_each_passed_pass_together_only_when_they_agree(checkout: Path) -> None:
+    # S13's pass condition: one form meets its row on the three systems. Each run says which
+    # forms met it on its system, and the record holds one more run for what the three say.
+    systems = ("linux", "macos", "windows")
+    spike = replace(
+        SPIKE,
+        awaited=dict.fromkeys(systems, NOT_AT_HAND),
+        together=Together("three-systems", "meets", "form", ("1", "2"), NOT_FINISHED),
+    )
+
+    def take(system: str, **forms: bool) -> Path:
+        rows = [
+            Row("meets", met, labels={"form": form.removeprefix("form_"), "system": system})
+            for form, met in forms.items()
+        ]
+        return record_run(spike, system, "pass", [Row("scp", True), *rows], checkout=checkout)
+
+    def said(path: Path) -> tuple[str, tuple[str, str | None], dict[str, bool]]:
+        assert measurement_format().file_problems(path.read_text(encoding="utf-8"), path.name) == []
+        record = record_of(path)
+        runs = {run["run"]: (run["verdict"], run.get("reason")) for run in record["runs"]}
+        assert {system: runs[system][0] for system in systems if system in taken} == dict.fromkeys(taken, "pass")
+        together = {row["labels"]["form"]: row["value"] for row in rows_of(record, "three-systems")}
+        assert all(
+            row["labels"] == {"run": "three-systems", "form": row["labels"]["form"]}
+            for row in rows_of(record, "three-systems")
+        )
+        return record["verdict"], runs["three-systems"], together
+
+    # Until the three are taken, no form is true in each: the run is pending, for its reason. A
+    # form that is false in one run is false already, whatever the runs not taken yet will say.
+    taken = ["linux"]
+    path = take("linux", form_1=True, form_2=False)
+    assert said(path) == ("pending", ("pending", NOT_FINISHED), {"2": False})
+    # Three runs that each passed, with a form of their own: no form met its row on the three.
+    taken = list(systems)
+    take("macos", form_1=False, form_2=True)
+    take("windows", form_1=True, form_2=True)
+    assert said(path) == ("fail", ("fail", None), {"1": False, "2": False})
+    # A form with no row in one run is undetermined there, and so on the three.
+    take("macos", form_2=True)
+    assert said(path) == ("pending", ("pending", NOT_FINISHED), {"2": False})
+    # One form true in the three runs: they pass together, and so does the record.
+    take("macos", form_1=True, form_2=True)
+    assert said(path) == ("pass", ("pass", None), {"1": True, "2": False})
+    assert [run["run"] for run in record_of(path)["runs"]] == [*systems, "three-systems"]
+
+    # What a spike asks of its runs together is held to what a record holds: a run of its own, a
+    # reason it declares, runs it waits for, and a label and values it declares.
+    written = path.read_bytes()
+    asked = spike.together
+    assert asked is not None
+    not_held = [
+        replace(spike, together=replace(asked, run="linux")),
+        replace(spike, together=replace(asked, reason="ssh: connection refused")),
+        replace(spike, together=replace(asked, values=("1", "a form the spike does not declare"))),
+        replace(spike, together=replace(asked, values=())),
+        replace(spike, awaited={}),
+    ]
+    for other in not_held:
+        with pytest.raises(Refused):
+            record_run(other, "linux", "pass", checkout=checkout)
+        assert path.read_bytes() == written
+    with pytest.raises(Refused):
+        record_run(spike, "three-systems", "pass", checkout=checkout)
+    assert path.read_bytes() == written
+
+
 @pytest.mark.parametrize("folder", ["spikes", "docs"])
 @pytest.mark.parametrize("change", ["modified", "staged", "untracked", "ignored", "unseen", "orphan", "other"])
 def test_uncommitted_spikes_are_refused(checkout: Path, folder: str, change: str) -> None:
@@ -303,6 +375,68 @@ def test_uncommitted_spikes_are_refused(checkout: Path, folder: str, change: str
         require_committed(checkout)
         record_run(SPIKE, "linux", "pass", [Row("scp", True)], checkout=checkout)
         assert [run["run"] for run in record_of(record)["runs"]] == ["macos", "linux"]
+
+
+def test_a_run_of_another_commit_than_head_is_refused(checkout: Path) -> None:
+    # A long run gives the commit it started on: it is recorded while `HEAD` is that commit.
+    started = git(checkout, "rev-parse", "HEAD").strip()
+    path = record_run(SPIKE, "macos", "pass", [Row("scp", True)], checkout=checkout, commit=started)
+    written = path.read_bytes()
+    assert record_of(path)["runs"][0]["commit"] == started
+    # Once `HEAD` has moved, with no change to a spike, the run is not recorded with the new commit.
+    git(checkout, "commit", "--quiet", "--allow-empty", "--message=second")
+    with pytest.raises(Refused):
+        record_run(SPIKE, "linux", "pass", [Row("scp", True)], checkout=checkout, commit=started)
+    assert path.read_bytes() == written
+
+
+def test_several_runs_are_written_together_or_not_at_all(checkout: Path) -> None:
+    path = record_run(SPIKE, "macos", "pass", [Row("scp", True)], checkout=checkout)
+    written = path.read_bytes()
+    started = git(checkout, "rev-parse", "HEAD").strip()
+    linux = Run("linux", "pass", [Row("copy_speed", 80, "MiB/s")])
+    windows = Run("windows", "fail", [Row("scp", False)])
+
+    # One run that a record does not hold, two of one label, none at all, or a `HEAD` that moved:
+    # the record keeps the verdict it had, and holds none of the runs given with it.
+    for runs in (
+        [linux, Run("windows", "pending", reason="A line the script read.")],
+        [linux, Run("linux", "fail")],
+        [],
+    ):
+        with pytest.raises(Refused):
+            record_runs(SPIKE, runs, checkout=checkout)
+        assert path.read_bytes() == written
+    git(checkout, "commit", "--quiet", "--allow-empty", "--message=second")
+    with pytest.raises(Refused):
+        record_runs(SPIKE, [linux, windows], checkout=checkout, commit=started)
+    assert path.read_bytes() == written
+
+    # Given together, they are in the record together, in the order given, and its verdict is theirs.
+    record_runs(SPIKE, [linux, windows], checkout=checkout)
+    record = record_of(path)
+    assert [(run["run"], run["verdict"]) for run in record["runs"]] == [
+        ("macos", "pass"),
+        ("linux", "pass"),
+        ("windows", "fail"),
+    ]
+    assert record["verdict"] == "fail"
+    assert [row["name"] for row in rows_of(record, "linux")] == ["copy_speed"]
+    assert [row["value"] for row in rows_of(record, "windows")] == [False]
+
+
+def test_runs_given_together_leave_pending_only_the_runs_still_waited_for(checkout: Path) -> None:
+    spike = replace(SPIKE, awaited=dict.fromkeys(("macos", "linux", "windows"), NOT_AT_HAND))
+    runs = [Run("linux", "pass", [Row("scp", True)]), Run("windows", "pass", [Row("scp", True)])]
+    record = record_of(record_runs(spike, runs, checkout=checkout))
+    # Neither run given is made pending, and the one not taken is pending once, after them.
+    assert [(run["run"], run["verdict"]) for run in record["runs"]] == [
+        ("linux", "pass"),
+        ("windows", "pass"),
+        ("macos", "pending"),
+    ]
+    assert record["verdict"] == "pending"
+    assert {row["labels"]["run"] for row in record["rows"]} == {"linux", "windows"}
 
 
 def test_spikes_changed_while_a_run_is_given_are_refused(checkout: Path) -> None:
@@ -374,3 +508,62 @@ def test_a_system_that_is_not_posix_starts_and_records(checkout: Path, monkeypat
     (checkout / "spikes" / "new_s13.py").write_text("# not committed\n", encoding="utf-8")
     with pytest.raises(module.Refused):
         module.require_committed(checkout)
+
+
+def test_the_start_check_reads_a_path_as_git_writes_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # git writes a checkout's path in UTF-8 on Windows, where Python reads a program's text in the
+    # terminal's code page: a checkout in a folder whose name has an accent starts all the same.
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        monkeypatch.delenv(name)
+    path = tmp_path / "caf\u00e9"
+    subprocess.run(["git", "init", "--quiet", str(path)], check=True)
+    monkeypatch.setattr(locale, "getencoding", lambda: "cp1252")
+    monkeypatch.setattr(locale, "getpreferredencoding", lambda _do_setlocale=True: "cp1252")
+    # As Python reads it there, the path git writes is another one.
+    assert "\u00c3" in git(path, "rev-parse", "--show-toplevel")
+    require_committed(path)
+
+
+def test_overlapping_writes_keep_each_run_where_a_folder_cannot_be_locked(
+    checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Windows: no `fcntl`, and its C runtime locks a part of a file, here with this system's lock.
+    def locking(descriptor: int, mode: int, _bytes: int) -> None:
+        assert os.lseek(descriptor, 0, os.SEEK_CUR) == 0
+        fcntl.flock(descriptor, fcntl.LOCK_UN if mode == 0 else fcntl.LOCK_EX)
+
+    spec = importlib.util.spec_from_file_location("hosts_record_with_msvcrt", REPO / "spikes" / "hosts_record.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    with monkeypatch.context() as windows:
+        windows.setitem(sys.modules, spec.name, module)
+        windows.setitem(sys.modules, "fcntl", None)
+        windows.setitem(sys.modules, "msvcrt", SimpleNamespace(locking=locking, LK_UNLCK=0, LK_LOCK=1))
+        spec.loader.exec_module(module)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    held, labels = module._held, ["macos", "windows"]
+    overlap = Barrier(len(labels))
+
+    def read_together(*arguments: Any) -> Any:
+        # Two writers that both hold the record as it was would each write it without the other's run.
+        read = held(*arguments)
+        try:
+            overlap.wait(timeout=0.5)
+        except BrokenBarrierError:
+            pass
+        return read
+
+    monkeypatch.setattr(module, "_held", read_together)
+    spike = module.Spike(SPIKE.id, SPIKE.pass_condition)
+
+    def write(label: str) -> Path:
+        return module.record_run(spike, label, "pass", [module.Row("scp", True)], checkout=checkout)
+
+    with ThreadPoolExecutor(len(labels)) as writers:
+        path = set(writers.map(write, labels)).pop()
+    record = record_of(path)
+    assert sorted(run["run"] for run in record["runs"]) == labels
+    assert sorted(row["labels"]["run"] for row in record["rows"]) == labels
+    # The file that is locked is one of the system's temporary folder: the checkout holds the record alone.
+    assert [file.name for file in path.parent.iterdir()] == [path.name]
+    assert [file.suffix for file in tmp_path.iterdir() if file.is_file()] == [".lock"]

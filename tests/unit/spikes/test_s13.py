@@ -35,6 +35,10 @@ shell, each word read as a Windows program reads its command line; and the proxy
 platform. The owner's answer about the editor is a stand-in that first connects through the stanza
 the run wrote, with the stand-in `ssh`.
 
+The stand-in plugin writes first, as AWS's does, a line that names its session, and the stand-in
+`ssh` shows in its debug log, as OpenSSH does, each line it is given before SSH's first: the log
+says how many bytes of them reached it (`early`).
+
 Two more things have a test each. The plugin's logging configuration is a file of the test's
 folder (`World.logging`): a run on a machine that has one is refused before its first session. And
 the SDK's own session, with credentials it renews between two readings, shows that form 1's
@@ -293,11 +297,10 @@ elif program == "session-manager-plugin":
         },
         known_hosts=digest(known),
         input=sys.stdin.buffer.read().decode(),
-        # The process that started the plugin: the one that started the proxy, when the proxy
-        # became the plugin.
-        parent=os.getppid(),
     )
     sys.stderr.write(world["plugin_errors"])
+    # As AWS's plugin does, it first names the session on its output, whatever comes of it.
+    sys.stdout.write("\nStarting session with SessionId: " + session["SessionId"] + "\n")
     if world["relays"] and opens(session):
         sys.stdout.write("SSH-2.0-a-stand-in\r\n")
 else:
@@ -329,6 +332,10 @@ else:
     )
     known = read(known_hosts)
     held.seek(0)
+    # As OpenSSH does, it takes the lines that come before SSH's first, and shows each in its
+    # debug log, which an editor keeps.
+    answered = proxy.stdout.decode(errors="replace").split("\n")
+    early = next((at for at, line in enumerate(answered) if line.startswith("SSH-2.0-")), len(answered))
     seen(
         known_hosts=digest(known),
         held=digest(held.read()),
@@ -336,10 +343,13 @@ else:
         beside=sorted(os.listdir(".")),
         offered=digest(offered),
         proxy_errors=len(proxy.stderr),
+        early=len("\n".join(answered[:early])),
     )
     # What the proxy command writes to its error stream, `ssh` shows on its own.
     sys.stderr.write(proxy.stderr.decode(errors="replace"))
-    if not proxy.stdout.startswith(b"SSH-2.0-"):
+    for at, line in enumerate(answered[:early]):
+        sys.stderr.write("debug1: kex_exchange_identification: banner line %d: %s\r\n" % (at, line))
+    if early == len(answered):
         fail("Connection closed by UNKNOWN port 65535")
     if world["checks"] and known != options["HostKeyAlias"] + " " + world["key"] + "\n":
         fail("@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\r\nHost key verification failed.")
@@ -722,14 +732,60 @@ def test_the_proxy_writes_the_host_key_first(tmp_path: Path, monkeypatch: pytest
     # was still whole on its input: the proxy relayed no byte before it wrote, and read none.
     assert plugin["known_hosts"] == WRITTEN
     assert plugin["input"] == "SSH-2.0-a-client\r\n"
-    # The proxy became the plugin: the plugin is the process `ssh` started.
-    assert plugin["parent"] == started["pid"]
+    # Of what the plugin wrote, `ssh` was given SSH's lines alone: the line that names the session,
+    # which the plugin writes first, did not reach it.
+    assert read["early"] == 0
 
     # It was written as a new file renamed over the old: the file `ssh` held open from its start is
     # another one, still empty, the name now leads to the key, and no other file is left beside it.
     assert read["replaced"]
     assert (read["held"], read["known_hosts"]) == (EMPTY, WRITTEN)
     assert read["beside"] == ["hand-off-1", "key-1", "key-1.pub", "known-hosts-1"]
+
+
+@pytest.mark.parametrize("size", [1, 3, 4096])
+def test_the_proxy_gives_ssh_only_what_follows_ssh_s_first_line(size: int) -> None:
+    def given(written: bytes) -> bytes:
+        parts = iter([written[at : at + size] for at in range(0, len(written), size)])
+        return b"".join(s13_hand_off.relayed(lambda _most: next(parts, b"")))
+
+    ssh = b"SSH-2.0-a-stand-in\r\n\x00\x00\nSSH-not-a-line-to-drop\n\xff"
+    # The plugin's own lines, the one that names its session among them, and a line that only
+    # begins like SSH's, come before; what follows SSH's first line is given whole, whatever it is.
+    assert given(b"\nStarting session with SessionId: " + SESSION["SessionId"].encode() + b"\nSSH is next\n" + ssh) == ssh
+    assert given(ssh) == ssh
+    # A plugin that never comes as far as SSH gives nothing.
+    assert given(b"\nStarting session with SessionId: a-session\nSS") == b""
+    assert given(b"") == b""
+
+
+def test_a_known_hosts_file_another_connection_reads_is_written_once_it_is_let_go(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Windows refuses a rename over a file that another program holds open, as the `ssh` of a
+    # second connection of an editor does while it reads the file: the proxy tries again.
+    known_hosts, replace, refused = tmp_path / "known-hosts-1", os.replace, [0]
+    known_hosts.touch()
+    monkeypatch.setattr(s13_hand_off, "HELD_OPEN_EVERY", 0.0)
+
+    def held_open(times: int) -> Callable[..., None]:
+        def replaced(source: str, target: Path) -> None:
+            if refused[0] < times:
+                refused[0] += 1
+                raise PermissionError(13, MESSAGE)
+            replace(source, target)
+
+        return replaced
+
+    monkeypatch.setattr(os, "replace", held_open(2))
+    s13_hand_off.write_known_hosts(known_hosts, HOST_KEY)
+    assert (refused[0], known_hosts.read_text()) == (2, f"rhi-host {HOST_KEY}\n")
+    # A file that is never let go: the proxy gives up, the file is as it was, and nothing is left beside it.
+    monkeypatch.setattr(os, "replace", held_open(10**6))
+    with pytest.raises(PermissionError):
+        s13_hand_off.write_known_hosts(known_hosts, OTHER_KEY)
+    assert known_hosts.read_text() == f"rhi-host {HOST_KEY}\n"
+    assert [file.name for file in tmp_path.iterdir()] == ["known-hosts-1"]
 
 
 def signed_at(
@@ -1289,6 +1345,7 @@ def own_lines(taken: Taken) -> list[str]:
         *(f"not started: {refusal}" for refusal in (s13_hand_off.NOT_CLIENT, s13_hand_off.EDITOR_FILE)),
         s13_hand_off.EDITOR_ALIAS.format(alias="rhi-host"),
         s13_hand_off.EDITOR_HOW,
+        s13_hand_off.EDITOR_LEFT,
     }
     assert not [
         line for line in printed if line not in sentences and not (STEP.fullmatch(line) or RUN_LINE.fullmatch(line))
@@ -1327,10 +1384,12 @@ def test_the_run_tries_the_cases_in_the_table_s_order(
     run, *others = record["runs"]
     assert (run["run"], run["verdict"], kept) == ("linux", "pass", prose)
     # S13's pass condition is about three systems: the record stays pending until the two others
-    # have their run, whatever the run `linux` gave.
+    # have their run, whatever the run `linux` gave, and until the three say that one form met
+    # its row on each.
     assert [(other["run"], other["verdict"], other["reason"]) for other in others] == [
         ("macos", "pending", "not taken yet"),
         ("windows", "pending", "not taken yet"),
+        ("three-systems", "pending", "not measured"),
     ]
     assert record["verdict"] == "pending"
     rows = record["rows"]
@@ -1912,6 +1971,7 @@ def test_a_client_run_tries_the_client_s_cases(
         ("macos", "pass", None),
         ("linux", "pending", "not taken yet"),
         ("windows", "pending", "not taken yet"),
+        ("three-systems", "pending", "not measured"),
     ]
     assert record["verdict"] == "pending"
 
@@ -2042,12 +2102,10 @@ def test_the_command_lines_on_windows(
         assert (options["StrictHostKeyChecking"], options["User"], options["ServerAliveInterval"]) == ("yes", "ubuntu", "60")
         assert first["modes"] == ["0o700", "0o600", "0o600"]
 
-    # Windows cannot replace the proxy with the plugin: the proxy started the plugin as a child,
-    # with the plugin's environment and the proxy's input, of which it had read nothing, and after
-    # the host's key was written.
-    started = {line["pid"] for line in world.log() if "pid" in line}
+    # The proxy started the plugin with the plugin's environment and the proxy's input, of which
+    # it had read nothing, after the host's key was written, and gave `ssh` SSH's lines alone.
     plugins = world.log(plugin)
-    assert plugins and not {line["parent"] for line in plugins} & started
+    assert {line["early"] for line in world.log() if "early" in line} == {0}
     assert [set(line["environment"]) for line in plugins[:3]] == [
         {SWITCH},
         {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"},
@@ -2144,6 +2202,9 @@ def test_the_editor_stanza(
             )
             assert (ran.returncode, ran.stdout) == (0, OUTPUT)
             assert known_hosts.read_text() == f"rhi-host {HOST_KEY}\n"
+            # What the editor's `ssh` logs holds no line of the plugin's: the plugin names its
+            # session before SSH's first line, and `ssh` logs whatever it is given before it.
+            assert ran.stderr == SSH_ERRORS.replace("\r\n", "\n")
 
     def ask(question: str) -> str:
         asked.append(question)
@@ -2180,3 +2241,107 @@ def test_the_editor_stanza(
     assert (taken.status, own_lines(taken)) == (2, [f"not started: {s13_hand_off.EDITOR_FILE}"])
     assert file.read_text(encoding="utf-8") == "Host another\n"
     assert not world.account.ec2.calls("run_instances")
+
+
+def test_the_editor_is_tried_when_no_form_connected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, take: Callable[..., Taken]
+) -> None:
+    # The host is up and enrolled, and the service opens no data channel: the owner still sees
+    # what the editor does through the stanza, which connects as form 1 does, and answers.
+    world = World(tmp_path, monkeypatch, platform="darwin", closed=["signed", "session"])
+    file = tmp_path / "home" / "editor-config"
+    asked: list[str] = []
+
+    def ask(question: str) -> str:
+        asked.append(question)
+        _, options = stanza_of(file.read_text(encoding="utf-8"))
+        (hand_off,) = next(world.temporary.iterdir()).glob("hand-off-*")
+        assert options["ProxyCommand"] == s13_hand_off.proxy_command(hand_off)
+        assert json.loads(hand_off.read_text())["form"] == Form.SIGNED_ADDRESS.value
+        return "no"
+
+    taken = take(world, Clock(world.state, []), None, "client", "--editor", str(file), ask=ask)
+    own_lines(taken)
+    assert asked == [s13_hand_off.EDITOR_QUESTION]
+    assert (taken.status, taken.run.verdict) == (1, "fail")
+    assert values(taken.run.rows, "editor_over_ssh", "form", "system") == {("form-1", "macos"): False}
+    assert not file.exists() and not list(world.temporary.iterdir())
+
+
+@pytest.mark.parametrize("let_go", [True, False])
+def test_the_editor_s_file_is_removed_once_it_is_let_go(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, take: Callable[..., Taken], let_go: bool
+) -> None:
+    # Windows refuses to remove a file that a program still holds open, as an editor that is
+    # closing may: the run tries again, and says so when the file is still there at its end.
+    world = World(tmp_path, monkeypatch, platform="win32")
+    file = tmp_path / "home" / "editor-config"
+    unlink, refused = Path.unlink, [0]
+
+    def held_open(path: Path, *arguments: Any, **more: Any) -> None:
+        if path == file and (refused[0] < 2 or not let_go):
+            refused[0] += 1
+            raise PermissionError(13, MESSAGE)
+        unlink(path, *arguments, **more)
+
+    def ask(_question: str) -> str:
+        monkeypatch.setattr(Path, "unlink", held_open)
+        return "yes"
+
+    taken = take(world, Clock(world.state, []), None, "client", "--editor", str(file), ask=ask)
+    monkeypatch.setattr(Path, "unlink", unlink)
+    printed = own_lines(taken)
+    assert (taken.run.verdict, values(taken.run.rows, "editor_over_ssh", "form")) == ("pass", {("form-1",): True})
+    assert not list(world.temporary.iterdir()) and not world.account.ec2.alive()
+    if let_go:
+        assert (refused[0], taken.status, file.exists()) == (2, 0, False)
+        assert s13_hand_off.EDITOR_LEFT not in printed
+    else:
+        # The run says that it left the file, and its exit says that something was left.
+        assert (taken.status, file.exists()) == (1, True)
+        assert s13_hand_off.EDITOR_LEFT in printed
+
+
+def test_the_three_runs_pass_together_only_with_one_form(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, checkout: Path, take: Callable[..., Taken]
+) -> None:
+    # S13 passes when one form meets its row on the three systems. Each run says so for its own
+    # system, and the record's run `three-systems` for the three, from their rows.
+    def taken_on(platform: str, *closed: str) -> dict[str, Any]:
+        world = World(tmp_path, monkeypatch, platform=platform, closed=list(closed))
+        arguments = [] if platform == "linux" else ["client"]
+        taken = take(world, Clock(world.state, [None, 45.0]), checkout, *arguments)
+        assert taken.status == 0, taken.printed
+        record, _ = hosts_record._FORMAT.read((checkout / s13_hand_off.RECORD).read_text(encoding="utf-8"))
+        return record
+
+    def together(record: dict[str, Any]) -> tuple[str, dict[Any, Any]]:
+        (run,) = (run for run in record["runs"] if run["run"] == "three-systems")
+        rows = [row for row in record["rows"] if row["labels"]["run"] == "three-systems"]
+        assert all(set(row["labels"]) == {"run", "form"} for row in rows)
+        return run["verdict"], values(rows, "form_meets_its_row", "form")
+
+    # A service closed to form 2's credentials on Linux and to form 1's address on macOS, and open
+    # to both on Windows: each run passes, with a form of its own.
+    taken_on("linux", "session")
+    taken_on("darwin", "signed")
+    record = taken_on("win32")
+    systems = ("linux", "macos", "windows")
+    assert {run["run"]: run["verdict"] for run in record["runs"]} == dict.fromkeys(systems, "pass") | {"three-systems": "fail"}
+    met = [row for row in record["rows"] if row["labels"]["run"] in systems]
+    assert values(met, "form_meets_its_row", "form", "run") == {
+        ("form-1", "linux"): True,
+        ("form-2", "linux"): False,
+        ("form-1", "macos"): False,
+        ("form-2", "macos"): True,
+        ("form-1", "windows"): True,
+        ("form-2", "windows"): True,
+    }
+    # No form met its row on the three: the three runs fail together, and the record with them.
+    assert together(record) == ("fail", {("form-1",): False, ("form-2",): False})
+    assert record["verdict"] == "fail"
+
+    # The run `macos` taken again, with form 1 open: form 1 met its row on the three.
+    record = taken_on("darwin")
+    assert together(record) == ("pass", {("form-1",): True, ("form-2",): False})
+    assert record["verdict"] == "pass"
