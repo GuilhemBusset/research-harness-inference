@@ -30,9 +30,8 @@ no launch template and no document.
 
 **The refusals.** Before any launch a script refuses with one sentence of `Refusal`: no credentials
 or no region; a part of the fixture missing; the plugin missing or too old; `ssh` or `ssh-keygen`
-missing; a fixture that cannot be read; another run of the script under way on the fixture, or a
-lock that cannot be taken; a host of an earlier run that cannot be ended; an MFA code that the
-terminal cannot hide.
+missing; a fixture that cannot be read; a host of an earlier run that cannot be ended; an MFA code
+that the terminal cannot hide.
 
 **The launch** (section 5.1, step 3) is `Script.launch`: one `RunInstances` call per attempt, with
 the launch template at its latest version, the size's instance type (`SIZES`), the tags `HOST_TAG`,
@@ -166,15 +165,7 @@ the call) may have started an instance the script holds no ID of: the ending loo
 that carries that launch ID, every second until `LAUNCH_GRACE` seconds after the call ended,
 however long the call took, and terminates it. A script killed with SIGKILL ends nothing, so before
 its first launch a script terminates every instance that is not terminated and whose tag `HOST_TAG`
-begins with its own prefix: what an earlier run left. So one run of a script at a time on a
-fixture: a second one would end the first one's host as one an earlier run left. Before it ends
-anything, a script takes a lock for its prefix and the fixture it found, the seats' groups and the
-private subnets (`lock_of`): an empty file in the system's temporary folder, held with `flock`
-until the block ends and removed then. The system lets it go when the process ends, however it
-does: the file a killed script left holds nothing. A script that finds it held launches nothing
-and ends nothing (`ANOTHER_RUN`), wherever it keeps what it writes, and so does one that cannot
-take it (`NO_LOCK`). The lock is the machine's: a run from another machine, or one given another
-temporary folder, is not seen, and is the owner's to avoid. Behind both, a
+begins with its own prefix: what an earlier run left. One run of a script at a time. Behind both, a
 host powers itself off eight hours and five minutes after its launch, and the launch template makes
 that a termination. A script that launches one host after another ends each before the next with
 `Script.end_hosts`, which is that same ending, done within the block, and then a wait: EC2 takes a
@@ -240,8 +231,6 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
-import fcntl
-import hashlib
 import json
 import logging
 import os
@@ -437,11 +426,6 @@ class Refusal(StrEnum):
     NO_SSH = "ssh or ssh-keygen is missing: install an OpenSSH client."
     UNREAD = "The fixture could not be read with these credentials in this region."
     NOT_SWEPT = "A host that an earlier run left could not be ended: nothing is launched."
-    ANOTHER_RUN = (
-        "Another run of this script is under way on this fixture: nothing is launched and nothing"
-        " is ended. One run at a time: wait until it has ended, or end it."
-    )
-    NO_LOCK = "The lock of a run could not be taken in the temporary folder: nothing is launched."
     # It names neither the thing asked for nor a prompt: a program that types at a prompt reads it.
     NO_HIDDEN_ENTRY = (
         "The profile asks for a second factor and this terminal cannot hide what is typed: nothing"
@@ -889,51 +873,6 @@ def tagged(ec2: Any, prefix: str) -> list[tuple[str, str]]:
     return found
 
 
-def lock_of(prefix: str, fixture: Fixture) -> Path:
-    """The file a run of a script holds while it runs on a fixture, in the system's temporary
-    folder: its name is a digest of the script's prefix and of the fixture's seats and private
-    subnets, and shows none of them."""
-    parts = [prefix, *(fixture.seats[seat] for seat in sorted(fixture.seats)), *fixture.subnets]
-    digest = hashlib.sha256("\n".join(parts).encode()).hexdigest()[:32]
-    return Path(tempfile.gettempdir()) / f"{NAME}-{digest}.lock"
-
-
-def is_file(held: int, path: Path) -> bool:
-    """Whether the file a descriptor holds is the one of the name `path` now."""
-    try:
-        named, mine = os.stat(path, follow_symlinks=False), os.fstat(held)
-    except FileNotFoundError:
-        return False
-    return (named.st_dev, named.st_ino) == (mine.st_dev, mine.st_ino)
-
-
-def take(path: Path) -> int:
-    """Hold the lock file `path`, made if it is not there: the descriptor that holds it, until it
-    is closed or the process ends. Refuses at once when another holds it, and when it cannot be
-    made, opened or locked. A run removes the file as it lets go, so a file that is no longer the
-    one of that name once it is held is let go and the name taken again."""
-    while True:
-        try:
-            held = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        except OSError:
-            raise Refused(Refusal.NO_LOCK) from None
-        try:
-            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(held)
-            raise Refused(Refusal.ANOTHER_RUN) from None
-        except OSError:
-            os.close(held)
-            raise Refused(Refusal.NO_LOCK) from None
-        try:
-            if is_file(held, path):
-                return held
-        except OSError:
-            os.close(held)
-            raise Refused(Refusal.NO_LOCK) from None
-        os.close(held)
-
-
 # The enrolment.
 
 
@@ -1084,9 +1023,8 @@ def outcome_of(status: int, said: str) -> Outcome:
 class Script:
     """One run of a spike's script, as the context its launches are made in.
 
-    Entering it checks the machine, finds the fixture, takes the lock of the run on that fixture
-    and ends what an earlier run left, or raises `Refused`. Leaving it, however that happens, ends
-    every host the run launched and removes its
+    Entering it checks the machine, finds the fixture and ends what an earlier run left, or raises
+    `Refused`. Leaving it, however that happens, ends every host the run launched and removes its
     temporary folder. `left` then counts the hosts that could not be ended. `out`, `clock` and `sleep` are arguments so that a
     test reads what is printed and waits for nothing."""
 
@@ -1114,8 +1052,6 @@ class Script:
         self._unsettled: dict[str, float | None] = {}
         self._ending = False
         self._handlers: dict[signal.Signals, Any] = {}
-        # The lock of the run on its fixture, once it is held: its file and the descriptor.
-        self._lock: tuple[Path, int] | None = None
         # The temporary folder of the key pairs and the known-hosts files, once a connection needed
         # it, and how many connections have put theirs in it.
         self.folder: Path | None = None
@@ -1183,7 +1119,6 @@ class Script:
         warnings.simplefilter("ignore")
 
     def _restore(self) -> None:
-        self._release()
         if self._warnings is not None:
             self._warnings.__exit__(None, None, None)
             self._warnings = None
@@ -1193,29 +1128,6 @@ class Script:
         for number, handler in self._handlers.items():
             signal.signal(number, handler)
         self._handlers = {}
-
-    def _hold(self) -> None:
-        """Take the lock of the run on its fixture, or refuse. No signal is taken between its
-        taking and its record: the ending lets go what the script recorded."""
-        held = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
-        try:
-            path = lock_of(self.prefix, self.fixture)
-            self._lock = (path, take(path))
-        finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, held)
-
-    def _release(self) -> None:
-        """Let the lock go: its file is removed while it is still held, then the hold ends."""
-        if self._lock is not None:
-            path, held = self._lock
-            self._lock = None
-            try:
-                # The file of that name, if it is still the one held: no other run's.
-                if is_file(held, path):
-                    os.unlink(path)
-            except OSError:
-                pass
-            os.close(held)
 
     def _step(self, step: Step, outcome: str, started: float, error: str | None = None) -> None:
         """Print a step: its name, its outcome, its seconds and the class name of an error."""
@@ -1228,8 +1140,7 @@ class Script:
         return refused
 
     def _prepare(self) -> None:
-        """The machine, the fixture, the lock of the run and what an earlier run left, in that
-        order: nothing is ended before the lock is held."""
+        """The machine, the fixture and what an earlier run left, in that order."""
         started = self._clock()
         try:
             require_programs()
@@ -1248,11 +1159,6 @@ class Script:
         self._step(Step.FIXTURE, OK, started)
 
         started = self._clock()
-        try:
-            # Another run's host is not what an earlier run left: no host is looked for without it.
-            self._hold()
-        except Refused as refused:
-            raise self._refuse(Step.EARLIER, started, refused) from None
         try:
             earlier = [instance for instance, _ in tagged(self.clients.ec2, self.prefix)]
         except CALL_ERRORS as error:

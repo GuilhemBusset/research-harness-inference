@@ -96,14 +96,18 @@ round started, in seconds since 1970: numbers, and no launch ID, instance ID, ad
 Started again, the script continues with the next launch the state lacks, at the round's interval.
 The launch an interruption cut is not counted, and its host is ended by the module, at the block's
 end or by the next run's first step. A state file of another commit, of other sizes or that cannot
-be read is refused with one sentence of this file: the owner removes it to start over. One run at
-a time, held twice. A run holds the state's folder, with a lock that ends with the process, from
-before it reads the state until it has recorded, and a second run started meanwhile on that folder
-launches nothing and says so (`ANOTHER_RUN`): each would write its state over the other's. And the
-shared module holds a lock for the script on the fixture it found, whatever the state folder, from
-before it ends anything: a second run with a state folder of its own would otherwise end the first
-one's host, as what an earlier run left. That lock is the machine's (`hosts_fixture.lock_of`): two
-machines on one fixture are the owner's to avoid.
+be read is refused with one sentence of this file: the owner removes it to start over.
+
+**One run at a time.** It is the shared module's rule: before its first launch the module ends
+every host whose tag begins with the script's prefix, what an earlier run left, so a second run of
+this script, from any state folder, temporary folder or machine, would end the first one's host.
+Keeping to one run is the owner's: one checkout, one service. Against a second start from the same
+state folder by mistake, a run holds an exclusive lock on `LOCK_FILE`, an empty file beside the
+state file, from before it reads the state until it has recorded. The lock ends with the process,
+however it ends, and the file stays: a file a run left holds nothing. A second run started
+meanwhile on that state folder launches nothing, ends nothing and says so (`ANOTHER_RUN`). The
+script adds no other guard: the lock covers no other state folder, temporary folder or machine,
+and the module's sweep is what it is for every spike.
 
 **The record.** When the rounds are done the script writes `docs/measurements/s12.md` with
 `hosts_record.record_runs`: one run per size, labelled with the size's name, all of them in the one
@@ -197,6 +201,8 @@ SAMPLE, FAILED_START, CAPACITY_REFUSAL, LAUNCH_ERROR = "prompt", "failed start",
 COUNTS = {FAILED_START: "failed_starts", CAPACITY_REFUSAL: "capacity_refusals", LAUNCH_ERROR: "launch_errors"}
 STATE_KEYS = ("commit", "launches", *COUNTS.values(), "rounds_done", "last_round_started")
 STATE_FILE = Path("research-harness-inference") / "s12.json"
+# The file a run holds its lock on, beside the state file. It is empty, and it stays.
+LOCK_FILE = "s12.lock"
 STATE_VARIABLE = "XDG_STATE_HOME"
 
 PASS_CONDITION = "Under 60 s at the 95th percentile, over thirty launches of each size spread over a day"
@@ -209,10 +215,10 @@ OTHER_COMMIT = f"The state file is of a run on another commit. {START_OVER}"
 OTHER_SIZES = "The state file is of a run of other sizes: name the same sizes, or remove it to start over."
 NOT_A_STATE = f"The state file cannot be read as a state of this script. {START_OVER}"
 NOT_WRITTEN = "The state file could not be written: the run stops here."
-NO_FOLDER = "The state file's folder cannot be made or opened: nothing is launched."
+NO_LOCK = "The lock file beside the state file cannot be made or held: nothing is launched."
 ANOTHER_RUN = (
-    "Another run of this script holds the state file's folder: nothing is launched. One run at a"
-    " time: wait until it has ended, or end it."
+    "Another run of this script holds the lock beside the state file, so nothing is launched: wait"
+    " until it has ended, or end it."
 )
 NOT_CLEAN = (
     "A host may be left or is not terminated yet, so nothing more is launched. Run the same command"
@@ -336,20 +342,23 @@ def read_state(path: Path, commit: str, sizes: Sequence[str]) -> dict[str, Any] 
 
 @contextmanager
 def alone(path: Path) -> Generator[None]:
-    """One run at a time on a state file: the run holds the file's folder, which it makes, until it
-    ends, however it does. A second one is refused at once: it would end the first one's host and
-    write its own state over the first one's. The file itself is no thing to hold: each write
-    puts a new file in its place."""
+    """One run at a time from a state folder: the run holds an exclusive lock on `LOCK_FILE`
+    beside the state file `path`, whose folder it makes, until it ends, however it does. A second
+    one is refused at once. The state file itself is no thing to hold: each write puts a new file
+    in its place. The lock file is never removed: a name that is taken away while a run holds it
+    would let a third run in."""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        held = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        held = os.open(path.with_name(LOCK_FILE), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     except OSError:
-        raise Stopped(NO_FOLDER) from None
+        raise Stopped(NO_LOCK) from None
     try:
         try:
             fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        except BlockingIOError:
             raise Stopped(ANOTHER_RUN) from None
+        except OSError:
+            raise Stopped(NO_LOCK) from None
         yield
     finally:
         os.close(held)

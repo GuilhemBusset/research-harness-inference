@@ -3,7 +3,7 @@ run resumes from, the verdict of a size and the record.
 
 A stand-in takes the place of the shared module's `Script` and plays launches as they were recorded,
 a `Tape` each, on the test's own clock: nothing waits, no client of the SDK is made and nothing is
-connected to. Four tests drive the shared module itself, over the stand-ins of its own tests for the
+connected to. Three tests drive the shared module itself, over the stand-ins of its own tests for the
 account and for the three programs. The checkout is a temporary git repository and the state folder
 a temporary one. No number here is a measurement.
 """
@@ -502,7 +502,9 @@ def test_a_run_survives_an_interruption(checkout: Path, tmp_path: Path) -> None:
     assert all(type(leaf) in (int, float) for leaf in leaves(state))
     assert len(world.identifying) > 8 and not any(known in text for known in world.identifying)
     assert not re.search(r"spike-|\bi-[0-9a-f]|subnet-|sg-|ssh-|\d+\.\d+\.\d+\.\d+", text)
-    assert [each.name for each in state_file(folder).parent.iterdir()] == ["s12.json"]
+    # Beside the state, the lock of the run and nothing else: an empty file, which it leaves.
+    beside = {each.name: each.stat().st_size for each in state_file(folder).parent.iterdir()}
+    assert beside == {"s12.json": len(text.encode()), s12.LOCK_FILE: 0}
 
     # Started again a while later, it makes the launch that was cut, and each one after it once.
     world.cut = None
@@ -554,13 +556,24 @@ def test_a_second_run_started_meanwhile_launches_nothing(
     assert second.blocks == 0 and not second.calls
     state = json.loads(state_file(folder).read_text())
     assert (state["rounds_done"], state["launches"]["small"]) == (1, [PLAYED])
-    assert [each.name for each in state_file(folder).parent.iterdir()] == ["s12.json"]
+    # The lock is on a file beside the state file, which holds nothing.
+    lock = state_file(folder).with_name(s12.LOCK_FILE)
+    assert sorted(each.name for each in lock.parent.iterdir()) == ["s12.json", s12.LOCK_FILE]
+    assert lock.read_bytes() == b""
 
     # Once the first run has ended, the same command continues from its state: one round is left.
     again = run(second, checkout, folder, "--sizes", "small")
     assert (again.status, len(second.calls)) == (0, 1)
     state = json.loads(state_file(folder).read_text())
     assert (state["rounds_done"], state["launches"]["small"]) == (2, [PLAYED, PLAYED])
+
+    # A lock file that cannot be made, here a name that is a link: nothing is launched either.
+    elsewhere, third = tmp_path / "elsewhere", World()
+    state_file(elsewhere).parent.mkdir(parents=True)
+    state_file(elsewhere).with_name(s12.LOCK_FILE).symlink_to(tmp_path / "another-file")
+    refused = run(third, checkout, elsewhere, "--sizes", "small")
+    assert (refused.status, refused.printed, third.blocks) == (2, [f"not started: {s12.NO_LOCK}"], 0)
+    assert not (tmp_path / "another-file").exists()
 
 
 def test_a_correction_of_the_time_of_day_moves_no_round(
@@ -882,27 +895,6 @@ def account(
     world.set(output=answer(EPOCH + 1.0, EPOCH + 2.0).decode())
     monkeypatch.setattr(s12, "ROUNDS", 1)
     return world
-
-
-def test_a_run_with_a_state_folder_of_its_own_ends_no_host_of_a_run_under_way(
-    account: Account, checkout: Path, tmp_path: Path
-) -> None:
-    meanwhile: list[tuple[int, str, bool]] = []
-
-    def overlap() -> None:
-        # While the first run enrols its host, the same command is started with another state folder.
-        (host,) = account.ec2.alive()
-        second = started(account, checkout, tmp_path / "another")
-        meanwhile.append((second.status, second.printed[-1], account.ec2.alive() == [host]))
-
-    account.ssm.during["send_command"] = overlap
-    first = started(account, checkout, tmp_path / "state")
-    # The second run launched nothing and ended nothing, and the first one's host ran on.
-    assert meanwhile == [(1, hosts_fixture.Refusal.ANOTHER_RUN, True)]
-    assert len(account.ec2.calls("run_instances")) == 1 and not state_file(tmp_path / "another").exists()
-    assert first.status == 0, first.printed
-    assert not account.ec2.alive()
-    assert run_of(record_of(checkout), "small")["verdict"] == "pass"
 
 
 def test_the_host_of_the_last_launch_is_ended_before_the_record_is_written(
