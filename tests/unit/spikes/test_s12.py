@@ -4,7 +4,7 @@ run resumes from, the verdict of a size and the record.
 A stand-in takes the place of the shared module's `Script` and plays launches as they were recorded,
 a `Tape` each, on the test's own clock: nothing waits, no client of the SDK is made and nothing is
 connected to. The plugin's logging configuration is looked for in a temporary folder, never in the
-machine's own. Three tests drive the shared module itself, over the stand-ins of its own tests for the
+machine's own. Some tests drive the shared module itself, over the stand-ins of its own tests for the
 account and for the three programs. The checkout is a temporary git repository and the state folder
 a temporary one. No number here is a measurement.
 """
@@ -23,6 +23,8 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
+import time
 from dataclasses import dataclass, field, fields
 from itertools import pairwise
 from pathlib import Path
@@ -203,8 +205,10 @@ class Script:
         assert self.world.current is not None
         return self.world.current
 
-    def wait_running(self, host: hosts_fixture.Host) -> float:
+    def wait_running(self, host: hosts_fixture.Host, wait: float, *, read_within: float) -> float:
         call = self._call()
+        # The wait is the module's own, and no read of it is given longer than what is left.
+        assert read_within == wait == min(hosts_fixture.RUNNING_TIMEOUT, call.called + 600.0 - self.world.now)
         if self.world.cut == len(self.world.calls):
             raise Interrupted(signal.SIGINT)
         self.world.now = call.called + call.tape.running
@@ -212,9 +216,11 @@ class Script:
             raise LaunchEnded(call.tape.cause)
         return self.world.now
 
-    def enrol(self, host: hosts_fixture.Host, wait: float) -> Enrolment:
+    def enrol(self, host: hosts_fixture.Host, wait: float, *, read_within: float, send_within: float) -> Enrolment:
         world, call = self.world, self._call()
         sent = world.now
+        # Neither the send nor a read is given longer than the attempt, nor than what is left.
+        assert send_within == read_within == wait <= call.called + 600.0 - sent
         call.sends.append(sent)
         if sent - call.called < call.tape.registers:
             world.now += 0.125
@@ -244,7 +250,7 @@ class Script:
         # The socket unit has listened since the boot, and `sshd`'s own started at this connection.
         since = call.at + call.tape.sshd_up + world.ahead
         said = answer(since, EPOCH + opened + world.ahead) if call.tape.answer is None else call.tape.answer
-        return Connection(Outcome.RAN, 0, said, opened, ends)
+        return Connection(Outcome.RAN, 0, said, opened=opened, ended=ends)
 
     def end_hosts(self) -> bool:
         world, call = self.world, self.world.current
@@ -1040,6 +1046,55 @@ def test_a_stage_is_timed_when_it_is_reached_not_when_its_line_is_printed(
     assert outcome == s12.FAILED_START and stages is not None
     assert (stages["enrolment_read"], stages["session_started"], stages["prompt"]) == (2.0, 600.0, 600.0)
     assert not account.ssm.calls("start_session") and not account.seen("ssh")
+
+
+@pytest.mark.parametrize(
+    ("client", "operation"),
+    [
+        ("ssm", "send_command"),
+        ("ssm", "get_command_invocation"),
+        ("connect", "send_ssh_public_key"),
+        ("ssm", "start_session"),
+    ],
+)
+def test_a_call_that_does_not_answer_does_not_keep_a_failed_start_waiting(
+    programs: Path,  # noqa: F811 - the fixture of that name
+    monkeypatch: pytest.MonkeyPatch,
+    client: str,
+    operation: str,
+) -> None:
+    # Through the shared module and on the machine's own clock: the ten minutes are one second
+    # here, and one call of the start does not answer until the test lets it.
+    account = Account(programs)
+    account.ec2.reads_before_running = account.ec2.reads_before_terminated = 0
+    account.ssm.reads = [invocation("Success", code=0, output=TWO_LINES)]
+    asked, released = threading.Event(), threading.Event()
+    answers = getattr(getattr(account, client), operation)
+
+    def hung(**given: Any) -> Any:
+        asked.set()
+        released.wait(30.0)
+        return answers(**given)
+
+    monkeypatch.setattr(getattr(account, client), operation, hung)
+    monkeypatch.setattr(s12, "READY_TIMEOUT", 1.0)
+    others = set(threading.enumerate())
+    try:
+        with hosts_fixture.Script("S12", session=account, out=lambda _: None) as script:
+            began = time.monotonic()
+            outcome, stages = s12.measure(script, "small", 0, clock=time.monotonic, utc=time.time, sleep=time.sleep)
+            took = time.monotonic() - began
+            # The launch is a failed start when its seconds are over, not when the call comes back,
+            # and its host is ended while the call is still out.
+            assert asked.is_set() and not released.is_set()
+            assert outcome == s12.FAILED_START and stages is not None and stages["prompt"] == 1.0
+            assert 1.0 <= took < 3.0
+            assert script.end_hosts() and not account.ec2.alive()
+    finally:
+        released.set()
+        # The call that was left ends now: it is not running when the next test begins.
+        for left in set(threading.enumerate()) - others:
+            left.join(30.0)
 
 
 def test_the_stand_in_has_the_shared_module_s_methods() -> None:

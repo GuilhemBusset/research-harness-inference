@@ -42,7 +42,13 @@ two lines. An attempt's invocation is read for `ENROL_WAIT` seconds at most. The
 a second later if the command did not run, and runs one fixed command, `COMMAND`. A launch with no
 prompt within `READY_TIMEOUT` seconds of the launch call is a failed start: no attempt and no
 connection is given longer than what is left of them, a connection pushes no key and asks for no
-session once they have passed, and `ssh` is killed then. A
+session once they have passed, and `ssh` is killed then. Nor is a call to AWS waited for longer.
+Each one a start makes once its instance is launched, the read of the instance's state, the send of
+an attempt, the read of its invocation, the push of the key and the request for the session, is
+given what is left too: one that has not answered by then is left to end by itself, in a thread
+that keeps nothing from ending (`hosts_fixture.answered_within`), and the launch is a failed start
+at the ten minutes, not when the call comes back. Its host is then ended as any other. The launch
+call itself is waited for: what it answers tells whether there is a host at all. A
 launch the module ends with `capacity_unavailable` is a capacity refusal, and one it ends with
 `launch_failed` or `placement_wrong` a launch error: neither gives a sample.
 
@@ -421,8 +427,10 @@ def measure(
     deadline = called + READY_TIMEOUT
     try:
         host = script.launch(size, first=first)
+        # The instance runs within the module's own wait, and within what is left of the ten minutes.
+        wait = min(hosts_fixture.RUNNING_TIMEOUT, deadline - clock())
         # Each stage is the moment the module read it: its line is printed before the call returns.
-        reached = {RUNNING: script.wait_running(host) - called}
+        reached = {RUNNING: script.wait_running(host, wait, read_within=wait) - called}
     except hosts_fixture.LaunchEnded as ended:
         return (CAPACITY_REFUSAL if ended.cause is Cause.CAPACITY_UNAVAILABLE else LAUNCH_ERROR), None
 
@@ -434,7 +442,10 @@ def measure(
             sleep(early)
         if clock() >= deadline:
             break
-        enrolment = script.enrol(host, min(ENROL_WAIT, deadline - clock()))
+        # The attempt's seconds are also its send's and each of its reads': a call that has not
+        # answered when they have passed is left, and the attempt ends then.
+        wait = min(ENROL_WAIT, deadline - clock())
+        enrolment = script.enrol(host, wait, send_within=wait, read_within=wait)
         if enrolment.delivered is not None:
             reached.setdefault(AGENT, enrolment.delivered - called)
         if enrolment.ok and enrolment.ended is not None:
