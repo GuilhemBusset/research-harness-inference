@@ -33,10 +33,14 @@ build, the whole of one and nothing else:
   result, holds only for a request made in the deploying region (`aws:RequestedRegion`);
 - a tag is written in the call that creates its resource, or on an image or a snapshot that
   carries Image Builder's tag already, which this role's creation of an image requires of both;
-- the snapshot of the image a new one replaces is deleted under the statement AWS publishes for
-  it in `EC2ImageBuilderLifecycleExecutionPolicy`, the execution policy holding none: EC2 asks
-  for `ec2:DeleteSnapshot` of whoever removes an image with its snapshots, and the image's
-  deletion settings name this role.
+- deleting the image resource runs Image Builder's lifecycle execution under this role, which
+  the image's deletion settings name, and the execution policy holds no statement for it. The
+  statements of that deletion follow `EC2ImageBuilderLifecycleExecutionPolicy`, version 1, for
+  the deletion of an AMI and its snapshots alone: on an image that carries Image Builder's tag,
+  the reading of its attributes, with which a deletion starts (spike S15), its disabling and its
+  deregistration, and on a snapshot that carries the tag, `ec2:DeleteSnapshot`. The lifecycle's
+  other rules, its tag, its actions of ECR and what that policy holds on every resource are left
+  out.
 
 **What is granted with the image.** Each grant is made by the construct that creates its resource,
 once both exist (`rhi.pools.role`). The execution role's start of an instance names no subnet and
@@ -102,6 +106,9 @@ DESCRIBE_ACTIONS = (
     "ec2:DescribeSubnets",
     "ec2:DescribeTags",
 )
+# What the deletion of an image does to it, of `EC2ImageBuilderLifecycleExecutionPolicy`, version 1:
+# no rule of a lifecycle policy, which the stage does not have.
+IMAGE_DELETION_ACTIONS = ("ec2:DescribeImageAttribute", "ec2:DisableImage", "ec2:DeregisterImage")
 # What Systems Manager grants only on every resource: whether an instance's agent has registered,
 # and the result of a command.
 COMMAND_READ_ACTIONS = ("ssm:DescribeInstanceInformation", "ssm:GetCommandInvocation", "ssm:ListCommandInvocations")
@@ -158,8 +165,9 @@ def execution_statements(stack: cdk.Stack, build_role: iam.Role, log_group: logs
             actions=["ec2:CreateImage"], resources=[images, snapshots], conditions=tagged_in_the_request
         ),
         iam.PolicyStatement(actions=["ec2:CreateImage"], resources=[instances], conditions=carries_the_tag),
-        # The image a new one replaces and its snapshots, which the deletion settings remove.
-        iam.PolicyStatement(actions=["ec2:DeregisterImage"], resources=[images], conditions=carries_the_tag),
+        # The image a new one replaces and its snapshots, which the deletion settings remove in a
+        # lifecycle execution of Image Builder: it reads the image's attributes first.
+        iam.PolicyStatement(actions=list(IMAGE_DELETION_ACTIONS), resources=[images], conditions=carries_the_tag),
         iam.PolicyStatement(actions=["ec2:DeleteSnapshot"], resources=[snapshots], conditions=carries_the_tag),
         # Tags: in a start or in the creation of an image, Image Builder's own tag among them.
         iam.PolicyStatement(

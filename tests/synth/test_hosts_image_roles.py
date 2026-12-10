@@ -236,6 +236,50 @@ def test_what_a_build_creates_is_named_by_pattern_here_and_acted_on_by_its_tag(
             assert ":*:" not in name, name
 
 
+# AWS's policy for Image Builder's lifecycle execution, version 1, beyond the deletion of an AMI and
+# its snapshots: the lifecycle's rules and their undoing, the removal of a tag, the images of ECR,
+# and what the policy holds on every resource beside the describing of images.
+LEFT_OUT_OF_THE_LIFECYCLE_POLICY = {
+    "ec2:EnableImage",
+    "ec2:EnableImageDeprecation",
+    "ec2:DisableImageDeprecation",
+    "ec2:DeleteTags",
+    "ecr:BatchGetImage",
+    "ecr:BatchDeleteImage",
+    "tag:GetResources",
+    "imagebuilder:DeleteImage",
+}
+
+
+def test_an_image_s_deletion_acts_only_on_what_carries_image_builder_s_tag(
+    hosts: dict[str, Any], execution_role: str
+) -> None:
+    # What the role holds: its own policy and the grant of the image's construct, and no other,
+    # which `statements_of` asserts.
+    statements_of(hosts, execution_role)
+    held = [
+        statement
+        for policy in of_type(hosts, POLICY).values()
+        if {"Ref": execution_role} in policy["Roles"]
+        for statement in policy["PolicyDocument"]["Statement"]
+    ]
+    # Each statement allows the actions it lists on the resources it lists, and no action is a
+    # pattern: what follows reads names.
+    assert all(s["Effect"] == "Allow" and not {"NotAction", "NotResource"} & set(s) for s in held)
+    actions = {action for statement in held for action in as_list(statement["Action"])}
+    assert not [action for action in actions if "*" in action]
+    # The deletion of the image resource: its image, and the image's snapshots.
+    tagged_images = on(OF_THE_REGION + "image/*", under=CARRIES_THE_TAG)
+    of_an_image = {"ec2:DeregisterImage", "ec2:DescribeImageAttribute", "ec2:DisableImage"}
+    for action in of_an_image:
+        assert named_by(held, action) == {tagged_images}, action
+    assert named_by(held, "ec2:DeleteSnapshot") == {on(OF_THE_REGION + "snapshot/*", under=CARRIES_THE_TAG)}
+    # Beside them a tagged image is given its tags (the synthesized policy merges the statements
+    # of one resource and one condition), and nothing else is done to it.
+    assert {action for action in actions if tagged_images in named_by(held, action)} == of_an_image | {"ec2:CreateTags"}
+    assert not actions & LEFT_OUT_OF_THE_LIFECYCLE_POLICY
+
+
 def test_a_tag_is_written_when_its_resource_is_created_or_on_what_a_build_created(
     hosts: dict[str, Any], execution_role: str
 ) -> None:
