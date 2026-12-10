@@ -24,7 +24,8 @@ process of its own behind, which runs until the host ends. A probe is one comman
 through the module's connection (`PROBE`): one TCP connection to an address or a name and a port,
 bounded by `PROBE_SECONDS`, which prints one word, `connected`, `refused` or `timed_out`, and
 nothing else. The bound holds the whole probe, the resolution of a name too: a name that did not
-resolve within it was sent no packet, so that probe prints no word. A security group drops what it
+resolve within it was sent no packet, so that probe prints no word, and neither does one whose
+connection ended in any other way, such as a network with no route. A security group drops what it
 does not admit, so a closed path times out, and a refusal means the packet reached the target's
 system: a row `reached` is true for the first two words and false for the third. A probe that
 printed no word was not tried.
@@ -45,9 +46,9 @@ addresses and their VPC from EC2; the internal load balancer as the one load bal
 `internal` in that VPC; the pool instance by its tag; the tasks' private addresses from ECS, each
 of a task whose last status is running, whether or not ECS was asked to stop it, and whose
 interface is in a subnet of the VPC. A target that AWS does not show is not tried and has no row,
-and neither is a host whose listener did not start: every other probe is still run. Where several
-tasks answer, the row of a port is true when any of them was reached, and false only when every
-one of them timed out.
+and neither is the listener's port of a host whose listener did not start: every other probe is
+still run, those of that host's other ports too. Where several tasks answer, the row of a port is
+true when any of them was reached, and false only when every one of them timed out.
 
 **The channels.** One command on host 1 reads the role's credentials from the instance metadata
 service, with a token, as any process on the host can (`CREDENTIALS`). They are held in this
@@ -65,8 +66,9 @@ any other status from 400 to 499 but the one of a throttled request, and no row 
 Host 1's own channels are the control that the request is the agent's: when one is not granted,
 the request on host 3 of that channel is not tried. The answer's body, which holds a token when a
 channel is granted, is never read, and neither is what `StartSession` answered beyond the
-session's ID. The sessions are ended: no signal is taken between the start of a session and its
-record, nor while the sessions are ended, so an interrupted run ends each one before it stops.
+session's ID. The sessions are ended, a call that failed being made again, `END_TRIES` times at
+most: no signal is taken between the start of a session and its record, nor while the sessions are
+ended, so an interrupted run ends each one before it stops.
 
 **The drained seat.** The fixture has no table, so no seat is held or freed: "drained" is what the
 sweeper will wait for before it frees one (sections 5.1 and 6.5). The script ends host 3, the only
@@ -174,41 +176,51 @@ LISTENING = "listening"
 # What a probe runs on a host: one connection to the first address of `argv[1]`, a name or an
 # address, on the port `argv[2]`, within `argv[3]` seconds, which hold the resolution of a name too.
 # The resolver takes no bound of its own, so it runs on a thread the probe waits for and no longer:
-# a name with no address by then was sent no packet, and the probe ends with no word, as any other
-# end does.
+# a name with no address by then was sent no packet, and the probe ends with no word. So does every
+# other end, an unreachable network or a name with no address among them: the probe writes one of
+# its three words or nothing at all, on either stream.
 PROBE = """\
 import os, socket, sys, threading, time
 until = time.monotonic() + float(sys.argv[3])
 found = []
 def resolve():
-    found.extend(socket.getaddrinfo(sys.argv[1], int(sys.argv[2]), type=socket.SOCK_STREAM))
+    try:
+        found.extend(socket.getaddrinfo(sys.argv[1], int(sys.argv[2]), type=socket.SOCK_STREAM))
+    except Exception:
+        pass
 resolver = threading.Thread(target=resolve, daemon=True)
 resolver.start()
 resolver.join(until - time.monotonic())
 left = until - time.monotonic()
 if not found or left <= 0:
     os._exit(1)
-tried = socket.socket(found[0][0], found[0][1])
-tried.settimeout(left)
 try:
+    tried = socket.socket(found[0][0], found[0][1])
+    tried.settimeout(left)
     tried.connect(found[0][4])
+    word = "connected"
 except ConnectionRefusedError:
-    print("refused")
+    word = "refused"
 except TimeoutError:
-    print("timed_out")
-else:
-    print("connected")
+    word = "timed_out"
+except Exception:
+    os._exit(1)
+print(word)
 """
 # What starts a listener on a host, on the port `argv[1]`: it prints its word once the port accepts
 # connections, and leaves a process of its own, with none of the command's streams, that accepts
-# and closes each connection until the host ends.
+# and closes each connection until the host ends. One that cannot start writes nothing.
 LISTENER = """\
 import os, socket, sys
-held = socket.socket()
-held.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-held.bind(("0.0.0.0", int(sys.argv[1])))
-held.listen()
-if os.fork():
+try:
+    held = socket.socket()
+    held.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    held.bind(("0.0.0.0", int(sys.argv[1])))
+    held.listen()
+    child = os.fork()
+except Exception:
+    os._exit(1)
+if child:
     print("listening", flush=True)
     os._exit(0)
 os.setsid()
@@ -220,14 +232,19 @@ while True:
 """
 # What reads the role's credentials on a host: a token of the instance metadata service, the name
 # of the instance profile's role, then that role's credentials, printed as the service gives them.
+# A read that fails writes nothing.
 CREDENTIALS = """\
-import urllib.request as web
+import os, urllib.request as web
 def read(path, method, headers):
     asked = web.Request("http://169.254.169.254/latest/" + path, method=method, headers=headers)
     return web.urlopen(asked, timeout=5).read().decode()
-token = {"X-aws-ec2-metadata-token": read("api/token", "PUT", {"X-aws-ec2-metadata-token-ttl-seconds": "60"})}
-roles = "meta-data/iam/security-credentials/"
-print(read(roles + read(roles, "GET", token).split()[0], "GET", token))
+try:
+    token = {"X-aws-ec2-metadata-token": read("api/token", "PUT", {"X-aws-ec2-metadata-token-ttl-seconds": "60"})}
+    roles = "meta-data/iam/security-credentials/"
+    held = read(roles + read(roles, "GET", token).split()[0], "GET", token)
+except Exception:
+    os._exit(1)
+print(held)
 """
 PYTHON = "python3"
 
@@ -244,6 +261,9 @@ THROTTLED = 429
 # Seconds the service may take to answer one request.
 REQUEST_TIMEOUT = 30
 OWN, OTHER = "own", "other"
+# The calls that may be made to end one session, and the seconds between two of them.
+END_TRIES = 3
+END_EVERY = 2.0
 GRANTED, NOT_GRANTED, NO_ANSWER = "granted", "refused", "no answer"
 
 # Seconds between two reads of the seat's network interfaces, the seconds the seat may take to show
@@ -559,13 +579,11 @@ class Run:
         addresses, network = placed(ec2, self.hosts)
         listening = {host: word_of(self._run(host, LISTENER_COMMAND)) == LISTENING for host in (1, 2)}
         say(f"listeners: {sum(listening.values())} of {len(listening)} started")
-        # What one target lacks, an address EC2 does not show or a listener that did not start,
-        # leaves the other targets as they are.
+        # What one target lacks, an address EC2 does not show, leaves the other targets as they
+        # are. A listener that did not start leaves its own port untried, and no other.
         for target, source, to in ((SAME_SEAT, 0, 1), (OTHER_SEAT, 0, 2), (FROM_OTHER_SEAT, 2, 1)):
-            if listening[to]:
-                self._try(target, source, [address for address in (addresses[to],) if address])
-            else:
-                say(f"{target}: {NOT_TRIED}")
+            unheard = () if listening[to] else (LISTENER_PORT,)
+            self._try(target, source, [address for address in (addresses[to],) if address], unheard)
 
         def seats_network() -> str:
             # The load balancer and the tasks are those of the seats' VPC: not tried when EC2 showed none.
@@ -582,13 +600,17 @@ class Run:
         attempt(POOL_INSTANCE, lambda: self._try(POOL_INSTANCE, 0, pool_instance(ec2)))
         attempt(TASK, lambda: self._try(TASK, 0, tasks(self.session.client("ecs"), ec2, seats_network())))
 
-    def _try(self, target: str, source: int, addresses: Sequence[str]) -> None:
-        """Probe a target from a host on each of its ports: every address AWS showed of it. A port
-        is reached when any address was, and not reached when every probe timed out."""
+    def _try(self, target: str, source: int, addresses: Sequence[str], untried: Sequence[int] = ()) -> None:
+        """Probe a target from a host on each of its ports but the `untried`: every address AWS
+        showed of it. A port is reached when any address was, and not reached when every probe
+        timed out."""
         if not addresses:
             say(f"{target}: {NOT_SHOWN}")
             return
         for port in PORTS[target]:
+            if port in untried:
+                say(f"{target} {port}: {NOT_TRIED}")
+                continue
             words = []
             for address in addresses:
                 word = word_of(self._run(source, probe_command(address, port)))
@@ -611,13 +633,21 @@ class Run:
         finally:
             # A signal that arrives while the sessions are ended waits until each one is.
             with unsignalled():
-                left = 0
-                for session in sessions:
-                    try:
-                        ssm.terminate_session(SessionId=session)
-                    except CALL_ERRORS:
-                        left += 1
+                left = sum(not self._ended(ssm, session) for session in sessions)
                 say(f"sessions: {len(sessions) - left} ended" + (f", {left} not ended" if left else ""))
+
+    def _ended(self, ssm: Any, session: str) -> bool:
+        """End a session the script started: a call that failed is made again, `END_TRIES` times
+        at most, since an error that passes must not leave the session open."""
+        for tried in range(END_TRIES):
+            if tried:
+                self.sleep(END_EVERY)
+            try:
+                ssm.terminate_session(SessionId=session)
+            except CALL_ERRORS:
+                continue
+            return True
+        return False
 
     def _ask(self, channel: str, credentials: Credentials, ssm: Any, sessions: list[str]) -> None:
         """Ask for a channel of host 1, and then of host 3 only if host 1's was granted."""

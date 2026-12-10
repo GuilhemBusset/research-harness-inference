@@ -31,7 +31,7 @@ import pytest
 from botocore.auth import SigV4Auth
 from botocore.awsrequest import AWSRequest
 from botocore.credentials import Credentials
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, ReadTimeoutError
 
 import hosts_fixture
 import hosts_record
@@ -179,6 +179,8 @@ class World:
     # The hosts EC2 does not show, and those on which no listener starts, numbered from 1.
     unshown: set[int] = field(default_factory=set)
     deaf: set[int] = field(default_factory=set)
+    # The calls that end a session whose answer is lost before one is answered.
+    endings_lost: int = 0
 
     now: float = 1000.0
     places: dict[str, Place] = field(default_factory=dict)
@@ -479,6 +481,9 @@ class Manager:
     def terminate_session(self, *, SessionId: str) -> dict[str, Any]:
         self.world.fail("terminate_session")
         self.world.signalled("terminate_session")
+        if self.world.endings_lost:
+            self.world.endings_lost -= 1
+            raise ReadTimeoutError(endpoint_url="https://example.com")
         self.world.sessions_ended.append(SessionId)
         return {"SessionId": SessionId}
 
@@ -689,20 +694,18 @@ def test_a_target_aws_does_not_show_is_not_tried_and_the_run_is_pending(
 
 
 @pytest.mark.parametrize(
-    ("unshown", "deaf", "untried"),
+    ("unshown", "untried"),
     [
-        ({3}, set(), {"other_seat"}),
-        (set(), {3}, {"other_seat"}),
-        ({2}, set(), {"same_seat", "from_other_seat"}),
+        ({3}, {"other_seat"}),
+        ({2}, {"same_seat", "from_other_seat"}),
         # EC2 shows no host, and so no VPC to look for the load balancer and the tasks in.
-        ({1, 2, 3}, set(), {"same_seat", "other_seat", "from_other_seat", "internal_load_balancer", "task"}),
+        ({1, 2, 3}, {"same_seat", "other_seat", "from_other_seat", "internal_load_balancer", "task"}),
     ],
 )
-def test_what_one_target_lacks_leaves_the_other_probes(
-    take: Callable[..., Taken], unshown: set[int], deaf: set[int], untried: set[str]
+def test_a_host_ec2_does_not_show_leaves_the_other_probes(
+    take: Callable[..., Taken], unshown: set[int], untried: set[str]
 ) -> None:
-    # EC2 does not show a host's address, or a host's listener does not start.
-    world = World(unshown=unshown, deaf=deaf)
+    world = World(unshown=unshown)
     taken = take(world)
 
     targets = {"host2": {1: "same_seat", 3: "from_other_seat"}, "host3": {1: "other_seat"}}
@@ -711,6 +714,25 @@ def test_what_one_target_lacks_leaves_the_other_probes(
     assert sorted(world.probed) == sorted(tried)
     assert taken.rows("reached", "target", "port") == {key: REACHED[key] for key in REACHED if key[0] not in untried}
     assert (taken.run.verdict, taken.run.reason) == ("pending", "not measured")
+
+
+@pytest.mark.parametrize(("deaf", "unheard"), [(3, {"other_seat"}), (2, {"same_seat", "from_other_seat"})])
+def test_a_listener_that_did_not_start_leaves_its_port_alone_untried(
+    take: Callable[..., Taken], deaf: int, unheard: set[str]
+) -> None:
+    world = World(deaf={deaf})
+    taken = take(world)
+
+    # The host's other ports are probed as the table says: what they show does not rest on the listener.
+    assert sorted(world.probed) == sorted(probe for probe in PROBES if probe[1:] != (f"host{deaf}", LISTENER_PORT))
+    missing = {(target, str(LISTENER_PORT)) for target in unheard}
+    assert taken.rows("reached", "target", "port") == {key: REACHED[key] for key in REACHED if key not in missing}
+    assert (taken.run.verdict, taken.run.reason) == ("pending", "not measured")
+
+    # So a host of the other seat that is reached on 22 fails the run, listener or not.
+    reached = take(World(deaf={3}, answers={(1, "host3", 22): REFUSED}))
+    assert reached.rows("reached", "target", "port")["other_seat", "22"] is True
+    assert reached.run.verdict == "fail"
 
 
 SOCKETS = """\
@@ -736,7 +758,8 @@ socket.getaddrinfo, socket.socket = resolve, Tried
         ("pass", "pass", "connected\n"),
         ("pass", "raise ConnectionRefusedError", "refused\n"),
         ("pass", "raise TimeoutError", "timed_out\n"),
-        ("pass", "raise OSError('no route')", ""),
+        # Any other end is no outcome: no word, and no line of Python's either.
+        ("pass", "raise OSError(101, 'Network is unreachable')", ""),
         ("raise socket.gaierror('no such name')", "raise AssertionError", ""),
         # The resolver stalls: the bound ends the probe, which sent no packet and prints no word.
         ("time.sleep(60)", "raise AssertionError", ""),
@@ -758,6 +781,7 @@ def test_the_probe_prints_one_word_within_its_bound(tmp_path: Path, resolve: str
         check=False,
     )
     assert ran.stdout == word
+    assert ran.stderr == ""
     assert (ran.returncode == 0) == bool(word)
 
 
@@ -853,6 +877,23 @@ def test_an_own_channel_that_is_not_granted_ends_that_channel(
     # No session is started on host 3 for a request that is not sent, and each one started is ended.
     assert sorted(world.sessions.values()) == ([1, 3] if channel == CONTROL else [1])
     assert world.sessions_ended == list(world.sessions)
+
+
+def test_a_session_whose_ending_failed_once_is_ended(take: Callable[..., Taken]) -> None:
+    # The answer of the first call that ends a session is lost: the call is made again.
+    world = World(endings_lost=1)
+    taken = take(world)
+
+    assert len(world.sessions) == 2
+    assert sorted(world.sessions_ended) == sorted(world.sessions)
+    assert (taken.status, taken.run.verdict) == (0, "pass")
+
+    # Calls that never succeed are not made for ever: the run says so and goes on to the drained seat.
+    refusing = World(failing={"terminate_session"})
+    left = take(refusing)
+    assert not refusing.sessions_ended
+    assert "2 not ended" in left.printed
+    assert left.value("interfaces_at_the_second_read") == 0
 
 
 def test_the_answer_s_body_is_never_read(monkeypatch: pytest.MonkeyPatch) -> None:
