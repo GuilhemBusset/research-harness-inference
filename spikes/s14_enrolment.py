@@ -68,6 +68,15 @@ A case that cannot run because an earlier one gave it nothing to run with is `no
 four without the two lines of `enrolment`, whose host key a login trusts, and the last without a
 push that Instance Connect took, or when its `ssh` did not start at its moment.
 
+**The plugin's own log.** The Session Manager plugin reads a logging configuration of its own when
+it starts, and with one it can write a session's address (`s13_hand_off`, whose `plugin_logs` and
+`PLUGIN_LOGS` this script imports unchanged). The machine the script runs on is the owner's, and
+the script trusts it. Before its first launch, and before the shared module's own check, it looks
+once: with a configuration there, whatever it holds, it launches nothing and prints the sentence
+`PLUGIN_LOGS`, which asks the owner to move the file aside. That is all it does about that log. It
+does not watch for a configuration made while the run goes on, and it does not bound what a
+configuration the owner wrote makes the plugin do: both are the machine's.
+
 **The host keys.** The SSH public host keys that the ten `enrolment` cases read are held in memory,
 in a set, and only their number leaves it: no key and no hash is printed or recorded. A login
 trusts its host's key from memory too: the module gives it to `ssh` in no file.
@@ -84,7 +93,8 @@ with an instance that EC2 did not report pending, which the early command cannot
 whose host ran somewhere else than the launch asked, a fault of the fixture and not of a host; and
 one whose host was not reported terminated.
 
-**What is printed** (section 10): the module's steps, and each case's outcome from its list.
+**What is printed** (section 10): the module's steps, each case's outcome from its list, and fixed
+sentences: the module's, this script's, and `PLUGIN_LOGS`.
 """
 
 from __future__ import annotations
@@ -99,6 +109,7 @@ import hosts_fixture
 import hosts_record
 from hosts_fixture import Cause, Connection, EnrolCause, Enrolment, Host, Interrupted, LaunchEnded, Outcome
 from hosts_record import Refused, Row, Spike
+from s13_hand_off import PLUGIN_LOGS, plugin_logs
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -363,6 +374,10 @@ def main(
         hosts_record.require_committed(checkout)
     except Refused as refusal:
         out(f"not started: {refusal}")
+        return 2
+    # The one look of the run, before the shared module is entered and so before any launch or session.
+    if plugin_logs():
+        out(PLUGIN_LOGS)
         return 2
 
     out(f"S14, run {RUN}")

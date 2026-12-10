@@ -4,8 +4,9 @@ script or leaves nothing recorded. `Hosts` stands in for the spikes' shared modu
 ten hosts would, each by its `Plan`, on a clock that only it and the script's sleeps move. The
 checkout is a temporary git repository. What a case asks of the module's own timing, a result read
 late in its wait and a login's moment, runs through the module itself, on the stand-in for the
-account that its tests have (`World`). Nothing here opens a connection, and no number is a
-measurement.
+account that its tests have (`World`). The plugin's logging configuration is looked for at a path
+of the test's own, whatever the machine that runs the tests holds. Nothing here opens a connection,
+and no number is a measurement.
 """
 
 from __future__ import annotations
@@ -25,6 +26,8 @@ from typing import Any, NamedTuple, Self
 
 import pytest
 
+import hosts_fixture
+import s13_hand_off
 import s14_enrolment as s14
 import test_hosts_fixture
 from hosts_fixture import (
@@ -46,6 +49,8 @@ from test_hosts_fixture import TWO_LINES, World, invocation
 programs = test_hosts_fixture.programs
 
 REPO = Path(__file__).resolve().parents[3]
+# Where git is on this machine, for a test that needs it beside the stand-in programs.
+GIT = shutil.which("git")
 RECORD = Path("docs") / "measurements" / "s14.md"
 
 # The cases and the list each one's outcome is from, as the issue gives them.
@@ -310,6 +315,16 @@ def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     git(path, "init", "--quiet", "--initial-branch=main")
     git(path, "add", ".")
     git(path, "commit", "--quiet", "--message=first")
+    return path
+
+
+@pytest.fixture(autouse=True)
+def plugin_logging(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Where the plugin of this test's machine reads its logging configuration: no file until a
+    test makes one."""
+    path = tmp_path / "plugin" / "seelog.xml"
+    path.parent.mkdir()
+    monkeypatch.setattr(s13_hand_off, "PLUGIN_LOGGING", path)
     return path
 
 
@@ -773,6 +788,59 @@ def test_uncommitted_spikes_stop_the_script(checkout: Path) -> None:
     assert taken.printed.startswith("not started: ")
     assert not taken.hosts.entered
     assert not taken.hosts.log
+
+
+def test_a_plugin_logging_configuration_stops_the_script(
+    checkout: Path, programs: Path, plugin_logging: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The `PATH` is the stand-in programs, then git for the checkout.
+    assert GIT is not None
+    monkeypatch.setenv("PATH", os.pathsep.join([str(programs), str(Path(GIT).parent)]))
+    looks: list[bool] = []
+    monkeypatch.setattr(s14, "plugin_logs", lambda: looks.append(s13_hand_off.plugin_logs()) or looks[-1])
+
+    # A configuration made once the run has begun, here during its first launch, is the machine's:
+    # the script looked once, before that launch, and the run goes on and is recorded.
+    hosts = Hosts([Plan() for _ in range(10)])
+    launch = hosts.launch
+
+    def launching(size: str, seat: int) -> Host:
+        plugin_logging.write_text('<seelog minlevel="info"/>', encoding="utf-8")
+        return launch(size, seat)
+
+    monkeypatch.setattr(hosts, "launch", launching)
+    taken = run(checkout, hosts)
+    assert (taken.status, taken.verdict) == (0, "pass")
+    assert looks == [False]
+    git(checkout, "add", ".")
+    git(checkout, "commit", "--quiet", "--message=recorded")
+    recorded = (checkout / RECORD).read_text(encoding="utf-8")
+
+    # A configuration that is there when the script starts, whatever it holds: S13's sentence, and
+    # the shared module is not entered, so nothing is launched and no record is written.
+    plugin_logging.write_text('<seelog minlevel="off"/>', encoding="utf-8")
+    taken = take(checkout)
+    assert (taken.status, taken.printed) == (2, s13_hand_off.PLUGIN_LOGS)
+    assert not taken.hosts.entered
+    assert not taken.hosts.log
+    assert taken.written == recorded
+    assert looks == [False, True]
+
+    # The same through the shared module itself, on a machine whose plugin would be started for each
+    # login: no instance is launched, no session is opened and the plugin is never started.
+    world = World(programs)
+    status = s14.main(
+        [],
+        checkout=checkout,
+        script=lambda spike, **given: hosts_fixture.Script(spike, session=world, **given),
+        out=lambda _said: None,
+        clock=world.clock,
+        sleep=world.sleep,
+    )
+    assert status == 2
+    assert not world.ec2.calls("run_instances")
+    assert not world.ssm.calls("start_session")
+    assert not world.seen(hosts_fixture.PLUGIN)
 
 
 def test_the_record_is_the_spikes() -> None:
