@@ -1,5 +1,6 @@
 """The records of the spikes run by hand (`spikes/hosts_record.py`): the format a record is written
-in, what a record refuses, a run replaced, the uncommitted spikes that stop a script and a record,
+in, what a record refuses, a run replaced, the runs a spike waits for, the uncommitted spikes that
+stop a script and a record,
 and the record kept whole by a write that fails or that overlaps another. The checkout is a
 temporary git repository; no number here is a measurement.
 """
@@ -13,6 +14,7 @@ import resource
 import signal
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from enum import IntEnum
 from pathlib import Path
@@ -215,6 +217,46 @@ def test_a_run_is_replaced(checkout: Path) -> None:
     assert (record["verdict"], record["waiver"]) == ("waived", "#1")
 
 
+def test_a_record_stays_pending_while_a_run_its_spike_waits_for_is_not_taken(checkout: Path) -> None:
+    # The pass condition is about three systems, and each script takes one.
+    spike = replace(SPIKE, awaited=dict.fromkeys(("macos", "linux", "windows"), NOT_AT_HAND))
+    head = git(checkout, "rev-parse", "HEAD").strip()
+
+    def verdicts(path: Path) -> tuple[str, dict[str, str]]:
+        assert measurement_format().file_problems(path.read_text(encoding="utf-8"), path.name) == []
+        record = record_of(path)
+        return record["verdict"], {run["run"]: run["verdict"] for run in record["runs"]}
+
+    # The first run passes: the two others are pending, with their reason and no row, and so is the record.
+    path = record_run(spike, "linux", "pass", [Row("scp", True)], checkout=checkout)
+    assert verdicts(path) == ("pending", {"linux": "pass", "macos": "pending", "windows": "pending"})
+    record = record_of(path)
+    assert record["runs"][1] == {
+        "run": "macos",
+        "date": record["runs"][0]["date"],
+        "commit": head,
+        "verdict": "pending",
+        "reason": NOT_AT_HAND,
+    }
+    assert [row["labels"]["run"] for row in record["rows"]] == ["linux"]
+
+    # A run taken later takes the pending one's place, and a run the record holds is not made pending again.
+    record_run(spike, "macos", "pass", [Row("scp", True)], checkout=checkout)
+    assert verdicts(path) == ("pending", {"linux": "pass", "macos": "pass", "windows": "pending"})
+    record_run(spike, "linux", "pass", [Row("scp", True)], checkout=checkout)
+    assert verdicts(path) == ("pending", {"linux": "pass", "macos": "pass", "windows": "pending"})
+    record_run(spike, "windows", "pass", [Row("scp", True)], checkout=checkout)
+    assert verdicts(path) == ("pass", {"linux": "pass", "macos": "pass", "windows": "pass"})
+
+    # A run that is waited for is pending for a reason the spike declares, like any other.
+    written = path.read_bytes()
+    not_held: list[Any] = [{"ios": "ssh: connection refused"}, {"Not a label": NOT_AT_HAND}, ["ios"]]
+    for awaited in not_held:
+        with pytest.raises(Refused):
+            record_run(replace(SPIKE, awaited=awaited), "linux", "pass", checkout=checkout)
+        assert path.read_bytes() == written
+
+
 @pytest.mark.parametrize("folder", ["spikes", "docs"])
 @pytest.mark.parametrize("change", ["modified", "staged", "untracked", "ignored", "unseen", "orphan", "other"])
 def test_uncommitted_spikes_are_refused(checkout: Path, folder: str, change: str) -> None:
@@ -307,6 +349,20 @@ def test_several_runs_are_written_together_or_not_at_all(checkout: Path) -> None
     assert record["verdict"] == "fail"
     assert [row["name"] for row in rows_of(record, "linux")] == ["copy_speed"]
     assert [row["value"] for row in rows_of(record, "windows")] == [False]
+
+
+def test_runs_given_together_leave_pending_only_the_runs_still_waited_for(checkout: Path) -> None:
+    spike = replace(SPIKE, awaited=dict.fromkeys(("macos", "linux", "windows"), NOT_AT_HAND))
+    runs = [Run("linux", "pass", [Row("scp", True)]), Run("windows", "pass", [Row("scp", True)])]
+    record = record_of(record_runs(spike, runs, checkout=checkout))
+    # Neither run given is made pending, and the one not taken is pending once, after them.
+    assert [(run["run"], run["verdict"]) for run in record["runs"]] == [
+        ("linux", "pass"),
+        ("windows", "pass"),
+        ("macos", "pending"),
+    ]
+    assert record["verdict"] == "pending"
+    assert {row["labels"]["run"] for row in record["rows"]} == {"linux", "windows"}
 
 
 def test_spikes_changed_while_a_run_is_given_are_refused(checkout: Path) -> None:
