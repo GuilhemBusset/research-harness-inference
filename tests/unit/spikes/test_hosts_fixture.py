@@ -5,9 +5,13 @@ printed.
 
 Stand-ins answer for EC2, Systems Manager, EC2 Instance Connect and the SDK's session, and three
 small programs on a temporary `PATH` for `ssh`, `ssh-keygen` and `session-manager-plugin`
-(`STAND_IN`). They record what they were started with, and behave as a host would whose state the
-`World` holds: the stand-in `ssh` runs its proxy command as OpenSSH does, checks the host's key
-against its known-hosts file and the key it offers against those pushed. The stand-ins have no
+(`STAND_IN`). They record their arguments and, of their environment, the variables these tests set
+and nothing the machine holds, and behave as a host would whose state the `World` holds: the
+stand-in `ssh` reads the options that name files and runs its proxy command as OpenSSH does, checks
+the host's key against its known-hosts files and the key it offers against those pushed, and the
+stand-in plugin reads the session where AWS's does. What the programs write to their error stream
+goes to the process's own unless the module takes it, so what is printed is read from the file
+descriptors (`capfd`). The stand-ins have no
 method the module should not call, so such a call fails the test, and no request leaves the
 process. The clock and the sleep are the test's: nothing waits. Where the SDK's own behaviour
 matters, its retries, its reading of an answer and what it logs, the call goes through a client of
@@ -121,7 +125,9 @@ OUTPUT = "what the command wrote on the host\n"
 COMMAND_ERRORS = "what the command wrote to its error stream on the host\n"
 
 # The three programs: `python stand-in <program> <folder> <arguments>`. Each appends what it was
-# started with to the file of its name in the folder, and reads the host's state in `host.json`.
+# started with to the file of its name in the folder, and reads the host's state in `host.json`. Of
+# its environment it records the variables these tests set (`RHI_TEST_`) and no other: the machine's
+# own may hold a credential.
 STAND_IN = r"""
 import json
 import os
@@ -134,13 +140,47 @@ with open(os.path.join(state, "host.json")) as held:
 
 
 def seen(**more):
+    own = {name: value for name, value in os.environ.items() if name.startswith("RHI_TEST_")}
     with open(os.path.join(state, program), "a") as record:
-        record.write(json.dumps({"arguments": arguments, "environment": dict(os.environ), **more}) + "\n")
+        record.write(json.dumps({"arguments": arguments, "environment": own, **more}) + "\n")
 
 
 def fail(said):
     sys.stderr.write(host["ssh_errors"] + said + "\r\n")
     sys.exit(255)
+
+
+def expanded(text):
+    # As OpenSSH reads `%`: `%%` is one `%`, any other `%` is a token of its own.
+    read, rest = "", text
+    while "%" in rest:
+        before, _, rest = rest.partition("%")
+        if not rest.startswith("%"):
+            fail("percent_expand: unknown key")
+        read, rest = read + before + "%", rest[1:]
+    return read + rest
+
+
+def files(value):
+    # As OpenSSH reads the value of an option that names files: words, which a space ends outside
+    # quotes, with a backslash before a quote or a backslash taken off, and then `%`.
+    words, word, quote, at = [], None, "", 0
+    while at < len(value):
+        char, following = value[at], value[at + 1 : at + 2]
+        if char == "\\" and following and (following in "'\"\\" or (not quote and following == " ")):
+            word, at = (word or "") + following, at + 1
+        elif not quote and char in " \t":
+            if word is not None:
+                words.append(word)
+            word = None
+        elif not quote and char in "'\"":
+            word, quote = word or "", char
+        elif char == quote:
+            quote = ""
+        else:
+            word = (word or "") + char
+        at += 1
+    return [expanded(each) for each in ([*words, word] if word is not None else words)]
 
 
 if program == "ssh-keygen":
@@ -152,25 +192,26 @@ if program == "ssh-keygen":
         half.write("ssh-" + arguments[arguments.index("-t") + 1] + " " + host["pair"] + "\n")
     seen()
 elif program == "session-manager-plugin":
-    seen()
+    # As AWS's plugin: its first argument names the variable of its environment that holds the session.
+    seen(session=os.environ.get(arguments[0], "") if arguments[0].startswith("AWS_SSM_START_SESSION_RESPONSE") else "")
     sys.stderr.write(host["plugin_errors"])
     sys.stdout.write("SSH-2.0-a-stand-in\r\n" if host["relays"] else host["plugin_says"])
 else:
     options = dict(word.split("=", 1) for flag, word in zip(arguments, arguments[1:]) if flag == "-o")
-    with open(options["UserKnownHostsFile"]) as file:
-        known = file.read()
-    with open(arguments[arguments.index("-i") + 1] + ".pub") as file:
-        offered = file.read().strip()
-    seen(known_hosts=known, offered=offered)
-    # As OpenSSH reads a proxy command: `%%` is one `%`, any other `%` is a token of its own.
-    proxy, rest = "", options["ProxyCommand"]
-    while "%" in rest:
-        before, _, rest = rest.partition("%")
-        if not rest.startswith("%"):
-            fail("percent_expand: unknown key")
-        proxy, rest = proxy + before + "%", rest[1:]
+    # A known-hosts file that is not there holds no key, and an identity is one file.
+    hosts_files, known = files(options["UserKnownHostsFile"]), ""
+    for name in hosts_files:
+        if os.path.exists(name):
+            with open(name) as file:
+                known += file.read()
+    identities, offered = files(options["IdentityFile"]), ""
+    if len(identities) == 1 and os.path.exists(identities[0] + ".pub"):
+        with open(identities[0] + ".pub") as file:
+            offered = file.read().strip()
+    seen(known_hosts=known, offered=offered, known_hosts_files=hosts_files, identities=identities)
+    # The proxy command is the rest of its option's line, which a shell reads, in `ssh`'s environment.
     answer = subprocess.run(
-        ["/bin/sh", "-c", "exec " + proxy + rest], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE
+        ["/bin/sh", "-c", "exec " + expanded(options["ProxyCommand"])], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE
     ).stdout
     if not answer.startswith(b"SSH-2.0-"):
         fail("Connection closed by UNKNOWN port 65535")
@@ -597,7 +638,8 @@ class World:
         (self.state / "host.json").write_text(json.dumps(self.host))
 
     def seen(self, program: str) -> list[dict[str, Any]]:
-        """What each start of a program recorded: its arguments, its environment, and more for `ssh`."""
+        """What each start of a program recorded: its arguments, the variables of its environment
+        that these tests set, and more for `ssh` and for the plugin."""
         record = self.state / program
         return [json.loads(line) for line in record.read_text().splitlines()] if record.exists() else []
 
@@ -945,10 +987,11 @@ STEP = re.compile(
 )
 
 
-def said(capsys: pytest.CaptureFixture[str], world: World) -> list[str]:
+def said(capfd: pytest.CaptureFixture[str], world: World) -> list[str]:
     """The lines a run printed: fixed sentences and steps, which hold nothing of what the stand-ins
-    answered with, wrote or were given."""
-    captured = capsys.readouterr()
+    answered with, wrote or were given. They are read from the process's two file descriptors, where
+    a program the module started writes what the module did not take from it."""
+    captured = capfd.readouterr()
     text = captured.out + captured.err
     secrets = {
         REGION,
@@ -981,10 +1024,10 @@ def said(capsys: pytest.CaptureFixture[str], world: World) -> list[str]:
 
 
 def test_nothing_identifying_is_printed(
-    programs: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    programs: Path, capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def printed(world: World) -> list[str]:
-        return said(capsys, world)
+        return said(capfd, world)
 
     # A launch by a spike's script, with a leftover.
     world = World(programs)
@@ -1187,6 +1230,10 @@ def test_the_two_lines(programs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         f"{HASH.upper()}\n{HOST_KEY}\n",
         f"{HASH}\n{HOST_KEY.replace('ssh-ed25519', 'ssh-rsa')}\n",
         f"{HASH}\n{HOST_KEY} a-comment\n",
+        # A body that is no base64, one that is and holds no key, and one written another way.
+        f"{HASH}\nssh-ed25519 A\n",
+        f"{HASH}\nssh-ed25519 {base64.b64encode(b'no key of a host').decode()}\n",
+        f"{HASH}\n{HOST_KEY[:-1]}\n",
         f"{TWO_LINES}\n",
         TWO_LINES[:-1],
         TWO_LINES.replace("\n", "\r\n"),
@@ -1198,20 +1245,30 @@ def test_the_two_lines(programs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         assert (enrolment.ok, enrolment.key_hash, enrolment.host_key) == (False, "", ""), output
 
     # Each end of an invocation, as its status details give it, and a script that failed, with its
-    # exit code: the two lines of an invocation that did not end in success are not read.
-    for answer, cause, exit_code in (
-        (invocation("Failed", "Undeliverable"), EnrolCause.UNDELIVERABLE, None),
-        (invocation("TimedOut", "Delivery Timed Out"), EnrolCause.DELIVERY_TIMED_OUT, None),
-        (invocation("TimedOut", "Execution Timed Out", output=TWO_LINES), EnrolCause.EXECUTION_TIMED_OUT, None),
-        (invocation("Cancelled"), EnrolCause.CANCELLED, None),
-        (invocation("Failed", code=1), EnrolCause.SCRIPT_FAILED, 1),
-        (invocation("Failed", code=3, output=TWO_LINES), EnrolCause.SCRIPT_FAILED, 3),
-        (invocation("Failed", "Terminated"), EnrolCause.OTHER, None),
-        (invocation("TimedOut"), EnrolCause.OTHER, None),
+    # exit code: the two lines of an invocation that did not end in success are not read. An end is
+    # a delivery to the agent, but for the two that say the command never reached it.
+    for answer, cause, exit_code, delivered in (
+        (invocation("Failed", "Undeliverable"), EnrolCause.UNDELIVERABLE, None, False),
+        (invocation("TimedOut", "Delivery Timed Out"), EnrolCause.DELIVERY_TIMED_OUT, None, False),
+        (invocation("TimedOut", "Execution Timed Out", output=TWO_LINES), EnrolCause.EXECUTION_TIMED_OUT, None, True),
+        (invocation("Cancelled"), EnrolCause.CANCELLED, None, True),
+        (invocation("Failed", code=1), EnrolCause.SCRIPT_FAILED, 1, True),
+        (invocation("Failed", code=3, output=TWO_LINES), EnrolCause.SCRIPT_FAILED, 3, True),
+        (invocation("Failed", "Terminated"), EnrolCause.OTHER, None, True),
+        (invocation("TimedOut"), EnrolCause.OTHER, None, True),
     ):
         enrolment, _ = ending(answer)
         assert (enrolment.cause, enrolment.exit_code, enrolment.key_hash) == (cause, exit_code, ""), answer
-        assert enrolment.delivered == enrolment.sent
+        assert enrolment.delivered == (enrolment.sent if delivered else None), answer
+    # A read that showed the invocation in progress showed its delivery, whatever it ended with.
+    world = World(programs)
+    world.ssm.reads = [
+        invocation("Pending"),
+        invocation("InProgress", "In Progress"),
+        invocation("Failed", "Undeliverable"),
+    ]
+    enrolment = enrolled(world)
+    assert (enrolment.cause, enrolment.sent, enrolment.delivered) == (EnrolCause.UNDELIVERABLE, 0.0, 1.0)
 
     # No end within the wait: an invocation that is never shown, which is what a read answers at
     # first, one that stays pending or in progress, and reads that fail. Each is read every second
@@ -1228,6 +1285,21 @@ def test_the_two_lines(programs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         assert world.sleeps == [1.0] * 4, answer
         assert len(world.ssm.calls("get_command_invocation")) == 5, answer
         assert enrolment.delivered == (enrolment.sent if delivered else None), answer
+
+    # The wait is the caller's. No read is started after it: a wait shorter than the second between
+    # two reads is one read, whatever the next would have answered. And an answer that comes after
+    # it is not taken: here the read itself outlasts the wait.
+    world = World(programs)
+    world.ssm.reads = [invocation("Pending"), invocation("Success", code=0, output=TWO_LINES)]
+    enrolment = enrolled(world, wait=0.25)
+    assert (enrolment.cause, enrolment.key_hash, enrolment.host_key) == (EnrolCause.NO_RESULT, "", "")
+    assert (len(world.ssm.calls("get_command_invocation")), world.now) == (1, 0.0)
+
+    world = World(programs)
+    world.ssm.reads = [invocation("Success", code=0, output=TWO_LINES)]
+    world.ssm.during["get_command_invocation"] = lambda: world.sleep(5.0)
+    enrolment = enrolled(world, wait=4.0)
+    assert (enrolment.cause, enrolment.delivered, enrolment.key_hash) == (EnrolCause.NO_RESULT, None, "")
 
     # A send that is refused, because the instance is not one Run Command can reach, and one that
     # fails otherwise: nothing is read.
@@ -1261,12 +1333,16 @@ def test_the_two_lines(programs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def options_of(arguments: list[str]) -> dict[str, str]:
-    """The options of an `ssh` command line, each given as `-o name=value`."""
-    return dict(word.split("=", 1) for flag, word in itertools.pairwise(arguments) if flag == "-o")
+    """The options of an `ssh` command line, each given once as `-o name=value`."""
+    given = [word.split("=", 1) for flag, word in itertools.pairwise(arguments) if flag == "-o"]
+    assert len({name for name, _ in given}) == len(given), "an option is given once"
+    return {name: value for name, value in given}
 
 
-def test_the_connection(programs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_connection(programs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("RHI_TEST_OWN", "the process's own environment")
+    # A credential the machine's environment holds, as the owner's does.
+    monkeypatch.setenv("AWS_SESSION_TOKEN", TOKEN)
     world = World(programs)
     with world.script() as script:
         host = script.launch()
@@ -1281,13 +1357,14 @@ def test_the_connection(programs: Path, monkeypatch: pytest.MonkeyPatch) -> None
     arguments, options = ssh["arguments"], options_of(ssh["arguments"])
     assert arguments[:2] == ["-F", "none"]
     assert arguments[-3:] == ["rhi-host", "--", "-v uname"]
-    assert arguments.count("-i") == 1
-    identity = Path(arguments[arguments.index("-i") + 1])
+    # One identity, the option's, and one known-hosts file, each as `ssh` read its option.
+    assert "-i" not in arguments
+    (identity,), (known_hosts,) = map(Path, ssh["identities"]), map(Path, ssh["known_hosts_files"])
     assert (options["BatchMode"], options["IdentitiesOnly"], options["IdentityAgent"]) == ("yes", "yes", "none")
     assert (options["ControlMaster"], options["ControlPath"]) == ("no", "none")
     assert (options["StrictHostKeyChecking"], options["HostKeyAlias"], options["User"]) == ("yes", "rhi-host", "ubuntu")
     assert options["GlobalKnownHostsFile"] == os.devnull
-    assert identity.parent == Path(options["UserKnownHostsFile"]).parent == folder
+    assert identity.parent == known_hosts.parent == folder
     assert ssh["known_hosts"] == f"rhi-host {HOST_KEY}\n"
 
     # The pair is one `ssh-keygen` made, of type ed25519 and with no passphrase, and its public half
@@ -1306,10 +1383,19 @@ def test_the_connection(programs: Path, monkeypatch: pytest.MonkeyPatch) -> None
         {"Target": host.instance, "DocumentName": "AWS-StartSSHSession", "Parameters": {"portNumber": ["22"]}}
     ]
     (plugin,) = world.seen(hosts_fixture.PLUGIN)
-    material, *rest = plugin["arguments"]
-    assert json.loads(material) == SESSION
-    assert rest == [REGION, "StartSession"]
+    assert plugin["arguments"] == ["AWS_SSM_START_SESSION_RESPONSE", REGION, "StartSession"]
     assert plugin["environment"]["RHI_TEST_OWN"] == "the process's own environment"
+    # The session is a credential: the plugin reads it from the variable of its environment that its
+    # first argument names, and nothing of it is on a command line, which any local user can read,
+    # `ssh`'s or the plugin's. The process's own environment does not gain it.
+    assert json.loads(plugin["session"]) == SESSION
+    started = [
+        word for program in ("ssh", "ssh-keygen", hosts_fixture.PLUGIN) for word in world.seen(program)[0]["arguments"]
+    ]
+    assert not [word for word in started for held in SESSION.values() if held in word]
+    assert "AWS_SSM_START_SESSION_RESPONSE" not in os.environ
+    # What the stand-ins recorded holds nothing else of the machine's environment.
+    assert not [record for record in world.state.iterdir() if TOKEN.encode() in record.read_bytes()]
 
     # A caller gives another client, another document with its parameters, and another environment:
     # the owner's client then opens nothing.
@@ -1328,7 +1414,7 @@ def test_the_connection(programs: Path, monkeypatch: pytest.MonkeyPatch) -> None
         assert other.calls("start_session") == [{"Target": host.instance, "DocumentName": "rhi-host-ssh"} | asked]
         assert not world.ssm.calls("start_session")
         (plugin,) = world.seen(hosts_fixture.PLUGIN)
-        assert json.loads(plugin["arguments"][0]) == other.session
+        assert json.loads(plugin["session"]) == other.session
         assert plugin["arguments"][1:] == ["xx-elsewhere-1", "StartSession"]
         assert plugin["environment"]["RHI_TEST_GIVEN"] == "what the caller gave"
         assert "RHI_TEST_OWN" not in plugin["environment"]
@@ -1380,14 +1466,31 @@ def test_the_connection(programs: Path, monkeypatch: pytest.MonkeyPatch) -> None
         script.ssh(host, HOST_KEY, "true")
         with pytest.raises(ValueError, match="enrolment"):
             script.ssh(host, f"{HOST_KEY}\nrhi-host {OTHER_KEY}", "true")
-    first, second = (options_of(seen["arguments"]) for seen in world.seen("ssh"))
-    assert first["UserKnownHostsFile"] != second["UserKnownHostsFile"]
-    assert Path(first["UserKnownHostsFile"]).parent == Path(second["UserKnownHostsFile"]).parent
+    (first,), (second,) = (map(Path, seen["known_hosts_files"]) for seen in world.seen("ssh"))
+    assert first != second
+    assert first.parent == second.parent
     assert len({push["InstanceId"] for push in world.connect.pushed}) == 1
     assert len(world.connect.pushed) == 2
 
+    # A temporary folder whose path holds what `ssh` reads as its own in an option that names files,
+    # a space, a quote, a backslash and `%`: the known-hosts file and the identity are still each
+    # the one file of the folder.
+    odd = tmp_path / 'a  folder "of" the\\ owner\'s %h 100%'
+    odd.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(odd))
+    world = World(programs)
+    with world.script() as script:
+        connection = script.ssh(script.launch(), HOST_KEY, "true")
+        folder = script.folder
+        assert folder is not None
+        assert folder.parent == odd
+    assert connection.outcome is Outcome.RAN
+    (ssh,) = world.seen("ssh")
+    assert ssh["known_hosts_files"] == [str(folder / "known-hosts-1")]
+    assert ssh["identities"] == [str(folder / "key-1")]
 
-def test_nothing_of_an_enrolment_or_a_connection_is_printed(programs: Path, capsys: pytest.CaptureFixture[str]) -> None:
+
+def test_nothing_of_an_enrolment_or_a_connection_is_printed(programs: Path, capfd: pytest.CaptureFixture[str]) -> None:
     def folders(world: World) -> list[Path]:
         return list(world.temporary.iterdir())
 
@@ -1409,7 +1512,7 @@ def test_nothing_of_an_enrolment_or_a_connection_is_printed(programs: Path, caps
     assert not [held for held in (HASH, HOST_KEY) if held in repr(enrolment)]
     assert OUTPUT.strip() not in repr(connection)
     assert not folders(world)
-    assert [line.partition(" in ")[0] for line in said(capsys, world)] == [
+    assert [line.partition(" in ")[0] for line in said(capfd, world)] == [
         "machine: ok",
         "fixture: ok",
         "earlier hosts: 0 ended",
@@ -1425,7 +1528,7 @@ def test_nothing_of_an_enrolment_or_a_connection_is_printed(programs: Path, caps
     assert world.main() == 0
     assert not world.ec2.alive()
     assert not folders(world)
-    assert said(capsys, world) == [
+    assert said(capfd, world) == [
         "machine: ok in 0.0 s",
         "fixture: ok in 0.0 s",
         "earlier hosts: 0 ended in 0.0 s",
@@ -1442,14 +1545,14 @@ def test_nothing_of_an_enrolment_or_a_connection_is_printed(programs: Path, caps
     world = World(programs)
     world.ssm.sends = [refusal("InvalidInstanceId")] * 2
     assert world.main() == 0
-    lines = said(capsys, world)
+    lines = said(capfd, world)
     assert lines[5:8] == ["enrol: send_refused in 0.0 s (ClientError)"] * 2 + ["enrol: ok in 3.0 s"]
     assert world.sleeps.count(hosts_fixture.ENROL_EVERY) == 2
 
     world = World(programs)
     world.ssm.sends = [refusal("InvalidInstanceId")] * 10**3
     assert world.main() == 1
-    lines = said(capsys, world)
+    lines = said(capfd, world)
     assert lines[-2:] == ["enrol: send_refused in 0.0 s (ClientError)", "hosts: 1 ended in 0.0 s"]
     assert hosts_fixture.REGISTER_TIMEOUT <= world.now < 2 * hosts_fixture.REGISTER_TIMEOUT
     assert not world.ec2.alive()
@@ -1492,7 +1595,7 @@ def test_nothing_of_an_enrolment_or_a_connection_is_printed(programs: Path, caps
         world = World(programs)
         change(world)
         assert world.main() == 1, step
-        assert said(capsys, world)[-2:] == [step, "hosts: 1 ended in 0.0 s"]
+        assert said(capfd, world)[-2:] == [step, "hosts: 1 ended in 0.0 s"]
         assert not world.ec2.alive(), step
         assert not folders(world), step
 
@@ -1504,7 +1607,7 @@ def test_nothing_of_an_enrolment_or_a_connection_is_printed(programs: Path, caps
         assert folders(world)
         raise ZeroDivisionError
     assert not folders(world)
-    said(capsys, world)
+    said(capfd, world)
 
     world = World(programs)
     held: list[int] = []
@@ -1519,7 +1622,7 @@ def test_nothing_of_an_enrolment_or_a_connection_is_printed(programs: Path, caps
     assert held == [0o700, 3], "the folder held the pair and the known-hosts file when the signal came"
     assert not folders(world)
     assert not world.ec2.alive()
-    assert said(capsys, world)[-2:] == ["hosts: 1 ended in 0.0 s", hosts_fixture.INTERRUPTED]
+    assert said(capfd, world)[-2:] == ["hosts: 1 ended in 0.0 s", hosts_fixture.INTERRUPTED]
 
 
 def test_an_mfa_code_is_asked_hidden_or_not_at_all(

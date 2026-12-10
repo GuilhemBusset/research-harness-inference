@@ -61,7 +61,9 @@ instance that ends, or is not running after `RUNNING_TIMEOUT` seconds, is termin
 **The enrolment** (section 5.1, steps 3 and 4) is `Script.enrol`, read as the host issuer will read
 it. One attempt is one command of the document `DOCUMENT_NAME`, sent to the instance by its ID
 through Run Command with nothing else, then the invocation read every second until it ends or the
-wait the caller gives has passed, counted from the send. An attempt is one submission: the SDK
+wait the caller gives has passed, counted from the send. The wait is the caller's: no read is
+started after it, so the last one is at most a second before its end, and a read whose answer
+comes after it is not taken, whatever it holds. An attempt is one submission: the SDK
 would send the call again by itself after an answer that was lost, and Systems Manager would then
 hold two commands, so `one_request` turns that off for this call too. A read answered that the
 invocation does not exist is the ordinary answer before Run Command shows it (evidence, E43): the
@@ -69,7 +71,10 @@ next read is a second later, as after a read that failed. Only the invocation's 
 read. The program may write to its error stream, which is no fault: that field is never looked at.
 The output is accepted only when it is exactly two lines, each ended by one newline: 64 lower-case
 hexadecimal characters, the hash of the host's inference key, then `ssh-ed25519`, one space and a
-base64 body with nothing after it, the host's SSH public host key. Anything else is a failed
+base64 body with nothing after it, the host's SSH public host key. The body is read as the host's
+program writes it (`services/hosts/image/rhi_host_enrol.py`): base64 that decodes, to the type's
+name and the 32 bytes of an ed25519 key, and that is written in the one way OpenSSH writes it
+(`is_host_key`). Anything else is a failed
 attempt with one cause of `EnrolCause`: `send_refused`, the send answered that the instance is not
 one Run Command can reach (`NOT_REACHABLE`); `send_failed`, any other error of the send;
 `undeliverable`, `delivery_timed_out`, `execution_timed_out` and `cancelled`, the invocation's end
@@ -77,7 +82,10 @@ as its status details give it; `script_failed`, it ended `Failed` with the scrip
 `malformed`, it ended `Success` and the output is not the two lines; `no_result`, no end within the
 wait; `other`, any other end. An attempt never raises for a failure: it returns an `Enrolment`,
 which also holds the moment the attempt was sent and the moment of the first read that showed the
-invocation in progress or ended, both readings of the script's clock. It asks nothing of EC2, so a
+invocation delivered to the agent, in progress or ended, both readings of the script's clock. An
+end that says the command never reached the agent, `undeliverable` or `delivery_timed_out`, shows
+no delivery: after it that moment is None, unless an earlier read showed the invocation in
+progress. It asks nothing of EC2, so a
 spike can send it while the instance is still pending, between `launch` and `wait_running`.
 
 **The connection** (section 6.1) is `Script.ssh`, done by hand. `ssh-keygen` makes a key pair of
@@ -85,14 +93,23 @@ type ed25519, with no passphrase and no comment, one for each connection. Its pu
 through EC2 Instance Connect for the user `USER`. A Session Manager session is opened with AWS's
 document `SSH_DOCUMENT`, naming port 22 in the call. Then the system's `ssh` runs the one command
 the caller gives, with the plugin as its proxy command, started as evidence E37 gives it: the
-session, the region and `StartSession`. `ssh` reads no configuration file (`-F none`), runs in
+session, the region and `StartSession`. The session is a credential, and the arguments of a
+process are any local user's to read, so it is on no command line, `ssh`'s or the plugin's. The
+plugin reads it from its environment when its first argument is the name of a variable that begins
+as `SESSION_VARIABLE` does, and then removes the variable: that is how the AWS CLI starts it, and
+the plugin's source at `MINIMUM_PLUGIN` reads it so (the function `ValidateInputAndStartSession`
+of `src/sessionmanagerplugin/session/session.go`). `ssh` is started with that variable added to
+its environment, which only the owner can read, and the plugin, its child, with it. `ssh` reads no
+configuration file (`-F none`), runs in
 batch mode, offers that key only, with no agent, shares no connection (no master, no control path),
 and trusts only the SSH public host key the enrolment read: it is written to a known-hosts file of
-its own under the alias `ALIAS`, and checked strictly, with no other known-hosts file. Three things
+its own under the alias `ALIAS`, and checked strictly, with no other known-hosts file. `ssh` reads
+the value of an option that names files as words, and `%` in it as its own: the two paths are each
+given as one quoted word, with each `%` doubled (`as_file`), so a temporary folder whose path holds
+a space is still one file. Three things
 are the caller's to give: the Systems Manager client that opens the session, the owner's unless
 given; the document and its parameters; and the environment `ssh` starts with, and so the plugin,
-its child, the process's own unless given. The session is on the proxy command's line, where `ssh`
-gives `%` a meaning: each is doubled.
+its child, the process's own unless given: the session's variable is added to either.
 
 The outcome is one of `Outcome`. `ssh` exits with 255 for an error of its own and with the
 command's status otherwise, so any other status is `ran`. At 255, what `ssh` and the plugin wrote
@@ -179,6 +196,8 @@ than the launch time of the other.
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import json
 import logging
 import os
@@ -260,15 +279,17 @@ ENDED = frozenset({"Success", "Cancelled", "TimedOut", "Failed"})
 SUCCESS = "Success"
 FAILED = "Failed"
 CANCELLED = "Cancelled"
-# The statuses of an invocation that reached the agent: in progress, or ended.
-DELIVERED = ENDED | {"InProgress"}
+# The status of an invocation that reached the agent and has not ended.
+IN_PROGRESS = "InProgress"
 
 # The user a host admits, the document of AWS's that carries SSH and the port it is told.
 USER = "ubuntu"
 SSH_DOCUMENT = "AWS-StartSSHSession"
 SSH_PARAMETERS = {"portNumber": ["22"]}
-# The operation the plugin is started for.
+# The operation the plugin is started for, and the variable of its environment it reads the session
+# from: it takes the session itself as its first argument, or the name of a variable that begins so.
 START_SESSION = "StartSession"
+SESSION_VARIABLE = "AWS_SSM_START_SESSION_RESPONSE"
 # The alias a host's key is written under in a known-hosts file, and that `ssh` is told to look for.
 ALIAS = "rhi-host"
 KEY_TYPE = "ed25519"
@@ -331,9 +352,12 @@ ASSUME_ROLE = "assume-role"
 
 _SPIKE = re.compile(r"[A-Za-z0-9]+")
 _VERSION = re.compile(r"\d+(\.\d+){3}")
-# An SSH public host key as the enrolment gives it, and the enrolment's whole output.
-_HOST_KEY = re.compile(r"ssh-ed25519 [A-Za-z0-9+/]+={0,2}")
-_TWO_LINES = re.compile(rf"([0-9a-f]{{64}})\n({_HOST_KEY.pattern})\n")
+# An SSH public host key as the enrolment gives it, and what its base64 body holds: the type's name
+# then the 32 bytes of the key, each after its length (`services/hosts/image/rhi_host_enrol.py`).
+_HOST_KEY = re.compile(r"ssh-ed25519 ([A-Za-z0-9+/]+={0,2})")
+_KEY_START = (11).to_bytes(4) + b"ssh-ed25519" + (32).to_bytes(4)
+# The enrolment's whole output: the hash, and a line that `is_host_key` reads.
+_TWO_LINES = re.compile(r"([0-9a-f]{64})\n([^\n]+)\n")
 # What a call of the SDK may raise. Its errors have no one base class: an answer of the service is
 # a `ClientError`, most others a `BotoCoreError`, an answer it cannot read neither. So any exception
 # of a call is the SDK's, and is printed as its class name. A signal is not one: `Interrupted`.
@@ -391,6 +415,8 @@ DETAILS = {
     "cancelled": EnrolCause.CANCELLED,
     "canceled": EnrolCause.CANCELLED,
 }
+# The ends that say the command never reached the agent.
+NOT_DELIVERED = frozenset({EnrolCause.UNDELIVERABLE, EnrolCause.DELIVERY_TIMED_OUT})
 
 
 class Outcome(StrEnum):
@@ -477,8 +503,9 @@ class Host:
 @dataclass(frozen=True)
 class Enrolment:
     """One attempt of an enrolment: `sent`, the moment it was sent, and `delivered`, the moment of
-    the first read that showed its invocation in progress or ended, None when no read did, both
-    readings of the script's clock. Then either the two lines, `key_hash` and `host_key`, or the
+    the first read that showed its invocation delivered to the agent, in progress or ended otherwise
+    than by a delivery that failed, None when no read did, both readings of the script's clock.
+    Then either the two lines, `key_hash` and `host_key`, or the
     `cause` it failed with, and for `script_failed` the script's `exit_code`. The two lines are
     never printed, and its representation does not show them."""
 
@@ -789,11 +816,26 @@ def tagged(ec2: Any, prefix: str) -> list[tuple[str, str]]:
 # The enrolment.
 
 
+def is_host_key(line: str) -> bool:
+    """Whether a line is an SSH public host key as a host's enrolment writes it: `ssh-ed25519`, one
+    space and a base64 body with nothing after it, which decodes to the type's name and the 32
+    bytes of a key, and is written in the one way OpenSSH writes those bytes."""
+    found = _HOST_KEY.fullmatch(line)
+    if found is None:
+        return False
+    try:
+        blob = base64.b64decode(found[1], validate=True)
+    except binascii.Error:
+        return False
+    whole = len(blob) == len(_KEY_START) + 32 and blob.startswith(_KEY_START)
+    return whole and base64.b64encode(blob).decode("ascii") == found[1]
+
+
 def two_lines(output: object) -> tuple[str, str] | None:
     """The hash and the SSH public host key of an enrolment's standard output, when it is exactly
     the two lines and nothing else. None otherwise."""
     found = _TWO_LINES.fullmatch(output) if isinstance(output, str) else None
-    return None if found is None else (found[1], found[2])
+    return None if found is None or not is_host_key(found[2]) else (found[1], found[2])
 
 
 def cause_of(invocation: Mapping[str, Any]) -> EnrolCause:
@@ -808,6 +850,15 @@ def cause_of(invocation: Mapping[str, Any]) -> EnrolCause:
     if status == FAILED and details == FAILED.lower() and isinstance(exit_code, int) and exit_code > 0:
         return EnrolCause.SCRIPT_FAILED
     return EnrolCause.OTHER
+
+
+def reached(invocation: Mapping[str, Any]) -> bool:
+    """Whether a read shows an invocation delivered to the agent: it is in progress, or it ended
+    otherwise than by a delivery that failed, which says that the command never reached it."""
+    status = invocation.get("Status")
+    if status in (IN_PROGRESS, SUCCESS):
+        return True
+    return status in ENDED and cause_of(invocation) not in NOT_DELIVERED
 
 
 # The connection.
@@ -827,13 +878,27 @@ def make_key_pair(private: Path) -> str:
     return Path(f"{private}.pub").read_text(encoding="ascii").strip()
 
 
-def proxy_command(session: Mapping[str, Any], region: str) -> str:
-    """The plugin started with a session, as `ssh` takes a proxy command: one line that a shell
+def session_of(answer: Mapping[str, Any]) -> str:
+    """What the plugin is given of what `StartSession` answered: the session's ID, address and
+    token, as the value of `SESSION_VARIABLE`. It is a credential: it goes into the environment of
+    `ssh` and nowhere else."""
+    return json.dumps({key: answer[key] for key in ("SessionId", "StreamUrl", "TokenValue")})
+
+
+def proxy_command(region: str) -> str:
+    """The plugin started for a session, as `ssh` takes a proxy command: one line that a shell
     reads, each word quoted for it, and each `%` doubled, which `ssh` would otherwise read as its
-    own. Of what `StartSession` answered the plugin gets the session's ID, address and token."""
-    material = json.dumps({key: session[key] for key in ("SessionId", "StreamUrl", "TokenValue")})
-    words = [shutil.which(PLUGIN) or PLUGIN, material, region, START_SESSION]
+    own. The line names the variable the session is in, and holds nothing of the session."""
+    words = [shutil.which(PLUGIN) or PLUGIN, SESSION_VARIABLE, region, START_SESSION]
     return shlex.join(words).replace("%", "%%")
+
+
+def as_file(path: Path) -> str:
+    """A file's path as the value of an option of `ssh` that names files. `ssh` splits such a value
+    into words at each space and reads `%` in it as its own, so the path is one word in double
+    quotes, with each `\\` and `"` of it escaped and each `%` doubled."""
+    escaped = str(path).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    return f'"{escaped}"'
 
 
 def ssh_command(*, identity: Path, known_hosts: Path, proxy: str, command: str) -> list[str]:
@@ -842,13 +907,15 @@ def ssh_command(*, identity: Path, known_hosts: Path, proxy: str, command: str) 
     checked strictly under `ALIAS`. It writes that it authenticated: `outcome_of` reads it."""
     options = {
         "BatchMode": "yes",
+        # As an option and not with `-i`: there `ssh` looks for the file before it reads `%`.
+        "IdentityFile": as_file(identity),
         "IdentitiesOnly": "yes",
         "IdentityAgent": "none",
         "PreferredAuthentications": "publickey",
         "ControlMaster": "no",
         "ControlPath": "none",
         "StrictHostKeyChecking": "yes",
-        "UserKnownHostsFile": str(known_hosts),
+        "UserKnownHostsFile": as_file(known_hosts),
         "GlobalKnownHostsFile": os.devnull,
         "UpdateHostKeys": "no",
         "HostKeyAlias": ALIAS,
@@ -859,7 +926,7 @@ def ssh_command(*, identity: Path, known_hosts: Path, proxy: str, command: str) 
     }
     chosen = [word for name, value in options.items() for word in ("-o", f"{name}={value}")]
     # After the host's name `ssh` still reads options: `--` ends them, whatever the command begins with.
-    return [shutil.which("ssh") or "ssh", "-F", "none", "-i", str(identity), *chosen, ALIAS, "--", command]
+    return [shutil.which("ssh") or "ssh", "-F", "none", *chosen, ALIAS, "--", command]
 
 
 def outcome_of(status: int, said: str) -> Outcome:
@@ -1131,12 +1198,17 @@ class Script:
             except CALL_ERRORS as error:
                 # An invocation that is not shown yet is no failure: like one, it is read again.
                 failure = None if code_of(error) in NOT_THERE_YET else type(error).__name__
+            now = self._clock()
+            # The wait is the caller's: an answer that comes after it is not taken, and no read is
+            # started after it.
+            if now - sent > wait:
+                return self._enrolled(Enrolment(sent, delivered, EnrolCause.NO_RESULT), failure)
             status = invocation.get("Status")
-            if delivered is None and status in DELIVERED:
-                delivered = self._clock()
+            if delivered is None and reached(invocation):
+                delivered = now
             if status in ENDED:
                 break
-            if self._clock() - sent >= wait:
+            if now + POLL_SECONDS - sent > wait:
                 return self._enrolled(Enrolment(sent, delivered, EnrolCause.NO_RESULT), failure)
             self._sleep(POLL_SECONDS)
         if status != SUCCESS:
@@ -1169,7 +1241,7 @@ class Script:
         client unless given, with `document` and `parameters`, AWS's SSH document and port 22 unless
         given, and `ssh` starts with `environment`, the process's own unless given. The outcome,
         and the command's status and output."""
-        if not _HOST_KEY.fullmatch(host_key):
+        if not is_host_key(host_key):
             raise ValueError("a host's key is the one its enrolment read")
         started = self._clock()
         connection, error = self._connect(
@@ -1226,8 +1298,9 @@ class Script:
                 return nothing, None
             # An empty set of parameters is none: a document that fixes its port takes none.
             given = {"Parameters": {name: list(values) for name, values in parameters.items()}} if parameters else {}
-            session = opener.start_session(Target=host.instance, DocumentName=document, **given)
-            proxy = proxy_command(session, opener.meta.region_name)
+            answer = opener.start_session(Target=host.instance, DocumentName=document, **given)
+            session = session_of(answer)
+            proxy = proxy_command(opener.meta.region_name)
         except CALL_ERRORS as error:
             return nothing, type(error).__name__
         try:
@@ -1235,7 +1308,8 @@ class Script:
                 ssh_command(identity=identity, known_hosts=known_hosts, proxy=proxy, command=command),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
-                env=None if environment is None else dict(environment),
+                # The session is in the environment of `ssh`, and so of the plugin, and on no command line.
+                env={**(os.environ if environment is None else environment), SESSION_VARIABLE: session},
                 check=False,
             )
         except OSError:
