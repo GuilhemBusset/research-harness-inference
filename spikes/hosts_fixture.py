@@ -15,8 +15,9 @@ on the import path, so a script imports it as `hosts_fixture`:
 
 **The machine.** Two programs that nothing here installs (`setup/README.md`): AWS's Session Manager
 plugin, `session-manager-plugin`, at `MINIMUM_PLUGIN` or later, and an OpenSSH client, `ssh` and
-`ssh-keygen`. A script refuses to start without them, so that a spike fails before its first launch
-rather than after it.
+`ssh-keygen`, whose `ssh` knows the option `KnownHostsCommand`, as OpenSSH 8.5 and later do. A
+script refuses to start without them, so that a spike fails before its first launch rather than
+after it.
 
 **The fixture.** A script cannot refer to a resource of the stage, so it finds each by what the
 stage fixed: the launch template by its name, `LAUNCH_TEMPLATE_NAME`; the seats, the security
@@ -30,8 +31,8 @@ no launch template and no document.
 
 **The refusals.** Before any launch a script refuses with one sentence of `Refusal`: no credentials
 or no region; a part of the fixture missing; the plugin missing or too old; `ssh` or `ssh-keygen`
-missing; a fixture that cannot be read; a host of an earlier run that cannot be ended; an MFA code
-that the terminal cannot hide.
+missing, or an `ssh` that does not know that option (`KNOWS_COMMAND`); a fixture that cannot be
+read; a host of an earlier run that cannot be ended; an MFA code that the terminal cannot hide.
 
 **The launch** (section 5.1, step 3) is `Script.launch`: one `RunInstances` call per attempt, with
 the launch template at its latest version, the size's instance type (`SIZES`), the tags `HOST_TAG`,
@@ -39,7 +40,10 @@ with the launch ID, and `SEAT_TAG`, with the seat's number, a client token made 
 the attempt's ordinal, one instance, and nothing else. The template holds one network interface
 that names no subnet and no group, so the call gives both in its own network interface of device
 index 0, which asks for no public address. A launch ID is `spike-`, the spike's id in lower case, a
-hyphen and 32 random hexadecimal digits: the prefix is how a script finds what it launched.
+hyphen and 32 random hexadecimal digits: the prefix is how a script finds what it launched. The
+host a launch returns holds the state EC2 reported the instance in when it answered the call,
+`PENDING` as a rule: a spike that asks something of an instance that is not running yet reads it
+there (S14).
 
 What EC2 answers decides the rest (section 5.4). No capacity of the type in the zone
 (`NO_CAPACITY`): the next private subnet, with the next ordinal and so a new token. Every subnet
@@ -55,8 +59,8 @@ again. `one_request` turns that off for this call alone.
 two. It reads the instance's state every second until EC2 reports it running, then checks that EC2
 reports it in the subnet asked, in the seat's security group alone and with no public address.
 Otherwise it terminates the instance and ends the launch with the cause `placement_wrong`. An
-instance that ends, or is not running after `RUNNING_TIMEOUT` seconds, is terminated as
-`launch_failed`.
+instance that ends, or is not running after the wait, is terminated as `launch_failed`. The wait is
+`RUNNING_TIMEOUT` seconds unless the caller gives another, counted from the moment the wait began.
 
 **The enrolment** (section 5.1, steps 3 and 4) is `Script.enrol`, read as the host issuer will read
 it. One attempt is one command of the document `DOCUMENT_NAME`, sent to the instance by its ID
@@ -109,12 +113,16 @@ of `src/sessionmanagerplugin/session/session.go`). `ssh` is started with that va
 its environment, which only the owner can read, and the plugin, its child, with it. `ssh` reads no
 configuration file (`-F none`), runs in
 batch mode, offers that key only, with no agent, shares no connection (no master, no control path),
-and trusts only the SSH public host key the enrolment read: it is written to a known-hosts file of
-its own under the alias `ALIAS`, and checked strictly, with no other known-hosts file. `ssh` reads
-the value of an option that names files as words, `%` in it as its own, and `${...}` in it as a
-variable of its environment, which nothing written in the value prevents. So `ssh` is started in
-the temporary folder and given the two files by their names in it, which hold none of those: it
-reads the files the module wrote, whatever the folder's path holds. Three things
+and trusts only the SSH public host key the enrolment read: one known-hosts line, the key under the
+alias `ALIAS`, checked strictly, with no known-hosts file at all. The line is in no file: `ssh`
+asks a command for the keys it knows (`KnownHostsCommand`, which OpenSSH has since 8.5), and that
+command, `KNOWN_HOSTS_COMMAND`, prints the variable `KNOWN_HOSTS_VARIABLE` of its environment, in
+which the module put the line when it started `ssh`. So a host's key stays in memory, the module's
+and then that of `ssh` and of the command it starts, and is written to no folder, the temporary
+one included. `ssh` reads the value of an option that names files as words, `%` in it as its own,
+and `${...}` in it as a variable of its environment, which nothing written in the value prevents.
+So `ssh` is started in the temporary folder and given the identity by its name in it, which holds
+none of those: it reads the file the module made, whatever the folder's path holds. Three things
 are the caller's to give: the Systems Manager client that opens the session, the owner's unless
 given; the document and its parameters; and the environment `ssh` starts with, and so the plugin,
 its child, the process's own unless given: the session's variable is added to either.
@@ -122,7 +130,7 @@ its child, the process's own unless given: the session's variable is added to ei
 A connection is three acts, and a spike that asks what each does takes them apart (S14): a pair is
 made (`Script.key_pair`), its public half is pushed (`Script.push`), and a login is one session and
 one `ssh` with a pair, which pushes nothing (`Script.login`). Each login opens a session of its own
-and writes a known-hosts file of its own, so a spike can log in with a pair it never pushed, and
+and is given the host's key anew, so a spike can log in with a pair it never pushed, and
 again with one it pushed a while ago. `Script.ssh` is the three, once each.
 
 The outcome is one of `Outcome`. `ssh` exits with 255 for an error of its own and with the
@@ -141,14 +149,18 @@ folder or a key that could not be made, a key that could not be pushed and a ses
 be opened included. The command's standard output goes to the caller, in the `Connection`. Its
 error stream is dropped with `ssh`'s own.
 
-**The temporary folder.** The key pairs and the known-hosts files are in one folder that only the
-owner can read (mode 0700), made the first time a script connects and removed when its `with` block
-ends, with the hosts: after success, after an error and on the three signals. Nothing of it is
-written anywhere else. A script killed with SIGKILL leaves it, in the system's temporary folder.
+**The temporary folder.** The key pairs are in one folder that only the owner can read (mode 0700),
+made the first time a script connects and removed when its `with` block ends, with the hosts: after
+success, after an error and on the three signals. Nothing of it is written anywhere else. A script
+killed with SIGKILL leaves it, in the system's temporary folder.
 
 **Ending.** Every instance a script launched is terminated when its `with` block ends: after
 success, after an error, and on SIGINT, SIGTERM and SIGHUP, which raise `Interrupted` in the block.
-Once the ending has begun, a further signal does not stop it. EC2 may not show at once what it
+Once the ending has begun, a signal does not stop it: the ending finishes, and then raises
+`Interrupted` with the first such signal, from the `with` statement, unless the block had already
+ended by one. So a script whose block ended with nothing raised knows that no signal came before
+its hosts were ended, and one a signal reached during the ending does not go on as if none had.
+EC2 may not show at once what it
 started, to a read or to a termination, so the ending is patient for `LAUNCH_GRACE` seconds, the
 design's launch grace: a termination EC2 answers with `NOT_SHOWN` is tried again every second for
 that long. A launch whose call never answered (a timeout, an error of the service, a signal during
@@ -280,7 +292,7 @@ SIZES = {
 SSH_PROGRAMS = ("ssh", "ssh-keygen")
 PLUGIN = "session-manager-plugin"
 MINIMUM_PLUGIN = (1, 2, 764, 0)
-# Seconds: how long the plugin may take to print its version.
+# Seconds: how long the plugin may take to print its version, and `ssh` to read its options.
 PLUGIN_TIMEOUT = 10
 
 # What EC2 answers when a zone has no capacity of the type asked for: the next subnet is tried.
@@ -318,13 +330,13 @@ SSH_PARAMETERS = {"portNumber": ["22"]}
 # from: it takes the session itself as its first argument, or the name of a variable that begins so.
 START_SESSION = "StartSession"
 SESSION_VARIABLE = "AWS_SSM_START_SESSION_RESPONSE"
-# The alias a host's key is written under in a known-hosts file, and that `ssh` is told to look for.
+# The alias a host's key is under in the one known-hosts line, and that `ssh` is told to look for.
 ALIAS = "rhi-host"
 KEY_TYPE = "ed25519"
 # The status `ssh` exits with for an error of its own: any other is the command's.
 SSH_ERROR = 255
 # The level `ssh` writes at, and what it then writes once the host admitted it, when the host's key
-# is not the one its known-hosts file holds, whichever the difference, and when `sshd` admitted none
+# is not the one its known-hosts line holds, whichever the difference, and when `sshd` admitted none
 # of the keys offered. They tell an outcome and no more.
 LOG_LEVEL = "DEBUG2"
 AUTHENTICATED = f"Authenticated to {ALIAS} "
@@ -334,17 +346,29 @@ KEY_SENTENCE = "Permission denied ("
 # which a host answers when it has started it (the function `client_status_confirm` of OpenSSH's
 # `clientloop.c`). Without it nothing was started.
 ACCEPTED = re.compile(r"^debug2: exec request accepted on channel \d+\r?$", re.MULTILINE)
-# The name of a pair's private half and of a known-hosts file, in the temporary folder: nothing
-# that `ssh` reads as its own in the value of an option that names files.
+# The name of a pair's private half in the temporary folder: nothing that `ssh` reads as its own in
+# the value of an option that names files.
 FILE_NAME = re.compile(r"[a-z]+(-[a-z]+)*-\d+")
+# The variable of the environment of `ssh` that holds the one known-hosts line it trusts, and the
+# command `ssh` is told to ask for the keys it knows, which prints that variable: `ssh` starts it
+# itself, by its path and with its own environment, and reads `%` and `${...}` in it as its own,
+# of which it holds none. The line is then in no file. The module puts there a key that
+# `is_host_key` read, which holds nothing a shell or its `echo` reads as its own.
+KNOWN_HOSTS_VARIABLE = "RHI_KNOWN_HOSTS"
+KNOWN_HOSTS_COMMAND = "/bin/sh -c 'echo \"$" + KNOWN_HOSTS_VARIABLE + "\"'"
+# What `ssh` is asked to tell whether it knows that option: it reads its options, connects nowhere
+# and exits with 0 only when it knows each.
+KNOWS_COMMAND = ("-F", "none", "-G", "-o", f"KnownHostsCommand={KNOWN_HOSTS_COMMAND}", ALIAS)
 # Seconds: how long `ssh-keygen` may take, and how long `ssh` waits for the host's first answer.
 KEYGEN_TIMEOUT = 30
 CONNECT_TIMEOUT = 60
 
 # Seconds between two reads of an instance's state, and between two tries of anything else.
 POLL_SECONDS = 1.0
-# Seconds an instance may take to run before the launch is given up.
+# Seconds an instance may take to run before the launch is given up, unless the caller gives another.
 RUNNING_TIMEOUT = 300.0
+# The state EC2 reports an instance in when it answers the launch that started it.
+PENDING = "pending"
 # How often a termination is tried when EC2 answers anything but `NOT_SHOWN`.
 TERMINATE_TRIES = 5
 # Seconds EC2 may take to show an instance it has started: the design's launch grace (section 17).
@@ -415,7 +439,7 @@ class Refusal(StrEnum):
         " or the private subnets. A parked stage has no launch template and no document."
     )
     NO_PLUGIN = "session-manager-plugin is missing or older than 1.2.764.0."
-    NO_SSH = "ssh or ssh-keygen is missing: install an OpenSSH client."
+    NO_SSH = "ssh or ssh-keygen is missing, or ssh is older than OpenSSH 8.5: install a current OpenSSH client."
     UNREAD = "The fixture could not be read with these credentials in this region."
     NOT_SWEPT = "A host that an earlier run left could not be ended: nothing is launched."
     # It names neither the thing asked for nor a prompt: a program that types at a prompt reads it.
@@ -534,7 +558,8 @@ class Fixture:
 @dataclass(frozen=True)
 class Host:
     """A host a script launched. Only its size and its seat's number may be printed, and they are
-    all that its representation shows."""
+    all that its representation shows. `state` is the state EC2 reported the instance in when it
+    answered the launch, empty when it reported none: `PENDING` for one that has just started."""
 
     size: str
     seat: int
@@ -542,6 +567,7 @@ class Host:
     instance: str = field(repr=False)
     subnet: str = field(repr=False)
     group: str = field(repr=False)
+    state: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)
@@ -599,8 +625,21 @@ def version_of(printed: str) -> tuple[int, ...]:
 
 
 def require_programs() -> None:
-    """Refuse unless `ssh`, `ssh-keygen` and a plugin of `MINIMUM_PLUGIN` or later are on the `PATH`."""
+    """Refuse unless `ssh`, `ssh-keygen` and a plugin of `MINIMUM_PLUGIN` or later are on the `PATH`,
+    and `ssh` knows the option that gives it a host's key with no file."""
     if any(shutil.which(program) is None for program in SSH_PROGRAMS):
+        raise Refused(Refusal.NO_SSH)
+    try:
+        knows = subprocess.run(
+            [shutil.which("ssh") or "ssh", *KNOWS_COMMAND],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=PLUGIN_TIMEOUT,
+            check=False,
+        ).returncode
+    except (OSError, subprocess.SubprocessError):
+        raise Refused(Refusal.NO_SSH) from None
+    if knows != 0:
         raise Refused(Refusal.NO_SSH)
     plugin = shutil.which(PLUGIN)
     if plugin is None:
@@ -964,14 +1003,16 @@ def proxy_command(region: str) -> str:
     return shlex.join(words).replace("%", "%%")
 
 
-def ssh_command(*, identity: str, known_hosts: str, proxy: str, command: str) -> list[str]:
+def ssh_command(*, identity: str, proxy: str, command: str) -> list[str]:
     """The command line of `ssh` for one command on a host: no configuration file, batch mode, one
-    identity and no agent, no shared connection, and the known-hosts file `known_hosts` alone,
-    checked strictly under `ALIAS`. It writes that it authenticated and that the host accepted the
-    command: `outcome_of` reads both. The two files are named as the folder `ssh` is started in holds them (`FILE_NAME`): `ssh` reads a
-    path's spaces, its `%` and its `${...}` as its own, and those names hold none."""
-    if not all(FILE_NAME.fullmatch(name) for name in (identity, known_hosts)):
-        raise ValueError("ssh is given the names of two files of the folder it is started in")
+    identity and no agent, no shared connection, no known-hosts file, and the one line of
+    `KNOWN_HOSTS_VARIABLE` alone, checked strictly under `ALIAS`. It writes that it authenticated
+    and that the host accepted the command: `outcome_of` reads both. The identity is named as the
+    folder `ssh` is started in holds it (`FILE_NAME`): `ssh` reads a path's spaces, its `%` and its
+    `${...}` as its own, and that name holds none. The host's key is in no file: `ssh` asks
+    `KNOWN_HOSTS_COMMAND` for it."""
+    if not FILE_NAME.fullmatch(identity):
+        raise ValueError("ssh is given the name of a file of the folder it is started in")
     options = {
         "BatchMode": "yes",
         "IdentityFile": identity,
@@ -981,8 +1022,9 @@ def ssh_command(*, identity: str, known_hosts: str, proxy: str, command: str) ->
         "ControlMaster": "no",
         "ControlPath": "none",
         "StrictHostKeyChecking": "yes",
-        "UserKnownHostsFile": known_hosts,
+        "UserKnownHostsFile": os.devnull,
         "GlobalKnownHostsFile": os.devnull,
+        "KnownHostsCommand": KNOWN_HOSTS_COMMAND,
         "UpdateHostKeys": "no",
         "HostKeyAlias": ALIAS,
         "User": USER,
@@ -1043,12 +1085,13 @@ class Script:
         self._ended: set[str] = set()
         self._unsettled: dict[str, float | None] = {}
         self._ending = False
+        # The first signal that came once the ending had begun: it is raised when the ending is done.
+        self._late: int | None = None
         self._handlers: dict[signal.Signals, Any] = {}
-        # The temporary folder of the key pairs and the known-hosts files, once a connection needed
-        # it, and how many pairs and how many logins have put theirs in it.
+        # The temporary folder of the key pairs, once a connection needed it, and how many pairs
+        # have been put in it.
         self.folder: Path | None = None
         self._pairs = 0
-        self._logins = 0
         # What logging and warnings were before the block turned them off.
         self._logging: int | None = None
         self._warnings: warnings.catch_warnings[None] | None = None
@@ -1080,14 +1123,15 @@ class Script:
         self, kind: type[BaseException] | None, error: BaseException | None, trace: TracebackType | None
     ) -> None:
         # From its first statement on, a signal no longer interrupts the ending. One that arrived
-        # just before it raises here, once: the ending starts again.
+        # just before it raises here, once: the ending starts again. Either is kept.
         try:
             while True:
                 try:
                     self._ending = True
                     self._end()
                     break
-                except Interrupted:
+                except Interrupted as late:
+                    self._late = late.signal if self._late is None else self._late
                     continue
         finally:
             # Whatever came of the hosts, the folder goes, before a signal can interrupt again.
@@ -1095,10 +1139,16 @@ class Script:
             if self.folder is not None:
                 shutil.rmtree(self.folder, ignore_errors=True)
             self._restore()
+        # A signal that did not stop the ending still ended the script: a block that no signal had
+        # ended does not go on as if none had come.
+        if self._late is not None and not isinstance(error, Interrupted):
+            raise Interrupted(self._late)
 
     def _interrupt(self, number: int, _frame: object) -> None:
         if not self._ending:
             raise Interrupted(number)
+        if self._late is None:
+            self._late = number
 
     def _silence(self) -> None:
         """Turn Python's logging and its warnings off until the block ends, whatever their
@@ -1211,17 +1261,26 @@ class Script:
             self._launched.append(instance)
             self._unsettled.pop(launch_id, None)
             self._step(Step.LAUNCH, OK, started)
-            return Host(size=size, seat=number, launch_id=launch_id, instance=instance, subnet=subnet, group=group)
+            state = (instances[0].get("State") or {}).get("Name")
+            return Host(
+                size=size,
+                seat=number,
+                launch_id=launch_id,
+                instance=instance,
+                subnet=subnet,
+                group=group,
+                state=state if isinstance(state, str) else "",
+            )
         self._unsettled.pop(launch_id, None)
         ended = LaunchEnded(Cause.CAPACITY_UNAVAILABLE, refused)
         self._step(Step.LAUNCH, Cause.CAPACITY_UNAVAILABLE.value, started, ended.error)
         raise ended
 
-    def wait_running(self, host: Host) -> None:
-        """Wait until EC2 reports `host` running, where and as the launch asked. Otherwise the
-        instance is terminated and `LaunchEnded` raised: `placement_wrong` for an instance in
-        another subnet, in another group or with a public address, `launch_failed` for one that
-        ended or did not run in time."""
+    def wait_running(self, host: Host, wait: float = RUNNING_TIMEOUT) -> None:
+        """Wait until EC2 reports `host` running, where and as the launch asked, for `wait` seconds
+        at most. Otherwise the instance is terminated and `LaunchEnded` raised: `placement_wrong`
+        for an instance in another subnet, in another group or with a public address,
+        `launch_failed` for one that ended or did not run in time."""
         started = self._clock()
         failure: str | None = None
         while True:
@@ -1238,7 +1297,7 @@ class Script:
             state = instance.get("State", {}).get("Name")
             if state == "running":
                 break
-            if state not in (None, "pending") or self._clock() - started >= RUNNING_TIMEOUT:
+            if state not in (None, PENDING) or self._clock() - started >= wait:
                 self.terminate(host.instance)
                 self._step(Step.RUNNING, Cause.LAUNCH_FAILED.value, started, failure)
                 raise LaunchEnded(Cause.LAUNCH_FAILED)
@@ -1427,13 +1486,9 @@ class Script:
     ) -> tuple[Connection, str | None]:
         """The connection, and the class name of the SDK's error that ended it, if one did."""
         nothing = Connection(Outcome.NOT_CONNECTED)
-        self._logins += 1
         try:
             folder = self._private()
-            known_hosts = folder / f"known-hosts-{self._logins}"
-            known_hosts.touch(mode=0o600, exist_ok=False)
-            known_hosts.write_text(f"{ALIAS} {host_key}\n", encoding="ascii")
-        except (OSError, UnicodeError):
+        except OSError:
             return nothing, None
         try:
             # An empty set of parameters is none: a document that fixes its port takes none.
@@ -1445,13 +1500,18 @@ class Script:
             return nothing, type(error).__name__
         try:
             ended = subprocess.run(
-                ssh_command(identity=pair.name, known_hosts=known_hosts.name, proxy=proxy, command=command),
+                ssh_command(identity=pair.name, proxy=proxy, command=command),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
-                # `ssh` is started in the folder, and finds the two files by their names alone.
+                # `ssh` is started in the folder, and finds the identity by its name alone.
                 cwd=folder,
-                # The session is in the environment of `ssh`, and so of the plugin, and on no command line.
-                env={**(os.environ if environment is None else environment), SESSION_VARIABLE: session},
+                # The session is in the environment of `ssh`, and so of the plugin, and on no command
+                # line. The host's key is there too, as the one known-hosts line, and in no file.
+                env={
+                    **(os.environ if environment is None else environment),
+                    SESSION_VARIABLE: session,
+                    KNOWN_HOSTS_VARIABLE: f"{ALIAS} {host_key}",
+                },
                 check=False,
             )
         except (OSError, ValueError):

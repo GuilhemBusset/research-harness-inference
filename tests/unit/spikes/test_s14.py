@@ -75,10 +75,16 @@ class Plan:
     pushes: bool = True
     presents_another: bool = False
     relays: bool = True
-    # Whether a launch finds capacity, whether EC2 reports it terminated, and the call a signal interrupts.
+    # Whether a launch finds capacity, the state EC2 answers the launch with, the seconds the
+    # instance takes to run once the script waits for it, whether EC2 reports it terminated, and the
+    # call a signal interrupts, `ending` for one that comes while the module ends the hosts.
     capacity: bool = True
+    answered: str = "pending"
+    runs_after: float = 20.0
     terminates: bool = True
     interrupted_in: str = ""
+    # The seconds its login with a pair never pushed takes.
+    unpushed_takes: float = 3.0
 
 
 @dataclass
@@ -121,8 +127,11 @@ class Hosts:
         return self
 
     def __exit__(self, *_error: object) -> None:
-        # As the module does: every host the run launched is ended when its block ends.
+        # As the module does: every host the run launched is ended when its block ends, and a
+        # signal that came meanwhile is raised once they are.
         self.exited = True
+        if any(plan.interrupted_in == "ending" for plan in self.plans):
+            raise Interrupted(signal.SIGTERM)
 
     def clock(self) -> float:
         return self.now
@@ -150,11 +159,16 @@ class Hosts:
         self.now += 2.0
         if not self.plans[number - 1].capacity:
             raise LaunchEnded(Cause.CAPACITY_UNAVAILABLE)
-        return Host(size, seat, f"spike-s14-{number}", f"host-{number}", "a-subnet", "a-group")
+        self.states[number].state = answered = self.plans[number - 1].answered
+        return Host(size, seat, f"spike-s14-{number}", f"host-{number}", "a-subnet", "a-group", answered)
 
-    def wait_running(self, host: Host) -> None:
-        _, _, state = self._called("wait_running", host)
-        self.now += 20.0
+    def wait_running(self, host: Host, wait: float) -> None:
+        """As the module's: an instance that does not run within the wait is ended as a launch that failed."""
+        _, plan, state = self._called("wait_running", host, wait=wait)
+        if plan.runs_after > wait:
+            self.now += wait
+            raise LaunchEnded(Cause.LAUNCH_FAILED)
+        self.now += plan.runs_after
         state.state = "running"
 
     def enrol(self, host: Host, wait: float) -> Enrolment:
@@ -205,7 +219,7 @@ class Hosts:
         number, plan, state = self._called("login", host, pair=pair.name, command=command)
         pushed = state.pushed.get(pair.name)
         admitted = plan.standing or (pushed is not None and self.now - pushed < plan.keeps)
-        self.now += 3.0
+        self.now += 3.0 if pushed is not None else plan.unpushed_takes
         if not plan.relays:
             return Connection(Outcome.NOT_CONNECTED)
         if plan.presents_another or host_key != self.key_of(number):
@@ -418,6 +432,19 @@ def test_the_early_command(checkout: Path, cause: EnrolCause | None) -> None:
         assert taken.rows()["enrolment", "two_lines"] == 10
 
 
+def test_no_early_command_is_sent_to_an_instance_not_reported_pending(checkout: Path) -> None:
+    # A launch that EC2 answers with an instance it reports running, or in no state: nothing shows
+    # that its agent cannot have registered, so no command is sent to it, the module ends it as the
+    # block ends, and the run stops with nothing recorded.
+    for answered in ("running", ""):
+        taken = take(checkout, host_3=Plan(answered=answered))
+        assert (taken.status, taken.written) == (1, "")
+        assert [call.name for call in taken.hosts.log if call.host == 3] == ["launch"]
+        assert len(taken.hosts.calls("launch")) == 3
+        assert taken.hosts.exited
+        assert taken.printed.splitlines()[-1] == s14.NOT_PENDING
+
+
 def test_the_enrolment_is_tried_until_ten_minutes_after_the_launch(checkout: Path) -> None:
     def attempts(taken: Taken, host: int) -> tuple[float, list[Call]]:
         launch, _, _, *later = [call for call in taken.hosts.log if call.host == host]
@@ -445,6 +472,21 @@ def test_the_enrolment_is_tried_until_ten_minutes_after_the_launch(checkout: Pat
     assert [call.name for call in taken.hosts.log if call.host == 2][-2:] == ["terminate", "wait_terminated"]
     assert (taken.status, taken.verdict, taken.rows()["hosts_tried"]) == (1, "fail", 10)
     assert taken.rows()["distinct_ssh_host_keys"] == 9
+
+    # A host that takes six minutes to run: the instance has what is left of the ten minutes to run,
+    # and the enrolment what is left of them then.
+    taken = take(checkout, host_3=Plan(runs_after=350.0))
+    (launch,), (waited,) = taken.hosts.calls("launch", 3), taken.hosts.calls("wait_running", 3)
+    assert waited.began + waited.details["wait"] == pytest.approx(launch.began + 600.0)
+    assert taken.rows()["enrolment", "two_lines"] == 10
+    assert (taken.status, taken.verdict) == (0, "pass")
+    # One that is not running by then is a launch that failed, which the module ends: not a host.
+    # The run stops there and records nothing: the record is still the run before it.
+    recorded = taken.written
+    taken = take(checkout, host_3=Plan(runs_after=601.0))
+    assert (taken.status, taken.written) == (1, recorded)
+    assert len(taken.hosts.calls("launch")) == 3
+    assert not [call for call in taken.hosts.calls("enrol", 3) if call.details["state"] == "running"]
 
     # A host that answers late, and an attempt is read for 75 seconds: no attempt is read past the
     # ten minutes, so each one's wait is what is left of them when that is less.
@@ -493,6 +535,34 @@ def test_the_second_enrolment_and_the_three_logins(checkout: Path) -> None:
         assert (taken.status, taken.verdict) == (1, "fail")
 
 
+def test_a_last_login_that_cannot_begin_at_its_moment_is_not_made(checkout: Path) -> None:
+    def last_login(unpushed_takes: float, keeps: float = 60.0) -> tuple[Taken, float | None]:
+        """A run whose seventh host takes that long over its login with the pair never pushed, and
+        how long after its push returned its last login began, None when none was made."""
+        taken = take(checkout, host_7=Plan(unpushed_takes=unpushed_takes, keeps=keeps))
+        (push,) = taken.hosts.calls("push", 7)
+        logins = taken.hosts.calls("login", 7)
+        return taken, logins[2].began - (push.began + 0.5) if len(logins) == 3 else None
+
+    # The logins before it ended after the 70 seconds: the last one could only begin late, and a
+    # host that refused it then would have said nothing of the key at 70 seconds. So none is made
+    # and the host does not pass: not one that keeps a pushed key for 60 seconds, and not one that
+    # keeps it for 73, which a login eleven seconds late would have taken for the first.
+    for keeps in (60.0, 73.0):
+        taken, began = last_login(75.0, keeps)
+        assert began is None
+        assert taken.outcomes()["pushed_key_after_60s"] == "not_tried"
+        assert taken.rows()["pushed_key_after_60s", "refused"] == 9
+        assert (taken.status, taken.verdict) == (1, "fail")
+    # Within a second of its moment the login is the one at that moment; later than that it is not.
+    taken, began = last_login(67.5)
+    assert began == pytest.approx(70.5)
+    assert (taken.status, taken.verdict) == (0, "pass")
+    taken, began = last_login(68.5)
+    assert began is None
+    assert taken.verdict == "fail"
+
+
 def test_a_run_that_does_not_finish_records_nothing(checkout: Path) -> None:
     # A signal while the fourth host is logged in to: the module ends the host as its block ends,
     # and the script exits as one a signal ended.
@@ -500,6 +570,14 @@ def test_a_run_that_does_not_finish_records_nothing(checkout: Path) -> None:
     assert (taken.status, taken.written) == (128 + signal.SIGINT, "")
     assert taken.hosts.exited
     assert len(taken.hosts.calls("launch")) == 4
+
+    # A signal that comes once the ten hosts are done, while the module ends the last of them as its
+    # block ends: the module raises it when it has, and the run is one a signal interrupted.
+    taken = take(checkout, host_10=Plan(interrupted_in="ending"))
+    assert (taken.status, taken.written) == (128 + signal.SIGTERM, "")
+    assert len(taken.hosts.calls("wait_terminated")) == 10
+    assert taken.hosts.exited
+    assert not (checkout / RECORD).exists()
 
     # A launch that finds no capacity.
     taken = take(checkout, host_5=Plan(capacity=False))

@@ -7,9 +7,10 @@ Stand-ins answer for EC2, Systems Manager, EC2 Instance Connect and the SDK's se
 small programs on a temporary `PATH` for `ssh`, `ssh-keygen` and `session-manager-plugin`
 (`STAND_IN`). They record their arguments and, of their environment, the variables these tests set
 and nothing the machine holds, and behave as a host would whose state the `World` holds: the
-stand-in `ssh` reads the options that name files and runs its proxy command as OpenSSH does, checks
-the host's key against its known-hosts files and the key it offers against those pushed, and the
-stand-in plugin reads the session where AWS's does. What the programs write to their error stream
+stand-in `ssh` reads the options that name files and runs its proxy command and the command that
+gives the keys it knows as OpenSSH does, checks the host's key against its known-hosts files and
+what that command printed, and the key it offers against those pushed, and the stand-in plugin
+reads the session where AWS's does. What the programs write to their error stream
 goes to the process's own unless the module takes it, so what is printed is read from the file
 descriptors (`capfd`). The stand-ins have no
 method the module should not call, so such a call fails the test, and no request leaves the
@@ -210,12 +211,26 @@ elif program == "session-manager-plugin":
     sys.stdout.write("SSH-2.0-a-stand-in\r\n" if host["relays"] else host["plugin_says"])
 else:
     options = dict(word.split("=", 1) for flag, word in zip(arguments, arguments[1:]) if flag == "-o")
+    if "-G" in arguments:
+        # Asked to read its options and no more: an OpenSSH older than 8.5 does not know one of them.
+        sys.exit(255 if "KnownHostsCommand" in options and not host["knows_command"] else 0)
     # A known-hosts file that is not there holds no key, and an identity is one file.
     hosts_files, known = files(options["UserKnownHostsFile"]), ""
     for name in hosts_files:
         if os.path.exists(name):
             with open(name) as file:
                 known += file.read()
+    # After the files, what the command that gives the keys printed: OpenSSH reads the option as
+    # words, starts the program itself, by a path that is absolute, with its own environment, and
+    # ends the connection when the command fails.
+    asked = files(options.get("KnownHostsCommand", ""))
+    if asked:
+        if not os.path.isabs(asked[0]):
+            fail("KnownHostsCommand path is not absolute")
+        gave = subprocess.run(asked, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+        if gave.returncode != 0:
+            fail("KnownHostsCommand failed")
+        known += gave.stdout.decode()
     identities, offered = files(options["IdentityFile"]), ""
     if len(identities) == 1 and os.path.exists(identities[0] + ".pub"):
         with open(identities[0] + ".pub") as file:
@@ -649,6 +664,7 @@ class World:
             errors=COMMAND_ERRORS,
             status=0,
             refuses="",
+            knows_command=True,
         )
         self.ssm = Ssm()
         self.connect = InstanceConnect(self)
@@ -738,6 +754,8 @@ def test_the_launch_call(programs: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         assert script.fixture == hosts_fixture.Fixture(seats=SEATS, subnets=SUBNETS)
         host = script.launch("medium", seat=2)
         assert world.ec2.calls("describe_instances")[-1]["InstanceIds"] is None, "the launch does not wait"
+        # The host holds the state EC2 answered the launch with, for a spike that acts before it runs.
+        assert host.state == "pending"
         script.wait_running(host)
         assert world.ec2.instances[host.instance]["State"]["Name"] == "running"
     assert re.fullmatch(r"spike-s12-[0-9a-f]{32}", host.launch_id)
@@ -828,6 +846,22 @@ def test_the_launch_call(programs: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     assert world.now >= hosts_fixture.RUNNING_TIMEOUT
     assert not world.ec2.alive()
 
+    # The wait is the caller's when it gives one. A host that runs after six minutes is waited for
+    # by a spike that gives it ten, and one that does not run within the wait given is ended then.
+    world = World(programs)
+    world.ec2.reads_before_running = 350
+    with world.script() as script:
+        script.wait_running(script.launch(), 600.0)
+        assert 350.0 <= world.now < 600.0
+        assert len(world.ec2.alive()) == 1
+    world = World(programs)
+    world.ec2.reads_before_running = 350
+    with pytest.raises(LaunchEnded) as late, world.script() as script:
+        script.wait_running(script.launch(), 60.0)
+    assert late.value.cause is Cause.LAUNCH_FAILED
+    assert 60.0 <= world.now < 61.0
+    assert not world.ec2.alive()
+
     # No launch at all, and the refusal's sentence, when anything a script needs is missing.
     def missing(change: Any = None, **machine: Any) -> Refusal:
         world = World(programs, **machine)
@@ -864,6 +898,8 @@ def test_the_launch_call(programs: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     assert missing(plugin="no version") is Refusal.NO_PLUGIN
     assert missing(without="ssh") is Refusal.NO_SSH
     assert missing(without="ssh-keygen") is Refusal.NO_SSH
+    # An `ssh` that does not know the option that gives it a host's key with no file is none.
+    assert missing(lambda world: world.set(knows_command=False)) is Refusal.NO_SSH
     assert missing(lambda world: setattr(world, "credentials", None)) is Refusal.NO_CREDENTIALS
     assert missing(lambda world: setattr(world, "region", None)) is Refusal.NO_CREDENTIALS
     # A later plugin is compared number by number, and is not missing.
@@ -917,6 +953,26 @@ def test_every_launched_instance_is_terminated(programs: Path) -> None:
         world.ec2.during["terminate_instances"] = lambda: os.kill(os.getpid(), signal.SIGINT)
         send(signal.SIGTERM)
     assert len(world.ec2.instances) == 2
+    assert not world.ec2.alive()
+
+    # Nor does a signal that comes once the ending has begun, after a block that ended by itself:
+    # every host is ended, and then the signal is raised from the block, so that a script does not
+    # go on, to record a run for one, as if no signal had come. The handlers are then as before.
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        world = World(programs)
+        before = signal.getsignal(number)
+        with pytest.raises(Interrupted) as came_late, world.script() as script:
+            script.launch()
+            script.launch()
+            world.ec2.during["terminate_instances"] = lambda number=number: os.kill(os.getpid(), number)
+        assert came_late.value.signal == number
+        assert len(world.ec2.calls("terminate_instances")) == 2
+        assert not world.ec2.alive()
+        assert signal.getsignal(number) is before
+    # Run alone, the module then exits as one a signal ended, with its host ended.
+    world = World(programs)
+    world.ec2.during["terminate_instances"] = lambda: os.kill(os.getpid(), signal.SIGINT)
+    assert world.main() == 128 + signal.SIGINT
     assert not world.ec2.alive()
 
     # A call EC2 accepted while the SDK reported a timeout: the script holds no ID, makes no other
@@ -1442,19 +1498,21 @@ def test_the_connection(programs: Path, tmp_path: Path, monkeypatch: pytest.Monk
     assert (connection.outcome, connection.status, connection.output) == (Outcome.RAN, 0, OUTPUT.encode())
 
     # The command line of `ssh`: no configuration file, batch mode, one identity, no shared
-    # connection, and a known-hosts file of the folder that holds the enrolment's key and no other.
+    # connection, no known-hosts file, and the enrolment's key alone as the one line it knows, which
+    # it has from the command it asks and from no file.
     (ssh,) = world.seen("ssh")
     arguments, options = ssh["arguments"], options_of(ssh["arguments"])
     assert arguments[:2] == ["-F", "none"]
     assert arguments[-3:] == ["rhi-host", "--", "-v uname"]
-    # One identity, the option's, and one known-hosts file, each as `ssh` read its option.
+    # One identity, the option's, as `ssh` read its option.
     assert "-i" not in arguments
-    (identity,), (known_hosts,) = map(Path, ssh["identities"]), map(Path, ssh["known_hosts_files"])
+    (identity,) = map(Path, ssh["identities"])
     assert (options["BatchMode"], options["IdentitiesOnly"], options["IdentityAgent"]) == ("yes", "yes", "none")
     assert (options["ControlMaster"], options["ControlPath"]) == ("no", "none")
     assert (options["StrictHostKeyChecking"], options["HostKeyAlias"], options["User"]) == ("yes", "rhi-host", "ubuntu")
     assert options["GlobalKnownHostsFile"] == os.devnull
-    assert identity.parent == known_hosts.parent == folder
+    assert ssh["known_hosts_files"] == [os.devnull]
+    assert identity.parent == folder
     assert ssh["known_hosts"] == f"rhi-host {HOST_KEY}\n"
 
     # The pair is one `ssh-keygen` made, of type ed25519 and with no passphrase, and its public half
@@ -1562,8 +1620,8 @@ def test_the_connection(programs: Path, tmp_path: Path, monkeypatch: pytest.Monk
             assert script.ssh(script.launch(), HOST_KEY, "true").outcome is Outcome.NOT_CONNECTED
         assert not world.seen("ssh")
 
-    # Each connection has a pair and a known-hosts file of its own, in the one folder, and a key
-    # that is not one an enrolment read is no host's.
+    # Each connection has a pair of its own, in the one folder, and a key that is not one an
+    # enrolment read is no host's.
     world = World(programs)
     with world.script() as script:
         host = script.launch()
@@ -1571,15 +1629,15 @@ def test_the_connection(programs: Path, tmp_path: Path, monkeypatch: pytest.Monk
         script.ssh(host, HOST_KEY, "true")
         with pytest.raises(ValueError, match="enrolment"):
             script.ssh(host, f"{HOST_KEY}\nrhi-host {OTHER_KEY}", "true")
-    (first,), (second,) = (map(Path, seen["known_hosts_files"]) for seen in world.seen("ssh"))
+    (first,), (second,) = (map(Path, seen["identities"]) for seen in world.seen("ssh"))
     assert first != second
     assert first.parent == second.parent
     assert len({push["InstanceId"] for push in world.connect.pushed}) == 1
     assert len(world.connect.pushed) == 2
 
     # A temporary folder whose path holds what `ssh` reads as its own in an option that names files,
-    # a space, a quote, a backslash, `%` and a variable of its environment: the known-hosts file
-    # and the identity are still each the one file of the folder.
+    # a space, a quote, a backslash, `%` and a variable of its environment: the identity is still
+    # the one file of the folder, and the host's key is still the one `ssh` knows.
     monkeypatch.setenv("RHI_TEST_ELSEWHERE", str(tmp_path / "elsewhere"))
     odd = tmp_path / 'a  folder "of" the\\ owner\'s %h 100% ${RHI_TEST_ELSEWHERE} ${RHI_TEST_UNSET}'
     odd.mkdir()
@@ -1592,7 +1650,7 @@ def test_the_connection(programs: Path, tmp_path: Path, monkeypatch: pytest.Monk
         assert folder.parent == odd
     assert connection.outcome is Outcome.RAN
     (ssh,) = world.seen("ssh")
-    assert ssh["known_hosts_files"] == [str(folder / "known-hosts-1")]
+    assert ssh["known_hosts"] == f"rhi-host {HOST_KEY}\n"
     assert ssh["identities"] == [str(folder / "key-1")]
 
 
@@ -1620,13 +1678,13 @@ def test_a_connection_taken_apart(programs: Path, capfd: pytest.CaptureFixture[s
             script.login(host, f"{HOST_KEY}\nrhi-host {OTHER_KEY}", pushed, "true")
     assert [each.outcome for each in (first, never, later)] == [Outcome.RAN, Outcome.KEY_REFUSED, Outcome.KEY_REFUSED]
     # One push, of the first pair's public half. A login pushes nothing: it offers the pair it was
-    # given, through a session of its own, and trusts the enrolment's key in a file of its own.
+    # given, through a session of its own, and trusts the enrolment's key, which is in no file.
     assert world.connect.pushed == [
         {"InstanceId": host.instance, "InstanceOSUser": "ubuntu", "SSHPublicKey": f"ssh-ed25519 {PAIR}"}
     ]
     logins = world.seen("ssh")
     assert [seen["identities"] for seen in logins] == [[str(folder / f"key-{pair}")] for pair in (1, 2, 1)]
-    assert [seen["known_hosts_files"] for seen in logins] == [[str(folder / f"known-hosts-{n}")] for n in (1, 2, 3)]
+    assert [seen["known_hosts_files"] for seen in logins] == [[os.devnull]] * 3
     assert {seen["known_hosts"] for seen in logins} == {f"rhi-host {HOST_KEY}\n"}
     assert len(world.ssm.calls("start_session")) == len(world.seen(hosts_fixture.PLUGIN)) == 3
     assert len(world.seen("ssh-keygen")) == 2
@@ -1684,9 +1742,10 @@ def test_nothing_of_an_enrolment_or_a_connection_is_printed(
     def folders(world: World) -> list[Path]:
         return list(world.temporary.iterdir())
 
-    # An enrolment and a connection by a spike's script. While it runs, the key pairs and the
-    # known-hosts file are in one folder that only the owner can read; afterwards it is gone. What
-    # an enrolment and a connection return does not show what they hold.
+    # An enrolment and a connection by a spike's script. While it runs, the key pairs are in one
+    # folder that only the owner can read; afterwards it is gone. The SSH public host key that the
+    # enrolment read is in no file: `ssh` had it, and the folder never did. What an enrolment and a
+    # connection return does not show what they hold.
     world = World(programs)
     with world.script() as script:
         host = script.launch()
@@ -1697,7 +1756,9 @@ def test_nothing_of_an_enrolment_or_a_connection_is_printed(
         (folder,) = folders(world)
         assert folder == script.folder
         assert stat.S_IMODE(folder.stat().st_mode) == 0o700
-        assert len(list(folder.iterdir())) == 6, "two pairs and two known-hosts files"
+        assert sorted(held.name for held in folder.iterdir()) == ["key-1", "key-1.pub", "key-2", "key-2.pub"]
+        assert not [held for held in world.temporary.rglob("*") if held.is_file() and HOST_KEY in held.read_text()]
+        assert {seen["known_hosts"] for seen in world.seen("ssh")} == {f"rhi-host {HOST_KEY}\n"}
     assert connection.output == OUTPUT.encode()
     assert not [held for held in (HASH, HOST_KEY) if held in repr(enrolment)]
     assert OUTPUT.strip() not in repr(connection)
@@ -1794,7 +1855,7 @@ def test_nothing_of_an_enrolment_or_a_connection_is_printed(
         assert not folders(world), step
 
     # The folder is removed after a script that raises too, and after one a signal interrupts while
-    # the session is opened, once the pair and the known-hosts file are made: here a real SIGINT.
+    # the session is opened, once the pair is made: here a real SIGINT.
     world = World(programs)
     with pytest.raises(ZeroDivisionError), world.script() as script:
         script.ssh(script.launch(), HOST_KEY, "true")
@@ -1813,7 +1874,7 @@ def test_nothing_of_an_enrolment_or_a_connection_is_printed(
 
     world.ssm.during["start_session"] = interrupt
     assert world.main() == 128 + signal.SIGINT
-    assert held == [0o700, 3], "the folder held the pair and the known-hosts file when the signal came"
+    assert held == [0o700, 2], "the folder held the pair when the signal came"
     assert not folders(world)
     assert not world.ec2.alive()
     assert said(capfd, world)[-2:] == ["hosts: 1 ended in 0.0 s", hosts_fixture.INTERRUPTED]
