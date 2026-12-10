@@ -48,11 +48,13 @@ on, beside the plugin (`plugin_logging`). The machine
 the script runs on is the owner's, and the script trusts it. Before its first session, when a run
 starts and before the shared module's own check, it looks once (`plugin_logs`): with such a file
 there, whatever it holds, it starts no session and prints the sentence `PLUGIN_LOGS`, which asks
-the owner to move the file aside. The plugin a proxy starts may be another one: an editor gives
-its `ssh`, and so the proxy, an environment of its own, whose `PATH` may hold another install.
-So each proxy looks again, before its first step, at the plugin it found and will start by its
-whole path (`hand`): with such a file it ends with the status 1, no key pushed and no session
-started. That is all the script does about that log. It does not watch for a configuration made
+the owner to move the file aside. The plugin it looks at is the one the run found on its `PATH`
+when it started, by its whole path (`Run.found`), and each connection's hand-off file names it:
+the proxy starts that one and asks no `PATH` of its own, which `ssh` gives it in another folder
+than the run's, and an editor in an environment of its own, where it may lead to another
+install. Each proxy looks again, before its first step, for that plugin's logging configuration,
+which may have come since (`hand`): with such a file it ends with the status 1, no key pushed
+and no session started. That is all the script does about that log. It does not watch for a configuration made
 between a proxy's look and the plugin's start, and it does not bound what a configuration the
 owner wrote makes the plugin do: both are the machine's.
 
@@ -118,7 +120,8 @@ sessions, in minutes, as read in the account's session preferences:
 `RELEASE` is the plugin's current release, below. It does not start while a file under `spikes/` holds an uncommitted change
 (`hosts_record.require_committed`). It reads the two versions its rows carry, what
 `session-manager-plugin --version` prints and the version in what `ssh -V` prints, and keeps
-nothing else of what the two programs write. It launches two small hosts, host 1 in seat 1 and
+nothing else of what the two programs write. The plugin it asks is the one its proxies start,
+by the same path (`Run.found`): the label `plugin` is the version of the plugin a case ran. It launches two small hosts, host 1 in seat 1 and
 host 2 in seat 2, which stands for another student's host, enrols both, and tries the cases of
 `CASES` in their order, which is the order of the record's table. `Run` ends both hosts on every
 path.
@@ -246,9 +249,11 @@ proxy's rename of a known-hosts file that another connection's `ssh` is reading 
 for a few seconds (`write_known_hosts`), and so is the removal (`removed`), which on Windows
 then goes on for as long as a program holds the file, once the sentence `EDITOR_HELD` has said
 what the run waits for: the file is removed when the editor lets it go, before the run ends. A
-signal ends that wait as it ends a run. A file the run could not remove, for another reason or
-because its wait was ended, is named in the sentence `EDITOR_LEFT`, and the run does not exit
-with 0. The
+signal ends that wait as it ends a run. Only that refusal is waited for, the one Windows gives
+with the code `SHARING_VIOLATION`: a removal it denies for another reason, a file that is
+read-only, say, is not tried beyond those few seconds, and the run goes on to end its host. A
+file the run could not remove, for such a reason or because its wait was ended, is named in the
+sentence `EDITOR_LEFT`, and the run does not exit with 0. The
 file names no session, no credential and no host: it names files of the run's folder. A file
 that is already there is the owner's: the run does not start (`EDITOR_FILE`).
 
@@ -373,6 +378,10 @@ RELAY_BYTES = 1 << 16
 HELD_OPEN_TRIES = 30
 HELD_OPEN_EVERY = 0.1
 HELD_OPEN_WAIT = 1.0
+# The code Windows refuses with while another program holds a file open, ERROR_SHARING_VIOLATION,
+# as Python gives it in an error's `winerror`. Any other code, ERROR_ACCESS_DENIED for a file
+# that is read-only or that its owner may not remove, is no hold: nothing lets such a file go.
+SHARING_VIOLATION = 32
 
 # Where the plugin reads its logging configuration, on Linux and on macOS (its source, E37).
 PLUGIN_LOGGING = Path("/usr/local/sessionmanagerplugin/seelog.xml")
@@ -680,11 +689,15 @@ def hand(
     itself for a case of the run, has the second step done: the plugin is given that session as
     it is.
 
-    Before the first step the proxy finds the plugin it will start, on the `PATH` of its own
-    environment, which is the editor's when an editor starts `ssh`, and looks for that plugin's
-    logging configuration: with one there it raises `PluginLogs`, with no key pushed and no
-    session started. The plugin it starts is the one it looked at, by its whole path."""
-    plugin = program(hosts_fixture.PLUGIN, platform)
+    The plugin the proxy starts is the one its hand-off file names by its whole path: the one
+    the run found when it started, read its version from and labels its rows with (`Run.found`).
+    The proxy's own `PATH` is not asked: `ssh` starts the proxy in another folder than the run's,
+    and an editor in an environment of its own, where the same `PATH` may lead to another
+    install. Only a hand-off file that names none, which no run writes, leaves the proxy to find
+    one. Before the first step the proxy looks for that plugin's logging configuration: with one
+    there it raises `PluginLogs`, with no key pushed and no session started."""
+    named = given.get("plugin")
+    plugin = program(hosts_fixture.PLUGIN, platform) if named is None else str(named)
     if plugin_logs(platform, plugin):
         raise PluginLogs
     session = hosts_fixture.default_session() if session is None else session
@@ -895,6 +908,8 @@ class Run(hosts_fixture.Script):
         super().__init__(SPIKE, session=session, out=out, clock=clock, sleep=sleep)
         # The system the run's own command lines are built for.
         self.platform = platform
+        # The run's plugin, by its whole path, once it is found (`found`).
+        self.plugin: str | None = None
         self.unrelated = made_up()
         # The SDK's session the role is found and assumed with, and the role once it is found.
         self._owner = session
@@ -911,11 +926,21 @@ class Run(hosts_fixture.Script):
         """This script's own condition on the machine, then the module's: the plugin's logging
         configuration is looked for once, here, before a host is launched or a session started."""
         started = self._clock()
-        if plugin_logs(self.platform):
+        if plugin_logs(self.platform, self.found()):
             self._step(Step.MACHINE, REFUSED, started)
             self._out(PLUGIN_LOGS)
             raise PluginLogs
         super()._prepare()
+
+    def found(self) -> str:
+        """The run's plugin: the one the `PATH` holds when the run first asks, by a path that
+        holds in whatever folder a program is started. It is found once. The run looks for its
+        logging configuration, reads its version for the label `plugin` (`versions`) and names
+        it in each hand-off file, so that each proxy starts that one (`hand`): the label of a row
+        is the version of the plugin its case ran."""
+        if self.plugin is None:
+            self.plugin = program(hosts_fixture.PLUGIN, self.platform)
+        return self.plugin
 
     def connect(
         self,
@@ -1271,6 +1296,8 @@ class Run(hosts_fixture.Script):
             "known_hosts": str(known_hosts),
             "keys": held,
             "session": None if session is None else dict(session),
+            # The plugin the proxy starts: the one the run's label `plugin` is the version of.
+            "plugin": self.found(),
         }
         words = hosts_fixture.ssh_command(
             identity=identity.name,
@@ -1584,15 +1611,18 @@ def read(case: str, error: BaseException | None, action: str | None = None) -> b
     return None
 
 
-def versions(platform: str = sys.platform) -> dict[str, str] | None:
+def versions(platform: str = sys.platform, plugin: str | None = None) -> dict[str, str] | None:
     """The labels `plugin` and `openssh`: what `session-manager-plugin --version` prints, and the
     version in what `ssh -V` writes. Nothing else of what the two write is kept. None when one
-    cannot be read."""
+    cannot be read. `plugin` is the program that is asked, by its path: a run gives the one its
+    proxies start (`Run.found`), and without it the one the `PATH` holds at this moment is
+    asked."""
     said = []
-    for name, flag in ((hosts_fixture.PLUGIN, "--version"), ("ssh", "-V")):
+    asked = program(hosts_fixture.PLUGIN, platform) if plugin is None else plugin
+    for found, flag in ((asked, "--version"), (program("ssh", platform), "-V")):
         try:
             ended = subprocess.run(
-                [program(name, platform), flag],
+                [found, flag],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
@@ -1688,17 +1718,19 @@ def fetch(port: int, size: int) -> bytes:
 def removed(path: Path, sleep: Callable[[float], object], platform: str = sys.platform) -> bool:
     """Remove a file, and say whether it is gone. A removal that is refused is tried again,
     `HELD_OPEN_TRIES` times, a few seconds in all. Windows refuses while another program holds
-    the file open, an editor that is closing, say, and says so as a permission it does not give:
-    there the removal is tried on after those seconds, every `HELD_OPEN_WAIT` seconds and for as
-    long as it is refused so, once the sentence `EDITOR_HELD` has told the owner what the run
-    waits for. Only a signal ends that wait, as it ends a run. Any other refusal, and any on
-    another system, where no program's hold stops a removal, is final after the first tries."""
+    the file open, an editor that is closing, say, with the code `SHARING_VIOLATION`: there the
+    removal is tried on after those seconds, every `HELD_OPEN_WAIT` seconds and for as long as
+    it is refused with that code, once the sentence `EDITOR_HELD` has told the owner what the
+    run waits for. Only a signal ends that wait, as it ends a run. Any other refusal is final
+    after the first tries: Windows' with another code, access denied among them, which no
+    program's end lifts, and any on another system, where no program's hold stops a removal.
+    The run then goes on to its end, and to its host's."""
     waits, tried = system_of(platform) == WINDOWS, 0
     while True:
         try:
             path.unlink(missing_ok=True)
-        except PermissionError:
-            held = waits
+        except PermissionError as refused:
+            held = waits and getattr(refused, "winerror", None) == SHARING_VIOLATION
         except OSError:
             held = False
         else:
@@ -2275,7 +2307,8 @@ def take(
     cases: Cases | None = None
     try:
         with run:
-            labels = versions(platform)
+            # The versions of the programs the cases run: the plugin is the one each proxy starts.
+            labels = versions(platform, run.found())
             if labels is None:
                 say(NO_VERSIONS)
                 return 2

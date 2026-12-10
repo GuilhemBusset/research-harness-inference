@@ -1049,12 +1049,13 @@ def test_a_run_refuses_while_the_plugin_has_a_logging_configuration(
 
 
 @pytest.mark.parametrize("platform", ["win32", "darwin"])
-def test_a_proxy_starts_no_plugin_that_has_a_logging_configuration(
+def test_a_proxy_starts_the_run_s_plugin_and_none_that_has_a_logging_configuration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str
 ) -> None:
-    # An editor starts `ssh`, and with it the proxy, in an environment of its own: the plugin its
-    # `PATH` holds may be another than the one the run looked at when it started. The proxy looks
-    # at the plugin it is about to start, before it pushes a key or starts a session.
+    # An editor starts `ssh`, and with it the proxy, in an environment of its own, whose `PATH`
+    # may hold another plugin first. The proxy starts the run's plugin, the one its hand-off file
+    # names, and first looks for that plugin's logging configuration, which may have come since
+    # the run started, before it pushes a key or starts a session.
     world = World(tmp_path, monkeypatch, platform=platform)
     programs, started = tmp_path / "editor-programs", tmp_path / "started"
     programs.mkdir()
@@ -1062,14 +1063,18 @@ def test_a_proxy_starts_no_plugin_that_has_a_logging_configuration(
     plugin.write_text(f"#!/bin/sh\necho \"$1\" >> '{started}'\n")
     plugin.chmod(0o755)
     # On Windows the plugin reads the file beside itself, on macOS the one of its install.
-    configuration = programs / "seelog.xml" if platform == "win32" else world.logging
+    configuration = tmp_path / "programs" / "seelog.xml" if platform == "win32" else world.logging
     with s13_hand_off.Run(session=world.account, platform=platform) as run:
         written = run.stanza(run.launch(), HOST_KEY, form=Form.SIGNED_ADDRESS)
         assert written is not None
-        environment = os.environ | {"PATH": f"{programs}{os.pathsep}{os.environ['PATH']}"}
+        environment = os.environ | {
+            "PATH": f"{programs}{os.pathsep}{os.environ['PATH']}",
+            # What the stand-in for `ssh` gives its proxy command, for the stand-in plugin.
+            "RHI_TEST_KNOWN_HOSTS": json.loads(written[1].read_text())["known_hosts"],
+        }
         before = len(world.log())
 
-        def proxied() -> int:
+        def proxied() -> tuple[int, bytes]:
             ran = subprocess.run(
                 [*s13_hand_off.PROXY, str(written[1])],
                 env=environment,
@@ -1078,17 +1083,43 @@ def test_a_proxy_starts_no_plugin_that_has_a_logging_configuration(
                 timeout=30,
                 check=False,
             )
-            assert not ran.stdout and not ran.stderr
-            return ran.returncode
+            assert not ran.stderr
+            return ran.returncode, ran.stdout
 
         configuration.write_text('<seelog minlevel="info"/>')
-        assert proxied() == 1
+        assert proxied() == (1, b"")
         assert world.log()[before:] == [] and not started.exists()
-        # With no such file, that plugin is the one the proxy starts, with the session.
+        # With no such file, the proxy starts the run's plugin with the session, and not the one
+        # that comes first on the `PATH` it was started with.
         configuration.unlink()
-        assert proxied() == 0
-        assert [line["by"] for line in world.log()[before:]] == ["push", "start"]
-        assert SESSION["SessionId"] in started.read_text()
+        assert proxied() == (0, b"SSH-2.0-a-stand-in\r\n")
+        assert [line["by"] for line in world.log()[before:]] == ["push", "start", hosts_fixture.PLUGIN]
+        assert not started.exists()
+
+
+def test_the_plugin_label_is_of_the_plugin_the_cases_ran(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, take: Callable[..., Taken]
+) -> None:
+    # A `PATH` that leads to two installs: an entry that is no whole path holds the current
+    # release in the folder the run starts in, and nothing in the folder `ssh` starts the proxy
+    # in, where the next entry's older install would be found. The run reads its plugin's version
+    # once: each case runs that plugin, and the rows say so.
+    world = World(tmp_path, monkeypatch, platform="darwin")
+    older, current, ran = tmp_path / "programs" / hosts_fixture.PLUGIN, "1.2.896.0", tmp_path / "ran"
+    newer, script = tmp_path / "first" / older.name, older.read_text()
+    newer.parent.mkdir()
+    for plugin, version in ((older, "1.2.764.0"), (newer, current)):
+        # Each install says which one it is when it is started for a session.
+        plugin.write_text(script.replace("1.2.764.0", version).replace("exec ", f"echo {version} >> '{ran}'\nexec ", 1))
+        plugin.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", os.pathsep.join(("first", str(older.parent))))
+
+    taken = take(world, Clock(world.state, []), None, "client", "--current-plugin", current)
+    assert (taken.status, taken.run.verdict) == (0, "pass"), taken.printed
+    assert set(ran.read_text().split()) == {current}
+    assert {row.labels["plugin"] for row in taken.run.rows} == {current}
+    assert values(taken.run.rows, "plugin_is_current_release", "system") == {("macos",): True}
 
 
 def test_nothing_identifying_is_printed(
@@ -2331,15 +2362,28 @@ def test_the_editor_is_tried_when_no_form_connected(
     assert not file.exists() and not list(world.temporary.iterdir())
 
 
+class Unremovable(PermissionError):
+    """A removal the system refuses, as Python raises it, with the code Windows gives: only
+    Windows' Python has it, and none on another system."""
+
+    def __init__(self, code: int | None) -> None:
+        super().__init__(13, MESSAGE)
+        if code is not None:
+            self.winerror = code
+
+
 @pytest.mark.parametrize(
-    ("platform", "held", "status", "left"),
+    ("platform", "held", "code", "status", "left"),
     [
-        # Let go at once, after the seconds of the first tries, never, and, on a system where no
+        # A file that a program holds open, Windows' sharing violation: let go at once, after the
+        # seconds of the first tries, and never.
+        ("win32", 0.15, 32, 0, False),
+        ("win32", 3.2, 32, 0, False),
+        ("win32", None, 32, 128 + signal.SIGINT, True),
+        # A removal Windows denies, which no program's end lifts, and, on a system where no
         # program's hold stops a removal, a refusal that is no hold.
-        ("win32", 0.15, 0, False),
-        ("win32", 3.2, 0, False),
-        ("win32", None, 128 + signal.SIGINT, True),
-        ("darwin", None, 1, True),
+        ("win32", None, 5, 1, True),
+        ("darwin", None, None, 1, True),
     ],
 )
 def test_the_editor_s_file_is_removed_once_it_is_let_go(
@@ -2348,11 +2392,13 @@ def test_the_editor_s_file_is_removed_once_it_is_let_go(
     take: Callable[..., Taken],
     platform: str,
     held: float | None,
+    code: int | None,
     status: int,
     left: bool,
 ) -> None:
     # Windows refuses to remove a file that a program still holds open, as an editor that is
-    # closing may: the run waits for the file, however long, and removes it before it ends.
+    # closing may: the run waits for the file, however long, and removes it before it ends. It
+    # waits for no other refusal: it says what it left, ends its host and records its run.
     world = World(tmp_path, monkeypatch, platform=platform)
     file = tmp_path / "home" / "editor-config"
     clock = Clock(world.state, [])
@@ -2363,7 +2409,7 @@ def test_the_editor_s_file_is_removed_once_it_is_let_go(
             if platform == "win32" and clock.now > answered_at[0] + 60:
                 # The owner gives up on a file that is never let go.
                 send(signal.SIGINT)
-            raise PermissionError(13, MESSAGE)
+            raise Unremovable(code)
         unlink(path, *arguments, **more)
 
     def ask(_question: str) -> str:
@@ -2377,8 +2423,12 @@ def test_the_editor_s_file_is_removed_once_it_is_let_go(
     assert (taken.status, file.exists()) == (status, left), taken.printed
     assert not list(world.temporary.iterdir()) and not world.account.ec2.alive()
     # The run says what it waits for once the first tries are over, and what it left.
-    assert (s13_hand_off.EDITOR_HELD in printed) == (platform == "win32" and held != 0.15)
+    waited = code == s13_hand_off.SHARING_VIOLATION and held != 0.15
+    assert (s13_hand_off.EDITOR_HELD in printed) == waited
     assert (s13_hand_off.EDITOR_LEFT in printed) == left
+    if not waited:
+        # The first tries, a few seconds, and no more.
+        assert clock.now - answered_at[0] < 10
     if status > 128:
         # A run that was interrupted records nothing.
         assert not taken.given
