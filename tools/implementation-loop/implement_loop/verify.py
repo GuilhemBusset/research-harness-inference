@@ -20,6 +20,8 @@ import hashlib
 import json
 import os
 import re
+import secrets
+import shlex
 import shutil
 import signal
 import subprocess
@@ -154,7 +156,18 @@ def unconditional_failures(root: Path, files: list[str]) -> list[str]:
 # ------------------------------------------------------------------ running checks
 
 PLUGIN = "implement_loop.loop_pytest"
-ENGINE_DIR = Path(__file__).resolve().parent.parent   # what PYTHONPATH needs for PLUGIN
+ENGINE_DIR = Path(__file__).resolve().parent.parent   # the engine, which holds PLUGIN
+PLUGIN_FILE = ENGINE_DIR.joinpath(*PLUGIN.split(".")).with_suffix(".py")   # the engine's own plugin
+# A check's pytest loads PLUGIN_FILE under a module name drawn for that check (`_bound_plugin`):
+# never by PLUGIN's name, which any `implement_loop` package found earlier on `sys.path` would
+# answer, the tree under judgement's among them (the current directory of `python -m pytest`, a
+# PYTHONPATH the command puts first). That closes a file of the tree that bears the plugin's name
+# before the check runs: a vendored copy of the engine, changed by the work under review or not,
+# or a planted one. It does not close code that runs inside the check: that code can read the
+# drawn name from PYTEST_ADDOPTS and put a module under it, as a conftest or a plugin the project
+# loads can tamper with the recorder in the pytest process; the examiner reviews what the tree runs.
+BOUND_PLUGIN = "loop_recorder_"
+PLUGIN_VAR = "LOOP_PYTEST_PLUGIN"   # the name the verifier gave `-p` in the environment it made
 # outcome -> what it means for a check; a worse outcome of the same test wins (as in loop_pytest)
 OUTCOMES = {"passed": "passed", "xfailed": "skipped", "skipped": "skipped", "xpassed": "failed",
             "failed": "failed", "error": "failed"}
@@ -197,15 +210,17 @@ def _run(command: str, cwd: Path, timeout: int, env: dict[str, str],
         raise
 
 
-def _read_records(report_dir: Path) -> dict | None:
+def _read_records(report_dir: Path, plugin_file: str) -> dict | None:
     """Every pytest process's record, merged: ids by outcome, what was collected, how many
-    processes ran, and the exit statuses that are not results. None when no pytest ran."""
+    processes ran, the exit statuses that are not results, and how many records another file
+    than `plugin_file` wrote (`foreign`): those are no evidence. None when no pytest ran."""
     records = sorted(report_dir.glob("run-*.json"))
     if not records:
         return None
     worst: dict[str, str] = {}
     collected: dict[str, None] = {}
     bad_exit: list[int | None] = []
+    foreign = 0
     for path in records:
         try:
             data = json.loads(path.read_text())
@@ -214,6 +229,9 @@ def _read_records(report_dir: Path) -> dict | None:
             selected = [str(i) for i in data.get("collected") or []]
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             bad_exit.append(None)   # unreadable: no evidence either way
+            continue
+        if data.get("plugin") != plugin_file:
+            foreign += 1
             continue
         if status not in (0, 1):
             bad_exit.append(status)
@@ -224,7 +242,7 @@ def _read_records(report_dir: Path) -> dict | None:
     out: dict = {"passed": [], "failed": [], "skipped": []}
     for test_id, outcome in sorted(worst.items()):
         out[OUTCOMES[outcome]].append(test_id)
-    out.update(collected=list(collected), processes=len(records), bad_exit=bad_exit)
+    out.update(collected=list(collected), processes=len(records), bad_exit=bad_exit, foreign=foreign)
     return out
 
 
@@ -240,14 +258,21 @@ def _pytest_said(output: str, status: int | None) -> str:
     return ""
 
 
-def _notes(cases: dict | None, output: str) -> list[str]:
-    """Why the pytest runs of a command do not prove anything, in words."""
+def _notes(cases: dict | None, output: str, plugin: str) -> list[str]:
+    """Why the pytest runs of a command do not prove anything, in words. `plugin` is the name the
+    run gave the verifier's plugin in `-p`. No test's output holds that name, drawn for this check,
+    so pytest's error for it, wherever it shows, means a pytest of the command ran without the
+    plugin and left no record: it fails the check beside the records of other runs too. The
+    plugin's own name, which a command or a project's configuration may ask for, is counted only
+    when no pytest recorded (a test's id may hold its text)."""
+    lost = [("pytest could not load the verifier's result plugin; if the command sets PYTHONPATH, "
+             "extend it (PYTHONPATH=src:$PYTHONPATH) instead of replacing it")]
     if cases is None:
-        if f'Error importing plugin "{PLUGIN}"' in output:
-            return [("pytest could not load the verifier's result plugin; if the command sets PYTHONPATH, "
-                     "extend it (PYTHONPATH=src:$PYTHONPATH) instead of replacing it")]
-        return []
-    notes = []
+        return lost if any(f'Error importing plugin "{name}"' in output for name in (plugin, PLUGIN)) else []
+    notes = list(lost) if f'Error importing plugin "{plugin}"' in output else []
+    if cases.get("foreign"):
+        notes.append(f"{cases['foreign']} pytest record(s) not written by the verifier's own plugin: a copy of it "
+                     f"that the command or the project's pytest configuration loads ({PLUGIN}) is not the verifier's")
     if cases["failed"]:
         notes.append(f"failed tests: {cases['failed'][:5]}")
     if cases["skipped"]:
@@ -264,6 +289,35 @@ def _notes(cases: dict | None, output: str) -> list[str]:
     if nothing_ran and not stopped:
         notes.append("no tests ran")
     return notes + stopped
+
+
+def _bound_plugin(report_dir: Path) -> tuple[str, Path]:
+    """(module name, directory) of the verifier's plugin for one check: a directory of the
+    verifier's beside the check's record directory, made afresh, that holds one file, a link to
+    the engine's own plugin (`PLUGIN_FILE`) under a module name drawn for this check. With that
+    name in `-p` and the directory first on PYTHONPATH, pytest loads the engine's file: no file of
+    the tree under judgement bears that name, which did not exist before the check."""
+    directory = report_dir.with_name(f"{report_dir.name}.plugin")
+    shutil.rmtree(directory, ignore_errors=True)
+    directory.mkdir(parents=True)
+    name = f"{BOUND_PLUGIN}{secrets.token_hex(8)}"
+    (directory / f"{name}.py").symlink_to(PLUGIN_FILE)
+    return name, directory
+
+
+def _without_our_plugin(addopts: str, name: str | None) -> str:
+    """PYTEST_ADDOPTS without the option `-p <name>` an outer verification added to it (`name`
+    is what it recorded in PLUGIN_VAR; it added it last), for a check that verifies in turn (the
+    engine's own tests): the check loads its own plugin, and a name the outer one drew may not
+    even be importable there (a command that replaces PYTHONPATH). An earlier `-p <name>` is
+    someone else's and stays. Read and written as pytest reads it (`shlex`); left as it is when
+    it does not hold that option, or when pytest could not read it either."""
+    try:
+        words = shlex.split(addopts)
+    except ValueError:
+        return addopts
+    last = [i for i in range(len(words) - 1) if name and words[i] == "-p" and words[i + 1] == name]
+    return shlex.join(words[:last[-1]] + words[last[-1] + 2:]) if last else addopts
 
 
 CREDENTIAL_VARS = sandbox.GITHUB_VARS
@@ -287,6 +341,10 @@ def run_check(root: Path, spec: CheckSpec, head_sha: str, work_dir: Path, defaul
     judgement and its git (default: `root`, read-write); the verifier's plugin, the record
     directory and the run's package caches are added here.
 
+    pytest loads the engine's own plugin file under a name drawn for this check (`_bound_plugin`),
+    never a module of the tree that bears the plugin's name, and a record that another file wrote
+    is no evidence.
+
     The command passes when it exits 0, no test failed, erred, xpassed, xfailed or was skipped,
     and, if pytest ran at all, at least one test ran and every pytest ended with a test result
     (not interrupted, internal error, usage error or nothing collected)."""
@@ -306,8 +364,11 @@ def run_check(root: Path, spec: CheckSpec, head_sha: str, work_dir: Path, defaul
     env.pop("LOOP_PYTEST_PID", None)   # a verification is never nested in an outer one's pytest
     env["LOOP_REPORT_DIR"] = str(report_dir)
     env["LOOP_REPO_ROOT"] = str(Path(root).resolve())
-    env["PYTEST_ADDOPTS"] = (env.get("PYTEST_ADDOPTS", "") + f" -p {PLUGIN} -p no:cacheprovider").strip()
-    env["PYTHONPATH"] = os.pathsep.join([str(ENGINE_DIR)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
+    plugin, bound = _bound_plugin(report_dir)
+    addopts = _without_our_plugin(env.get("PYTEST_ADDOPTS", ""), env.get(PLUGIN_VAR))
+    env["PYTEST_ADDOPTS"] = (addopts + f" -p {plugin} -p no:cacheprovider").strip()
+    env[PLUGIN_VAR] = plugin
+    env["PYTHONPATH"] = os.pathsep.join([str(bound), str(ENGINE_DIR)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
     cwd = root / spec.cwd
     timeout = spec.timeout_s or default_timeout
     start = time.monotonic()
@@ -324,13 +385,13 @@ def run_check(root: Path, spec: CheckSpec, head_sha: str, work_dir: Path, defaul
         notes.append(output)
     else:
         box = (mounts if mounts is not None else sandbox.Mounts(writable=(Path(root),))).plus(
-            readable=[ENGINE_DIR], writable=[report_dir, *sandbox.cache_dirs(extra_env)])
+            readable=[bound, ENGINE_DIR], writable=[report_dir, *sandbox.cache_dirs(extra_env)])
         code, output, timed_out = _run(spec.command, cwd, timeout, env, box)
         if timed_out:
             notes.append(f"timed out after {timeout} s")
     duration = round(time.monotonic() - start, 2)
-    cases = _read_records(report_dir)
-    notes += _notes(cases, output)
+    cases = _read_records(report_dir, os.path.realpath(PLUGIN_FILE))   # the records of the engine's own file alone
+    notes += _notes(cases, output, plugin)
     ev = Evidence(criterion=spec.criterion, kind="command", command=spec.command, cwd=spec.cwd, head_sha=head_sha,
                   exit_code=code, passed=code == 0 and not notes, duration_s=duration,
                   output_tail=output[-OUTPUT_TAIL:], output_sha256=hashlib.sha256(output.encode()).hexdigest(),
