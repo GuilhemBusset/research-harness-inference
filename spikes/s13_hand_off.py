@@ -48,9 +48,13 @@ on, beside the plugin (`plugin_logging`). The machine
 the script runs on is the owner's, and the script trusts it. Before its first session, when a run
 starts and before the shared module's own check, it looks once (`plugin_logs`): with such a file
 there, whatever it holds, it starts no session and prints the sentence `PLUGIN_LOGS`, which asks
-the owner to move the file aside. That is all it does about that log. It does not watch for a
-configuration made while the run goes on, and it does not bound what a configuration the owner
-wrote makes the plugin do: both are the machine's.
+the owner to move the file aside. The plugin a proxy starts may be another one: an editor gives
+its `ssh`, and so the proxy, an environment of its own, whose `PATH` may hold another install.
+So each proxy looks again, before its first step, at the plugin it found and will start by its
+whole path (`hand`): with such a file it ends with the status 1, no key pushed and no session
+started. That is all the script does about that log. It does not watch for a configuration made
+between a proxy's look and the plugin's start, and it does not bound what a configuration the
+owner wrote makes the plugin do: both are the machine's.
 
 **`ssh`** runs as the module runs it (`hosts_fixture.ssh_command`): no configuration file, batch
 mode, one identity, no shared connection, strict checking under the alias, and with them a
@@ -109,9 +113,9 @@ step, with its outcome and its seconds, and fixed sentences: the module's, and `
 credentials, against the fixture the pipeline deployed, and gives it the account's idle limit for
 sessions, in minutes, as read in the account's session preferences:
 
-    uv run --locked python spikes/s13_hand_off.py --idle-limit-minutes 20
+    uv run --locked python spikes/s13_hand_off.py --idle-limit-minutes 20 --current-plugin RELEASE
 
-It does not start while a file under `spikes/` holds an uncommitted change
+`RELEASE` is the plugin's current release, below. It does not start while a file under `spikes/` holds an uncommitted change
 (`hosts_record.require_committed`). It reads the two versions its rows carry, what
 `session-manager-plugin --version` prints and the version in what `ssh -V` prints, and keeps
 nothing else of what the two programs write. It launches two small hosts, host 1 in seat 1 and
@@ -176,12 +180,20 @@ is true in the three runs and false when it is false in one, and the run passes 
 is true, fails when both are false, and is otherwise pending, with the reason `not measured`.
 The record's verdict follows from the four runs.
 
+The pass condition also names the current plugin, and no script can tell which release that is.
+The owner reads it in AWS's release history of the plugin on the day of a run and gives it to
+the run, of either kind, with `--current-plugin`: the run then holds the row
+`plugin_is_current_release`, true when its plugin's version is that release and false
+otherwise, and without it prints the row as not tried. No run's own verdict reads that row. The
+run `ACROSS` does (`Together.needs`): while it is not true in each of the three runs, three runs
+that agree on a form are pending together, with the reason `NOT_CURRENT`, and so is the record.
+
 **The client run.** What IAM refuses and what a signed address opens are the service's answers,
 whatever system asks: the run `linux` tries them once. What the client's system can change is
 whether the plugin and that system's OpenSSH connect. On a macOS or a Windows machine the owner
 runs, from a checkout and with the same credentials and fixture:
 
-    uv run --locked python spikes/s13_hand_off.py client
+    uv run --locked python spikes/s13_hand_off.py client --current-plugin RELEASE
 
 It starts as the run `linux` does, from committed spikes, and on those two systems only: on
 Linux the run `linux` holds its cases, and on any other there is no run to take (`NOT_CLIENT`).
@@ -230,16 +242,20 @@ alias and asks whether the editor showed the host's files: `yes` or `no` is the 
 `editor_over_ssh`, `skip` records nothing, and any other answer is asked again. It then removes
 the file and the hand-off file, also after an error or a signal, and ends as any client run.
 Windows refuses to remove a file that a program still holds open, and to rename over one: the
-removal is tried again for a few seconds (`removed`), as is the proxy's rename of a known-hosts
-file that another connection's `ssh` is reading (`write_known_hosts`). A file the run could not
-remove is named in the sentence `EDITOR_LEFT`, and the run exits with 1. The
+proxy's rename of a known-hosts file that another connection's `ssh` is reading is tried again
+for a few seconds (`write_known_hosts`), and so is the removal (`removed`), which on Windows
+then goes on for as long as a program holds the file, once the sentence `EDITOR_HELD` has said
+what the run waits for: the file is removed when the editor lets it go, before the run ends. A
+signal ends that wait as it ends a run. A file the run could not remove, for another reason or
+because its wait was ended, is named in the sentence `EDITOR_LEFT`, and the run does not exit
+with 0. The
 file names no session, no credential and no host: it names files of the run's folder. A file
 that is already there is the owner's: the run does not start (`EDITOR_FILE`).
 
 A run prints, besides what the mechanism prints, a line for each case: its row's name, its
 labels and its value, which are of fixed lists, and numbers. And fixed sentences of its own:
 whether `scp` copied, how many sessions it ended, the verdict, where it recorded, and, for the
-editor, the alias, what to do, the question and `EDITOR_LEFT`.
+editor, the alias, what to do, the question, `EDITOR_HELD` and `EDITOR_LEFT`.
 """
 
 from __future__ import annotations
@@ -352,9 +368,11 @@ WINDOWS_NULL = "NUL"
 SSH_START = b"SSH-"
 RELAY_BYTES = 1 << 16
 # How often a rename over a file, or the removal of one, is tried while Windows refuses it because
-# another program holds the file open, and the seconds between two tries.
+# another program holds the file open, and the seconds between two tries. A removal that Windows
+# still refuses then is tried on, every `HELD_OPEN_WAIT` seconds, until the file is let go.
 HELD_OPEN_TRIES = 30
 HELD_OPEN_EVERY = 0.1
+HELD_OPEN_WAIT = 1.0
 
 # Where the plugin reads its logging configuration, on Linux and on macOS (its source, E37).
 PLUGIN_LOGGING = Path("/usr/local/sessionmanagerplugin/seelog.xml")
@@ -374,6 +392,8 @@ USAGE = (
     "s13_hand_off takes the account's idle limit for sessions, a whole number of minutes from 1 to"
     " 60, with --idle-limit-minutes, for the run linux, or the word client, alone or with --editor"
     " and the name of a file, for the client run: run it with one of the two, or with --help."
+    " Either run also takes the plugin's current release, four numbers between dots, with"
+    " --current-plugin."
 )
 
 
@@ -419,7 +439,8 @@ class NotPushed(Exception):
 
 
 class PluginLogs(Exception):
-    """The plugin has a logging configuration when a run starts: the run starts no session."""
+    """The plugin has a logging configuration, when a run starts or when a proxy is about to start
+    it: no session is started."""
 
 
 # The three systems.
@@ -534,22 +555,27 @@ def plugin_environment(own: Mapping[str, str], credentials: Credentials, keys: M
 # The plugin's own log.
 
 
-def plugin_logging(platform: str = sys.platform) -> list[Path]:
+def plugin_logging(platform: str = sys.platform, plugin: str | None = None) -> list[Path]:
     """Where the plugin of a system reads its logging configuration: one file on Linux and on
-    macOS, and on Windows the two of `SEELOG`, beside the plugin the `PATH` holds and in the
-    installer's folder."""
+    macOS, and on Windows the two of `SEELOG`, beside the plugin and in the installer's folder.
+    `plugin` is the program that is asked about, as `program` found it: the one the `PATH` holds
+    at this moment unless given. Windows' plugin looks beside the file it runs from, so a plugin
+    that is a link is also looked beside where the link leads."""
     if system_of(platform) != WINDOWS:
         return [PLUGIN_LOGGING]
-    plugin, programs = Path(program(hosts_fixture.PLUGIN, platform)), os.environ.get(PROGRAM_FILES)
-    beside = [plugin.with_name(SEELOG)] if plugin.is_absolute() else []
+    found = Path(program(hosts_fixture.PLUGIN, platform) if plugin is None else plugin)
+    programs, beside = os.environ.get(PROGRAM_FILES), []
+    if found.is_absolute():
+        beside = list(dict.fromkeys(place.with_name(SEELOG) for place in (found, Path(os.path.realpath(found)))))
     return [*beside, *([Path(programs, *PLUGIN_FOLDER, SEELOG)] if programs else [])]
 
 
-def plugin_logs(platform: str = sys.platform) -> bool:
-    """Whether the plugin has a logging configuration at this moment, and so may write a session's
+def plugin_logs(platform: str = sys.platform, plugin: str | None = None) -> bool:
+    """Whether a plugin has a logging configuration at this moment, and so may write a session's
     address to a log. Whatever the file holds, and whatever it is: with no file there is no log.
-    A run asks once, before its first session."""
-    return any(os.path.lexists(place) for place in plugin_logging(platform))
+    A run asks once, before its first session, of the plugin its own `PATH` holds, and each proxy
+    asks again of the plugin it is about to start (`hand`)."""
+    return any(os.path.lexists(place) for place in plugin_logging(platform, plugin))
 
 
 # The proxy.
@@ -652,7 +678,15 @@ def hand(
     command line and its environment. `session` is the SDK's session of the owner's credentials,
     the default chain's unless given. A hand-off file that holds a session, one the script started
     itself for a case of the run, has the second step done: the plugin is given that session as
-    it is."""
+    it is.
+
+    Before the first step the proxy finds the plugin it will start, on the `PATH` of its own
+    environment, which is the editor's when an editor starts `ssh`, and looks for that plugin's
+    logging configuration: with one there it raises `PluginLogs`, with no key pushed and no
+    session started. The plugin it starts is the one it looked at, by its whole path."""
+    plugin = program(hosts_fixture.PLUGIN, platform)
+    if plugin_logs(platform, plugin):
+        raise PluginLogs
     session = hosts_fixture.default_session() if session is None else session
     clients = hosts_fixture.connect(session)
     form, credentials, keys = Form(given["form"]), Credentials(given["credentials"]), given["keys"]
@@ -678,7 +712,7 @@ def hand(
             document=given["document"],
             parameters=given["parameters"],
         )
-    command = [program(hosts_fixture.PLUGIN, platform), hosts_fixture.session_of(answer), region]
+    command = [plugin, hosts_fixture.session_of(answer), region]
 
     write_known_hosts(Path(given["known_hosts"]), given["host_key"])
     return [*command, hosts_fixture.START_SESSION], environment
@@ -1324,6 +1358,8 @@ SECONDS_UNTIL_CLOSED, CLOSED = "seconds_until_closed_after_host_end", "closed_af
 IDLE_LIMIT = "idle_limit_minutes"
 MEETS = "form_meets_its_row"
 EDITOR = "editor_over_ssh"
+# Whether the run's plugin was AWS's current release on the day of the run, as the owner gave it.
+CURRENT = "plugin_is_current_release"
 
 # The label of each form, and of the two documents a connection is tried with.
 FORMS = {Form.UNSIGNED: "unsigned", Form.SIGNED_ADDRESS: "form-1", Form.SESSION_CREDENTIALS: "form-2"}
@@ -1444,6 +1480,9 @@ END_EVERY = 2.0
 
 NOT_MEASURED = "not measured"
 NOT_TAKEN = "not taken yet"
+# What the run of the three systems is pending for while a run of the three does not say that its
+# plugin was the current release.
+NOT_CURRENT = "the plugin is not confirmed as the current release"
 NOT_TRIED = "not tried"
 COPIED, NOT_COPIED = "copied", "not copied"
 NO_HOSTS = "The two hosts did not both start and enrol: no case is tried."
@@ -1473,6 +1512,10 @@ EDITOR_LEFT = (
     "The file named with --editor could not be removed, or the file of the run's temporary folder"
     " that its stanza names: close the editor and remove the file named with --editor."
 )
+EDITOR_HELD = (
+    "A program still holds a file of the editor's trial open, and Windows removes no such file:"
+    " close the editor. The run waits until the file can be removed; interrupt it to stop."
+)
 ANSWERS: Mapping[str, bool | None] = {"yes": True, "no": False, "skip": None}
 NOT_WRITTEN = "the record could not be written"
 
@@ -1487,11 +1530,12 @@ DECLARED = Spike(
         "action": ACTIONS,
     },
     patterns={"plugin": PLUGIN_VERSION, "openssh": OPENSSH_VERSION},
-    reasons=(NOT_MEASURED, NOT_TAKEN),
+    reasons=(NOT_MEASURED, NOT_TAKEN, NOT_CURRENT),
     # The three runs of the pass condition, whichever is recorded first.
     awaited=dict.fromkeys((RUN, *OTHER_RUNS), NOT_TAKEN),
-    # What the pass condition asks of the three together: one form that meets its row in each.
-    together=Together(ACROSS, MEETS, "form", (FORM_1, FORM_2), NOT_MEASURED),
+    # What the pass condition asks of the three together: one form that meets its row in each,
+    # and in each the plugin's current release.
+    together=Together(ACROSS, MEETS, "form", (FORM_1, FORM_2), NOT_MEASURED, needs={CURRENT: NOT_CURRENT}),
 )
 
 # What each form's row of section 6.2 needs of the run: a row by its name and its labels, and
@@ -1641,18 +1685,33 @@ def fetch(port: int, size: int) -> bytes:
     return fetched
 
 
-def removed(path: Path, sleep: Callable[[float], object]) -> bool:
-    """Remove a file, and say whether it is gone. Windows refuses while another program holds the
-    file open: the removal is tried again, `HELD_OPEN_TRIES` times at most."""
-    for tried in range(HELD_OPEN_TRIES):
-        if tried:
-            sleep(HELD_OPEN_EVERY)
+def removed(path: Path, sleep: Callable[[float], object], platform: str = sys.platform) -> bool:
+    """Remove a file, and say whether it is gone. A removal that is refused is tried again,
+    `HELD_OPEN_TRIES` times, a few seconds in all. Windows refuses while another program holds
+    the file open, an editor that is closing, say, and says so as a permission it does not give:
+    there the removal is tried on after those seconds, every `HELD_OPEN_WAIT` seconds and for as
+    long as it is refused so, once the sentence `EDITOR_HELD` has told the owner what the run
+    waits for. Only a signal ends that wait, as it ends a run. Any other refusal, and any on
+    another system, where no program's hold stops a removal, is final after the first tries."""
+    waits, tried = system_of(platform) == WINDOWS, 0
+    while True:
         try:
             path.unlink(missing_ok=True)
+        except PermissionError:
+            held = waits
         except OSError:
+            held = False
+        else:
+            return True
+        tried += 1
+        if tried < HELD_OPEN_TRIES:
+            sleep(HELD_OPEN_EVERY)
             continue
-        return True
-    return False
+        if not held:
+            return False
+        if tried == HELD_OPEN_TRIES:
+            say(EDITOR_HELD)
+        sleep(HELD_OPEN_WAIT)
 
 
 @dataclass
@@ -2054,8 +2113,10 @@ class Cases:
         the owner then still sees what the editor does, and answers. It prints the alias, and asks
         whether the editor showed the host's files until the answer is yes, no or skip: a row for
         yes or no, none for skip or for an input that has ended. Whatever ends the wait, a signal
-        too, the file is removed, and the hand-off file of the stanza with it (`removed`): nothing
-        opens the host through it after. One that could not be removed is said, with `EDITOR_LEFT`."""
+        too, the hand-off file of the stanza is removed, and the file with it (`removed`): nothing
+        opens the host through it after. On Windows the run waits for a file that a program still
+        holds open. One that could not be removed, or whose wait a signal ended, is said, with
+        `EDITOR_LEFT`."""
         how = self._how(next(tried for tried in self.connections if tried[0] is not Form.UNSIGNED))
         written = self.run.stanza(self.hosts[0], self.keys[0], **how)
         if written is None:
@@ -2075,10 +2136,17 @@ class Cases:
             say(EDITOR_HOW)
             answer = answered(ask)
         finally:
-            gone = [removed(path, self.sleep) for path in ([file] if made else []) + [hand_off]]
-            if not all(gone):
-                self.left = True
-                say(EDITOR_LEFT)
+            # The hand-off file first: without it the stanza opens nothing.
+            gone: list[bool] = []
+            leave = [hand_off, *([file] if made else [])]
+            try:
+                for path in leave:
+                    gone.append(removed(path, self.sleep, self.run.platform))
+            finally:
+                # Also when a signal ended the wait for a file that a program still holds.
+                if gone != [True] * len(leave):
+                    self.left = True
+                    say(EDITOR_LEFT)
         if answer is not None:
             self._row(EDITOR, answer, form=FORMS[how["form"]])
 
@@ -2113,7 +2181,19 @@ def minutes(given: str) -> int:
     return int(given)
 
 
+def release(given: str) -> str:
+    """The plugin's current release, as AWS's release history names one: four numbers."""
+    if not (given.isascii() and re.fullmatch(PLUGIN_VERSION, given)):
+        raise ValueError
+    return given
+
+
 def arguments(argv: Sequence[str]) -> argparse.Namespace:
+    current = (
+        "the current release of session-manager-plugin today, as AWS's release history of the"
+        " plugin names it: the run records whether its plugin is that release, and S13 does"
+        " not pass without it"
+    )
     parser = Parser(
         prog=NAME,
         description=(
@@ -2130,6 +2210,7 @@ def arguments(argv: Sequence[str]) -> argparse.Namespace:
         metavar="MINUTES",
         help="the account's idle limit for sessions, as its session preferences give it",
     )
+    parser.add_argument("--current-plugin", type=release, metavar="RELEASE", help=current)
     commands = parser.add_subparsers(dest="command", metavar="{client,proxy}")
     taken = commands.add_parser(
         CLIENT,
@@ -2150,11 +2231,15 @@ def arguments(argv: Sequence[str]) -> argparse.Namespace:
             " file, waits for your answer, and removes the file"
         ),
     )
+    # Given after the word too: what was given before it then stands.
+    taken.add_argument("--current-plugin", type=release, metavar="RELEASE", default=argparse.SUPPRESS, help=current)
     relay = commands.add_parser(PROXY_WORD, help="what ssh runs as its proxy command, with a connection's hand-off file")
     relay.add_argument("hand_off", type=Path, help="the file a connection of this script wrote for its proxy")
     given = parser.parse_args(argv)
-    # The idle limit is the run linux's, and it alone needs it.
+    # The idle limit is the run linux's, and it alone needs it. The proxy takes no release.
     if (given.command is None) is (given.idle_limit_minutes is None):
+        parser.error("")
+    if given.command == PROXY_WORD and given.current_plugin is not None:
         parser.error("")
     return given
 
@@ -2164,6 +2249,7 @@ def take(
     *,
     idle_limit: int | None = None,
     editor: Path | None = None,
+    current: str | None = None,
     platform: str,
     checkout: Path,
     session: Any,
@@ -2172,7 +2258,9 @@ def take(
     ask: Callable[[str], str],
 ) -> int:
     """Take the run of a system and record it under the system's name: the run `linux`, with the
-    account's idle limit, or a client run, with the file of `--editor` if the owner named one. 0
+    account's idle limit, or a client run, with the file of `--editor` if the owner named one.
+    `current` is the plugin's current release, if the owner gave it: the run then holds the row
+    `plugin_is_current_release`, which its own verdict does not read. 0
     when it passed and every host and session was ended, 1 when it failed, is pending or left a
     host, a session or the editor's file, 2 when the script did not start or the record refused the run, and 128
     plus the signal's number for a run that was interrupted."""
@@ -2192,6 +2280,11 @@ def take(
                 say(NO_VERSIONS)
                 return 2
             cases = Cases(run, {"system": system, **labels}, clock, sleep)
+            # Whether the plugin that runs is the release the owner gave as the current one.
+            if current is None:
+                cases._not_tried(CURRENT)
+            else:
+                cases._row(CURRENT, labels["plugin"] == current)
             if client:
                 cases.seats, cases.connections, cases.only = SEATS[:1], CLIENT_CONNECTIONS, CLIENT_CASES
             try:
@@ -2273,6 +2366,7 @@ def main(
         system,
         idle_limit=given.idle_limit_minutes,
         editor=editor,
+        current=given.current_plugin,
         platform=platform,
         checkout=checkout,
         session=session,

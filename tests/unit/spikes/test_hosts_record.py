@@ -331,6 +331,38 @@ def test_runs_that_each_passed_pass_together_only_when_they_agree(checkout: Path
     assert path.read_bytes() == written
 
 
+def test_runs_that_agree_pass_together_only_once_each_holds_the_rows_they_also_need(checkout: Path) -> None:
+    # S13's pass condition also asks for the plugin's current release, which no run's own verdict
+    # reads: the three runs pass together only once each of them says so.
+    systems = ("linux", "macos", "windows")
+    asked = Together("three-systems", "meets", "form", ("1", "2"), NOT_FINISHED, needs={"current": NOT_AT_HAND})
+    spike = replace(SPIKE, awaited=dict.fromkeys(systems, NOT_AT_HAND), together=asked)
+
+    def take(system: str, met: bool, current: bool | None) -> tuple[str, tuple[str, str | None], dict[str, bool]]:
+        rows = [Row("meets", met, labels={"form": "1"}), Row("meets", False, labels={"form": "2"})]
+        rows += [] if current is None else [Row("current", current)]
+        record = record_of(record_run(spike, system, "pass" if met else "fail", rows, checkout=checkout))
+        runs = {run["run"]: (run["verdict"], run.get("reason")) for run in record["runs"]}
+        said = {row["name"]: row["value"] for row in rows_of(record, "three-systems") if row["labels"].get("form") != "2"}
+        return record["verdict"], runs["three-systems"], said
+
+    # One form met its row in the three runs, and none of them says that its plugin was current.
+    take("linux", True, None)
+    take("macos", True, True)
+    assert take("windows", True, True) == ("pending", ("pending", NOT_AT_HAND), {"meets": True})
+    # A run whose plugin was not the current release: the three still do not pass together.
+    assert take("linux", True, False) == ("pending", ("pending", NOT_AT_HAND), {"meets": True, "current": False})
+    # Each run says so: they pass together, and the record with them.
+    assert take("linux", True, True) == ("pass", ("pass", None), {"meets": True, "current": True})
+    # A form that failed fails the runs together, whatever the plugin was.
+    assert take("macos", False, None)[1] == ("fail", None)
+
+    # A row that is also needed is another row than the one asked, with a reason the spike declares.
+    for needs in ({"meets": NOT_AT_HAND}, {"current": "ssh: connection refused"}, {"Not a name": NOT_AT_HAND}):
+        with pytest.raises(Refused):
+            record_run(replace(spike, together=replace(asked, needs=needs)), "linux", "pass", checkout=checkout)
+
+
 @pytest.mark.parametrize("folder", ["spikes", "docs"])
 @pytest.mark.parametrize("change", ["modified", "staged", "untracked", "ignored", "unseen", "orphan", "other"])
 def test_uncommitted_spikes_are_refused(checkout: Path, folder: str, change: str) -> None:

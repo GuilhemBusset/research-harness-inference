@@ -111,8 +111,10 @@ REPO = Path(__file__).resolve().parents[3]
 WORLD = "RHI_TEST_WORLD"
 # The variable in which the stand-in `ssh` names its known-hosts file to what its proxy command starts.
 KNOWN_HOSTS = "RHI_TEST_KNOWN_HOSTS"
-# The variable that tells the proxy's process the platform a test gives, when it gives one.
+# The variable that tells the proxy's process the platform a test gives, when it gives one, and
+# the one that tells it where this machine's plugin reads its logging configuration.
 PLATFORM = "RHI_TEST_PLATFORM"
+PLUGIN_LOGGING = "RHI_TEST_PLUGIN_LOGGING"
 SWITCH = "SSM_PLUGIN_SKIP_CLIENT_CONFIGURE"
 # Where git is on the machine, before a `World` makes its folder the whole `PATH`.
 GIT = shutil.which("git")
@@ -402,6 +404,7 @@ else:
 PROXY = """
 import os
 import sys
+from pathlib import Path
 
 sys.path[:0] = {paths!r}
 
@@ -409,6 +412,7 @@ import s13_hand_off
 import test_s13
 
 platform = os.environ.get("RHI_TEST_PLATFORM", sys.platform)
+s13_hand_off.PLUGIN_LOGGING = Path(os.environ["RHI_TEST_PLUGIN_LOGGING"])
 sys.exit(s13_hand_off.main(sys.argv[1:], session=test_s13.Account(), platform=platform))
 """
 
@@ -639,6 +643,7 @@ class World:
         monkeypatch.setenv("PATH", str(folder / "programs"))
         monkeypatch.setenv("HOME", str(folder / "home"))
         monkeypatch.setenv(PLATFORM, platform)
+        monkeypatch.setenv(PLUGIN_LOGGING, str(self.logging))
         for name, value in MACHINE.items():
             monkeypatch.setenv(name, value)
         behaviour = {
@@ -1043,6 +1048,49 @@ def test_a_run_refuses_while_the_plugin_has_a_logging_configuration(
     hosts_fixture.require_programs()
 
 
+@pytest.mark.parametrize("platform", ["win32", "darwin"])
+def test_a_proxy_starts_no_plugin_that_has_a_logging_configuration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
+    # An editor starts `ssh`, and with it the proxy, in an environment of its own: the plugin its
+    # `PATH` holds may be another than the one the run looked at when it started. The proxy looks
+    # at the plugin it is about to start, before it pushes a key or starts a session.
+    world = World(tmp_path, monkeypatch, platform=platform)
+    programs, started = tmp_path / "editor-programs", tmp_path / "started"
+    programs.mkdir()
+    plugin = programs / (f"{hosts_fixture.PLUGIN}.exe" if platform == "win32" else hosts_fixture.PLUGIN)
+    plugin.write_text(f"#!/bin/sh\necho \"$1\" >> '{started}'\n")
+    plugin.chmod(0o755)
+    # On Windows the plugin reads the file beside itself, on macOS the one of its install.
+    configuration = programs / "seelog.xml" if platform == "win32" else world.logging
+    with s13_hand_off.Run(session=world.account, platform=platform) as run:
+        written = run.stanza(run.launch(), HOST_KEY, form=Form.SIGNED_ADDRESS)
+        assert written is not None
+        environment = os.environ | {"PATH": f"{programs}{os.pathsep}{os.environ['PATH']}"}
+        before = len(world.log())
+
+        def proxied() -> int:
+            ran = subprocess.run(
+                [*s13_hand_off.PROXY, str(written[1])],
+                env=environment,
+                input=b"",
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            assert not ran.stdout and not ran.stderr
+            return ran.returncode
+
+        configuration.write_text('<seelog minlevel="info"/>')
+        assert proxied() == 1
+        assert world.log()[before:] == [] and not started.exists()
+        # With no such file, that plugin is the one the proxy starts, with the session.
+        configuration.unlink()
+        assert proxied() == 0
+        assert [line["by"] for line in world.log()[before:]] == ["push", "start"]
+        assert SESSION["SessionId"] in started.read_text()
+
+
 def test_nothing_identifying_is_printed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
@@ -1345,6 +1393,7 @@ def own_lines(taken: Taken) -> list[str]:
         *(f"not started: {refusal}" for refusal in (s13_hand_off.NOT_CLIENT, s13_hand_off.EDITOR_FILE)),
         s13_hand_off.EDITOR_ALIAS.format(alias="rhi-host"),
         s13_hand_off.EDITOR_HOW,
+        s13_hand_off.EDITOR_HELD,
         s13_hand_off.EDITOR_LEFT,
     }
     assert not [
@@ -1922,8 +1971,15 @@ def test_help_needs_no_credentials(tmp_path: Path) -> None:
     assert "S13" in asked.stdout
 
     # An argument it does not take is refused in a sentence that does not repeat it, and so is a
-    # run that is given no idle limit, or one the account cannot have.
-    for given in (["--host", PUBLIC_ADDRESS], [], ["--idle-limit-minutes", "61"]):
+    # run that is given no idle limit, or one the account cannot have, or a release of the plugin
+    # that is not four numbers, and a proxy that is given one.
+    for given in (
+        ["--host", PUBLIC_ADDRESS],
+        [],
+        ["--idle-limit-minutes", "61"],
+        ["client", "--current-plugin", "the latest"],
+        ["--current-plugin", "1.2.764.0", "proxy", str(tmp_path / "hand-off-1")],
+    ):
         refused = run(*given)
         assert (refused.returncode, refused.stdout, refused.stderr) == (2, "", f"{s13_hand_off.USAGE}\n")
 
@@ -2275,58 +2331,86 @@ def test_the_editor_is_tried_when_no_form_connected(
     assert not file.exists() and not list(world.temporary.iterdir())
 
 
-@pytest.mark.parametrize("let_go", [True, False])
+@pytest.mark.parametrize(
+    ("platform", "held", "status", "left"),
+    [
+        # Let go at once, after the seconds of the first tries, never, and, on a system where no
+        # program's hold stops a removal, a refusal that is no hold.
+        ("win32", 0.15, 0, False),
+        ("win32", 3.2, 0, False),
+        ("win32", None, 128 + signal.SIGINT, True),
+        ("darwin", None, 1, True),
+    ],
+)
 def test_the_editor_s_file_is_removed_once_it_is_let_go(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, take: Callable[..., Taken], let_go: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    take: Callable[..., Taken],
+    platform: str,
+    held: float | None,
+    status: int,
+    left: bool,
 ) -> None:
     # Windows refuses to remove a file that a program still holds open, as an editor that is
-    # closing may: the run tries again, and says so when the file is still there at its end.
-    world = World(tmp_path, monkeypatch, platform="win32")
+    # closing may: the run waits for the file, however long, and removes it before it ends.
+    world = World(tmp_path, monkeypatch, platform=platform)
     file = tmp_path / "home" / "editor-config"
-    unlink, refused = Path.unlink, [0]
+    clock = Clock(world.state, [])
+    unlink, answered_at = Path.unlink, [0.0]
 
     def held_open(path: Path, *arguments: Any, **more: Any) -> None:
-        if path == file and (refused[0] < 2 or not let_go):
-            refused[0] += 1
+        if path == file and (held is None or clock.now < answered_at[0] + held):
+            if platform == "win32" and clock.now > answered_at[0] + 60:
+                # The owner gives up on a file that is never let go.
+                send(signal.SIGINT)
             raise PermissionError(13, MESSAGE)
         unlink(path, *arguments, **more)
 
     def ask(_question: str) -> str:
+        answered_at[0] = clock.now
         monkeypatch.setattr(Path, "unlink", held_open)
         return "yes"
 
-    taken = take(world, Clock(world.state, []), None, "client", "--editor", str(file), ask=ask)
+    taken = take(world, clock, None, "client", "--editor", str(file), ask=ask)
     monkeypatch.setattr(Path, "unlink", unlink)
     printed = own_lines(taken)
-    assert (taken.run.verdict, values(taken.run.rows, "editor_over_ssh", "form")) == ("pass", {("form-1",): True})
+    assert (taken.status, file.exists()) == (status, left), taken.printed
     assert not list(world.temporary.iterdir()) and not world.account.ec2.alive()
-    if let_go:
-        assert (refused[0], taken.status, file.exists()) == (2, 0, False)
-        assert s13_hand_off.EDITOR_LEFT not in printed
+    # The run says what it waits for once the first tries are over, and what it left.
+    assert (s13_hand_off.EDITOR_HELD in printed) == (platform == "win32" and held != 0.15)
+    assert (s13_hand_off.EDITOR_LEFT in printed) == left
+    if status > 128:
+        # A run that was interrupted records nothing.
+        assert not taken.given
     else:
-        # The run says that it left the file, and its exit says that something was left.
-        assert (taken.status, file.exists()) == (1, True)
-        assert s13_hand_off.EDITOR_LEFT in printed
+        assert (taken.run.verdict, values(taken.run.rows, "editor_over_ssh", "form")) == ("pass", {("form-1",): True})
 
 
-def test_the_three_runs_pass_together_only_with_one_form(
+def test_the_three_runs_pass_together_only_with_one_form_and_the_current_plugin(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, checkout: Path, take: Callable[..., Taken]
 ) -> None:
-    # S13 passes when one form meets its row on the three systems. Each run says so for its own
-    # system, and the record's run `three-systems` for the three, from their rows.
-    def taken_on(platform: str, *closed: str) -> dict[str, Any]:
+    # S13 passes when one form meets its row on the three systems with the current plugin. Each
+    # run says so for its own system, and the record's run `three-systems` for the three, from
+    # their rows. The stand-in plugin is of the release 1.2.764.0.
+    def taken_on(platform: str, *closed: str, current: str | None = "1.2.764.0") -> dict[str, Any]:
         world = World(tmp_path, monkeypatch, platform=platform, closed=list(closed))
-        arguments = [] if platform == "linux" else ["client"]
+        arguments = ["--idle-limit-minutes", "20"] if platform == "linux" else ["client"]
+        arguments += ["--current-plugin", current] if current else []
         taken = take(world, Clock(world.state, [None, 45.0]), checkout, *arguments)
+        # The run's own verdict reads its cases, whatever the plugin's release.
         assert taken.status == 0, taken.printed
+        own_lines(taken)
         record, _ = hosts_record._FORMAT.read((checkout / s13_hand_off.RECORD).read_text(encoding="utf-8"))
         return record
 
-    def together(record: dict[str, Any]) -> tuple[str, dict[Any, Any]]:
+    def together(record: dict[str, Any]) -> tuple[str, str | None, dict[Any, Any], bool | None]:
         (run,) = (run for run in record["runs"] if run["run"] == "three-systems")
         rows = [row for row in record["rows"] if row["labels"]["run"] == "three-systems"]
-        assert all(set(row["labels"]) == {"run", "form"} for row in rows)
-        return run["verdict"], values(rows, "form_meets_its_row", "form")
+        forms = [row for row in rows if row["name"] == "form_meets_its_row"]
+        (*_, current) = (None, *(row["value"] for row in rows if row not in forms))
+        assert all(set(row["labels"]) == {"run", "form"} for row in forms)
+        assert {row["name"] for row in rows} <= {"form_meets_its_row", "plugin_is_current_release"}
+        return run["verdict"], run.get("reason"), values(forms, "form_meets_its_row", "form"), current
 
     # A service closed to form 2's credentials on Linux and to form 1's address on macOS, and open
     # to both on Windows: each run passes, with a form of its own.
@@ -2344,11 +2428,31 @@ def test_the_three_runs_pass_together_only_with_one_form(
         ("form-1", "windows"): True,
         ("form-2", "windows"): True,
     }
+    # Each run says that its plugin was the release the owner gave, in a row with the run's labels.
+    assert values(met, "plugin_is_current_release", "system", "plugin") == {
+        (system, "1.2.764.0"): True for system in systems
+    }
     # No form met its row on the three: the three runs fail together, and the record with them.
-    assert together(record) == ("fail", {("form-1",): False, ("form-2",): False})
+    assert together(record) == ("fail", None, {("form-1",): False, ("form-2",): False}, True)
     assert record["verdict"] == "fail"
 
     # The run `macos` taken again, with form 1 open: form 1 met its row on the three.
     record = taken_on("darwin")
-    assert together(record) == ("pass", {("form-1",): True, ("form-2",): False})
+    assert together(record) == ("pass", None, {("form-1",): True, ("form-2",): False}, True)
     assert record["verdict"] == "pass"
+
+    # A run that was not given the plugin's current release passes on its own cases, and the
+    # three do not pass together: the record is pending until a run of that system says it.
+    waiting = ("pending", s13_hand_off.NOT_CURRENT, {("form-1",): True, ("form-2",): False})
+    record = taken_on("win32", current=None)
+    assert {run["run"]: run["verdict"] for run in record["runs"]}["windows"] == "pass"
+    assert (together(record), record["verdict"]) == ((*waiting, None), "pending")
+    # Nor do they with a plugin that AWS had replaced by a later release when the run was taken.
+    record = taken_on("win32", current="1.2.896.0")
+    assert values(record["rows"], "plugin_is_current_release", "run") == {
+        ("linux",): True,
+        ("macos",): True,
+        ("windows",): False,
+        ("three-systems",): False,
+    }
+    assert (together(record), record["verdict"]) == ((*waiting, False), "pending")

@@ -68,6 +68,16 @@ false when it is false in one of them, and has no row otherwise. The run passes 
 one value is true, fails when the row of every value is false, and is pending otherwise. So by
 the README's rule the record passes only when each run passed and they agree on one value.
 
+A pass condition may also ask something of every run that no run's own verdict reads: S13's asks
+for the plugin's current release, which only the owner can say. A `Together` names such rows in
+`needs`, each with the reason the run is pending for while the row is not true in every run the
+spike waits for:
+
+    Together(..., needs={"plugin_is_current_release": "the plugin is not confirmed as the current release"})
+
+The run that would pass is then pending with that reason, and holds the row too, without a label:
+true, false, or no row, by the same rule. A run that fails still fails.
+
 The new record takes the old one's place in one step, so a write that fails leaves the record as
 it was, and one writer at a time holds a record's folder, so two scripts that write at once each
 keep the other's run. On a POSIX system the hold is a lock on the folder itself. Windows has none
@@ -186,13 +196,16 @@ class Together:
     """What a spike's pass condition asks of the runs it waits for together: that the row `row`
     is true in each of them for one of the `values` of the label `label`. `run` is the label of
     the run that says so, which each write makes from the record's rows, and `reason` the one of
-    the spike's reasons it is pending for."""
+    the spike's reasons it is pending for. `needs` are the rows that must also be true in each of
+    those runs before that run passes, each with the one of the spike's reasons it is pending for
+    until then."""
 
     run: str
     row: str
     label: str
     values: Collection[str]
     reason: str
+    needs: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -430,11 +443,11 @@ def _put_run(held: dict[str, Any], table: dict[str, Any], rows: list[dict[str, A
 
 def _asked_together(
     spike: Spike, taken: Collection[str]
-) -> tuple[dict[str, Any], list[str], list[dict[str, Any]]] | None:
+) -> tuple[dict[str, Any], list[str], list[dict[str, Any]], list[tuple[dict[str, Any], dict[str, Any]]]] | None:
     """What a spike asks of its runs together, as plain values: the pending run that says so but
-    for its day and its commit, the labels of the runs it is asked of, and its row for each value
-    of the label, here true. None for a spike that asks nothing, and the refusal of what a
-    record does not hold."""
+    for its day and its commit, the labels of the runs it is asked of, its row for each value
+    of the label, here true, and each row it also needs, here true, with the pending run of its
+    reason. None for a spike that asks nothing, and the refusal of what a record does not hold."""
     asked = spike.together
     if asked is None:
         return None
@@ -446,7 +459,17 @@ def _asked_together(
     rows = _row_tables(spike, pending["run"], [Row(asked.row, True, labels={asked.label: value}) for value in values])
     if not rows:
         raise Refused("what a spike asks of its runs together names the values of a label")
-    return pending, awaited, rows
+    try:
+        needs = dict(asked.needs)
+    except (TypeError, ValueError):
+        raise Refused("the rows a spike also needs of its runs are not names, each with its reason") from None
+    if asked.row in needs:
+        raise Refused("the rows a spike also needs of its runs are other rows than the one it asks of them")
+    also = [
+        (need, _run_table(spike, pending["run"], "pending", why))
+        for need, why in zip(_row_tables(spike, pending["run"], [Row(name, True) for name in needs]), needs.values())
+    ]
+    return pending, awaited, rows, also
 
 
 def _all_true(values: list[Any]) -> bool | None:
@@ -458,11 +481,17 @@ def _all_true(values: list[Any]) -> bool | None:
 
 
 def _said_together(
-    held: Mapping[str, Any], pending: dict[str, Any], awaited: list[str], rows: list[dict[str, Any]]
+    held: Mapping[str, Any],
+    pending: dict[str, Any],
+    awaited: list[str],
+    rows: list[dict[str, Any]],
+    also: list[tuple[dict[str, Any], dict[str, Any]]],
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """The run that says what a record's runs say together, and its rows: for each value of the
     label, true when the row is true in each run asked, false when it is false in one, and no row
-    otherwise. It passes when one is true, fails when each is false, and is pending otherwise."""
+    otherwise. It passes when one is true, fails when each is false, and is pending otherwise.
+    Each row it also needs is judged the same way: a run that would pass is pending, with that
+    row's reason, while one of them is not true."""
 
     def said(row: dict[str, Any], run: str) -> bool | None:
         wanted = row["labels"] | {"run": run}
@@ -482,6 +511,11 @@ def _said_together(
         table = {"run": pending["run"], "verdict": "pass"}
     elif all(value is False for value in met):
         table = {"run": pending["run"], "verdict": "fail"}
+    for need, waiting in also:
+        needed = _all_true([said(need, run) for run in awaited])
+        judged.append((need, needed))
+        if needed is not True and table.get("verdict") == "pass":
+            table = waiting
     return table, [row | {"value": value} for row, value in judged if value is not None]
 
 
