@@ -1,14 +1,20 @@
 """The pipeline's synth step (src/rhi/pipeline/synth.py; system design, section 8.2, step 2): its
-commands in order, the fetched configuration outside the source tree, the import path of the
-tests, and a role that reads the configuration's parameters and nothing else of SSM."""
+commands in order, the fetched configuration outside the source tree, the large host and the four
+workers of the tests, the import path the step sets when the build runs, and a role that reads the
+configuration's parameters and nothing else of SSM."""
 
 from __future__ import annotations
 
+import copy
 import json
+import os
 import re
+import subprocess
 import tomllib
 from pathlib import PurePosixPath
 from typing import Any
+
+import pytest
 
 from rhi import config
 
@@ -19,6 +25,7 @@ IN_ORDER = [
     ("a pinned uv", r"python3 -m pip install uv==\d+\.\d+\.\d+"),
     ("the CDK CLI of the npm lock file", r"npm ci( .*)?"),
     ("the locked environment", r"uv sync --locked"),
+    ("the import path", r'PYTHONPATH="\$\(.*\)" && export PYTHONPATH'),
     ("the configuration fetch", r"uv run --locked python scripts/pipeline/fetch_config\.py"),
     ("the leak check", r"uv run --locked python scripts/pipeline/leak_check\.py"),
     ("synthesis from the fetched file", r"RHI_CONFIG=file node_modules/\.bin/cdk synth --lookups=false"),
@@ -68,10 +75,59 @@ def test_the_fetched_file_is_outside_the_source_tree(templates: dict[str, dict[s
     assert not any("RHI_CONFIG_FILE" in command for command in commands)
 
 
-def test_pythonpath_holds_the_folders_of_pytests_import_path(templates: dict[str, dict[str, Any]]) -> None:
+def build_commands(project: dict[str, Any]) -> list[str]:
+    return json.loads(project["Source"]["BuildSpec"])["phases"]["build"]["commands"]
+
+
+def refuse_an_import_path_in_the_environment(project: dict[str, Any]) -> None:
+    # CDK Pipelines hashes the project into the pipeline: there, an edit of pytest's list changes it.
+    assert "PYTHONPATH" not in environment_of(project)
+
+
+def test_the_synth_project_alone_runs_on_the_large_host(templates: dict[str, dict[str, Any]]) -> None:
+    assert synth_project(templates)["Environment"]["ComputeType"] == "BUILD_GENERAL1_LARGE"
+    hosts = [
+        resource["Properties"]["Environment"]["ComputeType"]
+        for resource in templates[PIPELINE_TEMPLATE]["Resources"].values()
+        if resource["Type"] == "AWS::CodeBuild::Project"
+    ]
+    assert sorted(hosts) == ["BUILD_GENERAL1_LARGE", *["BUILD_GENERAL1_SMALL"] * (len(hosts) - 1)]
+    assert len(hosts) > 1
+
+
+def test_the_tests_run_with_four_workers(templates: dict[str, dict[str, Any]]) -> None:
+    project = synth_project(templates)
+    assert build_commands(project)[-1] == "uv run --locked pytest -n 4 --dist loadfile"
+    # On the command line only: every pytest a test starts would inherit the variable.
+    assert "PYTEST_ADDOPTS" not in json.dumps(project)
+
+
+def test_the_environment_holds_no_import_path(templates: dict[str, dict[str, Any]]) -> None:
+    refuse_an_import_path_in_the_environment(synth_project(templates))
+
+
+def test_an_import_path_in_the_environment_is_refused(templates: dict[str, dict[str, Any]]) -> None:
+    project = copy.deepcopy(synth_project(templates))
+    project["Environment"]["EnvironmentVariables"].append({"Name": "PYTHONPATH", "Type": "PLAINTEXT", "Value": "src"})
+    with pytest.raises(AssertionError):
+        refuse_an_import_path_in_the_environment(project)
+
+
+def test_the_step_sets_pytests_import_path_when_the_build_runs(templates: dict[str, dict[str, Any]]) -> None:
     pyproject = tomllib.loads((config.REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     folders = pyproject["tool"]["pytest"]["ini_options"]["pythonpath"]
-    assert environment_of(synth_project(templates))["PYTHONPATH"].split(":") == folders
+    [command] = [command for command in build_commands(synth_project(templates)) if "export PYTHONPATH" in command]
+    # The step's own command, in the checkout, in a shell with no PYTHONPATH: what a command after
+    # it inherits.
+    shell = subprocess.run(
+        ["sh", "-c", f"{command}\nsh -c 'printf %s \"$PYTHONPATH\"'"],
+        cwd=config.REPO_ROOT,
+        env={name: value for name, value in os.environ.items() if name != "PYTHONPATH"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert shell.stdout.split(":") == folders
 
 
 def test_the_synth_role_reads_the_configuration_by_its_path(templates: dict[str, dict[str, Any]]) -> None:

@@ -4,12 +4,14 @@ The synth step is the one place that knows the real configuration. In this order
 
 1. installs a pinned uv and the CDK CLI of `package-lock.json`;
 2. runs `uv sync --locked`;
-3. fetches the configuration from SSM into the file RHI_CONFIG_FILE names
+3. puts the folders of pytest's import path in PYTHONPATH, for every command that follows;
+4. fetches the configuration from SSM into the file RHI_CONFIG_FILE names
    (`scripts/pipeline/fetch_config.py`);
-4. runs the leak check: no value of a private key of that configuration is in the source tree
+5. runs the leak check: no value of a private key of that configuration is in the source tree
    (`scripts/pipeline/leak_check.py`; section 10);
-5. synthesizes with lookups off, from that file (`RHI_CONFIG=file`), bundling the functions;
-6. runs the tests, which read the example configuration whatever the environment.
+6. synthesizes with lookups off, from that file (`RHI_CONFIG=file`), bundling the functions;
+7. runs the tests, with four workers, which read the example configuration whatever the
+   environment.
 
 **The fetched file is outside the source tree.** The source the pipeline hands CodeBuild has no
 `.git`, so the leak check cannot tell an untracked file from a tracked one, and would find a file
@@ -20,10 +22,20 @@ some read the tree through git (the hygiene scan of the repository, for one). Be
 makes the checkout one, with no commit: git then lists every file of the source as untracked, and
 leaves out what `.gitignore` names, which is what the build added.
 
-**The import path.** The project is not installed, so a script sees only its own folder. Every
-command gets the folders `pyproject.toml` puts on pytest's import path in PYTHONPATH, read when
-the app synthesizes, as `app.py` puts them on its own path. They are relative to the checkout,
-the folder every command of the step runs in.
+**The import path.** The project is not installed, so a script sees only its own folder. A
+command of the step exports PYTHONPATH for those after it: the folders `pyproject.toml` puts on
+pytest's import path, as `app.py` puts them on its own path. They are relative to the checkout,
+the folder every command of the step runs in. The command reads the list when the build runs, so
+its text is the same whatever the list holds. The variable is not in the project's environment:
+the step runs before the self-update, and CDK Pipelines puts a hash of such a project in its
+action's configuration. With the variable there, an edit of the list changed the pipeline, and
+the merge that carried it restarted its execution (section 8.2, step 3).
+
+**Four workers, on the large host.** Run one at a time, the tests take most of the step's time
+and outgrow the memory of CodeBuild's small host. The step's project runs on the large one
+(8 vCPUs, 15 GB), and pytest runs four workers, each test file on one of them. The workers are on
+the command line, not in PYTEST_ADDOPTS, which every pytest a test starts would inherit. The other
+projects of the pipeline keep the small host.
 
 **The role** may read the parameters under the configuration prefix and nothing else of SSM, and
 no secret: `tests/policy/test_pipeline.py` holds it to that.
@@ -38,6 +50,7 @@ import tomllib
 from pathlib import Path
 
 import aws_cdk as cdk
+from aws_cdk import aws_codebuild as codebuild
 from aws_cdk import aws_iam as iam
 from aws_cdk import pipelines
 
@@ -49,14 +62,25 @@ UV_VERSION = "0.11.28"
 # checkout, which CodeBuild places under its own source folder.
 CONFIG_FILE = "/tmp/rhi-config.toml"
 
+# Prints the folders of pytest's import path, joined as PYTHONPATH wants them. It runs in the
+# checkout, when the build runs: its text names no folder of the list.
+PRINT_IMPORT_PATH = (
+    'import tomllib; settings = tomllib.load(open("pyproject.toml", "rb"))["tool"]["pytest"]["ini_options"]; '
+    'print(":".join(settings["pythonpath"]))'
+)
+
 INSTALL_COMMANDS = [f"python3 -m pip install uv=={UV_VERSION}", "npm ci --ignore-scripts"]
 COMMANDS = [
     "uv sync --locked",
+    # The assignment first, on its own: it fails the build when the list cannot be read, which
+    # `export NAME="$(...)"` would not. The build specification's commands share one shell, so the
+    # export holds for those below.
+    f"PYTHONPATH=\"$(uv run --locked python -c '{PRINT_IMPORT_PATH}')\" && export PYTHONPATH",
     "uv run --locked python scripts/pipeline/fetch_config.py",
     "uv run --locked python scripts/pipeline/leak_check.py",
     "RHI_CONFIG=file node_modules/.bin/cdk synth --lookups=false",
     "git init --quiet",
-    "uv run --locked pytest",
+    "uv run --locked pytest -n 4 --dist loadfile",
 ]
 
 
@@ -81,6 +105,7 @@ def synth_step(scope: cdk.Stack, source: pipelines.IFileSetProducer) -> pipeline
         input=source,
         install_commands=INSTALL_COMMANDS,
         commands=COMMANDS,
-        env={"RHI_CONFIG_FILE": CONFIG_FILE, "PYTHONPATH": ":".join(import_path())},
+        env={"RHI_CONFIG_FILE": CONFIG_FILE},
+        build_environment=codebuild.BuildEnvironment(compute_type=codebuild.ComputeType.LARGE),
         role_policy_statements=[config_reader(scope)],
     )

@@ -17,8 +17,8 @@ Rules for every role:
 - Never special-case tests, weaken a check, hard-code an expected answer, or skip a test.
 - The **protected paths**: anything under `tools/implementation-loop/`, `tools/hygiene/`,
   `.github/`, `.githooks/`, `tests/policy/`, `.claude/`, `.agents/`, `.codex/`, `src/rhi/pipeline/`
-  or `setup/bootstrap/`, and the files `scripts/check.sh`, `scripts/check-loop-guard.sh`,
-  `scripts/implement.sh`, `scripts/ship.sh` and `setup/pr-only-main.json` (the ruleset).
+  or `setup/bootstrap/`, and the files `scripts/check.sh`, `scripts/implement.sh`,
+  `scripts/ship.sh` and `setup/pr-only-main.json` (the ruleset).
 - **Nothing that identifies the owner's account may be written**, in code, tests, snapshots,
   documentation or your answer: no AWS account ID, no ARN that carries one, no secret or token, no
   hostname of a deployed endpoint, no real e-mail address, no local home path. Where an example

@@ -150,7 +150,7 @@ A builder changes a protected path only when the issue names it, or the examiner
 `SAFETY_SURFACE_*` in `tools/implementation-loop/implement_loop/config.py`. Protected: the engine,
 the hygiene scanner and its allow-list, `.github/`, `.githooks/`, the agents' configuration
 (`.claude/`, `.agents/`, `.codex/`), the gate scripts (`scripts/check.sh`,
-`scripts/check-loop-guard.sh`, `scripts/implement.sh`, `scripts/ship.sh`), the ruleset
-(`setup/pr-only-main.json`), `tests/policy/`, the pipeline stack (`src/rhi/pipeline/`) and the
-bootstrap policies (`setup/bootstrap/`). A fault-repair run never changes the safety surface,
-whatever any agent approves; a fault whose fix needs it stays filed for the owner.
+`scripts/implement.sh`, `scripts/ship.sh`), the ruleset (`setup/pr-only-main.json`),
+`tests/policy/`, the pipeline stack (`src/rhi/pipeline/`) and the bootstrap policies
+(`setup/bootstrap/`). A fault-repair run never changes the safety surface, whatever any agent
+approves; a fault whose fix needs it stays filed for the owner.
