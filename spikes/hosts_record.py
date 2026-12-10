@@ -56,7 +56,9 @@ label. A run the record already holds, whatever its verdict, stays as it is.
 
 The new record takes the old one's place in one step, so a write that fails leaves the record as
 it was, and one writer at a time holds a record's folder, so two scripts that write at once each
-keep the other's run.
+keep the other's run. On a POSIX system the hold is a lock on the folder itself. Windows has none
+on a folder: there it is a lock on one empty file of the system's temporary folder, named after
+the record's folder, which the module makes and leaves (`_lock_of`).
 
 **What reaches a record** (section 10). Numbers and outcomes from fixed lists, and nothing else a
 spike observed:
@@ -79,7 +81,9 @@ guarantee: a script still gives this module only what it declared.
 
 from __future__ import annotations
 
-import fcntl
+import errno
+import hashlib
+import importlib
 import importlib.util
 import marshal
 import math
@@ -88,14 +92,34 @@ import re
 import secrets
 import shutil
 import subprocess
-from contextlib import contextmanager
+import tempfile
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
+try:
+    import fcntl
+except ImportError:
+    # Only a POSIX system has it: Windows holds a record's folder with its own module (`_alone`).
+    fcntl = None
+
 if TYPE_CHECKING:
     from collections.abc import Collection, Generator, Iterable, Mapping
+
+
+def _by_name(name: str) -> Any:
+    """A module of the standard library that only some systems have, or None."""
+    try:
+        return importlib.import_module(name)
+    except ImportError:
+        return None
+
+
+# Windows' C runtime, which locks a part of a file. It is loaded by its name: its functions are
+# declared for Windows alone.
+msvcrt: Any = None if fcntl is not None else _by_name("msvcrt")
 
 REPO = Path(__file__).resolve().parents[1]
 # Where the scripts are, and where the records are, in a checkout.
@@ -180,26 +204,28 @@ class Run:
 
 
 def _git(checkout: Path, *arguments: str) -> str:
-    """What a git command that changes nothing prints about the checkout."""
+    """What a git command that changes nothing prints about the checkout. git writes a path in
+    the bytes the file system gives it, UTF-8 on Windows whatever the terminal's code page: it is
+    read as Python reads the name of a file, not in the locale's encoding."""
     environment = {name: value for name, value in os.environ.items() if name not in _ELSEWHERE}
     try:
         ran = subprocess.run(
             ["git", "--no-optional-locks", "-C", str(checkout), *arguments],
             check=True,
             capture_output=True,
-            text=True,
             env=environment,
         )
-    except (OSError, subprocess.CalledProcessError):
+        return os.fsdecode(ran.stdout)
+    except (OSError, subprocess.CalledProcessError, UnicodeError):
         raise Refused("git cannot read the checkout") from None
-    return ran.stdout
 
 
 def _cached(top: Path, path: str, tracked: Collection[str]) -> bool:
     """Whether an untracked file is the bytecode that this Python keeps of a tracked source, and is
     what that source compiles to: such a file runs nothing that `HEAD` does not hold."""
     try:
-        source = importlib.util.source_from_cache(path)
+        # git names a file with `/` on every system, and Python its source with the system's own.
+        source = importlib.util.source_from_cache(path).replace(os.sep, "/")
         if source not in tracked:
             return False
         tags = PurePosixPath(path).name.split(".")[2:-1]  # `opt-1` in `name.cpython-313.opt-1.pyc`
@@ -372,14 +398,47 @@ def _held(identity: str, condition: str, path: Path) -> tuple[dict[str, Any], st
     return {"id": identity, "pass_condition": condition, "runs": [], "rows": []}, ""
 
 
+def _lock_of(folder: Path) -> Path:
+    """The file that stands for a folder of records where a folder cannot be locked: one of the
+    system's temporary folder, named after the folder's whole path as that system compares it.
+    It is empty and is left there: removing it would let two writers each hold a file of the name."""
+    name = hashlib.sha256(os.path.normcase(str(folder)).encode("utf-8", "surrogatepass")).hexdigest()[:32]
+    return Path(tempfile.gettempdir()) / f"rhi-records-{name}.lock"
+
+
 @contextmanager
 def _alone(folder: Path) -> Generator[None]:
     """One writer at a time in a folder of records: a second one waits here, then reads what the
-    first one wrote."""
-    held = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        fcntl.flock(held, fcntl.LOCK_EX)
+    first one wrote. A POSIX system locks the folder. Windows locks the first byte of the file
+    that stands for it (`_lock_of`): its lock waits ten seconds and then gives up, so it is asked
+    for again until it is given. A system with neither holds nothing."""
+    if fcntl is not None:
+        held = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(held)
+        return
+    if msvcrt is None:
         yield
+        return
+    held = os.open(_lock_of(folder), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        while True:
+            try:
+                os.lseek(held, 0, os.SEEK_SET)
+                msvcrt.locking(held, msvcrt.LK_LOCK, 1)
+                break
+            except OSError as error:
+                if error.errno not in (errno.EDEADLK, errno.EACCES):
+                    raise
+        try:
+            yield
+        finally:
+            with suppress(OSError):
+                os.lseek(held, 0, os.SEEK_SET)
+                msvcrt.locking(held, msvcrt.LK_UNLCK, 1)
     finally:
         os.close(held)
 

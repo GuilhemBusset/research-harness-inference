@@ -1,10 +1,12 @@
 """Spike S13: the hand-off's proxy, the three ways to start a session, one connection through
-them, and the run `linux` (agent hosts design, sections 6.1, 6.2, 10 and 12; evidence E36, E37, E43).
+them, the run `linux` and the client run of macOS and of Windows (agent hosts design, sections
+6.1, 6.2, 10 and 12; evidence E36, E37, E43).
 
 S13 settles which form of section 6.2 carries the hand-off of a session to a machine with no AWS
-identity. This script is the mechanism its runs connect with, and the run `linux`: every case a
-script can try unattended on Linux, written to `docs/measurements/s13.md`. It builds on the spikes'
-shared module (`spikes/hosts_fixture.py`): `Run` is its `Script`, with one more connection.
+identity. This script is the mechanism its runs connect with, and its runs: the run `linux`, every
+case a script can try unattended on Linux, and the client run, the cases the client's system can
+change, on macOS and on Windows, both written to `docs/measurements/s13.md`. It builds on the
+spikes' shared module (`spikes/hosts_fixture.py`): `Run` is its `Script`, with one more connection.
 
     with s13_hand_off.Run() as run:
         ...
@@ -20,25 +22,37 @@ host, the one form and the one document that file names, the proxy does four thi
 3. it writes the host's SSH public host key, as the enrolment read it, into the connection's
    known-hosts file under the alias, as a new file of the same folder renamed over the old
    (`write_known_hosts`), before it relays a byte: until then it reads nothing of its input;
-4. it replaces itself with `session-manager-plugin`, which so holds its input and its output.
+4. it starts `session-manager-plugin` on its own input, of which it reads nothing itself, and
+   gives `ssh` what the plugin writes from the first line of SSH on, the one that begins with
+   `SSH-` (`relayed`). The plugin first writes a line of its own that names the session
+   (`session/session.go` at the pinned release, E37), and `ssh` keeps any line that comes before
+   SSH's in its debug log, which an editor shows: the proxy drops it, as section 10 asks of the
+   plugin's diagnostics. A signal the proxy is sent, as `ssh` sends one when it ends, goes on to
+   the plugin, and the proxy ends with the plugin's status.
 
 The module's own connection writes the host's key before `ssh` starts, so it cannot show the order
 that matters here: each connection of this script starts from a known-hosts file with no entry,
 checked strictly. A connection that runs its command therefore shows that `ssh` read the file after
 the proxy wrote it. A step that fails ends the proxy with the status 1 and nothing written, and
-`ssh` then reports a connection that closed; when it is the fourth that fails, the proxy first
-takes back the entry it wrote (`take_back`). The proxy takes the owner's credentials as the script
+`ssh` then reports a connection that closed; when it is the fourth that fails, the plugin a
+program the system could not start, the proxy first takes back the entry it wrote (`take_back`). The proxy takes the owner's credentials as the script
 does, from its environment by the SDK's default chain, since `ssh` starts it with the script's
 environment: a profile that asks for an MFA code asks for it at each connection.
 
 **The plugin's own log.** The plugin also reads a logging configuration of its own when it starts,
 the file `PLUGIN_LOGGING` at the pinned release (`src/log/log_unix.go`, E37), and with one it can
 write the address of a session to a file or a socket; without one it logs nothing (AWS's
-documentation of the plugin's logging). An install of AWS's puts only a template there. The machine
+documentation of the plugin's logging). An install of AWS's puts only a template there. On Windows
+the file is in the installer's folder under the one `ProgramFiles` names, or, from a later release
+on, beside the plugin (`plugin_logging`). The machine
 the script runs on is the owner's, and the script trusts it. Before its first session, when a run
 starts and before the shared module's own check, it looks once (`plugin_logs`): with such a file
 there, whatever it holds, it starts no session and prints the sentence `PLUGIN_LOGS`, which asks
-the owner to move the file aside. That is all it does about that log. It does not watch for a
+the owner to move the file aside. The plugin it looks at is the one the run found on its `PATH`
+when it started, by its whole path (`Run.found`), and each connection's hand-off file names it:
+the proxy starts that one and asks no `PATH` of its own, which `ssh` gives it in another folder
+than the run's, and an editor in an environment of its own, where it may lead to another
+install. That one look is all the script does about that log. It does not watch for a
 configuration made while the run goes on, and it does not bound what a configuration the owner
 wrote makes the plugin do: both are the machine's.
 
@@ -89,8 +103,9 @@ environment, and, between the script and its proxy, in the connection's hand-off
 the owner can read (mode 0600, in the module's temporary folder of mode 0700). The script removes
 that file when the connection has ended, and the folder when it ends. A run starts only on a
 machine whose plugin has no logging configuration (above). What the plugin writes reaches only
-`ssh`; the proxy points its own error stream, and so the plugin's, at the null device, since `ssh`
-would otherwise show it, and turns Python's logging and warnings off. What `ssh` writes is read by
+`ssh`, and of what it writes to its output only SSH's own lines and bytes do; the proxy points
+its own error stream and the plugin's at the null device, since `ssh` would otherwise show them,
+and turns Python's logging and warnings off. What `ssh` writes is read by
 the script and never shown. Nothing is printed but what the shared module prints, the line of a
 step, with its outcome and its seconds, and fixed sentences: the module's, and `PLUGIN_LOGS`.
 
@@ -103,7 +118,8 @@ sessions, in minutes, as read in the account's session preferences:
 It does not start while a file under `spikes/` holds an uncommitted change
 (`hosts_record.require_committed`). It reads the two versions its rows carry, what
 `session-manager-plugin --version` prints and the version in what `ssh -V` prints, and keeps
-nothing else of what the two programs write. It launches two small hosts, host 1 in seat 1 and
+nothing else of what the two programs write. The plugin it asks is the one its proxies start,
+by the same path (`Run.found`): the label `plugin` is the version of the plugin a case ran. It launches two small hosts, host 1 in seat 1 and
 host 2 in seat 2, which stands for another student's host, enrols both, and tries the cases of
 `CASES` in their order, which is the order of the record's table. `Run` ends both hosts on every
 path.
@@ -154,14 +170,84 @@ otherwise `pending`, with the reason `not measured`. The run is written with
 that was refused before any launch, writes nothing.
 
 That verdict is the run's, not S13's: the pass condition is about three systems. The script
-declares the runs of the two others, `OTHER_RUNS`, as runs the spike waits for, so the record
-writer leaves each one the record does not hold yet as a pending run, with the reason
-`not taken yet`: the record's verdict stays pending after a run `linux` that passed, until those
-two are recorded.
+declares the three runs, `linux` and the two of `OTHER_RUNS`, as runs the spike waits for, so the
+record writer leaves each one the record does not hold yet as a pending run, with the reason
+`not taken yet`: the record's verdict stays pending after a run that passed, until the three are
+recorded. Three runs that each passed are not yet S13's pass either: the condition asks for one
+form that meets its row on the three, with the current plugin, and each run may have passed with
+another form. No script says that: the owner reads it from the three runs, the rows
+`form_meets_its_row` and the label `plugin`, and states it in the record's prose.
 
-The run prints, besides what the mechanism prints, a line for each case: its row's name, its
+**The client run.** What IAM refuses and what a signed address opens are the service's answers,
+whatever system asks: the run `linux` tries them once. What the client's system can change is
+whether the plugin and that system's OpenSSH connect. On a macOS or a Windows machine the owner
+runs, from a checkout and with the same credentials and fixture:
+
+    uv run --locked python spikes/s13_hand_off.py client
+
+It starts as the run `linux` does, from committed spikes, and on those two systems only: on
+Linux the run `linux` holds its cases, and on any other there is no run to take (`NOT_CLIENT`).
+It launches one small host in seat 1, enrols it, and tries only `CLIENT_CONNECTIONS`, the rows
+`connects` with AWS's SSH document for form 1 with the credentials `none` and `unrelated` and for
+form 2 with `session`, then `refuses_a_wrong_host_key`, `scp_round_trip` and `port_forwarding`
+(`CLIENT_CASES`), each read as above. Its rows carry the same labels, `system` being `macos` or
+`windows`, which is also the run's name. On its system a form meets the client's part of its
+row, `CLIENT_NEEDS`, when its `connects` rows are true, and fails it when one is false:
+`form_meets_its_row` says that much for each form that is not undetermined. The run is `pass`
+when a form meets that part and `refuses_a_wrong_host_key` is true, `fail` when both forms fail
+it or that row is false, and otherwise `pending`, with the reason `not measured`. Whether a form
+meets its whole row on the three systems is read from the three runs, above: the owner reads
+it and states it in the record's prose.
+
+**Three systems.** The client run and the proxy are the one part of this repository held to run
+on macOS and on Windows too, under uv. What differs between the systems is in four places, each
+given the platform as Python names it, so that a test gives it (`system_of`):
+
+- the four programs, `ssh`, `scp`, `ssh-keygen` and `session-manager-plugin`, are found on the
+  `PATH` by the name the system gives each, with `.exe` on Windows (`program`);
+- the proxy command is one line for the system's OpenSSH: words quoted for a shell on Linux and
+  on macOS, and on Windows, whose OpenSSH starts the line itself, each word between double
+  quotes (`proxy_command`); the null device among the options of `ssh` is the one that OpenSSH
+  names (`null_device`);
+- where the plugin reads its logging configuration, and the signal the proxy passes on to the
+  plugin, which Windows can only end;
+- what only a POSIX system has, the hold on signals around a session of the script's own, is
+  left out where the system has none (`unsignalled`): a client run starts no such session.
+
+The run's files are, on the three, in the folder the shared module makes with Python's
+`tempfile`, for its owner alone. That the two systems run those command lines is what the owner's
+runs show: the tests give the platform and read the command lines.
+
+**The editor.** With `--editor` and the name of a file that does not exist yet, a client run
+also waits while the owner tries an editor that works over SSH, which opens several connections
+at once through one stanza (section 6.1). After its cases, with the host still up, the run
+writes to that file, for its owner alone, one stanza for its host (`Run.stanza`): the alias, the
+user `ubuntu`, an identity and a known-hosts file of the run's folder, strict checking, the
+keepalive, and this script's proxy for a hand-off file the run keeps meanwhile, so that each
+connection of the editor is one through the proxy, as the later cases connect, or, when no
+form connected, as form 1 does: the owner can then still answer `no`. The proxy takes
+the owner's credentials from its environment, here the one the editor gives its `ssh`: the owner
+starts the editor from a terminal that holds them. The run prints the
+alias and asks whether the editor showed the host's files: `yes` or `no` is the row
+`editor_over_ssh`, `skip` records nothing, and any other answer is asked again. It then removes
+the file and the hand-off file, also after an error or a signal, and ends as any client run.
+Windows refuses to remove a file that a program still holds open, and to rename over one: the
+proxy's rename of a known-hosts file that another connection's `ssh` is reading is tried again
+for a few seconds (`write_known_hosts`), and so is the removal (`removed`), which on Windows
+then goes on for as long as a program holds the file, once the sentence `EDITOR_HELD` has said
+what the run waits for: the file is removed when the editor lets it go, before the run ends. A
+signal ends that wait as it ends a run. Only that refusal is waited for, the one Windows gives
+with the code `SHARING_VIOLATION`: a removal it denies for another reason, a file that is
+read-only, say, is not tried beyond those few seconds, and the run goes on to end its host. A
+file the run could not remove, for such a reason or because its wait was ended, is named in the
+sentence `EDITOR_LEFT`, and the run does not exit with 0. The
+file names no session, no credential and no host: it names files of the run's folder. A file
+that is already there is the owner's: the run does not start (`EDITOR_FILE`).
+
+A run prints, besides what the mechanism prints, a line for each case: its row's name, its
 labels and its value, which are of fixed lists, and numbers. And fixed sentences of its own:
-whether `scp` copied, how many sessions it ended, the verdict, and where it recorded.
+whether `scp` copied, how many sessions it ended, the verdict, where it recorded, and, for the
+editor, the alias, what to do, the question, `EDITOR_HELD` and `EDITOR_LEFT`.
 """
 
 from __future__ import annotations
@@ -172,16 +258,18 @@ import hashlib
 import json
 import logging
 import os
+import queue
 import re
 import secrets
-import select
 import shlex
+import shutil
 import signal
 import socket
 import string
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import warnings
 from dataclasses import dataclass, field
@@ -212,7 +300,7 @@ from hosts_fixture import (
 from hosts_record import Row, Spike
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Mapping, Sequence
+    from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
 
 NAME = "s13_hand_off"
 SPIKE = "S13"
@@ -255,10 +343,41 @@ KEY_CHARACTERS = string.ascii_uppercase + "234567"
 SECRET_CHARACTERS = string.ascii_letters + string.digits + "+/"
 
 # The proxy's command line, before the hand-off file: this script, by the interpreter that runs it.
-PROXY: tuple[str, ...] = (sys.executable, str(Path(__file__).resolve()), "proxy")
+PROXY_WORD, CLIENT = "proxy", "client"
+PROXY: tuple[str, ...] = (sys.executable, str(Path(__file__).resolve()), PROXY_WORD)
+
+# The three systems of S13's pass condition, by what Python's `sys.platform` begins with on each:
+# the name a run and its rows carry.
+LINUX, MACOS, WINDOWS = "linux", "macos", "windows"
+SYSTEMS = {"linux": LINUX, "darwin": MACOS, "win32": WINDOWS}
+# What Windows adds to the name of a program, and the null device as its OpenSSH names it
+# (`NULL_DEVICE_WIN` in Win32-OpenSSH's `contrib/win32/win32compat/misc_internal.h`).
+EXECUTABLE = ".exe"
+WINDOWS_NULL = "NUL"
+
+# How SSH's first line begins (RFC 4253, section 4.2): what the plugin writes before it is not
+# SSH's. And the bytes the proxy reads of the plugin's output at a time.
+SSH_START = b"SSH-"
+RELAY_BYTES = 1 << 16
+# How often a rename over a file, or the removal of one, is tried while Windows refuses it because
+# another program holds the file open, and the seconds between two tries. A removal that Windows
+# still refuses then is tried on, every `HELD_OPEN_WAIT` seconds, until the file is let go.
+HELD_OPEN_TRIES = 30
+HELD_OPEN_EVERY = 0.1
+HELD_OPEN_WAIT = 1.0
+# The code Windows refuses with while another program holds a file open, ERROR_SHARING_VIOLATION,
+# as Python gives it in an error's `winerror`. Any other code, ERROR_ACCESS_DENIED for a file
+# that is read-only or that its owner may not remove, is no hold: nothing lets such a file go.
+SHARING_VIOLATION = 32
 
 # Where the plugin reads its logging configuration, on Linux and on macOS (its source, E37).
 PLUGIN_LOGGING = Path("/usr/local/sessionmanagerplugin/seelog.xml")
+# And on Windows (`src/log/log_windows.go`): a file of that name in the folder AWS's installer
+# makes under the one the variable `ProgramFiles` names, or, from a later release on, beside the
+# plugin itself.
+SEELOG = "seelog.xml"
+PROGRAM_FILES = "ProgramFiles"
+PLUGIN_FOLDER = ("Amazon", "SessionManagerPlugin")
 # What a run that is refused for it prints.
 PLUGIN_LOGS = (
     "session-manager-plugin has a logging configuration, a seelog.xml in its folder, and its log"
@@ -267,7 +386,8 @@ PLUGIN_LOGS = (
 
 USAGE = (
     "s13_hand_off takes the account's idle limit for sessions, a whole number of minutes from 1 to"
-    " 60: run it with --idle-limit-minutes, or with --help."
+    " 60, with --idle-limit-minutes, for the run linux, or the word client, alone or with --editor"
+    " and the name of a file, for the client run: run it with one of the two, or with --help."
 )
 
 
@@ -313,7 +433,44 @@ class NotPushed(Exception):
 
 
 class PluginLogs(Exception):
-    """The plugin has a logging configuration when a run starts: the run starts no session."""
+    """The plugin has a logging configuration when a run starts: no session is started."""
+
+
+# The three systems.
+
+
+def system_of(platform: str) -> str | None:
+    """The system a platform is, as Python names it in `sys.platform`: `linux`, `macos` or
+    `windows`, or None for any other."""
+    return next((system for start, system in SYSTEMS.items() if platform.startswith(start)), None)
+
+
+def program(name: str, platform: str = sys.platform) -> str:
+    """Where a program of the `PATH` is, looked for by the name its system gives it: `name` on
+    Linux and on macOS, `name.exe` on Windows. A path that holds in whatever folder the program is
+    started, or that name alone when the `PATH` holds no such program."""
+    named = name + EXECUTABLE if system_of(platform) == WINDOWS else name
+    found = shutil.which(named)
+    return named if found is None else os.path.abspath(found)
+
+
+def null_device(platform: str = sys.platform) -> str:
+    """The null device as the system's OpenSSH names it."""
+    return WINDOWS_NULL if system_of(platform) == WINDOWS else os.devnull
+
+
+def make_key_pair(private: Path, platform: str = sys.platform) -> str:
+    """Make a key pair as the shared module makes one (`hosts_fixture.make_key_pair`), with the
+    `ssh-keygen` of the system's name: the private half in the file `private`, the public half
+    beside it, and returned. What the program writes is dropped."""
+    subprocess.run(
+        [program("ssh-keygen", platform), "-q", "-t", hosts_fixture.KEY_TYPE, "-N", "", "-C", "", "-f", str(private)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=hosts_fixture.KEYGEN_TIMEOUT,
+        check=True,
+    )
+    return Path(f"{private}.pub").read_text(encoding="ascii").strip()
 
 
 # The three ways.
@@ -391,11 +548,26 @@ def plugin_environment(own: Mapping[str, str], credentials: Credentials, keys: M
 # The plugin's own log.
 
 
-def plugin_logs() -> bool:
-    """Whether the plugin has a logging configuration at this moment, and so may write a session's
+def plugin_logging(platform: str = sys.platform, plugin: str | None = None) -> list[Path]:
+    """Where the plugin of a system reads its logging configuration: one file on Linux and on
+    macOS, and on Windows the two of `SEELOG`, beside the plugin and in the installer's folder.
+    `plugin` is the program that is asked about, as `program` found it: the one the `PATH` holds
+    at this moment unless given. Windows' plugin looks beside the file it runs from, so a plugin
+    that is a link is also looked beside where the link leads."""
+    if system_of(platform) != WINDOWS:
+        return [PLUGIN_LOGGING]
+    found = Path(program(hosts_fixture.PLUGIN, platform) if plugin is None else plugin)
+    programs, beside = os.environ.get(PROGRAM_FILES), []
+    if found.is_absolute():
+        beside = list(dict.fromkeys(place.with_name(SEELOG) for place in (found, Path(os.path.realpath(found)))))
+    return [*beside, *([Path(programs, *PLUGIN_FOLDER, SEELOG)] if programs else [])]
+
+
+def plugin_logs(platform: str = sys.platform, plugin: str | None = None) -> bool:
+    """Whether a plugin has a logging configuration at this moment, and so may write a session's
     address to a log. Whatever the file holds, and whatever it is: with no file there is no log.
-    A run asks once, before its first session."""
-    return os.path.lexists(PLUGIN_LOGGING)
+    A run asks once, before its first session, of the plugin its own `PATH` holds."""
+    return any(os.path.lexists(place) for place in plugin_logging(platform, plugin))
 
 
 # The proxy.
@@ -403,14 +575,26 @@ def plugin_logs() -> bool:
 
 def write_known_hosts(known_hosts: Path, host_key: str) -> None:
     """Write a host's SSH public host key under the alias as the whole of a known-hosts file: a new
-    file of the same folder, for its owner alone, renamed over the old."""
+    file of the same folder, for its owner alone, renamed over the old. Its one line ends as on
+    every system, whatever the system's own line ending.
+
+    Windows refuses the rename while another program holds the old file open, as the `ssh` of
+    another connection through the same stanza does while it reads it: the rename is then tried
+    again, `HELD_OPEN_TRIES` times at most."""
     if not hosts_fixture.is_host_key(host_key):
         raise ValueError("a host's key is the one its enrolment read")
     handle, new = tempfile.mkstemp(dir=known_hosts.parent, prefix=f"{known_hosts.name}.")
     try:
-        with os.fdopen(handle, "w", encoding="ascii") as file:
+        with os.fdopen(handle, "w", encoding="ascii", newline="\n") as file:
             file.write(f"{ALIAS} {host_key}\n")
-        os.replace(new, known_hosts)
+        for left in reversed(range(HELD_OPEN_TRIES)):
+            try:
+                os.replace(new, known_hosts)
+                break
+            except PermissionError:
+                if not left:
+                    raise
+                time.sleep(HELD_OPEN_EVERY)
     except BaseException:
         Path(new).unlink(missing_ok=True)
         raise
@@ -426,11 +610,33 @@ def take_back(known_hosts: Path) -> None:
             known_hosts.unlink(missing_ok=True)
 
 
-def proxy_command(hand_off: Path) -> str:
-    """This script as `ssh` takes a proxy command: one line that a shell reads, each word quoted for
-    it, and each `%` doubled, which `ssh` would otherwise read as its own. It names the hand-off
-    file and holds nothing of what is in it."""
-    return shlex.join([*PROXY, str(hand_off)]).replace("%", "%%")
+def windows_word(word: str) -> str:
+    """A word between double quotes, as a program of Windows reads its command line (the rules of
+    its C runtime): a backslash is itself unless backslashes come before a double quote, where two
+    are one, and one more makes the quote a character of the word."""
+    quoted, slashes = ['"'], 0
+    for character in word:
+        if character == "\\":
+            slashes += 1
+            continue
+        quoted.append("\\" * (2 * slashes + 1 if character == '"' else slashes) + character)
+        slashes = 0
+    return "".join([*quoted, "\\" * (2 * slashes), '"'])
+
+
+def proxy_command(hand_off: Path, platform: str = sys.platform) -> str:
+    """This script as the system's `ssh` takes a proxy command: one line, and each `%` doubled,
+    which `ssh` would otherwise read as its own. It names the hand-off file and holds nothing of
+    what is in it.
+
+    On Linux and on macOS, OpenSSH gives the line to a shell: each word is quoted for it. Windows'
+    OpenSSH starts the line itself, with no shell (`ssh_proxy_connect` where there is no `fork`,
+    and `build_commandline_string` in its `contrib/win32/win32compat/misc.c`): a line that begins
+    with a double quote is given to the system as it is, so each word is between double quotes,
+    the program first (`windows_word`)."""
+    words = [*PROXY, str(hand_off)]
+    line = " ".join(map(windows_word, words)) if system_of(platform) == WINDOWS else shlex.join(words)
+    return line.replace("%", "%%")
 
 
 def started(
@@ -456,13 +662,25 @@ def started(
     return answer, region
 
 
-def hand(given: Mapping[str, Any], session: Any = None) -> tuple[list[str], dict[str, str]]:
+def hand(
+    given: Mapping[str, Any], session: Any = None, platform: str = sys.platform
+) -> tuple[list[str], dict[str, str]]:
     """The proxy's first three steps for the connection a hand-off file gives: the key pushed, the
     session started as the form says, the host's key written. What the fourth starts: the plugin's
     command line and its environment. `session` is the SDK's session of the owner's credentials,
     the default chain's unless given. A hand-off file that holds a session, one the script started
     itself for a case of the run, has the second step done: the plugin is given that session as
-    it is."""
+    it is.
+
+    The plugin the proxy starts is the one its hand-off file names by its whole path: the one
+    the run found when it started, read its version from and labels its rows with (`Run.found`).
+    The proxy's own `PATH` is not asked: `ssh` starts the proxy in another folder than the run's,
+    and an editor in an environment of its own, where the same `PATH` may lead to another
+    install. Only a hand-off file that names none, which no run writes, leaves the proxy to find
+    one. The proxy does not look for that plugin's logging configuration: the run looked once,
+    before its first session."""
+    named = given.get("plugin")
+    plugin = program(hosts_fixture.PLUGIN, platform) if named is None else str(named)
     session = hosts_fixture.default_session() if session is None else session
     clients = hosts_fixture.connect(session)
     form, credentials, keys = Form(given["form"]), Credentials(given["credentials"]), given["keys"]
@@ -488,19 +706,81 @@ def hand(given: Mapping[str, Any], session: Any = None) -> tuple[list[str], dict
             document=given["document"],
             parameters=given["parameters"],
         )
-    command = [hosts_fixture.program(hosts_fixture.PLUGIN), hosts_fixture.session_of(answer), region]
+    command = [plugin, hosts_fixture.session_of(answer), region]
 
     write_known_hosts(Path(given["known_hosts"]), given["host_key"])
     return [*command, hosts_fixture.START_SESSION], environment
 
 
-def proxy(hand_off: Path, *, session: Any = None) -> int:
-    """What `ssh` runs as its proxy command: the four steps, the last of which replaces this
-    process with the plugin and so never returns. 1 when a step failed, with nothing written: the
-    error stream, the plugin's after it, goes to the null device from the start, and the SDK's
-    logging and Python's warnings are off. When the fourth step failed, the plugin a program the
-    system could not start, the entry the third wrote is taken back: a known-hosts file holds an
-    entry once `ssh` has ended only if its proxy became the plugin."""
+def relayed(read: Callable[[int], bytes]) -> Iterator[bytes]:
+    """What the plugin writes, as `read` gives it, from SSH's first line on: the first line that
+    begins with `SSH_START`, and every byte after it. The lines before it are the plugin's own,
+    the session's ID among them, and are dropped; so is everything, when no such line comes."""
+    held, inside = b"", False  # `inside`: in a line that is not SSH's, whose end has not come
+    while more := read(RELAY_BYTES):
+        held += more
+        while held:
+            if inside:
+                _, ended, held = held.partition(b"\n")
+                inside = not ended
+            elif held.startswith(SSH_START):
+                yield held
+                while more := read(RELAY_BYTES):
+                    yield more
+                return
+            elif SSH_START.startswith(held):
+                break  # too few bytes to tell
+            else:
+                inside = True
+
+
+def relay(plugin: subprocess.Popen[bytes]) -> int:
+    """The proxy's fourth step once the plugin is started: give `ssh`, on the proxy's output, what
+    the plugin writes from SSH's first line on (`relayed`), until the plugin's output ends, and
+    return the plugin's status. A signal the module takes goes on to the plugin, which Windows can
+    only end: `ssh` sends its proxy command one when it ends. When `ssh` reads no more, the plugin
+    is ended."""
+
+    def pass_on(number: int, _frame: object) -> None:
+        with contextlib.suppress(OSError):
+            try:
+                plugin.send_signal(number)
+            except ValueError:
+                plugin.terminate()
+
+    before: dict[int, Any] = {}
+    try:
+        # Only the main thread takes signals: elsewhere the proxy passes none on.
+        with contextlib.suppress(ValueError):
+            for number in SIGNALS:
+                before[number] = signal.signal(number, pass_on)
+        try:
+            # The proxy's output as bytes, on every system.
+            with open(1, "wb", buffering=0, closefd=False) as output:
+                for part in relayed(plugin.stdout.read if plugin.stdout is not None else lambda _: b""):
+                    left = memoryview(part)
+                    while left:
+                        left = left[output.write(left) :]
+        except OSError:
+            with contextlib.suppress(OSError):
+                plugin.terminate()
+        if plugin.stdout is not None:
+            plugin.stdout.close()
+        status = plugin.wait()
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
+    return status if status >= 0 else 128 - status
+
+
+def proxy(hand_off: Path, *, session: Any = None, platform: str = sys.platform) -> int:
+    """What `ssh` runs as its proxy command: the four steps, the last of which starts the plugin
+    on the proxy's own input, relays what it writes from SSH's first line on (`relay`) and returns
+    the status it ended with. 1 when a step failed, with nothing written: the error stream goes
+    to the null device from the start, the plugin's too, and the SDK's logging and Python's
+    warnings are off. When the fourth step failed, the plugin a program the system could not
+    start, the entry the third wrote is taken back: a known-hosts file holds an entry once `ssh`
+    has ended only if its proxy started the plugin."""
     logging.disable(logging.CRITICAL)
     warnings.simplefilter("ignore")
     # Whatever a step raises: the SDK's errors are of no one class, and each carries text of AWS's.
@@ -509,12 +789,16 @@ def proxy(hand_off: Path, *, session: Any = None) -> int:
         os.dup2(null, 2)
         os.close(null)
         given = json.loads(hand_off.read_text(encoding="utf-8"))
-        command, environment = hand(given, session)
+        command, environment = hand(given, session, platform)
         try:
-            os.execve(command[0], command, environment)
+            # The descriptor 0 is the pipe `ssh` gave the proxy, for the plugin alone to read.
+            plugin = subprocess.Popen(
+                command, env=environment, stdin=0, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0
+            )
         except BaseException:
             take_back(Path(given["known_hosts"]))
             raise
+        return relay(plugin)
     except Exception:  # noqa: BLE001 - see above; nothing of it is written
         return 1
 
@@ -533,9 +817,9 @@ class NoConnection(Exception):
 
 @dataclass(frozen=True)
 class Attempt:
-    """A connection that `ssh` was started for: how it ended, and whether its proxy became the
+    """A connection that `ssh` was started for: how it ended, and whether its proxy started the
     plugin. The proxy writes the host's key once the key is pushed and the session started, and
-    then becomes the plugin, or takes the entry back when the system could not start the plugin:
+    then starts the plugin, or takes the entry back when the system could not start it:
     `handed` is whether the known-hosts file held an entry when `ssh` ended. Without it, nothing
     tried to open the session's data channel."""
 
@@ -546,7 +830,11 @@ class Attempt:
 @contextlib.contextmanager
 def unsignalled() -> Generator[None]:
     """No signal `hosts_fixture` takes is taken inside the block: one that arrives there is taken
-    when the block ends, and interrupts the run then."""
+    when the block ends, and interrupts the run then. Only a POSIX system holds signals back so:
+    on Windows, where a client run starts no session of its own, the block holds none."""
+    if not hasattr(signal, "pthread_sigmask"):
+        yield
+        return
     held = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
     try:
         yield
@@ -554,21 +842,29 @@ def unsignalled() -> Generator[None]:
         signal.pthread_sigmask(signal.SIG_SETMASK, held)
 
 
-def first_line(process: subprocess.Popen[bytes], seconds: float) -> bytes:
-    """What a process wrote first to its standard output, up to the end of a line, within
-    `seconds`: less when it wrote less."""
-    if process.stdout is None:
-        return b""
-    output, until, read = process.stdout.fileno(), time.monotonic() + seconds, b""
-    while not read.endswith(b"\n"):
-        left = until - time.monotonic()
-        if left <= 0 or not select.select([output], [], [], left)[0]:
-            break
-        more = os.read(output, 1024)
-        if not more:
-            break
-        read += more
-    return read
+class FirstLine(threading.Thread):
+    """What a process writes first to its standard output, up to the end of a line, read in a
+    thread of its own: only a POSIX system can wait on a pipe for a time. A line that never comes
+    leaves the thread reading until the process has ended and its output with it."""
+
+    def __init__(self, process: subprocess.Popen[bytes]) -> None:
+        super().__init__(daemon=True)
+        self._output = process.stdout
+        self._read: queue.SimpleQueue[bytes] = queue.SimpleQueue()
+        self.start()
+
+    def run(self) -> None:
+        try:
+            self._read.put(b"" if self._output is None else self._output.readline())
+        except (OSError, ValueError):
+            self._read.put(b"")
+
+    def within(self, seconds: float) -> bytes:
+        """The line, when it was read within `seconds`: nothing otherwise."""
+        try:
+            return self._read.get(timeout=max(seconds, 0.0))
+        except queue.Empty:
+            return b""
 
 
 class Run(hosts_fixture.Script):
@@ -588,8 +884,13 @@ class Run(hosts_fixture.Script):
         out: Callable[[str], object] = hosts_fixture.say,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], object] = time.sleep,
+        platform: str = sys.platform,
     ) -> None:
         super().__init__(SPIKE, session=session, out=out, clock=clock, sleep=sleep)
+        # The system the run's own command lines are built for.
+        self.platform = platform
+        # The run's plugin, by its whole path, once it is found (`found`).
+        self.plugin: str | None = None
         self.unrelated = made_up()
         # The SDK's session the role is found and assumed with, and the role once it is found.
         self._owner = session
@@ -606,11 +907,21 @@ class Run(hosts_fixture.Script):
         """This script's own condition on the machine, then the module's: the plugin's logging
         configuration is looked for once, here, before a host is launched or a session started."""
         started = self._clock()
-        if plugin_logs():
+        if plugin_logs(self.platform, self.found()):
             self._step(Step.MACHINE, REFUSED, started)
             self._out(PLUGIN_LOGS)
             raise PluginLogs
         super()._prepare()
+
+    def found(self) -> str:
+        """The run's plugin: the one the `PATH` holds when the run first asks, by a path that
+        holds in whatever folder a program is started. It is found once. The run looks for its
+        logging configuration, reads its version for the label `plugin` (`versions`) and names
+        it in each hand-off file, so that each proxy starts that one (`hand`): the label of a row
+        is the version of the plugin its case ran."""
+        if self.plugin is None:
+            self.plugin = program(hosts_fixture.PLUGIN, self.platform)
+        return self.plugin
 
     def connect(
         self,
@@ -658,7 +969,7 @@ class Run(hosts_fixture.Script):
             self._step(Step.CONNECT, Outcome.NOT_CONNECTED.value, started, none.error)
             return None
         attempt = self._ran(
-            folder, hand_off, known_hosts, [hosts_fixture.program("ssh"), *options, ALIAS, "--", command]
+            folder, hand_off, known_hosts, [program("ssh", self.platform), *options, ALIAS, "--", command]
         )
         self._step(
             Step.CONNECT, (Outcome.NOT_CONNECTED if attempt is None else attempt.connection.outcome).value, started
@@ -683,7 +994,7 @@ class Run(hosts_fixture.Script):
             # What `scp` and its `ssh` write is dropped unread.
             began = self._clock()
             ended = subprocess.run(
-                [hosts_fixture.program("scp"), *options, source, target],
+                [program("scp", self.platform), *options, source, target],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -726,10 +1037,11 @@ class Run(hosts_fixture.Script):
         if forward is not None:
             options += ["-o", "ExitOnForwardFailure=yes", "-L", f"127.0.0.1:{forward[0]}:127.0.0.1:{forward[1]}"]
         process: subprocess.Popen[bytes] | None = None
+        first: FirstLine | None = None
         try:
             try:
                 process = subprocess.Popen(
-                    [hosts_fixture.program("ssh"), *options, ALIAS, "--", command],
+                    [program("ssh", self.platform), *options, ALIAS, "--", command],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
@@ -739,7 +1051,8 @@ class Run(hosts_fixture.Script):
                 self._step(Step.CONNECT, Outcome.NOT_CONNECTED.value, started)
                 yield None
                 return
-            connected = first_line(process, HELD_SECONDS) == f"{word}\n".encode()
+            first = FirstLine(process)
+            connected = first.within(HELD_SECONDS).rstrip(b"\r\n") == word.encode()
             self._step(Step.CONNECT, (Outcome.RAN if connected else Outcome.NOT_CONNECTED).value, started)
             yield process if connected else None
         finally:
@@ -751,10 +1064,49 @@ class Run(hosts_fixture.Script):
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.wait()
-                if process.stdout is not None:
+                # The output is closed once nothing reads it: `ssh` has ended, and so has the read.
+                if first is not None:
+                    first.join(CLOSE_SECONDS)
+                if process.stdout is not None and not (first is not None and first.is_alive()):
                     process.stdout.close()
             with contextlib.suppress(OSError):
                 hand_off.unlink(missing_ok=True)
+
+    def stanza(self, host: Host, host_key: str, **how: Any) -> tuple[str, Path] | None:
+        """One stanza of a configuration file of `ssh` for `host`, as an editor that works over SSH
+        reads one, and the hand-off file its proxy command names. Its alias, its user, its
+        identity, its known-hosts file with no entry, its strict checking, its keepalive and its
+        proxy command are those of a connection of the run made with `how`, as `connect` makes it;
+        the two files are named by their whole paths, since the editor starts `ssh` wherever it
+        likes. Every connection through the stanza runs the proxy with that one hand-off file,
+        which the caller removes when the editor is done: until then the stanza opens the host.
+        None when it could not be made."""
+        started = self._clock()
+        try:
+            folder, hand_off, known_hosts, _ = self._prepared(host, host_key, **how)
+        except NoConnection as none:
+            self._step(Step.CONNECT, Outcome.NOT_CONNECTED.value, started, none.error)
+            return None
+        identity = folder / f"key-{self._connections}"
+
+        def named(path: Path) -> str:
+            # A path between double quotes, with `/` on every system and no `%` of `ssh`'s own.
+            return '"' + path.as_posix().replace("%", "%%") + '"'
+
+        options = {
+            "HostKeyAlias": ALIAS,
+            "User": hosts_fixture.USER,
+            "IdentityFile": named(identity),
+            "IdentitiesOnly": "yes",
+            "UserKnownHostsFile": named(known_hosts),
+            "GlobalKnownHostsFile": null_device(self.platform),
+            "StrictHostKeyChecking": "yes",
+            "UpdateHostKeys": "no",
+            "ServerAliveInterval": str(KEEPALIVE),
+            "ProxyCommand": proxy_command(hand_off, self.platform),
+        }
+        lines = [f"Host {ALIAS}", *(f"    {name} {value}" for name, value in options.items())]
+        return "\n".join(lines) + "\n", hand_off
 
     # What the cases of the run `linux` need besides a connection.
 
@@ -829,7 +1181,7 @@ class Run(hosts_fixture.Script):
         """The public half of a key pair the script made, in its folder: a key that is not the
         host's, and that no host admits."""
         self._made += 1
-        return hosts_fixture.make_key_pair(self._private() / f"made-{self._made}")
+        return make_key_pair(self._private() / f"made-{self._made}", self.platform)
 
     def file(self, size: int) -> Path:
         """A new file of the run's folder that holds `size` random bytes, for its owner alone."""
@@ -901,7 +1253,7 @@ class Run(hosts_fixture.Script):
             identity = folder / f"key-{self._connections}"
             known_hosts = folder / f"known-hosts-{self._connections}"
             hand_off = folder / f"hand-off-{self._connections}"
-            public = hosts_fixture.make_key_pair(identity)
+            public = make_key_pair(identity, self.platform)
             # No entry: the proxy writes the host's key, and `ssh` reads it after.
             known_hosts.touch(mode=0o600, exist_ok=False)
         except (OSError, subprocess.SubprocessError, UnicodeError):
@@ -925,13 +1277,20 @@ class Run(hosts_fixture.Script):
             "known_hosts": str(known_hosts),
             "keys": held,
             "session": None if session is None else dict(session),
+            # The plugin the proxy starts: the one the run's label `plugin` is the version of.
+            "plugin": self.found(),
         }
         words = hosts_fixture.ssh_command(
-            identity=identity.name, known_hosts=known_hosts.name, proxy=proxy_command(hand_off), command="true"
+            identity=identity.name,
+            known_hosts=known_hosts.name,
+            proxy=proxy_command(hand_off, self.platform),
+            command="true",
         )
         # The module's options, with the keepalive among them, without the program, the host's
-        # name and the command.
-        options = [*words[1:3], "-o", f"ServerAliveInterval={KEEPALIVE}", *words[3:-3]]
+        # name and the command, and with the null device as the system's OpenSSH names it.
+        null = (f"={os.devnull}", f"={null_device(self.platform)}")
+        named = [word.removesuffix(null[0]) + null[1] if word.endswith(null[0]) else word for word in words[3:-3]]
+        options = [*words[1:3], "-o", f"ServerAliveInterval={KEEPALIVE}", *named]
         try:
             # For the owner alone from its making, like the folder it is in.
             with os.fdopen(os.open(hand_off, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
@@ -956,7 +1315,7 @@ class Run(hosts_fixture.Script):
             # The connection has ended: its proxy has read the file, and nothing else will.
             with contextlib.suppress(OSError):
                 hand_off.unlink(missing_ok=True)
-        # The proxy writes the host's key last before it becomes the plugin, and takes it back
+        # The proxy writes the host's key last before it starts the plugin, and takes it back
         # if it could not: a file with no entry is a proxy that started no plugin.
         try:
             handed = known_hosts.stat().st_size > 0
@@ -971,10 +1330,11 @@ class Run(hosts_fixture.Script):
 
 # The run `linux`.
 
-RUN = "linux"
-SYSTEM = "linux"
-# The runs of the two other systems of S13's pass condition, which this script does not take.
-OTHER_RUNS = ("macos", "windows")
+RUN = LINUX
+SYSTEM = LINUX
+# The runs of the two other systems of S13's pass condition: the client runs, each named after
+# its system.
+OTHER_RUNS = (MACOS, WINDOWS)
 RECORD = hosts_record.FOLDER / "s13.md"
 # The pass condition of S13, in the words of the design's section 12.
 PASS_CONDITION = (
@@ -1003,6 +1363,7 @@ QUIET_MINUTES, HELD_AN_HOUR = "quiet_minutes", "quiet_connection_held_an_hour"
 SECONDS_UNTIL_CLOSED, CLOSED = "seconds_until_closed_after_host_end", "closed_after_host_end"
 IDLE_LIMIT = "idle_limit_minutes"
 MEETS = "form_meets_its_row"
+EDITOR = "editor_over_ssh"
 
 # The label of each form, and of the two documents a connection is tried with.
 FORMS = {Form.UNSIGNED: "unsigned", Form.SIGNED_ADDRESS: "form-1", Form.SESSION_CREDENTIALS: "form-2"}
@@ -1020,6 +1381,14 @@ CONNECTIONS = (
     (Form.SESSION_CREDENTIALS, Credentials.SESSION, AWS_SSH),
     (Form.SESSION_CREDENTIALS, Credentials.SESSION, STACK_SSH),
 )
+# What a client run tries, on the one host it launches in seat 1: the connections of `connects`
+# that the client's system can change, and the cases after them that cost seconds.
+CLIENT_CONNECTIONS = (
+    (Form.SIGNED_ADDRESS, Credentials.NONE, AWS_SSH),
+    (Form.SIGNED_ADDRESS, Credentials.UNRELATED, AWS_SSH),
+    (Form.SESSION_CREDENTIALS, Credentials.SESSION, AWS_SSH),
+)
+CLIENT_CASES = (CONNECTS, WRONG_KEY, ROUND_TRIP, FORWARDING)
 # The other documents form 2 is tried with, by their label: the name a session is started with,
 # none for the default shell, and the parameters each takes, as AWS documents them. A parameter
 # the service does not take leaves the case not tried: it is no refusal.
@@ -1062,7 +1431,8 @@ PORT_CODES = frozenset({"InvalidDocument", "ValidationException"})
 # in what `ssh -V` writes.
 PLUGIN_VERSION = r"\d+(\.\d+){3}"
 OPENSSH_VERSION = r"\d+(\.\d+){1,2}p\d+"
-_OPENSSH = re.compile(rf"OpenSSH_({OPENSSH_VERSION})")
+# Windows' OpenSSH writes `OpenSSH_for_Windows_` before the number: the label is the number alone.
+_OPENSSH = re.compile(rf"OpenSSH_(?:for_Windows_)?({OPENSSH_VERSION})")
 
 # The bytes of the round trip and of the copy, 1 MiB and 1 GiB, how they are written, and the
 # bytes of a megabyte.
@@ -1117,11 +1487,37 @@ NOT_TAKEN = "not taken yet"
 NOT_TRIED = "not tried"
 COPIED, NOT_COPIED = "copied", "not copied"
 NO_HOSTS = "The two hosts did not both start and enrol: no case is tried."
+NO_HOST = "The host did not start and enrol: no case is tried."
 NO_VERSIONS = (
     "The version of session-manager-plugin or of ssh could not be read, and every row carries"
     " both: nothing is launched."
 )
 NOT_LINUX = "The run linux is taken on a Linux machine: nothing is launched."
+NOT_CLIENT = (
+    "The client run is taken on a macOS or a Windows machine, and the run linux holds its cases"
+    " for Linux: nothing is launched."
+)
+# The editor: what a run that cannot make its file is refused with, what it prints once the file
+# is written, after the alias, and what it asks.
+EDITOR_FILE = (
+    "The file named with --editor exists already, or its folder does not: the run writes a new"
+    " file there and removes it. Nothing is launched."
+)
+EDITOR_ALIAS = "editor: the host is {alias} in the file named with --editor"
+EDITOR_HOW = (
+    "Point an editor that works over SSH at that file, open a folder on that host with it and"
+    " look for the folder's files. Close the editor's connection before you answer."
+)
+EDITOR_QUESTION = "Did the editor show the host's files? yes, no or skip: "
+EDITOR_LEFT = (
+    "The file named with --editor could not be removed, or the file of the run's temporary folder"
+    " that its stanza names: close the editor and remove the file named with --editor."
+)
+EDITOR_HELD = (
+    "A program still holds a file of the editor's trial open, and Windows removes no such file:"
+    " close the editor. The run waits until the file can be removed; interrupt it to stop."
+)
+ANSWERS: Mapping[str, bool | None] = {"yes": True, "no": False, "skip": None}
 NOT_WRITTEN = "the record could not be written"
 
 DECLARED = Spike(
@@ -1129,14 +1525,15 @@ DECLARED = Spike(
     PASS_CONDITION,
     enumerations={
         "form": tuple(FORMS.values()),
-        "system": (SYSTEM,),
+        "system": (SYSTEM, *OTHER_RUNS),
         "document": (*DOCUMENTS, *OTHER_DOCUMENTS),
         "credentials": tuple(Credentials),
         "action": ACTIONS,
     },
     patterns={"plugin": PLUGIN_VERSION, "openssh": OPENSSH_VERSION},
     reasons=(NOT_MEASURED, NOT_TAKEN),
-    awaited=dict.fromkeys(OTHER_RUNS, NOT_TAKEN),
+    # The three runs of the pass condition, whichever is recorded first.
+    awaited=dict.fromkeys((RUN, *OTHER_RUNS), NOT_TAKEN),
 )
 
 # What each form's row of section 6.2 needs of the run: a row by its name and its labels, and
@@ -1156,6 +1553,14 @@ NEEDS: Mapping[str, tuple[tuple[str, Mapping[str, str], bool], ...]] = {
         *((ALLOWED, {"action": action}, False) for action in ACTIONS),
     ),
 }
+# The client's part of each form's row: the rows of `connects` a client run tries.
+CLIENT_NEEDS: Mapping[str, tuple[tuple[str, Mapping[str, str], bool], ...]] = {
+    form: tuple(need for need in needs if need[0] == CONNECTS) for form, needs in NEEDS.items()
+}
+# The rows that must be true besides a form that meets its row: for the run `linux`, and for a
+# client run, which holds no connection for an hour.
+ALSO = (WRONG_KEY, HELD_AN_HOUR)
+CLIENT_ALSO = (WRONG_KEY,)
 
 
 class NotTried(Exception):
@@ -1177,15 +1582,18 @@ def read(case: str, error: BaseException | None, action: str | None = None) -> b
     return None
 
 
-def versions() -> dict[str, str] | None:
+def versions(platform: str = sys.platform, plugin: str | None = None) -> dict[str, str] | None:
     """The labels `plugin` and `openssh`: what `session-manager-plugin --version` prints, and the
     version in what `ssh -V` writes. Nothing else of what the two write is kept. None when one
-    cannot be read."""
+    cannot be read. `plugin` is the program that is asked, by its path: a run gives the one its
+    proxies start (`Run.found`), and without it the one the `PATH` holds at this moment is
+    asked."""
     said = []
-    for program, flag in ((hosts_fixture.PLUGIN, "--version"), ("ssh", "-V")):
+    asked = program(hosts_fixture.PLUGIN, platform) if plugin is None else plugin
+    for found, flag in ((asked, "--version"), (program("ssh", platform), "-V")):
         try:
             ended = subprocess.run(
-                [hosts_fixture.program(program), flag],
+                [found, flag],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
@@ -1210,28 +1618,35 @@ def value_of(rows: Sequence[Row], name: str, **labels: str) -> float | bool | No
     return None
 
 
-def meets(rows: Sequence[Row], form: str) -> bool | None:
+def meets(rows: Sequence[Row], form: str, needs: Mapping[str, Sequence[Any]] = NEEDS) -> bool | None:
     """Whether a form meets its row: true when each row it needs is there with its value, false
-    when one of them holds the other value, None when it is undetermined."""
-    held = [(value_of(rows, name, form=form, **labels), needed) for name, labels, needed in NEEDS[form]]
+    when one of them holds the other value, None when it is undetermined. `needs` is what each
+    form needs: its whole row unless given, or the client's part of it (`CLIENT_NEEDS`)."""
+    held = [(value_of(rows, name, form=form, **labels), needed) for name, labels, needed in needs[form]]
     if any(value is not None and value is not needed for value, needed in held):
         return False
     return True if all(value is needed for value, needed in held) else None
 
 
-def form_rows(rows: Sequence[Row], labels: Mapping[str, str]) -> list[Row]:
+def form_rows(
+    rows: Sequence[Row], labels: Mapping[str, str], needs: Mapping[str, Sequence[Any]] = NEEDS
+) -> list[Row]:
     """The row `form_meets_its_row` of each form that is not undetermined."""
-    judged = {form: meets(rows, form) for form in NEEDS}
+    judged = {form: meets(rows, form, needs) for form in needs}
     return [Row(MEETS, met, labels={"form": form, **labels}) for form, met in judged.items() if met is not None]
 
 
-def verdict_of(rows: Sequence[Row]) -> tuple[str, str | None]:
-    """The verdict of the run `linux`, and the reason of a pending one."""
-    forms = [meets(rows, form) for form in NEEDS]
-    both = [value_of(rows, WRONG_KEY), value_of(rows, HELD_AN_HOUR)]
-    if any(met is True for met in forms) and all(value is True for value in both):
+def verdict_of(
+    rows: Sequence[Row], needs: Mapping[str, Sequence[Any]] = NEEDS, also: Sequence[str] = ALSO
+) -> tuple[str, str | None]:
+    """The verdict of a run, and the reason of a pending one: of the run `linux` unless given what
+    a client run's forms need and the one other row its verdict reads (`CLIENT_NEEDS`,
+    `CLIENT_ALSO`)."""
+    forms = [meets(rows, form, needs) for form in needs]
+    others = [value_of(rows, name) for name in also]
+    if any(met is True for met in forms) and all(value is True for value in others):
         return "pass", None
-    if all(met is False for met in forms) or any(value is False for value in both):
+    if all(met is False for met in forms) or any(value is False for value in others):
         return "fail", None
     return "pending", NOT_MEASURED
 
@@ -1271,10 +1686,43 @@ def fetch(port: int, size: int) -> bytes:
     return fetched
 
 
+def removed(path: Path, sleep: Callable[[float], object], platform: str = sys.platform) -> bool:
+    """Remove a file, and say whether it is gone. A removal that is refused is tried again,
+    `HELD_OPEN_TRIES` times, a few seconds in all. Windows refuses while another program holds
+    the file open, an editor that is closing, say, with the code `SHARING_VIOLATION`: there the
+    removal is tried on after those seconds, every `HELD_OPEN_WAIT` seconds and for as long as
+    it is refused with that code, once the sentence `EDITOR_HELD` has told the owner what the
+    run waits for. Only a signal ends that wait, as it ends a run. Any other refusal is final
+    after the first tries: Windows' with another code, access denied among them, which no
+    program's end lifts, and any on another system, where no program's hold stops a removal.
+    The run then goes on to its end, and to its host's."""
+    waits, tried = system_of(platform) == WINDOWS, 0
+    while True:
+        try:
+            path.unlink(missing_ok=True)
+        except PermissionError as refused:
+            held = waits and getattr(refused, "winerror", None) == SHARING_VIOLATION
+        except OSError:
+            held = False
+        else:
+            return True
+        tried += 1
+        if tried < HELD_OPEN_TRIES:
+            sleep(HELD_OPEN_EVERY)
+            continue
+        if not held:
+            return False
+        if tried == HELD_OPEN_TRIES:
+            say(EDITOR_HELD)
+        sleep(HELD_OPEN_WAIT)
+
+
 @dataclass
 class Cases:
-    """The cases of the run `linux`: the hosts it launched, and the rows of what it tried so far,
-    in the order it tried them. `labels` are the labels every row carries."""
+    """The cases of a run: the hosts it launched, and the rows of what it tried so far, in the
+    order it tried them. `labels` are the labels every row carries. They are those of the run
+    `linux` unless a client run narrows them: `seats` to the one seat of its host, `connections`
+    to those of its `connects`, and `only` to the names of the cases it tries."""
 
     run: Run
     labels: Mapping[str, str]
@@ -1286,27 +1734,37 @@ class Cases:
     keys: list[str] = field(default_factory=list)
     # How the first connection of forms 1 and 2 that ran was made: the later cases connect so.
     chosen: tuple[Form, Credentials, str] | None = None
+    seats: Sequence[int] = SEATS
+    connections: Sequence[tuple[Form, Credentials, str]] = CONNECTIONS
+    only: Collection[str] | None = None
+    # Whether a file the editor was given could not be removed.
+    left: bool = False
 
-    def take(self) -> None:
-        """Launch and enrol the two hosts, then try each case, in the table's order. Whatever
-        ends a case, the sessions it started are ended before the next."""
+    def take(self) -> bool:
+        """Launch and enrol the hosts, then try each case of the run, in the table's order.
+        Whatever ends a case, the sessions it started are ended before the next. Whether the
+        hosts were there, and so the cases tried."""
         if not self.start():
-            return
+            return False
         for name, case in self.cases().items():
+            if self.only is not None and name not in self.only:
+                continue
             try:
                 self.attempt(name, case)
             finally:
                 self.run.end_sessions()
+        return True
 
     def start(self) -> bool:
-        """Launch host 1 in seat 1 and host 2 in seat 2, and enrol both. Whether both are there."""
+        """Launch a small host in each seat, host 1 in seat 1 and, for the run `linux`, host 2 in
+        seat 2, and enrol each. Whether all are there."""
         try:
-            self.hosts = [self.run.launch(SIZE, seat) for seat in SEATS]
+            self.hosts = [self.run.launch(SIZE, seat) for seat in self.seats]
             for host in self.hosts:
                 self.run.wait_running(host)
             self.keys = [self._enrolled(host) for host in self.hosts]
         except (LaunchEnded, NotTried):
-            say(NO_HOSTS)
+            say(NO_HOSTS if len(self.seats) > 1 else NO_HOST)
             return False
         return True
 
@@ -1381,11 +1839,13 @@ class Cases:
         keys = self.run.assume(self.hosts[0], DOCUMENTS[document])
         return lambda service: self.run.client(service, keys)
 
-    def _how(self) -> dict[str, Any]:
-        """How the later cases connect: as the first connection of forms 1 and 2 that ran."""
-        if self.chosen is None:
+    def _how(self, otherwise: tuple[Form, Credentials, str] | None = None) -> dict[str, Any]:
+        """How the later cases connect: as the first connection of forms 1 and 2 that ran, or,
+        when none did, as `otherwise`, if a case gives one."""
+        chosen = self.chosen or otherwise
+        if chosen is None:
             raise NotTried
-        form, credentials, document = self.chosen
+        form, credentials, document = chosen
         return {"form": form, "credentials": credentials, "document": DOCUMENTS[document]}
 
     def _connection(self, host_key: str, *, opens: bool = False, **how: Any) -> Connection:
@@ -1425,7 +1885,7 @@ class Cases:
     # The cases, in the table's order.
 
     def connects(self) -> None:
-        for form, credentials, document in CONNECTIONS:
+        for form, credentials, document in self.connections:
             labels = {"form": FORMS[form], "document": document, "credentials": credentials.value}
             try:
                 connection = self._connection(
@@ -1649,6 +2109,62 @@ class Cases:
             self._row(SECONDS_UNTIL_CLOSED, round(seconds, 1), "s", form=FORMS[how["form"]])
         self._row(CLOSED, closed, form=FORMS[how["form"]])
 
+    def editor(self, file: Path, ask: Callable[[str], str]) -> None:
+        """An editor over SSH, tried by the owner while the run waits. The run writes to `file`, a
+        new file for its owner alone, the one stanza of host 1 (`Run.stanza`), which connects as
+        the later cases do, or as the run's first connection of form 1 when no form connected:
+        the owner then still sees what the editor does, and answers. It prints the alias, and asks
+        whether the editor showed the host's files until the answer is yes, no or skip: a row for
+        yes or no, none for skip or for an input that has ended. Whatever ends the wait, a signal
+        too, the hand-off file of the stanza is removed, and the file with it (`removed`): nothing
+        opens the host through it after. On Windows the run waits for a file that a program still
+        holds open. One that could not be removed, or whose wait a signal ended, is said, with
+        `EDITOR_LEFT`."""
+        how = self._how(next(tried for tried in self.connections if tried[0] is not Form.UNSIGNED))
+        written = self.run.stanza(self.hosts[0], self.keys[0], **how)
+        if written is None:
+            raise NotTried
+        stanza, hand_off = written
+        made = False
+        try:
+            try:
+                config = os.open(file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except OSError:
+                # A file that is there is the owner's: it is neither written nor removed.
+                raise NotTried from None
+            made = True
+            with os.fdopen(config, "w", encoding="utf-8", newline="\n") as written_to:
+                written_to.write(stanza)
+            say(EDITOR_ALIAS.format(alias=ALIAS))
+            say(EDITOR_HOW)
+            answer = answered(ask)
+        finally:
+            # The hand-off file first: without it the stanza opens nothing.
+            gone: list[bool] = []
+            leave = [hand_off, *([file] if made else [])]
+            try:
+                for path in leave:
+                    gone.append(removed(path, self.sleep, self.run.platform))
+            finally:
+                # Also when a signal ended the wait for a file that a program still holds.
+                if gone != [True] * len(leave):
+                    self.left = True
+                    say(EDITOR_LEFT)
+        if answer is not None:
+            self._row(EDITOR, answer, form=FORMS[how["form"]])
+
+
+def answered(ask: Callable[[str], str]) -> bool | None:
+    """The owner's answer to `EDITOR_QUESTION`: true for yes, false for no, None for skip.
+    Anything else is asked again, and an input that has ended is a skip."""
+    while True:
+        try:
+            given = ask(EDITOR_QUESTION).strip().lower()
+        except EOFError:
+            return None
+        if given in ANSWERS:
+            return ANSWERS[given]
+
 
 # Run by hand.
 
@@ -1676,7 +2192,7 @@ def arguments(argv: Sequence[str]) -> argparse.Namespace:
             " on them every case of the hand-off of the agent hosts design, section 6.2, that a"
             " script can try unattended, end the hosts, and record the run in"
             " docs/measurements/s13.md. It lasts more than an hour and needs 1 GiB in the"
-            " temporary folder."
+            " temporary folder. On macOS and on Windows, the client run: s13_hand_off client."
         ),
     )
     parser.add_argument(
@@ -1685,52 +2201,74 @@ def arguments(argv: Sequence[str]) -> argparse.Namespace:
         metavar="MINUTES",
         help="the account's idle limit for sessions, as its session preferences give it",
     )
-    commands = parser.add_subparsers(dest="command", metavar="proxy")
-    relay = commands.add_parser("proxy", help="what ssh runs as its proxy command, with a connection's hand-off file")
+    commands = parser.add_subparsers(dest="command", metavar="{client,proxy}")
+    taken = commands.add_parser(
+        CLIENT,
+        description=(
+            "Spike S13, the client run, on macOS or on Windows: launch one small host with your"
+            " own AWS credentials, try on it the cases of the hand-off that the client's system"
+            " can change, end the host, and record the run, macos or windows, in"
+            " docs/measurements/s13.md. It lasts a few minutes."
+        ),
+        help="the client run, on macOS or on Windows: the cases the client's system can change",
+    )
+    taken.add_argument(
+        "--editor",
+        type=Path,
+        metavar="FILE",
+        help=(
+            "also try an editor over SSH: the run writes one stanza for its host to this new"
+            " file, waits for your answer, and removes the file"
+        ),
+    )
+    relay = commands.add_parser(PROXY_WORD, help="what ssh runs as its proxy command, with a connection's hand-off file")
     relay.add_argument("hand_off", type=Path, help="the file a connection of this script wrote for its proxy")
     given = parser.parse_args(argv)
-    if given.command is None and given.idle_limit_minutes is None:
+    # The idle limit is the run linux's, and it alone needs it.
+    if (given.command is None) is (given.idle_limit_minutes is None):
         parser.error("")
     return given
 
 
-def linux(
-    idle_limit: int,
+def take(
+    system: str,
     *,
+    idle_limit: int | None = None,
+    editor: Path | None = None,
+    platform: str,
     checkout: Path,
     session: Any,
     clock: Callable[[], float],
     sleep: Callable[[float], object],
+    ask: Callable[[str], str],
 ) -> int:
-    """Take the run `linux` and record it: 0 when it passed and every host and session was ended,
-    1 when it failed, is pending or left a host or a session, 2 when the script did not start or
-    the record refused the run, and 128 plus the signal's number for a run that was interrupted."""
-    try:
-        hosts_record.require_committed(checkout)
-    except hosts_record.Refused as refusal:
-        say(f"not started: {refusal}")
-        return 2
-    if not sys.platform.startswith("linux"):
-        say(f"not started: {NOT_LINUX}")
-        return 2
-
-    say(f"{SPIKE}, run {RUN}")
+    """Take the run of a system and record it under the system's name: the run `linux`, with the
+    account's idle limit, or a client run, with the file of `--editor` if the owner named one. 0
+    when it passed and every host and session was ended, 1 when it failed, is pending or left a
+    host, a session or the editor's file, 2 when the script did not start or the record refused the run, and 128
+    plus the signal's number for a run that was interrupted."""
+    client = system != RUN
+    say(f"{SPIKE}, run {system}")
     try:
         session = hosts_fixture.default_session() if session is None else session
     except CALL_ERRORS as error:
         say(f"not started: {hosts_fixture.Refusal.NO_CREDENTIALS.value} ({type(error).__name__})")
         return 2
-    run = Run(session=session, clock=clock, sleep=sleep)
+    run = Run(session=session, clock=clock, sleep=sleep, platform=platform)
     cases: Cases | None = None
     try:
         with run:
-            labels = versions()
+            # The versions of the programs the cases run: the plugin is the one each proxy starts.
+            labels = versions(platform, run.found())
             if labels is None:
                 say(NO_VERSIONS)
                 return 2
-            cases = Cases(run, {"system": SYSTEM, **labels}, clock, sleep)
+            cases = Cases(run, {"system": system, **labels}, clock, sleep)
+            if client:
+                cases.seats, cases.connections, cases.only = SEATS[:1], CLIENT_CONNECTIONS, CLIENT_CASES
             try:
-                cases.take()
+                if cases.take() and editor is not None:
+                    cases.attempt(EDITOR, lambda: cases.editor(editor, ask))
             finally:
                 # Whatever ended the cases, a signal too, no session the script started is left.
                 run.end_sessions()
@@ -1748,12 +2286,13 @@ def linux(
         left = f", {run.sessions_left} not ended" if run.sessions_left else ""
         say(f"sessions: {run.sessions_ended} ended{left}")
 
-    rows = [Row(IDLE_LIMIT, idle_limit, "min", cases.labels), *cases.rows]
-    rows += form_rows(rows, cases.labels)
-    verdict, reason = verdict_of(rows)
+    rows = [*([] if idle_limit is None else [Row(IDLE_LIMIT, idle_limit, "min", cases.labels)]), *cases.rows]
+    needs, also = (CLIENT_NEEDS, CLIENT_ALSO) if client else (NEEDS, ALSO)
+    rows += form_rows(rows, cases.labels, needs)
+    verdict, reason = verdict_of(rows, needs, also)
     say(f"verdict: {verdict}" + (f" ({reason})" if reason else ""))
     try:
-        hosts_record.record_run(DECLARED, RUN, verdict, rows, reason=reason, checkout=checkout)
+        hosts_record.record_run(DECLARED, system, verdict, rows, reason=reason, checkout=checkout)
     except hosts_record.Refused as refusal:
         say(f"not recorded: {refusal}")
         return 2
@@ -1763,7 +2302,7 @@ def linux(
         return 2
     say(f"recorded in {RECORD.as_posix()}")
     # A host or a session left is not a measurement: the record keeps its verdict, and the exit says it.
-    return 0 if verdict == "pass" and not run.left and not run.sessions_left else 1
+    return 0 if verdict == "pass" and not run.left and not run.sessions_left and not cases.left else 1
 
 
 def main(
@@ -1773,13 +2312,46 @@ def main(
     checkout: Path = hosts_record.REPO,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], object] = time.sleep,
+    platform: str = sys.platform,
+    ask: Callable[[str], str] = input,
 ) -> int:
-    """Run the proxy for one connection, which becomes the plugin or returns 1, or take the run
-    `linux` with the idle limit given."""
+    """Run the proxy for one connection, which ends with the plugin's status or with 1, or take a run:
+    the run `linux` with the idle limit given, on Linux, or with `client` the client run, on
+    macOS or on Windows. `platform` is the system, as Python names it, and `ask` what puts a
+    question to the owner: arguments so that a test gives each."""
     given = arguments(sys.argv[1:] if argv is None else argv)
-    if given.command is not None:
-        return proxy(given.hand_off, session=session)
-    return linux(given.idle_limit_minutes, checkout=checkout, session=session, clock=clock, sleep=sleep)
+    if given.command == PROXY_WORD:
+        return proxy(given.hand_off, session=session, platform=platform)
+    # A run starts from committed spikes, then on the system it is a run of.
+    try:
+        hosts_record.require_committed(checkout)
+    except hosts_record.Refused as refusal:
+        say(f"not started: {refusal}")
+        return 2
+    system, editor = system_of(platform), getattr(given, "editor", None)
+    if given.command == CLIENT:
+        if system not in OTHER_RUNS:
+            say(f"not started: {NOT_CLIENT}")
+            return 2
+        # The run makes the file itself and removes it: one that is there is the owner's.
+        if editor is not None and (os.path.lexists(editor) or not editor.resolve().parent.is_dir()):
+            say(f"not started: {EDITOR_FILE}")
+            return 2
+    elif system != RUN:
+        say(f"not started: {NOT_LINUX}")
+        return 2
+    assert system is not None
+    return take(
+        system,
+        idle_limit=given.idle_limit_minutes,
+        editor=editor,
+        platform=platform,
+        checkout=checkout,
+        session=session,
+        clock=clock,
+        sleep=sleep,
+        ask=ask,
+    )
 
 
 if __name__ == "__main__":
