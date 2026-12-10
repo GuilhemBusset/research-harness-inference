@@ -1172,9 +1172,10 @@ class Script:
         self._late: int | None = None
         self._handlers: dict[signal.Signals, Any] = {}
         # The temporary folder of the key pairs and the known-hosts files, once a connection needed
-        # it, and how many pairs have been put in it.
+        # it, and how many pairs have been put in it: a script that makes its own there, as S13's
+        # does, counts them here too, so that no two files of the folder share a name.
         self.folder: Path | None = None
-        self._pairs = 0
+        self._connections = 0
         # Whether the block holds logging off, and what warnings were before it turned them off.
         self._quiet = False
         self._warnings: warnings.catch_warnings[None] | None = None
@@ -1508,7 +1509,7 @@ class Script:
         """The name, in the temporary folder, of a known-hosts file made for the last pair, which
         holds `host_key` under `ALIAS` and nothing else. None when it could not be made."""
         try:
-            known_hosts = self._private() / f"known-hosts-{self._pairs}"
+            known_hosts = self._private() / f"known-hosts-{self._connections}"
             known_hosts.touch(mode=0o600, exist_ok=False)
             known_hosts.write_text(f"{ALIAS} {host_key}\n", encoding="ascii")
         except (OSError, UnicodeError):
@@ -1525,9 +1526,9 @@ class Script:
     def key_pair(self) -> KeyPair | None:
         """Make a key pair in the script's temporary folder, pushed nowhere. None when the folder
         or the pair could not be made."""
-        self._pairs += 1
+        self._connections += 1
         try:
-            identity = self._private() / f"key-{self._pairs}"
+            identity = self._private() / f"key-{self._connections}"
             return KeyPair(identity.name, make_key_pair(identity))
         except (OSError, subprocess.SubprocessError, UnicodeError):
             return None
