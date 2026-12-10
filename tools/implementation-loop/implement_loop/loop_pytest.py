@@ -222,15 +222,17 @@ def _asks_for_information(config) -> bool:
     takes the rest of the group (`-rV`, `-k-V`: `V` and `-V` are values). Which short options take
     a value is read from the options pytest parsed with, and one it does not know ends the group.
     An option's value as the next token is no request either: pytest's parser never gives an
-    option a token that starts with one of its options (`-k --version` is a usage error). An
-    argument read from a file (`@args`) is not read here, and such an answer stays unfinished."""
+    option a token that starts with one of its options (`-k --version` is a usage error). Before
+    it parses, pytest's parser replaces every token that starts with `@` by the arguments of the
+    file it names (`fromfile_prefix_chars`), which can make what follows a file (`--`) or a value:
+    such a token before the request is not read here, and that answer stays unfinished."""
     args = getattr(getattr(config, "invocation_params", None), "args", None)
     if args is None:
         return False
     optparser = getattr(getattr(config, "_parser", None), "optparser", None)
     actions = getattr(optparser, "_option_string_actions", None) or {}
     for arg in (str(arg) for arg in args):
-        if arg == "--":
+        if arg == "--" or arg.startswith("@"):
             return False
         if arg in ("--version", "--help", "--markers"):
             return True

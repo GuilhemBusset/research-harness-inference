@@ -539,13 +539,15 @@ class RunCheckTests(TempTree):
         version (also grouped, `-qV`) keeps a suite from running and is a pytest that did not
         finish, and so is an answer that raised, and one to an option that is no request for
         information: `-rV` and `-k-V`, where `V` and `-V` are the values of `-r` and `-k`,
-        `--deselect=--version`, and `--version` after `--`, a file or directory."""
+        `--deselect=--version`, and `--version` after `--`, a file or directory, also when the `--`
+        comes from a file of arguments (`@args`) and the version from the configuration."""
         self.write("tests/test_a.py", "def test_a():\n    pass\n")
         self.write("quiet/pytest.ini", "[pytest]\naddopts = --version\n")
         self.write("quiet/test_q.py", "def test_q():\n    assert False\n")
         self.write("grouped/pytest.ini", "[pytest]\naddopts = -qV\n")
         self.write("grouped/test_g.py", "def test_g():\n    assert False\n")
         self.write("loud/test_l.py", "def test_l():\n    assert False\n")
+        self.write("args", "--\n")
         # A plugin's own command that answers without a session: `-rV` gives `-r` its value, and
         # asks for no version; so do `-k-V`, `--deselect=--version` and `-- --version`.
         self.write("answer/conftest.py", """
@@ -577,7 +579,9 @@ class RunCheckTests(TempTree):
                                    ("A6", f"{PY} -m pytest -q tests/test_a.py && {PY} -m pytest -k-V --answer answer"),
                                    ("A7", (f"{PY} -m pytest -q tests/test_a.py && "
                                            f"{PY} -m pytest --deselect=--version --answer answer")),
-                                   ("A8", f"{PY} -m pytest -q tests/test_a.py && {PY} -m pytest --answer answer -- --version")):
+                                   ("A8", f"{PY} -m pytest -q tests/test_a.py && {PY} -m pytest --answer answer -- --version"),
+                                   ("A9", (f"{PY} -m pytest -q tests/test_a.py && "
+                                           f"{PY} -m pytest -o addopts=--version @args --version"))):
             with self.subTest(command=command):
                 ev, cases = self.check(command, criterion)
                 self.assertEqual(ev.exit_code, 0)
