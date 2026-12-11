@@ -122,8 +122,8 @@ def test_the_table_of_settings_reads_back_to_them() -> None:
 @pytest.mark.parametrize(
     ("table", "entry", "value"),
     [
-        pytest.param({"surprise_entry": 1}, None, "surprise_entry", id="unknown-entry"),
-        pytest.param({"max_per_student": {"huge": 1}}, "max_per_student", "huge", id="unknown-size"),
+        pytest.param({"surprise_entry": "sample_value"}, "surprise_entry", "sample_value", id="unknown-entry"),
+        pytest.param({"max_per_student": {"huge": 13}}, "max_per_student", "13", id="unknown-size"),
         pytest.param({"family": "t3"}, "family", "t3", id="family-t3"),
         pytest.param({"seats": True}, "seats", "true", id="seats-true"),
         pytest.param({"max_vcpus": 0}, "max_vcpus", "0", id="cap-zero"),
@@ -140,8 +140,13 @@ def test_a_refused_table_names_the_entry_and_not_the_value(table: dict[str, obje
         parse_host_settings(table)
     assert raised.value.entry == entry
     message = str(raised.value)
-    assert (f"entry {entry!r}" if entry else "the hosts' table") in message
+    assert f"entry {entry!r}" in message
     assert value not in message.lower()
+
+
+def test_an_unknown_size_is_named() -> None:
+    with pytest.raises(HostSettingsError, match="size 'huge'"):
+        parse_host_settings({"max_per_student": {"huge": 13}})
 
 
 def test_a_cap_is_held_to_the_largest_size_a_student_may_launch() -> None:

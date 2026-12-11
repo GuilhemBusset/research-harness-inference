@@ -169,8 +169,9 @@ def _max_per_student(value: object) -> dict[str, int]:
     entry = "max_per_student"
     if not isinstance(value, dict):
         raise HostSettingsError(entry, "must be a table of sizes")
-    if set(value) - set(SIZE_NAMES):
-        raise HostSettingsError(entry, f"holds a size that is not one of: {', '.join(SIZE_NAMES)}")
+    for size in value:
+        if size not in SIZE_NAMES:
+            raise HostSettingsError(entry, f"size {size!r} is not one of: {', '.join(SIZE_NAMES)}")
     maximums = _max_per_student_defaults() | value
     for size in SIZE_NAMES:
         maximum = maximums[size]
@@ -183,8 +184,9 @@ def parse_host_settings(table: Mapping[str, object] | object) -> HostSettings:
     """The settings this table gives, each entry left out at its default."""
     if not isinstance(table, dict):
         raise HostSettingsError(None, "must be a table")
-    if set(table) - set(ENTRIES):
-        raise HostSettingsError(None, "holds an entry the hosts' settings do not have")
+    for name in table:
+        if name not in ENTRIES:
+            raise HostSettingsError(name, "is not an entry of the hosts' settings")
     values: dict[str, object] = {}
     for name, value in table.items():
         if name == "family":

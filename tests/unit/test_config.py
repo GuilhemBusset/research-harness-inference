@@ -637,8 +637,8 @@ def test_the_hosts_settings_read_their_defaults_when_left_out(tmp_path: Path) ->
 
 @pytest.mark.parametrize(
     "value",
-    ["{ seats = true }", f"{{ surprise{MARK} = 1 }}", f'{{ family = "m{MARK}" }}', f"{{ max_vcpus = -{MARK} }}",
-     f"{{ max_per_student = {{ huge{MARK} = 1 }} }}", f'"{MARK}"'],
+    ["{ seats = true }", f"{{ surprise = {MARK} }}", f'{{ family = "m{MARK}" }}', f"{{ max_vcpus = -{MARK} }}",
+     f"{{ max_per_student = {{ huge = {MARK} }} }}", f'"{MARK}"'],
 )
 def test_a_refused_hosts_table_is_named_by_its_key(tmp_path: Path, value: str) -> None:
     message = refusal(tmp_path, example_with(hosts=value))
