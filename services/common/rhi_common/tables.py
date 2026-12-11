@@ -19,6 +19,11 @@ an item without it does not expire. The items of keys, roster and usage are in
 `rhi_common.students`, those of heartbeats and the `note` and `session` of pool-state in
 `rhi_common.records`. The record `memory` of pool-state holds the scaler's memory of earlier runs:
 its attributes are the scaler's own, except `launch_suspended`, the mark the admin CLI clears.
+
+A sixth table, `HOSTS`, holds the agent hosts' items (agent hosts, section 5.1): a host row, a
+student record, a seat and the class record, each under a `partition` (string) and an `entry`
+(string), whose values and items are in `rhi_common.host_records`. No stack builds it yet, so it is
+not in `TABLES`, the tables the stacks hold.
 """
 
 from __future__ import annotations
@@ -107,3 +112,8 @@ POOL_STATE = Table(name="pool-state", partition_key=_string("pool"), sort_key=_s
 HEARTBEATS = Table(name="heartbeats", partition_key=_string("pool"), sort_key=_string("source"))
 
 TABLES = (KEYS, ROSTER, USAGE, POOL_STATE, HEARTBEATS)
+
+# The agent hosts' table: its two key attributes, whose values `rhi_common.host_records` gives.
+HOSTS_PARTITION_KEY = _string("partition")
+HOSTS_SORT_KEY = _string("entry")
+HOSTS = Table(name="hosts", partition_key=HOSTS_PARTITION_KEY, sort_key=HOSTS_SORT_KEY)
