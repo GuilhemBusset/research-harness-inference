@@ -631,6 +631,8 @@ def register(commands: argparse._SubParsersAction) -> None:
 
     ending = acts.add_parser("rm", help="end hosts now")
     names = ending.add_mutually_exclusive_group(required=True)
-    names.add_argument("names", nargs="*", metavar="NAME", help="the hosts' names")
+    # The default keeps the positional optional on Python 3.12, whose argparse otherwise counts a
+    # `*` positional as required and refuses it in a mutually exclusive group.
+    names.add_argument("names", nargs="*", default=[], metavar="NAME", help="the hosts' names")
     names.add_argument("--all", action="store_true", help="every host you have")
     ending.set_defaults(run=_run_rm)
