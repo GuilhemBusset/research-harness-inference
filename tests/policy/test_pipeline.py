@@ -544,7 +544,8 @@ READ_MARKS = (FIELD, REFERENCE_MARK, *DEPLOYING.values())
 # a resource of EC2 that is exactly in the deploying partition, region and account.
 EC2_RESOURCE = re.compile(r"arn:[^:*?\x03]+:ec2:[^:*?\x03]*:[^:*?\x03]*:([a-z-]+)/(.*)", re.DOTALL)
 IN_THE_DEPLOYING = "arn:{}:ec2:{}:{}:".format(*DEPLOYING.values())
-ROLE_RESOURCE = re.compile(r"arn:[^:*?\x03]+:iam::[^:*?\x03]*:role/\x03")
+# The ARN of a role of the deploying account around its name, at the path `/`.
+ROLE_RESOURCE = "arn:{}:iam::{}:role/".format(DEPLOYING["AWS::Partition"], DEPLOYING["AWS::AccountId"]) + REFERENCE_MARK
 # The kinds a statement of the hosts API's launch may name, by pattern, and each kind's conditions
 # beyond the launch from the hosts' template, which every kind but the template itself requires.
 LAUNCHED_BY_PATTERN = ("instance", "volume", "network-interface", "security-group", "image")
@@ -1915,16 +1916,19 @@ def launched_kind(value: Any, path: str, templates: Templates) -> tuple[str, tup
 def the_hosts_instance_role(value: Any, path: str, templates: Templates) -> tuple[str, str] | None:
     """The hosts' instance role, `(template path, logical ID)`, when a resource names it and nothing
     else: a role of the app that carries the tag `HOSTS_INSTANCE_ROLE`, by a reference to its ARN, or
-    by an ARN around its name. None for anything else."""
+    by its ARN around its name, in the deploying partition and account, at the role's path. None for
+    anything else, another account's role of that name included."""
     found: list[tuple[str, str, str | None]] = []
     text = read_for_the_hosts_api(value, path, templates, found)
     if text is None or len(found) != 1:
         return None
     ((where, logical_id, attribute),) = found
-    by_arn = text == REFERENCE_MARK and attribute == "Arn"
-    by_name = ROLE_RESOURCE.fullmatch(text) is not None and attribute is None
     role = templates[where]["Resources"][logical_id]
-    tagged = carries(role.get("Properties", {}), HOSTS_INSTANCE_ROLE)
+    properties = role.get("Properties", {})
+    at_the_root = isinstance(properties, dict) and properties.get("Path", "/") == "/"
+    by_arn = text == REFERENCE_MARK and attribute == "Arn"
+    by_name = text == ROLE_RESOURCE and attribute is None and at_the_root
+    tagged = carries(properties, HOSTS_INSTANCE_ROLE)
     return (where, logical_id) if (by_arn or by_name) and role.get("Type") == "AWS::IAM::Role" and tagged else None
 
 
@@ -2127,15 +2131,20 @@ def promotion_breaches(
     for path, template in sorted(templates.items()):
         promoters = {role for _, role in promotions(template)}
         for _, role, _, _ in resources({"": template}, "AWS::IAM::Role"):
+            # The hosts API's role is read for its tags and the role it passes too, whether or not
+            # it may launch, and whether or not a promotion job holds it as well.
+            hosts = (path, role) in hosts_api
+            if hosts:
+                found += [(path, role, reason) for reason in hosts_api_breaches(templates, path, role)]
             if role in promoters:
                 continue
             if writes_an_image_parameter(templates, path, role):
                 found.append((path, role, WRITES_IMAGES))
-            # The hosts API's role is read for its tags and the role it passes too, whether or not
-            # it may launch.
-            if (path, role) in hosts_api:
-                found += [(path, role, reason) for reason in hosts_api_breaches(templates, path, role)]
-            elif starts_an_instance(templates, path, role) and not starts_only_for_a_build(templates, path, role):
+            if (
+                not hosts
+                and starts_an_instance(templates, path, role)
+                and not starts_only_for_a_build(templates, path, role)
+            ):
                 found.append((path, role, STARTS_INSTANCES))
     return found
 
@@ -4509,6 +4518,23 @@ def an_output_by_a_parameter(templates: dict[str, dict[str, Any]], _created_by: 
     subnet["Fn::GetStackOutput"]["OutputName"] = {"Ref": "OutputName"}
 
 
+def the_role_by_name(*accounts: str) -> HostsChange:
+    """Names the hosts' instance role by its ARN around its name, in each of `accounts`."""
+    return setting(
+        "Role", Resource=[{"Fn::Sub": f"arn:${{AWS::Partition}}:iam::{a}:role/${{InstanceRole}}"} for a in accounts]
+    )
+
+
+def also_the_promotion_job_s(templates: dict[str, dict[str, Any]], _created_by: dict[tuple[str, str], str]) -> None:
+    """Gives the hosts API's role to a promotion job too, which no pipeline starts."""
+    resources = templates[HOSTS]["Resources"]
+    resources["Pipeline"] = {"Type": "AWS::CodePipeline::Pipeline", "Properties": {"Stages": []}}
+    resources["Promotion"] = {
+        "Type": "AWS::CodeBuild::Project",
+        "Properties": {"Name": PROMOTION_PROJECT, "ServiceRole": resources["ApiFunction"]["Properties"]["Role"]},
+    }
+
+
 TEMPLATE_CONDITION = ("ArnLike", "ec2:LaunchTemplate")
 LAUNCHES_MORE = {HOSTS_API_LAUNCHES_MORE}
 
@@ -4623,6 +4649,17 @@ LAUNCHES_MORE = {HOSTS_API_LAUNCHES_MORE}
         pytest.param(naming("Role", {"Fn::GetAtt": ["BuildRole", "Arn"]}), LAUNCHES_MORE, id="a second role passed"),
         pytest.param(
             conditioned("Role", "StringEquals", "iam:PassedToService"), LAUNCHES_MORE, id="a role passed to any service"
+        ),
+        pytest.param(the_role_by_name("${AWS::AccountId}"), set(), id="the role by its name, in the deploying account"),
+        pytest.param(the_role_by_name("111122223333"), LAUNCHES_MORE, id="a role of that name in another account"),
+        pytest.param(
+            the_role_by_name("123456789012", "111122223333"), LAUNCHES_MORE, id="roles of that name in two accounts"
+        ),
+        pytest.param(also_the_promotion_job_s, set(), id="the role a promotion job holds too"),
+        pytest.param(
+            both(also_the_promotion_job_s, setting("Tags", Condition={})),
+            LAUNCHES_MORE,
+            id="tagging outside a launch, by the role a promotion job holds too",
         ),
         pytest.param(
             managed("arn:aws:iam::aws:policy/AmazonEC2FullAccess"),
