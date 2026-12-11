@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import fetch_config
 from rhi import config
+from rhi_common.host_settings import HostSettings
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -59,3 +60,16 @@ def test_the_configuration_is_written_to_the_file_and_no_value_is_printed(
 def test_no_file_named_is_an_error(capsys: pytest.CaptureFixture[str]) -> None:
     assert fetch_config.main({}, client=StandIn()) != 0
     assert "RHI_CONFIG_FILE" in capsys.readouterr().err
+
+
+def test_a_configuration_with_no_hosts_parameter_is_written_with_the_hosts_defaults(tmp_path: Path) -> None:
+    # The configuration deployed before the key: the file the synth step writes loads the defaults.
+    ssm = StandIn()
+    config.write_ssm(dataclasses.replace(PLANTED, hosts=HostSettings(seats=40)), client=ssm)
+    del ssm.parameters[config.SSM_PREFIX + "hosts"]
+    path = tmp_path / "config.toml"
+
+    assert fetch_config.main({"RHI_CONFIG_FILE": str(path)}, client=ssm) == 0
+
+    assert config.load({"RHI_CONFIG": "file", "RHI_CONFIG_FILE": str(path)}) == PLANTED
+    assert PLANTED.hosts == HostSettings()
