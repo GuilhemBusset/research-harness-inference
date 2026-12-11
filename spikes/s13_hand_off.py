@@ -126,10 +126,12 @@ address that carries a query signature is opened as it is. Then:
 - a refusal is the upgrade refused, an HTTP status other than 101, or a close frame from the
   service before any data message;
 - anything else within `CHANNEL_SECONDS` seconds, a timeout, a network error, a 101 that is no
-  complete WebSocket upgrade (RFC 6455, section 4.1), an answer that is no HTTP status line or an
-  interim one, anything the service wrote before the request, whether or not it came with the
-  upgrade's answer, a frame cut short or a frame that breaks RFC 6455, section 5 (a close body
-  included), is no answer: the case is not tried, and has no row. A frame answers only once all of
+  complete WebSocket upgrade (RFC 6455, section 4.1: one accept value, the key's, and no extension
+  or subprotocol the client did not offer), an answer that is no HTTP status line or an interim
+  one, anything the service wrote before the request went out, whether or not it came with the
+  upgrade's answer, a frame cut short or a frame that breaks RFC 6455, section 5 (a length not in
+  its fewest bytes, a text message that is no UTF-8, a close code no peer may send included), is
+  no answer: the case is not tried, and has no row. A frame answers only once all of
   it has arrived, whatever its length, and the bound covers the whole attempt, the name's
   resolution, every address dialled, the TLS handshake, each write and each read.
 
@@ -299,6 +301,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import codecs
 import contextlib
 import hashlib
 import json
@@ -424,10 +427,15 @@ WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 HTTP_END = b"\r\n\r\n"
 HEAD_BYTES = 1 << 14
 # The opcodes of RFC 6455, section 5.2, the most bytes of a control frame's payload (section 5.5)
-# and the close codes no peer may send (section 7.4.1).
+# and the close codes a peer may send: those defined or registered (section 7.4 and the IANA
+# registry of close codes), and the ranges kept for libraries and applications. The two lengths
+# above which a length takes 16 and then 64 bits: a shorter one so written is no minimal encoding.
 CONTINUATION, TEXT, BINARY, CLOSE, PING, PONG = 0x0, 0x1, 0x2, 0x8, 0x9, 0xA
 CONTROL_BYTES = 125
-UNSENT_CLOSES = frozenset({1004, 1005, 1006, 1015})
+SHORT_LENGTH, MEDIUM_LENGTH = 126, 1 << 16
+CLOSE_CODES = frozenset({1000, 1001, 1002, 1003, *range(1007, 1015), *range(3000, 5000)})
+# A field name of an HTTP head (RFC 9110, section 5.1): a token.
+FIELD_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 # The schema version of the plugin's `OpenDataChannelInput` at the pinned release (E37).
 OPENING_SCHEMA = "1.0"
 # How often a rename over a file, or the removal of one, is tried while Windows refuses it because
@@ -933,6 +941,8 @@ def dial(host: str, port: int, seconds: float) -> Any:
             raise TimeoutError
         return rest
 
+    context = ssl.create_default_context()
+    context.keylog_filename = None  # ty: ignore[invalid-assignment] - None turns key logging off; the stub reads str only
     failure: OSError = TimeoutError()
     connection: Any = None
     for family, kind, protocol, _, address in resolved(host, port, left()):
@@ -949,9 +959,8 @@ def dial(host: str, port: int, seconds: float) -> Any:
     if connection is None:
         raise failure
     try:
+        # The handshake has what is left once the context is made and the connection is up.
         connection.settimeout(left())
-        context = ssl.create_default_context()
-        context.keylog_filename = None  # ty: ignore[invalid-assignment] - None turns key logging off; the stub reads str only
         return context.wrap_socket(connection, server_hostname=host)
     except BaseException:
         connection.close()
@@ -1030,12 +1039,15 @@ class Reader:
         taken, self.held = self.held[:size], self.held[size:]
         return taken
 
-    def skip(self, size: int) -> None:
-        """Read past `size` bytes, keeping none of them: a frame's payload of any length."""
+    def skip(self, size: int, check: Callable[[bytes], object] | None = None) -> None:
+        """Read past `size` bytes, keeping none of them: a frame's payload of any length. Each
+        piece read is given to `check` first, when one is given."""
         while size:
             if not self.held:
                 self._more()
             taken = min(size, len(self.held))
+            if check is not None:
+                check(self.held[:taken])
             self.held, size = self.held[taken:], size - taken
 
     def waiting(self) -> bool:
@@ -1064,8 +1076,12 @@ class Reader:
 def upgraded(head: bytes, key: str) -> bool:
     """Whether the answer to the upgrade, `head`, is the switch to a WebSocket for the `key` the
     client sent (RFC 6455, section 4.1): false for an HTTP status other than 101, the upgrade
-    refused; `Unread` for a 101 the client cannot check, or an answer that is no HTTP."""
-    status, *fields = head.decode("latin-1").split("\r\n")
+    refused; `Unread` for a 101 the client cannot check, or an answer that is no HTTP. A 101 is the
+    switch when its field lines, each a name and a value, those of a name taken together as one
+    list (RFC 9110, section 5.3), hold exactly one accept value, the key's, an upgrade to
+    `websocket` alone, a connection list that names the upgrade, and no extension and no
+    subprotocol, since the client offered none."""
+    status, *lines = head.decode("latin-1").split("\r\n")
     words = status.split(" ", 2)
     # A status line is the version and a status of three digits (RFC 9110, section 15); an interim
     # answer, 1xx, other than the switch refuses nothing.
@@ -1076,13 +1092,24 @@ def upgraded(head: bytes, key: str) -> bool:
         if code < 200:
             raise Unread
         return False
-    headers = {name.strip().lower(): value.strip() for name, _, value in (line.partition(":") for line in fields)}
+    fields: dict[str, list[str]] = {}
+    for line in lines:
+        name, colon, value = line.partition(":")
+        # A line with no name, such as one folded onto the line before it, is no field to read.
+        if not colon or not FIELD_NAME.fullmatch(name):
+            raise Unread
+        fields.setdefault(name.lower(), []).append(value.strip(" \t"))
+
+    def listed(name: str) -> list[str]:
+        return [item.strip(" \t").lower() for value in fields.get(name, []) for item in value.split(",") if item.strip(" \t")]
+
     expected = base64.b64encode(hashlib.sha1((key + WEBSOCKET_GUID).encode()).digest()).decode()
-    connection = {token.strip().lower() for token in headers.get("connection", "").split(",")}
     if (
-        headers.get("sec-websocket-accept") != expected
-        or headers.get("upgrade", "").lower() != "websocket"
-        or "upgrade" not in connection
+        fields.get("sec-websocket-accept") != [expected]
+        or listed("upgrade") != ["websocket"]
+        or "upgrade" not in listed("connection")
+        or listed("sec-websocket-extensions")
+        or listed("sec-websocket-protocol")
     ):
         raise Unread
     return True
@@ -1094,9 +1121,11 @@ def first_answer(reader: Reader) -> bool:
     read past, unanswered. A frame answers only once all of it has arrived: one cut short within
     the bound is no answer, whatever its length. A frame the client cannot read, one that breaks
     RFC 6455, section 5, is `Unread`: masked, with a reserved bit and no extension agreed, of an
-    unknown opcode, a control frame that is cut in fragments or longer than 125 bytes, a fragment
-    out of order, or a close whose body is no status code of section 7.4 and UTF-8 reason."""
+    unknown opcode, a length not in its fewest bytes, a control frame that is cut in fragments or
+    longer than 125 bytes, a fragment out of order, a text message that is no UTF-8 (section 8.1),
+    or a close whose body is no status code a peer may send and UTF-8 reason."""
     fragmented = False
+    text: codecs.IncrementalDecoder | None = None
     while True:
         first, second = reader.exactly(2)
         final, opcode, size = bool(first & 0x80), first & 0x0F, second & 0x7F
@@ -1104,11 +1133,13 @@ def first_answer(reader: Reader) -> bool:
             raise Unread  # a server's frame is never masked (section 5.1), and no extension was agreed
         if opcode not in (CONTINUATION, TEXT, BINARY, CLOSE, PING, PONG):
             raise Unread
-        if size == 126:
+        if size == SHORT_LENGTH:
             (size,) = struct.unpack("!H", reader.exactly(2))
-        elif size == 127:
+            if size < SHORT_LENGTH:
+                raise Unread
+        elif size == SHORT_LENGTH + 1:
             (size,) = struct.unpack("!Q", reader.exactly(8))
-            if size >> 63:
+            if size >> 63 or size < MEDIUM_LENGTH:
                 raise Unread
         if opcode >= CLOSE:
             if not final or size > CONTROL_BYTES:
@@ -1119,22 +1150,28 @@ def first_answer(reader: Reader) -> bool:
             continue
         if (opcode == CONTINUATION) != fragmented:
             raise Unread
-        reader.skip(size)
+        if opcode == TEXT:
+            text = codecs.getincrementaldecoder("utf-8")()
+        # A piece of a text message that is no UTF-8 raises UnicodeError, no answer.
+        reader.skip(size, text.decode if text is not None else None)
         if opcode == BINARY:
             return True
         fragmented = not final
+        if final and text is not None:
+            text.decode(b"", final=True)  # a text message cut inside a character is no UTF-8
+            text = None
 
 
 def closed(body: bytes) -> bool:
     """A close frame's `body` read as a refusal: false, the channel did not open. `Unread` for a
     body that is no status code a peer may send with a UTF-8 reason (RFC 6455, sections 5.5.1 and
-    7.4)."""
+    7.4, and the IANA registry of close codes)."""
     if not body:
         return False
     if len(body) < 2:
         raise Unread
     (code,) = struct.unpack("!H", body[:2])
-    if code < 1000 or code >= 5000 or code in UNSENT_CLOSES:
+    if code not in CLOSE_CODES:
         raise Unread
     body[2:].decode()  # a reason that is no UTF-8 raises UnicodeError, no answer
     return False
@@ -1180,12 +1217,15 @@ def open_channel(
         reader.send(upgrade.encode() + b"\r\n")
         if not upgraded(reader.head(), key):
             return False
+        # The request is made whole first, so that nothing stands between the last look at the
+        # channel and its sending.
+        request = masked_frame(TEXT, opening_request(token, version))
         if reader.waiting():
             # The service wrote on the channel before it was asked anything, whether or not it
             # came in the same read as the upgrade's answer: what follows the request could not be
             # told from it, so the channel gives no answer.
             raise Unread
-        reader.send(masked_frame(TEXT, opening_request(token, version)))
+        reader.send(request)
         return first_answer(reader)
     except (OSError, ValueError, UnicodeError, struct.error, Unread):
         # A timeout, a network or TLS error, or what the client cannot read: no answer.

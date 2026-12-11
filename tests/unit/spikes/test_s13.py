@@ -659,6 +659,14 @@ class StandInChannel:
             key = self.headers["sec-websocket-key"] + s13_hand_off.WEBSOCKET_GUID
             value = base64.b64encode(hashlib.sha1((accept or key).encode()).digest()).decode()
             switch = "" if self.answer == "incomplete_upgrade" else "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            switch += {
+                # What the client did not offer, a second accept value, and a connection list
+                # split over two field lines, which is one list (RFC 9110, section 5.3).
+                "extension": "Sec-WebSocket-Extensions: permessage-deflate\r\n",
+                "subprotocol": "Sec-WebSocket-Protocol: unoffered\r\n",
+                "two_accepts": "Sec-WebSocket-Accept: another\r\n",
+                "split_connection": "Connection: keep-alive\r\n",
+            }.get(self.answer or "", "")
             self.out = f"HTTP/1.1 101 Switching Protocols\r\n{switch}Sec-WebSocket-Accept: {value}\r\n\r\n".encode()
             if self.answer == "early":
                 # A data message before the request to open, and nothing after it.
@@ -678,7 +686,9 @@ class StandInChannel:
         address = f"wss://{self.headers['host']}{self.head.split()[1]}"
         signature = self.headers.get("authorization", "")
         query = parse_qs(urlsplit(address).query)
-        opened = self.answer == "data" or (self.answer is None and serves(address, self.headers, request["TokenValue"]))
+        opened = self.answer in ("data", "split_connection") or (
+            self.answer is None and serves(address, self.headers, request["TokenValue"])
+        )
         seen(
             "channel",
             opcode=first & 0x0F,
@@ -710,6 +720,17 @@ class StandInChannel:
         elif self.answer == "bad_close":
             # A close whose body is one byte of a status code.
             self.out += frame(s13_hand_off.CLOSE, b"x")
+        elif self.answer == "wide_data":
+            # A binary frame of one byte whose length takes 16 bits: not its fewest bytes.
+            self.out += bytes([0x80 | s13_hand_off.BINARY, 126, 0, 1]) + b"x"
+        elif self.answer == "wide_close":
+            self.out += bytes([0x80 | s13_hand_off.CLOSE, 126, 0, 0])
+        elif self.answer == "bad_text":
+            # A text message that is no UTF-8, then a close.
+            self.out += frame(s13_hand_off.TEXT, b"\xff") + frame(s13_hand_off.CLOSE)
+        elif self.answer == "unassigned_close":
+            # A close with a code that is neither defined nor registered.
+            self.out += frame(s13_hand_off.CLOSE, (2000).to_bytes(2))
         elif opened:
             # The agent's handshake request is binary; the close after it is too late to matter.
             self.out += frame(s13_hand_off.PING) + frame(s13_hand_off.BINARY, b"handshake") + frame(s13_hand_off.CLOSE)
@@ -1127,7 +1148,17 @@ READINGS = {
     "reserved": None,
     "bad_close": None,
     "bad_status": None,
+    "extension": None,
+    "subprotocol": None,
+    "two_accepts": None,
+    "split_connection": True,
+    "wide_data": None,
+    "wide_close": None,
+    "bad_text": None,
+    "unassigned_close": None,
 }
+# The answers that leave the request to open unsent: no valid upgrade, or data before the request.
+UNASKED = ("refused", "wrong_accept", "incomplete_upgrade", "early", "queued", "bad_status", "extension", "subprotocol", "two_accepts")
 
 
 @pytest.mark.parametrize("name", list(OPENINGS))
@@ -1158,7 +1189,7 @@ def test_an_opening_is_read_from_the_channel(
     (dialled,) = world.log("dial")
     assert (dialled["host"], dialled["port"]) == ("ssmmessages.example.com", 443)
     (closed,) = world.log("channel_closed")
-    asked = answer not in ("refused", "wrong_accept", "incomplete_upgrade", "early", "queued", "bad_status")
+    asked = answer not in UNASKED
     assert (closed["frames"], closed["unsent"]) == (int(asked), 0)
     if asked:
         (request,) = world.log("channel")
@@ -1223,6 +1254,71 @@ def test_a_blocked_write_on_the_channel_waits_only_what_is_left_of_the_bound(mon
             pass
 
     monkeypatch.setattr(s13_hand_off, "dial", Blocked)
+    address, token = SESSION["StreamUrl"], SESSION["TokenValue"]
+    assert s13_hand_off.open_channel(address, token, region=REGION, version="1", clock=lambda: now[0]) is None
+    assert now[0] <= bound
+
+
+def test_data_that_arrives_while_the_request_is_made_is_no_opening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A data message the service writes while the client makes its request to open, and nothing
+    # after the request: it came before the request went out, so the case is not tried.
+    world = World(tmp_path, monkeypatch, channel=["silent"])
+    channels: list[StandInChannel] = []
+    made = s13_hand_off.opening_request
+
+    class Kept(StandInChannel):
+        def __init__(self, host: str, port: int, seconds: float) -> None:
+            super().__init__(host, port, seconds)
+            channels.append(self)
+
+    def making(token: str, version: str) -> bytes:
+        channels[0].later = frame(s13_hand_off.BINARY, b"early")
+        return made(token, version)
+
+    monkeypatch.setattr(s13_hand_off, "dial", Kept)
+    monkeypatch.setattr(s13_hand_off, "opening_request", making)
+    with cases_of(world) as tried:
+        tried.attempt("opens_another_session", tried.opens_another_session)
+    assert values(tried.rows, "opens_another_session", "form") == {}
+    assert not world.log("channel")
+
+
+def test_the_tls_context_counts_against_the_channel_s_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Making the TLS context takes most of the bound: the handshake waits only what is left.
+    now, bound = [0.0], s13_hand_off.CHANNEL_SECONDS
+
+    class Connection:
+        def __init__(self, *_args: object) -> None:
+            self.timeout = float(bound)
+
+        def settimeout(self, seconds: float) -> None:
+            self.timeout = seconds
+
+        def connect(self, _address: object) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class Context:
+        keylog_filename = None
+
+        def wrap_socket(self, connection: Connection, **_kwargs: object) -> None:
+            now[0] += connection.timeout
+            raise TimeoutError
+
+    def slow_context() -> Context:
+        now[0] += 0.75 * bound
+        return Context()
+
+    monkeypatch.setattr(s13_hand_off.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        s13_hand_off.socket, "getaddrinfo", lambda *_args, **_kwargs: [(0, 0, 0, "", ("192.0.2.1", 443))]
+    )
+    monkeypatch.setattr(s13_hand_off.socket, "socket", Connection)
+    monkeypatch.setattr(s13_hand_off.ssl, "create_default_context", slow_context)
     address, token = SESSION["StreamUrl"], SESSION["TokenValue"]
     assert s13_hand_off.open_channel(address, token, region=REGION, version="1", clock=lambda: now[0]) is None
     assert now[0] <= bound
