@@ -12,12 +12,14 @@ one when an entry of its `Action` matches it (IAM's wildcards, without regard to
 `NotAction` matches none of them.
 
 Who holds a statement: a role, user or group holds its inline policies; an `AWS::IAM::Policy` (and
-the like) is held by those its `Roles`, `Users` and `Groups` name; a managed policy of the app is
+the like) is held by those its `Roles`, `Users` and `Groups` name, by `Ref`, by import or by the name a principal
+of the app is given; a managed policy of the app is
 held by those it names and by those that list it in their `ManagedPolicyArns`, by `Ref` in its own
 template or by import from another. An AWS managed policy is read only when it is one of
 `READ_AWS_MANAGED`, which grant no Auto Scaling, EC2, Systems Manager or DynamoDB action; any other
-counts as granting every action on every resource, since the test cannot read it. A holder the
-test cannot identify counts as well.
+counts as granting every action on every resource, since the test cannot read it, and so does any
+other attached policy the test cannot find in the app. A holder the test cannot identify counts as
+well. A statement or a document under `Fn::If` is read in each of its branches.
 
 The scaler's role is the role of the Lambda function that `src/rhi/pools/scaler.py` created
 (`created_by` names it `pools_scaler`), and that module also created the role.
@@ -34,7 +36,8 @@ exist yet, and fails closed: a role that does what only a missing role may do is
   template to carry a tag it does not carry.
 - *Terminating a host*: a statement that may call `ec2:TerminateInstances` on a resource that may
   name an instance, unless a condition requires the instance to carry a tag a host never carries
-  (one but `HOST_TAG_KEYS` and AWS's own). Each such statement of the sweeper requires `HOST_TAG`.
+  (one but `HOST_TAG_KEYS` and AWS's own). Each statement of the sweeper that may terminate an
+  instance, one the app creates included, requires `HOST_TAG`.
 - *Writing the keys table*: a statement that may call one of `ITEM_WRITE_ACTIONS` on a resource
   that may name the access stack's table `Keys`, whose logical ID `stateful_logical_ids.json`
   records. The rule covers every role a module whose name starts with `hosts_` created.
@@ -44,17 +47,20 @@ exist yet, and fails closed: a role that does what only a missing role may do is
 **How a resource is read.** Each entry of `Resource` is written out as a pattern: the partition,
 the region and the account become `*`; another pseudo parameter, a template parameter or an
 intrinsic the test cannot follow becomes any string; an import becomes the value its export gives,
-and a read of a stack's output the value of every output of that name; a reference to a resource of
+and a read of a stack's output the value of that stack's output; a reference to a resource of
 the app becomes that resource's own mark. The entry may name a target when some ARN matches both the
 entry and the target's pattern (`overlaps`), and a mark of another resource of the target's type
 (another launch template, another table, an instance the app creates) matches none of the target's
 wildcards. So a resource names the target unless the test can read it as something else: `*`, a
 pattern of every template, table or instance, a pattern of some of them, and a value the test
-cannot follow all name it. A `NotResource` may name anything.
+cannot follow all name it. A `NotResource` may name anything. A dynamic reference (`{{resolve:…}}`) is a value the test cannot
+read; a read of a stack's output follows only the stack it names, and the access stack is the
+template the assembly names after `ACCESS_STACK`.
 
 A condition requires a tag when its key is `aws:ResourceTag/<key>` or `ec2:ResourceTag/<key>` and
 its operator is `Null` with `false`, or one of `REQUIRING`: a negated operator, a form that ends in
-`IfExists` or one with a set qualifier also matches a resource without the tag.
+`IfExists` or one qualified `ForAllValues` also matches a resource without the tag, and one qualified
+`ForAnyValue` does not.
 """
 
 from __future__ import annotations
@@ -137,6 +143,7 @@ ITEM_WRITE_ACTIONS = (
     "dynamodb:PartiQLDelete",
 )
 STATEFUL_LOGICAL_IDS = Path(__file__).resolve().parent / "stateful_logical_ids.json"
+ACCESS_STACK = "Rhi-Access"
 
 # Each role's "May not" column (agent hosts design, section 8.4), as actions.
 MAY_NOT = {
@@ -204,7 +211,10 @@ def required_tags(statement: Any) -> set[str]:
     conditions = statement.get("Condition") if isinstance(statement, dict) else None
     required: set[str] = set()
     for operator, block in (conditions or {}).items() if isinstance(conditions, dict) else ():
+        # A `ForAnyValue` operator is false when the key is absent, a `ForAllValues` one true.
         operator = operator.lower()
+        if operator.startswith("foranyvalue:") and operator != "foranyvalue:null":
+            operator = operator.removeprefix("foranyvalue:")
         if not isinstance(block, dict) or ":" in operator or operator.endswith("ifexists"):
             continue
         for key, value in block.items():
@@ -232,22 +242,50 @@ def in_a_launch(statement: Any) -> bool:
     conditions = statement.get("Condition") if isinstance(statement, dict) else None
     if not isinstance(conditions, dict):
         return False
+    # A `Like` operator matches the value given exactly when it holds no wildcard.
+    exact = {"stringequals", "stringequalsignorecase", "stringlike", "stringlikeignorecase"}
     return any(
-        operator.lower() in {"stringequals", "stringequalsignorecase"}
+        operator.lower() in exact
         and isinstance(block, dict)
         and any(
             key.lower() == "ec2:createaction"
             and as_list(value)
-            and all(str(v).lower() == "runinstances" for v in as_list(value))
+            and all(isinstance(v, str) and v.lower() == "runinstances" for v in as_list(value))
             for key, value in block.items()
         )
         for operator, block in conditions.items()
     )
 
 
+def branches(value: Any) -> list[Any]:
+    """What a value may be once CloudFormation has taken each branch of its `Fn::If`, with
+    `AWS::NoValue` left out."""
+    if isinstance(value, dict) and set(value) == {"Fn::If"}:
+        argument = value["Fn::If"]
+        if isinstance(argument, list) and len(argument) == 3:
+            return [found for branch in argument[1:] for found in branches(branch)]
+    if value == {"Ref": "AWS::NoValue"}:
+        return []
+    return [value]
+
+
 def statements(document: Any) -> list[Any]:
-    """A policy document's statements; what is not a document counts as a statement."""
-    return as_list(document.get("Statement", [])) if isinstance(document, dict) else [document]
+    """A policy document's statements, in each branch of an `Fn::If`; what is not a document
+    counts as a statement."""
+    return [
+        statement
+        for document in branches(document)
+        for statement in (
+            [
+                found
+                for listed in branches(document.get("Statement", []))
+                for entry in as_list(listed)
+                for found in branches(entry)
+            ]
+            if isinstance(document, dict)
+            else [document]
+        )
+    ]
 
 
 def documents_set_capacity(documents: list[Any]) -> bool:
@@ -264,13 +302,26 @@ def exported(templates: Templates, name: Any) -> Holder | None:
     return None
 
 
-def holder(templates: Templates, path: str, reference: Any) -> Holder:
-    """The principal a policy names, by `Ref` in its own template."""
+def holder(templates: Templates, path: str, reference: Any) -> list[Holder]:
+    """The principals a policy names: by `Ref` in its own template, by import of a `Ref` to one,
+    or by the name a principal of the app is given."""
+    found: Holder | None = None
     if isinstance(reference, dict) and isinstance(reference.get("Ref"), str):
-        resource = templates[path].get("Resources", {}).get(reference["Ref"], {})
-        if resource.get("Type") in PRINCIPALS:
-            return path, reference["Ref"]
-    return UNREADABLE
+        found = path, reference["Ref"]
+    elif isinstance(reference, dict) and "Fn::ImportValue" in reference:
+        found = exported(templates, reference["Fn::ImportValue"])
+    elif isinstance(reference, str):
+        named = [
+            (p, logical_id)
+            for p, template in templates.items()
+            for logical_id, resource in template.get("Resources", {}).items()
+            if resource.get("Type") in PRINCIPALS
+            and reference in {resource.get("Properties", {}).get(k) for k in ("RoleName", "UserName", "GroupName")}
+        ]
+        return named or [UNREADABLE]
+    if found is not None and templates[found[0]].get("Resources", {}).get(found[1], {}).get("Type") in PRINCIPALS:
+        return [found]
+    return [UNREADABLE]
 
 
 def held(templates: Templates) -> Iterator[tuple[Holder, str, Any]]:
@@ -282,15 +333,18 @@ def held(templates: Templates) -> Iterator[tuple[Holder, str, Any]]:
             properties = resource.get("Properties", {})
             kind = resource.get("Type")
             if kind in PRINCIPALS:
-                for policy in as_list(properties.get("Policies", [])):
-                    for statement in statements(policy.get("PolicyDocument") if isinstance(policy, dict) else policy):
-                        yield (path, logical_id), path, statement
+                for listed in branches(properties.get("Policies", [])):
+                    for policy in (found for entry in as_list(listed) for found in branches(entry)):
+                        document = policy.get("PolicyDocument") if isinstance(policy, dict) else policy
+                        for statement in statements(document):
+                            yield (path, logical_id), path, statement
             elif kind in POLICIES:
                 policies[path, logical_id] = statements(properties.get("PolicyDocument"))
                 for key in ("Roles", "Users", "Groups", "RoleName", "UserName", "GroupName"):
                     for reference in as_list(properties.get(key, [])):
-                        for statement in policies[path, logical_id]:
-                            yield holder(templates, path, reference), path, statement
+                        for who in holder(templates, path, reference):
+                            for statement in policies[path, logical_id]:
+                                yield who, path, statement
 
     for path, template in templates.items():
         for logical_id, resource in template.get("Resources", {}).items():
@@ -303,10 +357,11 @@ def held(templates: Templates) -> Iterator[tuple[Holder, str, Any]]:
                     policy = exported(templates, attached["Fn::ImportValue"])
                 else:
                     policy = None
-                if policy is not None:
-                    for statement in policies.get(policy, []):
+                if policy in policies:
+                    for statement in policies[policy]:
                         yield (path, logical_id), policy[0], statement
                 elif not aws_managed_names(attached):
+                    # A policy the test cannot read: an AWS managed one, or a parameter's.
                     yield (path, logical_id), path, EVERYTHING
 
 
@@ -341,12 +396,30 @@ def function_roles(templates: Templates, created_by: CreatedBy, module: str) -> 
     """The roles of the Lambda functions a module created, which it created too."""
     roles = set()
     for path, logical_id in functions(templates, created_by, module):
-        role = templates[path]["Resources"][logical_id].get("Properties", {}).get("Role")
-        if isinstance(role, dict) and "Fn::GetAtt" in role:
-            role_id = role["Fn::GetAtt"][0]
-            if created_by.get((path, role_id)) == module:
-                roles.add((path, role_id))
+        role_id = arn_of(templates[path]["Resources"][logical_id].get("Properties", {}).get("Role"))
+        if role_id is not None and created_by.get((path, role_id)) == module:
+            roles.add((path, role_id))
     return roles
+
+
+def arn_of(value: Any) -> str | None:
+    """The logical ID of the resource whose `Arn` a value is, by `Fn::GetAtt` or by `Fn::Sub`
+    of that alone."""
+    if not isinstance(value, dict) or len(value) != 1:
+        return None
+    ((function, argument),) = value.items()
+    if function == "Fn::GetAtt":
+        parts = argument.split(".", 1) if isinstance(argument, str) else argument
+        if isinstance(parts, list) and len(parts) == 2 and parts[1] == "Arn" and isinstance(parts[0], str):
+            return parts[0]
+    if function == "Fn::Sub":
+        text, variables = (argument + [{}])[:2] if isinstance(argument, list) else (argument, {})
+        whole = re.fullmatch(r"\$\{([^}!]+)\}", text) if isinstance(text, str) else None
+        if whole and isinstance(variables, dict) and whole[1] in variables:
+            return arn_of(variables[whole[1]])
+        if whole and whole[1].endswith(".Arn"):
+            return whole[1].removesuffix(".Arn")
+    return None
 
 
 def scaler_roles(templates: Templates, created_by: CreatedBy) -> set[Holder]:
@@ -470,7 +543,7 @@ INSTANCE = Target("arn:*:ec2:*:*:instance/*", "AWS::EC2::Instance")
 
 def keys_logical_id() -> str:
     """The logical ID of the access stack's table `Keys` (`rhi.access.tables`), as recorded."""
-    recorded = json.loads(STATEFUL_LOGICAL_IDS.read_text(encoding="utf-8"))["Rhi-Access"]
+    recorded = json.loads(STATEFUL_LOGICAL_IDS.read_text(encoding="utf-8"))[ACCESS_STACK]
     (logical_id,) = [i for i in recorded if i.startswith("TablesKeys")]
     return logical_id
 
@@ -511,14 +584,30 @@ class App:
             and resource.get("Properties", {}).get("LaunchTemplateName") == HOSTS_LAUNCH_TEMPLATE
         ]
 
+    def stack(self, name: Any) -> list[str]:
+        """The templates of the stack of that name: the assembly names a stage's stack's template
+        after the stack's path without its separators and a hash, and another after its name."""
+        if not isinstance(name, str):
+            return []
+        artifact = re.escape(re.sub(r"[^A-Za-z0-9]", "", name)) + "[0-9A-F]{8}"
+        return [
+            path
+            for path in self.templates
+            if (stem := path.rsplit("/", 1)[-1].removesuffix(".template.json")) == name
+            or re.fullmatch(artifact, stem)
+        ]
+
     def keys_tables(self) -> list[Holder]:
         """The access stack's table `Keys`, under the logical ID `stateful_logical_ids.json` records."""
         logical_id = keys_logical_id()
         return [
             (path, logical_id)
-            for path, template in self.templates.items()
-            if template.get("Resources", {}).get(logical_id, {}).get("Type") == "AWS::DynamoDB::Table"
+            for path in self.stack(ACCESS_STACK)
+            if self.templates[path].get("Resources", {}).get(logical_id, {}).get("Type") == "AWS::DynamoDB::Table"
         ]
+
+    def instances(self) -> frozenset[Holder]:
+        return frozenset(r for r in self.marks if self.kind(r) == INSTANCE.kind)
 
     def launch_template_tags(self) -> set[str]:
         """The tag keys the hosts' launch template carries."""
@@ -542,10 +631,11 @@ class App:
             return [ANY]  # What a custom resource or a nested stack gives, the test cannot read.
         return [ANY + self.marks[path, logical_id]]
 
-    def outputs(self, name: Any, *, exported: bool) -> list[tuple[str, Any]]:
+    def outputs(self, name: Any, *, exported: bool, paths: Iterable[str] | None = None) -> list[tuple[str, Any]]:
         return [
             (path, output.get("Value"))
             for path, template in self.templates.items()
+            if paths is None or path in paths
             for output_name, output in template.get("Outputs", {}).items()
             if (output.get("Export", {}).get("Name") if exported else output_name) == name
         ]
@@ -555,7 +645,7 @@ class App:
         if depth > 8:
             return [ANY]
         if isinstance(value, str):
-            return [re.sub(r"\$\{[^}]*\}", ANY, value).lower()]  # A policy variable.
+            return [re.sub(r"\$\{[^}]*\}", ANY, literal(value))]  # A policy variable.
         if not isinstance(value, dict) or len(value) != 1:
             return [ANY]
         ((function, argument),) = value.items()
@@ -574,8 +664,10 @@ class App:
                 return self.substituted(path, text, variables, depth)
         if function == "Fn::ImportValue":
             sources = self.outputs(argument, exported=True)
-        elif function == "Fn::GetStackOutput" and isinstance(argument, dict):
-            sources = self.outputs(argument.get("OutputName"), exported=False)
+        elif function == "Fn::GetStackOutput" and isinstance(argument, dict) and "RoleArn" not in argument:
+            # Another account's stack, given its role, is none of the app's.
+            paths = self.stack(argument.get("StackName"))
+            sources = self.outputs(argument.get("OutputName"), exported=False, paths=paths) if paths else []
         else:
             return [ANY]
         readings = [pattern for source, found in sources for pattern in self.read(source, found, depth + 1)]
@@ -589,9 +681,9 @@ class App:
         parts: list[list[str]] = []
         for n, piece in enumerate(re.split(r"\$\{([^}]*)\}", text)):
             if n % 2 == 0:
-                parts.append([piece.lower()])
+                parts.append([literal(piece)])
             elif piece.startswith("!"):
-                parts.append([("${" + piece[1:] + "}").lower()])
+                parts.append([ANY])  # A policy variable, written out.
             elif piece in variables:
                 parts.append(self.read(path, variables[piece], depth + 1))
             else:
@@ -638,16 +730,17 @@ class App:
         """Whoever but the sweeper's role may terminate a host, and the sweeper's role when it may
         terminate an instance without the tag `HOST_TAG`."""
         sweeper = self.roles().get(SWEEPER)
+        # The sweeper's terminate requires the tag on every instance, those the app creates too.
+        swept = Target(INSTANCE.pattern, INSTANCE.kind, self.instances())
         return sorted(
             {
                 who
                 for who, path, statement in self.statements
                 if allowed(statement, [TERMINATE])
-                and self.names(path, statement, INSTANCE)
                 and (
-                    HOST_TAG not in required_tags(statement)
+                    HOST_TAG not in required_tags(statement) and self.names(path, statement, swept)
                     if who == sweeper
-                    else not requires_another_tag(statement, HOST_TAG_KEYS)
+                    else not requires_another_tag(statement, HOST_TAG_KEYS) and self.names(path, statement, INSTANCE)
                 )
             }
         )
@@ -668,17 +761,24 @@ class App:
         )
 
     def forbidden(self) -> list[tuple[str, str]]:
-        """Each hosts' role's module, with each action of its `MAY_NOT` that the role may call."""
+        """Each hosts' role's module, with each action of its `MAY_NOT` that the role, or a holder the
+        test cannot identify, may call."""
         found = set()
         for module, role in self.roles().items():
             for who, _, statement in self.statements:
-                if who == role:
+                if who in (role, UNREADABLE):
                     found |= {
                         (module, action)
                         for action in allowed(statement, MAY_NOT[module])
                         if not (module == HOSTS_API and action == CREATE_TAGS and in_a_launch(statement))
                     }
         return sorted(found)
+
+
+def literal(text: str) -> str:
+    """A string of a template as a pattern: CloudFormation gives a dynamic reference's value at
+    deployment, which the test cannot read."""
+    return re.sub(r"\{\{resolve:.*?\}\}", ANY, text, flags=re.DOTALL).lower()
 
 
 def overlaps(pattern: str, target: str, others: set[str]) -> bool:
@@ -748,7 +848,8 @@ def test_no_hosts_role_may_do_what_section_8_4_denies_it(templates: Templates, c
 # role and a policy that grants what the role is for; and the access stack's keys table, exported
 # and published as an output.
 HOSTS = "Hosts.template.json"
-ACCESS = "Access.template.json"
+# A stage's stack's template, named as the assembly names it (`App.stack`).
+ACCESS = "assembly-Rhi/RhiAccess0A1B2C3D.template.json"
 KEYS_EXPORT = "Rhi-Access:KeysArn"
 KEYS_OUTPUT = "KeysArn"
 ROLES = {"Api": HOSTS_API, "Sweeper": SWEEPER, "Issuer": HOST_ISSUER}
@@ -782,7 +883,11 @@ def hosts_app(
     value = {"Fn::GetAtt": [keys, "Arn"]}
     access = {
         "Resources": {keys: {"Type": "AWS::DynamoDB::Table"}, "Roster": {"Type": "AWS::DynamoDB::Table"}},
-        "Outputs": {"Exported": {"Value": value, "Export": {"Name": KEYS_EXPORT}}, KEYS_OUTPUT: {"Value": value}},
+        "Outputs": {
+            "Exported": {"Value": value, "Export": {"Name": KEYS_EXPORT}},
+            KEYS_OUTPUT: {"Value": value},
+            "RosterArn": {"Value": {"Fn::GetAtt": ["Roster", "Arn"]}},
+        },
     }
     created_by = {(ACCESS, logical_id): "access_tables" for logical_id in access["Resources"]}
     resources: dict[str, Any] = {
@@ -834,6 +939,12 @@ def test_detects_a_second_launcher_or_terminator_of_hosts() -> None:
     # A managed policy of AWS that the test cannot read grants everything: it launches and terminates.
     full = hosts_app(other(managed=["arn:aws:iam::aws:policy/AmazonEC2FullAccess"]))
     assert (full.second_launchers(), full.terminators()) == (other_role, other_role)
+    # So does one a parameter gives, or one that a statement of `Fn::If` hides.
+    given = hosts_app(other(managed=[{"Ref": "PolicyArn"}]))
+    given.templates[HOSTS]["Parameters"] = {"PolicyArn": {"Type": "String"}}
+    assert given.second_launchers() == other_role
+    hidden = {"Fn::If": ["Launches", grant(RUN), {"Ref": "AWS::NoValue"}]}
+    assert hosts_app(other(hidden)).second_launchers() == other_role
 
     # A second function of the hosts API's module: the module has no role here, so its launch is a second.
     sharing = {"Type": "AWS::Lambda::Function", "Properties": {"Role": {"Fn::GetAtt": ["ApiRole", "Arn"]}}}
@@ -842,6 +953,10 @@ def test_detects_a_second_launcher_or_terminator_of_hosts() -> None:
     # So is a role of the three's modules whose function does not exist (yet).
     assert hosts_app(without="Api").second_launchers() == [(HOSTS, "ApiRole")]
     assert hosts_app(without="Sweeper").terminators() == [(HOSTS, "SweeperRole")]
+    # A function that names its role's ARN by substitution has that role.
+    substituted = hosts_app()
+    substituted.templates[HOSTS]["Resources"]["ApiFunction"]["Properties"]["Role"] = {"Fn::Sub": "${ApiRole.Arn}"}
+    assert substituted.second_launchers() == []
 
     for terminate in [
         grant(TERMINATE),
@@ -850,11 +965,16 @@ def test_detects_a_second_launcher_or_terminator_of_hosts() -> None:
         grant(TERMINATE, arn("ec2", "instance/*"), {"StringEquals": {"aws:ResourceTag/rhi-seat": "x"}}),
         grant(TERMINATE, "*", {"StringNotEquals": {"aws:ResourceTag/rhi-promotion": "canary"}}),
         grant(TERMINATE, "*", {"StringEqualsIfExists": {"aws:ResourceTag/rhi-promotion": "canary"}}),
-        grant(TERMINATE, "*", {"ForAnyValue:StringEquals": {"aws:ResourceTag/rhi-promotion": "canary"}}),
+        grant(TERMINATE, "*", {"ForAllValues:StringEquals": {"aws:ResourceTag/rhi-promotion": "canary"}}),
     ]:
         assert hosts_app(other(terminate)).terminators() == other_role, terminate
-    for untagged in (grant(TERMINATE), grant(TERMINATE, "*", {"StringEquals": {"aws:ResourceTag/rhi-seat": "x"}})):
-        assert hosts_app(granted={"Sweeper": [untagged]}).terminators() == [(HOSTS, "SweeperRole")]
+    instance = ("Instance", "pools_group", {"Type": "AWS::EC2::Instance"})
+    for untagged in (
+        grant(TERMINATE),
+        grant(TERMINATE, "*", {"StringEquals": {"aws:ResourceTag/rhi-seat": "x"}}),
+        grant(TERMINATE, {"Fn::Join": ["", [arn("ec2", "instance/"), {"Ref": "Instance"}]]}),
+    ):
+        assert hosts_app(instance, granted={"Sweeper": [untagged]}).terminators() == [(HOSTS, "SweeperRole")]
 
     # What the promotion job and the image's execution role hold names no host.
     engine = {
@@ -867,6 +987,7 @@ def test_detects_a_second_launcher_or_terminator_of_hosts() -> None:
         other(grant(RUN, [arn("ec2", "instance/*"), arn("ec2", "subnet/*")])),
         other(grant(RUN, {"Fn::Join": ["", [arn("ec2", "launch-template/"), {"Ref": "PoolTemplate"}]]})),
         other(grant(TERMINATE, arn("ec2", "instance/*"), {"StringEquals": {"aws:ResourceTag/rhi-promotion": "x"}})),
+        other(grant(TERMINATE, "*", {"ForAnyValue:StringEquals": {"aws:ResourceTag/rhi-promotion": "x"}})),
         other(grant(TERMINATE, arn("ec2", "instance/*"), {"StringEquals": {"ec2:ResourceTag/CreatedBy": "x"}})),
         other(grant(TERMINATE, arn("ec2", "instance/*"), {"StringEquals": {"aws:ResourceTag/CreatedBy": "x"}})),
         other(grant(TERMINATE, arn("ec2", "volume/*"))),
@@ -878,21 +999,32 @@ def test_detects_a_second_launcher_or_terminator_of_hosts() -> None:
 
 def test_detects_a_writer_of_the_keys_table_among_the_hosts_roles() -> None:
     by_import = {"Fn::ImportValue": KEYS_EXPORT}
-    by_output = {"Fn::GetStackOutput": {"StackName": "Rhi-Access", "OutputName": KEYS_OUTPUT}}
+    by_output = {"Fn::GetStackOutput": {"StackName": ACCESS_STACK, "OutputName": KEYS_OUTPUT}}
     every_table = arn("dynamodb", "table/*")
+    roster = {"Fn::GetStackOutput": {"StackName": ACCESS_STACK, "OutputName": "RosterArn"}}
     assert hosts_app().keys_writers() == []
 
-    for resource in (by_import, by_output, every_table, {"Fn::ImportValue": "Rhi-Access:Unknown"}):
+    unreadable = [
+        {"Fn::ImportValue": "Rhi-Access:Unknown"},
+        {"Fn::GetStackOutput": {"StackName": "Rhi-Other", "OutputName": "RosterArn"}},
+        "{{resolve:ssm:/example/table-arn:1}}",
+    ]
+    for resource in (by_import, by_output, every_table, *unreadable):
         write = grant(["dynamodb:GetItem", "dynamodb:PutItem"], resource)
         for name in ("Api", "Sweeper"):
             assert hosts_app(granted={name: [write]}).keys_writers() == [(HOSTS, f"{name}Role")], (name, resource)
         assert hosts_app(other(write, module="hosts_connect")).keys_writers() == [(HOSTS, "Other")], resource
         assert hosts_app(granted={"Issuer": [write]}).keys_writers() == []
         assert hosts_app(other(write, module="access_issuer")).keys_writers() == []
+    hidden = {"Fn::If": ["Writes", {"Ref": "AWS::NoValue"}, grant("dynamodb:PutItem", by_import)]}
+    assert hosts_app(granted={"Api": [hidden]}).keys_writers() == [(HOSTS, "ApiRole")]
+    assert hosts_app(granted={"Api": [grant("dynamodb:PutItem", roster)]}).keys_writers() == []
 
-    own_table = ("HostsTable", "hosts_table", {"Type": "AWS::DynamoDB::Table"})
-    own = grant("dynamodb:PutItem", [{"Fn::GetAtt": ["HostsTable", "Arn"]}, {"Ref": "HostsTable"}])
-    assert hosts_app(own_table, granted={"Api": [own]}).keys_writers() == []
+    # A table of the hosts' own template, under any logical ID, is not the access stack's.
+    for table in ("HostsTable", keys_logical_id()):
+        own_table = (table, "hosts_table", {"Type": "AWS::DynamoDB::Table"})
+        own = grant("dynamodb:PutItem", [{"Fn::GetAtt": [table, "Arn"]}, {"Ref": table}])
+        assert hosts_app(own_table, granted={"Api": [own]}).keys_writers() == []
     reads = grant("dynamodb:GetItem", by_import)
     assert hosts_app(own_table, granted={"Sweeper": [reads, own]}).keys_writers() == []
 
@@ -907,8 +1039,17 @@ def test_detects_what_each_hosts_role_may_not_do() -> None:
     not_action = grant(["ec2:*", "ssm:SendCommand"], key="NotAction")
     assert hosts_app(granted={"Sweeper": [not_action]}).forbidden() == [(SWEEPER, "ssm:StartSession")]
 
-    in_launch = grant(CREATE_TAGS, arn("ec2", "instance/*"), {"StringEquals": {"ec2:CreateAction": "RunInstances"}})
-    assert hosts_app(granted={"Api": [in_launch]}).forbidden() == []
+    # A policy that names the role by its name holds for it as one that names it by reference.
+    by_name = hosts_app(granted={"Api": [grant("ec2:StopInstances")]})
+    resources = by_name.templates[HOSTS]["Resources"]
+    resources["ApiRole"]["Properties"]["RoleName"] = "ExampleApiRole"
+    resources["ApiPolicy"]["Properties"]["Roles"] = ["ExampleApiRole"]
+    assert by_name.forbidden() == [(HOSTS_API, "ec2:StopInstances")]
+
+    for in_launch in ({"StringEquals": {"ec2:CreateAction": "RunInstances"}},
+                      {"StringLike": {"ec2:CreateAction": "RunInstances"}}):  # fmt: skip
+        assert hosts_app(granted={"Api": [grant(CREATE_TAGS, arn("ec2", "instance/*"), in_launch)]}).forbidden() == []
     for outside in ({"StringEquals": {"ec2:CreateAction": ["RunInstances", "CreateImage"]}},
+                    {"StringLike": {"ec2:CreateAction": "Run*"}},
                     {"StringEqualsIfExists": {"ec2:CreateAction": "RunInstances"}}):  # fmt: skip
         assert hosts_app(granted={"Api": [grant(CREATE_TAGS, "*", outside)]}).forbidden() == [(HOSTS_API, CREATE_TAGS)]
