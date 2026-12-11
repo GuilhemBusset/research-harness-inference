@@ -125,15 +125,18 @@ address that carries a query signature is opened as it is. Then:
   completes without it;
 - a refusal is the upgrade refused, an HTTP status other than 101, or a close frame from the
   service before any data message;
-- anything else within `CHANNEL_SECONDS` seconds, a timeout, a network error, an answer to the
-  upgrade the client cannot check or a frame it cannot read, is no answer: the case is not tried,
-  and has no row.
+- anything else within `CHANNEL_SECONDS` seconds, a timeout, a network error, a 101 that is no
+  complete WebSocket upgrade (RFC 6455, section 4.1), anything the service wrote before the
+  request, a frame cut short or a frame the client cannot read, is no answer: the case is not
+  tried, and has no row. A frame answers only once all of it has arrived, and the bound covers the
+  whole attempt, the dial, the TLS handshake, each write and each read.
 
 The client sends nothing else on the channel: it never answers the handshake, so the session
 carries no data, and it closes the connection as soon as it has its answer. It keeps the token in
-memory only and nothing of what the service wrote. A refusal of form 1 still counts only while the
-address's signature is valid (`Cases._still_signed`). `connects` and the cases after it are read
-through the plugin and `ssh`, as below.
+memory only and nothing of what the service wrote, and its TLS context logs no traffic key,
+whatever `SSLKEYLOGFILE` says. A refusal of form 1 still counts only while the address's signature
+is valid (`Cases._still_signed`). `connects` and the cases after it are read through the plugin
+and `ssh`, as below.
 
 **What is printed** (sections 6.2 and 10). Session material in any form is never printed, logged
 or recorded: a session's ID, address and token, the signed address, the credentials of form 2 and
@@ -897,10 +900,16 @@ class Unread(Exception):
 
 def dial(host: str, port: int, seconds: float) -> Any:
     """A TLS connection to `host` on `port`, its certificate checked for that name, within
-    `seconds`: the socket the client reads the channel on."""
+    `seconds`: the socket the client reads the channel on. Its TLS context writes no traffic key
+    anywhere, whatever `SSLKEYLOGFILE` the script was started with: those keys would read the
+    session's token off a capture of the channel (section 10)."""
+    deadline = time.monotonic() + seconds
     connection = socket.create_connection((host, port), timeout=seconds)
     try:
-        return ssl.create_default_context().wrap_socket(connection, server_hostname=host)
+        connection.settimeout(max(deadline - time.monotonic(), 0.001))
+        context = ssl.create_default_context()
+        context.keylog_filename = None  # ty: ignore[invalid-assignment] - None turns key logging off; the stub reads str only
+        return context.wrap_socket(connection, server_hostname=host)
     except BaseException:
         connection.close()
         raise
@@ -949,17 +958,24 @@ def masked_frame(opcode: int, payload: bytes) -> bytes:
 
 class Reader:
     """What the service writes on `connection`, read by the byte count asked, each read within
-    what is left of `deadline` on `clock`. A connection that ended gives `Unread`; a timeout or a
-    network error goes up as the system raised it."""
+    what is left of `deadline` on `clock`, as is each write of the client's. A connection that
+    ended gives `Unread`; a timeout or a network error goes up as the system raised it."""
 
     def __init__(self, connection: Any, deadline: float, clock: Callable[[], float]) -> None:
         self.connection, self.deadline, self.clock, self.held = connection, deadline, clock, b""
 
-    def _more(self) -> None:
+    def _bound(self) -> None:
         left = self.deadline - self.clock()
         if left <= 0:
             raise TimeoutError
         self.connection.settimeout(left)
+
+    def send(self, data: bytes) -> None:
+        self._bound()
+        self.connection.sendall(data)
+
+    def _more(self) -> None:
+        self._bound()
         more = self.connection.recv(RELAY_BYTES)
         if not more:
             raise Unread
@@ -993,7 +1009,12 @@ def upgraded(head: bytes, key: str) -> bool:
         return False
     headers = {name.strip().lower(): value.strip() for name, _, value in (line.partition(":") for line in fields)}
     expected = base64.b64encode(hashlib.sha1((key + WEBSOCKET_GUID).encode()).digest()).decode()
-    if headers.get("sec-websocket-accept") != expected:
+    connection = {token.strip().lower() for token in headers.get("connection", "").split(",")}
+    if (
+        headers.get("sec-websocket-accept") != expected
+        or headers.get("upgrade", "").lower() != "websocket"
+        or "upgrade" not in connection
+    ):
         raise Unread
     return True
 
@@ -1001,17 +1022,14 @@ def upgraded(head: bytes, key: str) -> bool:
 def first_answer(reader: Reader) -> bool:
     """Read the service's frames until one answers: a data message, a binary frame, is an opening;
     a close frame before it, a refusal. A ping, a pong or a text message answers nothing and is
-    read past, unanswered. A frame the client cannot read is `Unread`."""
+    read past, unanswered. A frame answers only once all of it has arrived: one cut short within
+    the bound is no answer. A frame the client cannot read is `Unread`."""
     while True:
         first, second = reader.exactly(2)
         opcode, size = first & 0x0F, second & 0x7F
         if second & 0x80:
             raise Unread  # a server's frame is never masked (RFC 6455, section 5.1)
-        if opcode == BINARY:
-            return True
-        if opcode == CLOSE:
-            return False
-        if opcode not in (CONTINUATION, TEXT, PING, PONG):
+        if opcode not in (CONTINUATION, TEXT, BINARY, CLOSE, PING, PONG):
             raise Unread
         if size == 126:
             (size,) = struct.unpack("!H", reader.exactly(2))
@@ -1020,6 +1038,10 @@ def first_answer(reader: Reader) -> bool:
         if size > FRAME_BYTES:
             raise Unread
         reader.exactly(size)
+        if opcode == BINARY:
+            return True
+        if opcode == CLOSE:
+            return False
 
 
 def open_channel(
@@ -1058,11 +1080,15 @@ def open_channel(
     connection: Any = None
     try:
         connection = dial(host, port, max(deadline - clock(), 0.001))
-        connection.sendall(upgrade.encode() + b"\r\n")
         reader = Reader(connection, deadline, clock)
+        reader.send(upgrade.encode() + b"\r\n")
         if not upgraded(reader.head(), key):
             return False
-        connection.sendall(masked_frame(TEXT, opening_request(token, version)))
+        if reader.held:
+            # The service wrote on the channel before it was asked anything: what follows the
+            # request could not be told from it, so the channel gives no answer.
+            raise Unread
+        reader.send(masked_frame(TEXT, opening_request(token, version)))
         return first_answer(reader)
     except (OSError, ValueError, UnicodeError, struct.error, Unread):
         # A timeout, a network or TLS error, or what the client cannot read: no answer.
@@ -1926,9 +1952,7 @@ def meets(rows: Sequence[Row], form: str, needs: Mapping[str, Sequence[Any]] = N
     return True if all(value is needed for value, needed in held) else None
 
 
-def form_rows(
-    rows: Sequence[Row], labels: Mapping[str, str], needs: Mapping[str, Sequence[Any]] = NEEDS
-) -> list[Row]:
+def form_rows(rows: Sequence[Row], labels: Mapping[str, str], needs: Mapping[str, Sequence[Any]] = NEEDS) -> list[Row]:
     """The row `form_meets_its_row` of each form that is not undetermined."""
     judged = {form: meets(rows, form, needs) for form in needs}
     return [Row(MEETS, met, labels={"form": form, **labels}) for form, met in judged.items() if met is not None]
@@ -2519,7 +2543,9 @@ def arguments(argv: Sequence[str]) -> argparse.Namespace:
             " file, waits for your answer, and removes the file"
         ),
     )
-    relay = commands.add_parser(PROXY_WORD, help="what ssh runs as its proxy command, with a connection's hand-off file")
+    relay = commands.add_parser(
+        PROXY_WORD, help="what ssh runs as its proxy command, with a connection's hand-off file"
+    )
     relay.add_argument("hand_off", type=Path, help="the file a connection of this script wrote for its proxy")
     given = parser.parse_args(argv)
     # The idle limit is the run linux's, and it alone needs it.

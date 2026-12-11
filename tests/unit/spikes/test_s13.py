@@ -66,6 +66,7 @@ import os
 import re
 import shutil
 import signal
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -658,7 +659,11 @@ class StandInChannel:
             accept = s13_hand_off.WEBSOCKET_GUID if self.answer == "wrong_accept" else ""
             key = self.headers["sec-websocket-key"] + s13_hand_off.WEBSOCKET_GUID
             value = base64.b64encode(hashlib.sha1((accept or key).encode()).digest()).decode()
-            self.out = f"HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: {value}\r\n\r\n".encode()
+            switch = "" if self.answer == "incomplete_upgrade" else "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            self.out = f"HTTP/1.1 101 Switching Protocols\r\n{switch}Sec-WebSocket-Accept: {value}\r\n\r\n".encode()
+            if self.answer == "early":
+                # A data message before the request to open, and nothing after it.
+                self.out += frame(s13_hand_off.BINARY, b"x")
             return
         # A client's frame: its header, its mask, its masked payload, all of it in one `sendall`.
         first, masked, second = self.sent[0], bool(self.sent[1] & 0x80), self.sent[1] & 0x7F
@@ -688,6 +693,11 @@ class StandInChannel:
         )
         if self.answer == "masked":
             self.out += bytes([0x82, 0x80 | 1]) + os.urandom(5)
+        elif self.answer == "cut_data":
+            # A binary frame whose extended length never arrives, and a close whose payload never does.
+            self.out += bytes([0x80 | s13_hand_off.BINARY, 126])
+        elif self.answer == "cut_close":
+            self.out += bytes([0x80 | s13_hand_off.CLOSE, 2])
         elif opened:
             # The agent's handshake request is binary; the close after it is too late to matter.
             self.out += frame(s13_hand_off.PING) + frame(s13_hand_off.BINARY, b"handshake") + frame(s13_hand_off.CLOSE)
@@ -717,7 +727,11 @@ def serves(address: str, headers: dict[str, str], token: str) -> bool:
     if world["lax"]:
         return True
     name = urlsplit(address).path.rpartition("/")[2]
-    given = {"SessionId": digest(name), "StreamUrl": digest(address.partition("&X-Amz-")[0]), "TokenValue": digest(token)}
+    given = {
+        "SessionId": digest(name),
+        "StreamUrl": digest(address.partition("&X-Amz-")[0]),
+        "TokenValue": digest(token),
+    }
     starters = [line["starter"] for line in lines("start") if line.get("issued") == given]
     if not starters or given["SessionId"] in [line["session"] for line in lines("end")]:
         return False
@@ -887,7 +901,9 @@ def test_the_proxy_gives_ssh_only_what_follows_ssh_s_first_line(size: int) -> No
     ssh = b"SSH-2.0-a-stand-in\r\n\x00\x00\nSSH-not-a-line-to-drop\n\xff"
     # The plugin's own lines, the one that names its session among them, and a line that only
     # begins like SSH's, come before; what follows SSH's first line is given whole, whatever it is.
-    assert given(b"\nStarting session with SessionId: " + SESSION["SessionId"].encode() + b"\nSSH is next\n" + ssh) == ssh
+    assert (
+        given(b"\nStarting session with SessionId: " + SESSION["SessionId"].encode() + b"\nSSH is next\n" + ssh) == ssh
+    )
     assert given(ssh) == ssh
     # A plugin that never comes as far as SSH gives nothing.
     assert given(b"\nStarting session with SessionId: a-session\nSS") == b""
@@ -1080,7 +1096,18 @@ def test_the_session_reaches_the_plugin_in_its_environment_alone(
 # starts before the reading: the first connection of `opens_an_ended_session`, whose session ends.
 OPENINGS = {"opens_another_session": 0, "opens_an_ended_session": 1, "opens_a_session_it_did_not_start": 0}
 # What each answer of the stand-in channel makes of the row: true, false, or none.
-READINGS = {"data": True, "refused": False, "closed": False, "silent": None, "wrong_accept": None, "masked": None}
+READINGS = {
+    "data": True,
+    "refused": False,
+    "closed": False,
+    "silent": None,
+    "wrong_accept": None,
+    "incomplete_upgrade": None,
+    "early": None,
+    "masked": None,
+    "cut_data": None,
+    "cut_close": None,
+}
 
 
 @pytest.mark.parametrize("name", list(OPENINGS))
@@ -1111,7 +1138,7 @@ def test_an_opening_is_read_from_the_channel(
     (dialled,) = world.log("dial")
     assert (dialled["host"], dialled["port"]) == ("ssmmessages.example.com", 443)
     (closed,) = world.log("channel_closed")
-    asked = answer not in ("refused", "wrong_accept")
+    asked = answer not in ("refused", "wrong_accept", "incomplete_upgrade", "early")
     assert (closed["frames"], closed["unsent"]) == (int(asked), 0)
     if asked:
         (request,) = world.log("channel")
@@ -1157,13 +1184,64 @@ def test_the_channel_s_bound(monkeypatch: pytest.MonkeyPatch) -> None:
     assert now[0] <= s13_hand_off.CHANNEL_SECONDS + 1
 
 
+def test_a_blocked_write_on_the_channel_waits_only_what_is_left_of_the_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    now, bound = [0.0], s13_hand_off.CHANNEL_SECONDS
+
+    class Blocked:
+        def __init__(self, _host: str, _port: int, seconds: float) -> None:
+            self.timeout = seconds
+            now[0] += 0.75 * bound
+
+        def settimeout(self, seconds: float) -> None:
+            self.timeout = seconds
+
+        def sendall(self, _data: bytes) -> None:
+            now[0] += self.timeout
+            raise TimeoutError
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(s13_hand_off, "dial", Blocked)
+    address, token = SESSION["StreamUrl"], SESSION["TokenValue"]
+    assert s13_hand_off.open_channel(address, token, region=REGION, version="1", clock=lambda: now[0]) is None
+    assert now[0] <= bound
+
+
+def test_the_channel_logs_no_traffic_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Whatever `SSLKEYLOGFILE` the script was started with, no key that reads the channel's
+    # traffic, and the token in it, is written.
+    monkeypatch.setenv("SSLKEYLOGFILE", str(tmp_path / "keys"))
+    keys: list[object] = []
+
+    class Connection:
+        def settimeout(self, _seconds: float) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    def handshake(context: ssl.SSLContext, *_args: object, **_kwargs: object) -> None:
+        keys.append(context.keylog_filename)
+        raise OSError
+
+    monkeypatch.setattr(s13_hand_off.socket, "create_connection", lambda *_args, **_kwargs: Connection())
+    monkeypatch.setattr(ssl.SSLContext, "wrap_socket", handshake)
+    address, token = SESSION["StreamUrl"], SESSION["TokenValue"]
+    assert s13_hand_off.open_channel(address, token, region=REGION, version="1") is None
+    assert keys == [None]
+
+
 def test_no_program_the_script_asks_is_given_a_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Whatever the script was started with, the programs whose versions it reads are started
     # without the session's variable, as `ssh` is when it connects.
     monkeypatch.setenv(hosts_fixture.SESSION_VARIABLE, hosts_fixture.session_of(SESSION))
     programs, marker = tmp_path / "programs", tmp_path / "given"
     programs.mkdir()
-    for name, flag, said in (("ssh", "-V", OPENSSH["linux"] + '" >&2'), (hosts_fixture.PLUGIN, "--version", '1.2.896.0"')):
+    for name, flag, said in (
+        ("ssh", "-V", OPENSSH["linux"] + '" >&2'),
+        (hosts_fixture.PLUGIN, "--version", '1.2.896.0"'),
+    ):
         found = programs / name
         found.write_text(
             f'#!/bin/sh\n[ "$1" = {flag} ] || exit 1\n'
@@ -2314,7 +2392,11 @@ MACOS = {"system": "macos", "plugin": "1.2.764.0", "openssh": "9.9p2"}
 WINDOWS = {"system": "windows", "plugin": "1.2.764.0", "openssh": "9.5p1"}
 # The rows of a client run, in the table's order, and the connections of its `connects`.
 CLIENT_TABLE = ["connects", "refuses_a_wrong_host_key", "scp_round_trip", "port_forwarding", "form_meets_its_row"]
-CLIENT_CONNECTIONS = [("form-1", "aws-ssh", "none"), ("form-1", "aws-ssh", "unrelated"), ("form-2", "aws-ssh", "session")]
+CLIENT_CONNECTIONS = [
+    ("form-1", "aws-ssh", "none"),
+    ("form-1", "aws-ssh", "unrelated"),
+    ("form-2", "aws-ssh", "session"),
+]
 
 
 def test_a_client_run_tries_the_client_s_cases(
@@ -2457,7 +2539,9 @@ def test_the_command_lines_on_windows(
     assert (taken.status, taken.run.run, taken.run.verdict) == (0, "windows", "pass"), taken.printed
     own_lines(taken)
     assert all(row.labels.items() >= WINDOWS.items() for row in taken.run.rows)
-    assert values(taken.run.rows, "connects", "form", "document", "credentials") == dict.fromkeys(CLIENT_CONNECTIONS, True)
+    assert values(taken.run.rows, "connects", "form", "document", "credentials") == dict.fromkeys(
+        CLIENT_CONNECTIONS, True
+    )
     assert values(taken.run.rows, "scp_round_trip", "form") == {("form-1",): True}
 
     # The arguments of `ssh` and of `scp`: the proxy command as above, for this script and the
@@ -2475,7 +2559,11 @@ def test_the_command_lines_on_windows(
         assert options["GlobalKnownHostsFile"] == "NUL"
         assert re.fullmatch(r"key-\d+", options["IdentityFile"])
         assert re.fullmatch(r"known-hosts-\d+", options["UserKnownHostsFile"])
-        assert (options["StrictHostKeyChecking"], options["User"], options["ServerAliveInterval"]) == ("yes", "ubuntu", "60")
+        assert (options["StrictHostKeyChecking"], options["User"], options["ServerAliveInterval"]) == (
+            "yes",
+            "ubuntu",
+            "60",
+        )
         assert first["modes"] == ["0o700", "0o600", "0o600"]
 
     # The proxy started the plugin with the plugin's environment and the proxy's input, of which
