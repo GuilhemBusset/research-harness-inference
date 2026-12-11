@@ -1,4 +1,5 @@
-"""The five tables and their keys (`rhi_common.tables`), and every item against its table's keys."""
+"""The five tables, the hosts table and their keys (`rhi_common.tables`), and every item against
+its table's keys."""
 
 from __future__ import annotations
 
@@ -7,16 +8,40 @@ from collections.abc import Mapping
 
 import pytest
 
-from rhi_common import records, students, tables
+from rhi_common import host_records, records, students, tables
+from rhi_common.host_records import ClassRecord, HostRow, HostState, Launches, Seat, SeatState, StudentRecord
+from rhi_common.host_settings import SIZE_NAMES
 from rhi_common.records import InstanceHeartbeat, ScalerNote, Session
 from rhi_common.students import Lease, RosterEntry, StudentKey, UsageDay
-from rhi_common.tables import HEARTBEATS, KEYS, POOL_STATE, ROSTER, USAGE, AttributeType, KeyAttribute, Table
+from rhi_common.tables import (
+    HEARTBEATS,
+    HOSTS,
+    KEYS,
+    POOL_STATE,
+    ROSTER,
+    USAGE,
+    AttributeType,
+    KeyAttribute,
+    Table,
+)
 
 NOW = 1_800_000_000
 
-type Record = StudentKey | RosterEntry | UsageDay | ScalerNote | Session | InstanceHeartbeat
+type Record = (
+    StudentKey
+    | RosterEntry
+    | UsageDay
+    | ScalerNote
+    | Session
+    | InstanceHeartbeat
+    | HostRow
+    | StudentRecord
+    | Seat
+    | ClassRecord
+)
 
-# One of every item of `rhi_common.students` and `rhi_common.records`, with the table it goes to.
+# One of every item of `rhi_common.students`, `rhi_common.records` and `rhi_common.host_records`,
+# with the table it goes to.
 ITEMS: list[tuple[Table, Record]] = [
     (
         KEYS,
@@ -69,6 +94,38 @@ ITEMS: list[tuple[Table, Record]] = [
             written_at=NOW,
         ),
     ),
+    (
+        HOSTS,
+        HostRow(
+            github_id=4242,
+            name="h1",
+            alias="otter",
+            launch_id="launch-1",
+            size=SIZE_NAMES[0],
+            state=HostState.LAUNCHING,
+            version=1,
+            created_at=NOW,
+            ends_at=NOW + 3600,
+            latest_end=NOW + 8 * 3600,
+            seat=1,
+            attempt=1,
+            attempt_subnet="subnet-1234567890abcdef0",
+            instance_id=None,
+            private_address=None,
+            zone=None,
+            generation=0,
+            enrolment_command=None,
+            enrolment_asked_at=None,
+            key_hash=None,
+            ssh_host_key=None,
+            ending_since=None,
+            unseen_since=None,
+            expires_at=NOW + 86400,
+        ),
+    ),
+    (HOSTS, StudentRecord(github_id=4242, hosts={}, seat=1, recent_launches=(NOW,), expires_at=NOW + 86400)),
+    (HOSTS, Seat(number=1, state=SeatState.HELD, holder=4242, empty_since=None, expires_at=NOW + 86400)),
+    (HOSTS, ClassRecord(vcpus_in_use=2, launches=Launches.OPEN, cutoff=None)),
 ]
 
 PYTHON_TYPE = {AttributeType.STRING: str, AttributeType.NUMBER: int}
@@ -111,6 +168,17 @@ def test_the_tables_are_the_five_of_the_design() -> None:
     assert len(tables.TABLES) == 5
 
 
+def test_the_hosts_table_has_its_keys_and_stays_out_of_the_stacks_tables() -> None:
+    """The stacks build `TABLES`; no stack builds the hosts table yet."""
+    assert HOSTS.name == "hosts"
+    assert (HOSTS.partition_key.name, HOSTS.partition_key.type) == ("partition", AttributeType.STRING)
+    assert HOSTS.sort_key is not None
+    assert (HOSTS.sort_key.name, HOSTS.sort_key.type) == ("entry", AttributeType.STRING)
+    assert HOSTS.indexes == ()
+    assert HOSTS.expiry_attribute == "expires_at"
+    assert HOSTS not in tables.TABLES
+
+
 def test_the_pool_state_records_and_the_mark_of_the_memory() -> None:
     assert set(tables.POOL_STATE_RECORDS) == {"note", "memory", "session"}
     # The session switch has no key any more.
@@ -122,7 +190,7 @@ def test_the_pool_state_records_and_the_mark_of_the_memory() -> None:
 def test_every_item_class_of_both_modules_is_checked() -> None:
     item_classes = {
         cls
-        for module in (students, records)
+        for module in (students, records, host_records)
         for _, cls in inspect.getmembers(module, inspect.isclass)
         if cls.__module__ == module.__name__ and hasattr(cls, "to_item")
     }
