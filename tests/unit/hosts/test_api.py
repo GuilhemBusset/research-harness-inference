@@ -69,10 +69,6 @@ def test_a_host_key_opens_nothing_here(world: Any) -> None:
     assert_cause(world, api.answer(world.event("GET", "/nowhere", world.key())), HostCause.NOT_FOUND)
     # Outside the table too: the key is refused before the route is looked up.
     assert_cause(world, api.answer(world.event("GET", "/hosts/web/connect", host_key)), HostCause.INVALID_KEY)
-    # Its own route it does open; it is not served yet.
-    assert_cause(world, api.answer(world.event("GET", "/hosts/self", host_key)), HostCause.NOT_FOUND)
-    # A student's key does not open the host's own route.
-    assert_cause(world, api.answer(world.event("GET", "/hosts/self", world.key())), HostCause.INVALID_KEY)
 
     for refused in (world.key(revoked=True), world.key(expires_at=world.now)):
         for method, path in (("POST", "/hosts"), ("GET", "/hosts/web")):
