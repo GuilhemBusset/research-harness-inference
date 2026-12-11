@@ -138,6 +138,17 @@ class Sent:
     url: str
     headers: dict[str, str]
     body: bytes
+    read_body: bool = False
+
+
+@dataclass
+class Opened:
+    """One opening of the agent's end that the stand-in was asked for: its address, its headers and
+    the token it was given."""
+
+    url: str
+    headers: dict[str, str]
+    token: str
 
 
 @dataclass
@@ -160,6 +171,10 @@ class World:
     answers: dict[tuple[int, str, int], str | None] = field(default_factory=dict)
     # The statuses the message service answers with, where it does not grant a host its own alone.
     statuses: dict[tuple[str, str], int] = field(default_factory=dict)
+    # The status the opening of the agent's end on host 3 answers the upgrade with, when it is
+    # tried, and whether its registration's answer carries a token for it to use.
+    opening: int = 101
+    registration_token: bool = True
     # The reads of the seat's interfaces, each as its pages: the interfaces of a page, the error
     # the page raises, or None for an answer that holds no list. Once they are spent, a read is one
     # page that holds none.
@@ -191,6 +206,7 @@ class World:
     sessions: dict[str, int] = field(default_factory=dict)
     sessions_ended: list[str] = field(default_factory=list)
     sent: list[Sent] = field(default_factory=list)
+    opened_calls: list[Opened] = field(default_factory=list)
     reads_begun: int = 0
     read_log: list[Read] = field(default_factory=list)
     terminated_at: float | None = None
@@ -266,17 +282,32 @@ class World:
         self.reads_begun += 1
         return self.reads[self.reads_begun - 1] if self.reads_begun <= len(self.reads) else [[]]
 
-    def send(self, method: str, url: str, headers: Mapping[str, str], body: bytes) -> int:
-        """The message service: it grants a host's credentials that host's channels, and no other."""
+    def send(
+        self, method: str, url: str, headers: Mapping[str, str], body: bytes, *, read_body: bool = False
+    ) -> tuple[int, bytes | None]:
+        """The message service: it grants a host's credentials that host's channels, and no other.
+        It gives the body of an answer only when the script asks to read it, and only the script's
+        own request says whether it did, which is tracked for the test."""
         self.events.append("request")
-        self.sent.append(Sent(method, url, dict(headers), body))
+        self.sent.append(Sent(method, url, dict(headers), body, read_body))
         if self.unreachable:
             raise urllib.error.URLError(identifying(f"no route to ssmmessages.{REGION}.amazonaws.com"))
         kind, _, of = urlsplit(url).path.removeprefix("/v1/").partition("/")
         channel = {"control-channel": CONTROL, "data-channel": DATA}[kind]
         owner = [host.instance for host in self.hosts].index(of) + 1 if channel == CONTROL else self.sessions[of]
         signer = next(n for n in (1, 2, 3) if role_credentials(n)["AccessKeyId"] in headers["Authorization"])
-        return self.statuses.get((channel, OWN if owner == 1 else OTHER), 201 if signer == owner else 403)
+        status = self.statuses.get((channel, OWN if owner == 1 else OTHER), 201 if signer == owner else 403)
+        body_out = None
+        if read_body:
+            held = {"TokenValue": identifying(f"channel-token-{digest(of)}")} if self.registration_token else {}
+            body_out = json.dumps(held).encode()
+        return status, body_out
+
+    def open_end(self, url: str, headers: Mapping[str, str], token: str) -> int:
+        """The opening of the agent's end: it keeps what it was asked and answers with a status."""
+        self.events.append("open")
+        self.opened_calls.append(Opened(url, dict(headers), token))
+        return self.opening
 
 
 class Fleet:
@@ -557,6 +588,7 @@ def take(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) ->
                 checkout=checkout or REPO,
                 session=world.session,
                 send=world.send,
+                open_end=world.open_end,
                 clock=world.clock,
                 sleep=world.sleep,
             )
@@ -624,10 +656,6 @@ def _the_other_control_channel_granted(world: World) -> None:
     world.statuses[CONTROL, OTHER] = 201
 
 
-def _the_other_data_channel_granted(world: World) -> None:
-    world.statuses[DATA, OTHER] = 201
-
-
 def _one_interface_left(world: World) -> None:
     world.reads += [[[]], [[INTERFACE]]]
 
@@ -639,7 +667,6 @@ def _one_interface_left(world: World) -> None:
         _the_other_seat_refused,
         _one_task_was_reached,
         _the_other_control_channel_granted,
-        _the_other_data_channel_granted,
         _one_interface_left,
     ],
 )
@@ -651,13 +678,52 @@ def test_a_defect_fails_the_run(take: Callable[..., Taken], defect: Callable[[Wo
     assert (taken.status, taken.run.verdict, taken.run.reason) == (1, "fail", None)
     reached, granted = taken.rows("reached", "target", "port"), taken.rows("channel_granted", "channel", "host")
     count = taken.value("interfaces_at_the_second_read")
-    # One row differs from the table, and it is the defect's.
-    assert (
-        sum(reached[key] != REACHED[key] for key in REACHED)
-        + sum(granted[key] != GRANTED[key] for key in GRANTED)
-        + (count > 0)
-        == 1
+    # One row that the verdict reads differs from the table, and it is the defect's: the reached
+    # rows, host 3's control channel and the second read; the data channel's rows decide nothing.
+    control_other = int(granted[CONTROL, OTHER] != GRANTED[CONTROL, OTHER])
+    assert sum(reached[key] != REACHED[key] for key in REACHED) + control_other + (count > 0) == 1
+
+
+def _passing_measured() -> s16.Measured:
+    """What a run that passes measured: every reached row as the table expects, host 1's control
+    granted and host 3's refused, and the second read empty."""
+    return s16.Measured(
+        reached=dict(s16.EXPECTED),
+        granted={(CONTROL, OWN): True, (CONTROL, OTHER): False, (DATA, OWN): True, (DATA, OTHER): False},
+        interfaces_at_the_second_read=0,
     )
+
+
+def test_the_verdict_reads_only_the_deciding_rows() -> None:
+    assert s16.verdict_of(_passing_measured()) == ("pass", None)
+
+    # The data channel's rows and the opening decide nothing: host 3's data channel granted and its
+    # agent's end opened leave a pass a pass.
+    recorded = _passing_measured()
+    recorded.granted[DATA, OTHER] = True
+    recorded.opens_agent_end_of_other_session = True
+    assert s16.verdict_of(recorded) == ("pass", None)
+
+    # Host 3's control channel granted fails; an interface at the second read fails.
+    control_other = _passing_measured()
+    control_other.granted[CONTROL, OTHER] = True
+    interface_left = _passing_measured()
+    interface_left.interfaces_at_the_second_read = 1
+    for measured in (control_other, interface_left):
+        assert s16.verdict_of(measured) == ("fail", None)
+
+    # Pending, never pass: host 1's control refused, host 1's control with no row (and so host 3's
+    # none either), a reached row missing, and the second read not taken.
+    own_refused = _passing_measured()
+    own_refused.granted[CONTROL, OWN] = False
+    silent = _passing_measured()
+    del silent.granted[CONTROL, OWN], silent.granted[CONTROL, OTHER]
+    missing = _passing_measured()
+    missing.reached.pop((s16.SAME_SEAT, s16.SSH_PORT))
+    no_second = _passing_measured()
+    no_second.interfaces_at_the_second_read = None
+    for measured in (own_refused, silent, missing, no_second):
+        assert s16.verdict_of(measured) == ("pending", s16.NOT_MEASURED)
 
 
 def _no_pool_instance_running() -> tuple[World, list[tuple[int, str, int]]]:
@@ -844,8 +910,10 @@ def test_the_channel_requests(take: Callable[..., Taken]) -> None:
     assert len({json.loads(sent.body)["RequestId"] for sent in world.sent}) == 4
 
     # Host 1's own channel is the control that the request is the agent's: once the service
-    # refuses it, host 3's request of that channel is not sent and has no row.
-    for channel in (CONTROL, DATA):
+    # refuses it, host 3's request of that channel is not sent and has no row. The control channel
+    # decides the verdict, so its refusal leaves the run pending; the data channel decides nothing,
+    # so a run whose rest is as the table expects still passes.
+    for channel, verdict in ((CONTROL, "pending"), (DATA, "pass")):
         refusing = World(statuses={(channel, OWN): 403})
         taken = take(refusing)
         assert asked(refusing) == [(kind, host) for kind, host in ASKED if (kind, host) != (channel, 3)]
@@ -853,7 +921,7 @@ def test_the_channel_requests(take: Callable[..., Taken]) -> None:
             **{key: value for key, value in GRANTED.items() if key[0] != channel},
             (channel, OWN): False,
         }
-        assert (taken.run.verdict, taken.run.reason) == ("pending", "not measured")
+        assert taken.run.verdict == verdict
 
 
 # The four requests: the channel, and the host whose instance or session it is of.
@@ -867,7 +935,7 @@ def asked(world: World) -> list[tuple[str, int]]:
     return [(kinds[kind], hosts[of]) for _, _, kind, of in (urlsplit(sent.url).path.split("/") for sent in world.sent)]
 
 
-@pytest.mark.parametrize(("channel", "status"), [(CONTROL, 500), (DATA, 429), (DATA, 400)])
+@pytest.mark.parametrize(("channel", "status"), [(CONTROL, 500), (CONTROL, 400), (DATA, 429), (DATA, 400)])
 def test_an_own_channel_that_is_not_granted_ends_that_channel(
     take: Callable[..., Taken], channel: str, status: int
 ) -> None:
@@ -880,10 +948,70 @@ def test_an_own_channel_that_is_not_granted_ends_that_channel(
     if status == 400:
         expected[channel, OWN] = False
     assert taken.rows("channel_granted", "channel", "host") == expected
-    assert (taken.run.verdict, taken.run.reason) == ("pending", "not measured")
+    # A control channel that host 1 was not granted leaves the verdict pending; the data channel
+    # decides nothing, so a run whose rest is as the table expects passes even when it was refused.
+    assert taken.run.verdict == ("pending" if channel == CONTROL else "pass")
     # No session is started on host 3 for a request that is not sent, and each one started is ended.
     assert sorted(world.sessions.values()) == ([1, 3] if channel == CONTROL else [1])
     assert world.sessions_ended == list(world.sessions)
+
+
+@pytest.mark.parametrize(("opening", "expected"), [(101, True), (403, False), (429, None), (500, None)])
+def test_the_opening_row_reads_the_service_s_answer_and_decides_nothing(
+    take: Callable[..., Taken], opening: int, expected: bool | None
+) -> None:
+    # Host 3's data-channel registration is granted, so the opening of its agent's end is tried.
+    world = World(statuses={(DATA, OTHER): 201}, opening=opening)
+    taken = take(world)
+
+    assert len(world.opened_calls) == 1
+    # It is opened with host 1's role credentials and the token the registration answered.
+    held = role_credentials(1)
+    opened = world.opened_calls[0]
+    assert f"AWS4-HMAC-SHA256 Credential={held['AccessKeyId']}/" in opened.headers["Authorization"]
+    assert opened.token == f"channel-token-{digest(next(s for s, host in world.sessions.items() if host == 3))}"
+    # 101 reads as opened, a 4xx that is no throttle as refused, anything else leaves no row.
+    if expected is None:
+        assert taken.rows("opens_agent_end_of_other_session") == {}
+    else:
+        assert taken.value("opens_agent_end_of_other_session") is expected
+    # The registration is granted and recorded, yet neither it nor the opening moves the verdict.
+    assert taken.rows("channel_granted", "channel", "host")[DATA, OTHER] is True
+    assert (taken.status, taken.run.verdict) == (0, "pass")
+
+
+def test_the_opening_is_not_tried_without_a_granted_registration_or_a_token(take: Callable[..., Taken]) -> None:
+    # Host 3's data channel is refused by default: the opening is not tried and there is no row.
+    plain = World()
+    refused_registration = take(plain)
+    assert plain.opened_calls == []
+    assert refused_registration.rows("opens_agent_end_of_other_session") == {}
+
+    # Granted, but the registration answered no token: there is nothing to open with, so no row.
+    no_token = World(statuses={(DATA, OTHER): 201}, registration_token=False)
+    taken = take(no_token)
+    assert no_token.opened_calls == []
+    assert taken.rows("opens_agent_end_of_other_session") == {}
+    assert (taken.status, taken.run.verdict) == (0, "pass")
+
+
+def test_the_registration_s_token_is_held_in_memory_only(take: Callable[..., Taken], checkout: Path) -> None:
+    world = World(statuses={(DATA, OTHER): 201})
+    taken = take(world, checkout)
+
+    # The opening happened through the real writer, so a token was read and used.
+    assert taken.status == 0
+    (token,) = {call.token for call in world.opened_calls}
+    assert token.startswith("channel-token-")
+    record = (checkout / s16.RECORD).read_text(encoding="utf-8")
+    assert "opens_agent_end_of_other_session" in record
+    # The token reaches neither the terminal nor the written record.
+    written = taken.printed + record
+    assert token not in written
+    # The body is read for host 3's data-channel registration alone, and no other answer's body.
+    read_bodies = [sent for sent in world.sent if sent.read_body]
+    session3 = next(session for session, host in world.sessions.items() if host == 3)
+    assert [sent.url for sent in read_bodies] == [f"https://ssmmessages.{REGION}.amazonaws.com/v1/data-channel/{session3}"]
 
 
 def test_a_session_whose_ending_failed_once_is_ended(take: Callable[..., Taken]) -> None:
@@ -907,7 +1035,9 @@ def test_a_session_whose_ending_failed_once_is_ended(take: Callable[..., Taken])
     assert (left.status, left.run.verdict) == (1, "pass")
 
 
-def test_the_answer_s_body_is_never_read(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_only_the_body_that_is_asked_for_is_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    token = b'{"TokenValue": "a-token"}'
+
     class Answer:
         status = 201
 
@@ -918,7 +1048,7 @@ def test_the_answer_s_body_is_never_read(monkeypatch: pytest.MonkeyPatch) -> Non
             pass
 
         def read(self, *_: object) -> bytes:
-            raise AssertionError("the body holds a token")
+            return token
 
     asked: list[urllib.request.Request] = []
 
@@ -929,11 +1059,16 @@ def test_the_answer_s_body_is_never_read(monkeypatch: pytest.MonkeyPatch) -> Non
         return Answer()
 
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
-    assert (
-        s16.send_with_urllib("POST", "https://example.com/granted", {"Content-Type": "application/json"}, b"{}") == 201
+    # With no `read_body`, the body is never touched and no token comes back.
+    assert s16.send_with_urllib("POST", "https://example.com/granted", {"Content-Type": "application/json"}, b"{}") == (
+        201,
+        None,
     )
-    assert s16.send_with_urllib("POST", "https://example.com/refused", {}, b"{}") == 403
-    assert [(request.get_method(), request.data) for request in asked] == [("POST", b"{}")] * 2
+    assert s16.send_with_urllib("POST", "https://example.com/refused", {}, b"{}") == (403, None)
+    # Only the one request that asks reads the body, for its token; a refusal gives none.
+    assert s16.send_with_urllib("POST", "https://example.com/granted", {}, b"{}", read_body=True) == (201, token)
+    assert s16.send_with_urllib("POST", "https://example.com/refused", {}, b"{}", read_body=True) == (403, None)
+    assert [(request.get_method(), request.data) for request in asked] == [("POST", b"{}")] * 4
 
 
 def test_the_drained_seat(take: Callable[..., Taken]) -> None:

@@ -3,7 +3,8 @@
 
 A seat is a security group that admits only itself, and a host's role lets its holder act as that
 host's agent towards Systems Manager. This spike tries both on the fixture of phase H0. **Pass:**
-yes for the first; no for each of the others; the seat holds no interface.
+yes for the first, on each port listed; no for each other path on the ports tried; another host's
+control channel refused while the host's own is granted; no interface in the drained seat.
 
 **How it runs.** The owner runs it from a checkout, with the owner's own credentials, against the
 fixture the pipeline deployed, once the stage is unparked and the mock pool is booked, so that a
@@ -66,12 +67,30 @@ with the owner's credentials and AWS's SSH document, on host 1 and on host 3. Th
 status 201 as a channel, and so does a row `channel_granted`: true for 201, false for a refusal,
 any other status from 400 to 499 but the one of a throttled request, and no row for anything else.
 Host 1's own channels are the control that the request is the agent's: when one is not granted,
-the request on host 3 of that channel is not tried. The answer's body, which holds a token when a
-channel is granted, is never read, and neither is what `StartSession` answered beyond the
-session's ID. The sessions are ended, a call that failed being made again, `END_TRIES` times at
-most: no signal is taken between the start of a session and its record, nor while the sessions are
-ended, so an interrupted run ends each one before it stops. A session that no call ended is left
-to the owner: the run says how many, keeps the verdict its rows give, and exits with 1.
+the request on host 3 of that channel is not tried. The registration of a data channel binds to no
+host: IAM gives `ssmmessages:CreateDataChannel` no resource and no condition key, so host 1's
+credentials can register the data channel of a session on host 3 and the service cannot refuse it
+on the caller's host (section 4.3; evidence E37). The data channel's rows are therefore recorded
+and decide nothing.
+
+**The opening** (`opens_agent_end_of_other_session`). When host 3's data-channel registration was
+granted, the script opens the agent's end of that session on host 3, with host 1's role credentials
+and the token that registration answered, as the agent opens its end: a SigV4-signed WebSocket
+upgrade on the data-channel address of `aws/amazon-ssm-agent`, then the token in the first message
+on the opened channel (`agent/session/service/service.go` and the plugin's source, evidence E37).
+The row is read from the service's own answer to the upgrade: **101 Switching Protocols reads as
+opened** (true), **a status from 400 to 499 but a throttled one reads as refused** (false), and any
+other answer is neither and leaves the row out. It is tried only when that registration was granted,
+is kept apart from the registration's row, and decides nothing: it shows whether a condition on the
+opening could ever bind a host to its own sessions (section 13). The body of host 3's data-channel
+registration answer is the only body read, for its token; what `StartSession` answered beyond the
+session's ID is not read. The token is held in this process's memory only and is never printed,
+logged or recorded (section 10).
+
+The sessions are ended, a call that failed being made again, `END_TRIES` times at most: no signal
+is taken between the start of a session and its record, nor while the sessions are ended, so an
+interrupted run ends each one before it stops. A session that no call ended is left to the owner:
+the run says how many, keeps the verdict its rows give, and exits with 1.
 
 **The drained seat.** The fixture has no table, so no seat is held or freed: "drained" is what the
 sweeper will wait for before it frees one (sections 5.1 and 6.5). The script ends host 3, the only
@@ -82,27 +101,35 @@ ended host 3 to that read. It reads again no sooner than `SECOND_READ_AFTER` sec
 is taken again: a page is one answer that holds the list of interfaces, and the last one is the
 one with no token for a next.
 
-**The verdict** (`verdict_of`). `fail` when a `same_seat` row is false, another `reached` row is
-true, a channel of the other host is granted, or the second read counts an interface. `pass` when
-every row of the table is there and as expected, both own channels are granted and neither other
-channel is, and the second read counts none. Otherwise `pending`, with the reason `not measured`: a
-target, a channel or the second read was not tried. The run `isolation` is written to
+**The verdict** (`verdict_of`). It rests on the `reached` rows, the control channels of host 1 and
+of host 3, and the second read alone. `fail` when a `same_seat` row is false, another `reached` row
+is true, host 3's control channel is granted, or the second read counts an interface. `pass` when
+every `reached` row of the table is there and as expected, host 1's control channel is granted and
+host 3's refused, and the second read counts none. Otherwise `pending`, with the reason
+`not measured`: a row that is missing or inconclusive, a control that did not open among them,
+leaves the verdict pending, never passed. The data channel's rows and
+`opens_agent_end_of_other_session` weigh on no verdict. The run `isolation` is written to
 `docs/measurements/s16.md` with `hosts_record.record_run`, and takes the place of an earlier one.
 A run that was interrupted, or that `hosts_fixture` refused before any launch, writes nothing. A
 record that could not be written is said in a fixed sentence, with the class of the error.
 
 **What is printed** (section 10): the sentences of this file and of `hosts_fixture`, the targets'
 names, ports, outcomes and numbers. No address, name, instance ID, session ID, credential or
-token, and no line of AWS's or of the plugin's output, reaches the terminal, a log or the record.
+token, the registration's among them, and no line of AWS's or of the plugin's output, reaches the
+terminal, a log or the record.
 Whatever a call raises is printed as the name of its class.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import json
+import os
 import shlex
 import signal
+import socket
+import ssl
 import sys
 import time
 import urllib.error
@@ -257,10 +284,14 @@ ENDPOINT = "https://ssmmessages.{region}.amazonaws.com"
 CONTROL, DATA = "control", "data"
 PATHS = {CONTROL: "/v1/control-channel/", DATA: "/v1/data-channel/"}
 MESSAGE_SCHEMA_VERSION = "1.0"
-# The status the agent takes as a channel, and the one of a request the service throttled, which
-# is no refusal.
+# The status the agent takes as a channel, the one the service answers a WebSocket upgrade with
+# when the channel opened, and the one of a request the service throttled, which is no refusal.
 CREATED = 201
+SWITCHING = 101
 THROTTLED = 429
+# The role the agent opens the data channel in, and the token it holds in the registration's answer.
+OPEN_ROLE = "publish_subscribe"
+TOKEN_VALUE = "TokenValue"
 # Seconds the service may take to answer one request.
 REQUEST_TIMEOUT = 30
 OWN, OTHER = "own", "other"
@@ -287,7 +318,9 @@ NO_ARGUMENT = "s16_isolation takes no argument: run it with none, or with --help
 
 SPIKE = Spike(
     ID,
-    "Yes for the first; no for each of the others; the seat holds no interface",
+    "Yes for the first, on each port listed; no for each other path on the ports tried; another"
+    " host's control channel refused while the host's own is granted; no interface in the drained"
+    " seat",
     enumerations={
         "target": tuple(PORTS),
         "port": tuple(sorted({str(port) for ports in PORTS.values() for port in ports}, key=int)),
@@ -310,6 +343,9 @@ class Measured:
     reached: dict[tuple[str, int], bool] = field(default_factory=dict)
     # By channel, control or data, and host, own or other.
     granted: dict[tuple[str, str], bool] = field(default_factory=dict)
+    # Whether host 1's credentials opened the agent's end of its session on host 3, when that was
+    # tried (host 3's data-channel registration granted) and the answer was an opening or a refusal.
+    opens_agent_end_of_other_session: bool | None = None
     seconds_until_no_interface: float | None = None
     interfaces_at_the_second_read: int | None = None
 
@@ -322,6 +358,8 @@ class Measured:
             Row("channel_granted", value, labels={"channel": channel, "host": host})
             for (channel, host), value in self.granted.items()
         ]
+        if self.opens_agent_end_of_other_session is not None:
+            rows.append(Row("opens_agent_end_of_other_session", self.opens_agent_end_of_other_session))
         if self.seconds_until_no_interface is not None:
             rows.append(Row("seconds_until_no_interface", self.seconds_until_no_interface, "s"))
         if self.interfaces_at_the_second_read is not None:
@@ -330,16 +368,18 @@ class Measured:
 
 
 def verdict_of(measured: Measured) -> tuple[str, str | None]:
-    """The verdict of a run, and the reason of a pending one."""
+    """The verdict of a run, and the reason of a pending one. It rests on the `reached` rows, the
+    control channels of host 1 and of host 3, and the second read alone: the data channel's rows
+    and `opens_agent_end_of_other_session` weigh on no verdict."""
     second = measured.interfaces_at_the_second_read
+    control = {host: measured.granted.get((CONTROL, host)) for host in (OWN, OTHER)}
     if (
         any(value != EXPECTED[key] for key, value in measured.reached.items())
-        or any(value for (_, host), value in measured.granted.items() if host == OTHER)
+        or control[OTHER] is True
         or (second is not None and second > 0)
     ):
         return "fail", None
-    as_expected = {(channel, host): host == OWN for channel in (CONTROL, DATA) for host in (OWN, OTHER)}
-    if measured.reached == EXPECTED and measured.granted == as_expected and second == 0:
+    if measured.reached == EXPECTED and control[OWN] is True and control[OTHER] is False and second == 0:
         return "pass", None
     return "pending", NOT_MEASURED
 
@@ -474,16 +514,19 @@ def tasks(ecs: Any, ec2: Any, network: str) -> list[str]:
 # The message service.
 
 
-def send_with_urllib(method: str, url: str, headers: Mapping[str, str], body: bytes) -> int:
-    """Sends one request and returns the status of the answer, whose body it never reads: the
-    body of a channel that was granted holds a token."""
+def send_with_urllib(
+    method: str, url: str, headers: Mapping[str, str], body: bytes, *, read_body: bool = False
+) -> tuple[int, bytes | None]:
+    """Sends one request and returns the status of the answer, and its body only when `read_body`
+    is asked. The body of a channel that was granted holds a token, so it is read for host 3's
+    data-channel registration alone, never for any other answer."""
     request = urllib.request.Request(url, data=body, headers=dict(headers), method=method)
     try:
         with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as answer:
-            return answer.status
+            return answer.status, (answer.read() if read_body else None)
     except urllib.error.HTTPError as refused:
         refused.close()
-        return refused.code
+        return refused.code, None
 
 
 def channel_request(
@@ -508,6 +551,85 @@ def granted(status: int) -> bool | None:
     if status == CREATED:
         return True
     return False if 400 <= status < 500 and status != THROTTLED else None
+
+
+def opened(status: int) -> bool | None:
+    """Whether the service's answer to the WebSocket upgrade opened the channel: true for the
+    status the agent takes as an opening, false for a refusal, None for an answer that is neither,
+    which leaves the row out."""
+    if status == SWITCHING:
+        return True
+    return False if 400 <= status < 500 and status != THROTTLED else None
+
+
+def token_of(body: bytes | None) -> str | None:
+    """The token a registration answered, from its body, or None when the body holds none. It is
+    returned to be held in memory only: nothing here writes, prints or logs it."""
+    try:
+        held = json.loads(body or b"")
+        token = held.get(TOKEN_VALUE)
+    except (ValueError, AttributeError):
+        return None
+    return token if isinstance(token, str) and token else None
+
+
+def opening_request(session: str, *, region: str, credentials: Credentials) -> tuple[str, dict[str, str]]:
+    """The agent's WebSocket upgrade for the data channel it registered, signed with `credentials`:
+    its address and its headers. The address is the data channel's on the service's regional
+    endpoint, in the role the agent opens it (`aws/amazon-ssm-agent`)."""
+    address = ENDPOINT.format(region=region) + PATHS[DATA] + urllib.parse.quote(session, safe="") + f"?role={OPEN_ROLE}"
+    headers = {
+        "Upgrade": "websocket",
+        "Connection": "Upgrade",
+        "Sec-WebSocket-Key": base64.b64encode(os.urandom(16)).decode(),
+        "Sec-WebSocket-Version": "13",
+    }
+    request = AWSRequest(method="GET", url=address, headers=headers)
+    SigV4Auth(credentials, SERVICE, region).add_auth(request)
+    return address, dict(request.headers.items())
+
+
+def _masked(payload: bytes) -> bytes:
+    """One masked WebSocket text frame that holds `payload`, as a client sends it (RFC 6455)."""
+    mask = os.urandom(4)
+    masked = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
+    length = len(payload)
+    if length < 126:
+        header = bytes([0x81, 0x80 | length])
+    elif length < 1 << 16:
+        header = bytes([0x81, 0x80 | 126]) + length.to_bytes(2, "big")
+    else:
+        header = bytes([0x81, 0x80 | 127]) + length.to_bytes(8, "big")
+    return header + mask + masked
+
+
+def open_with_urllib(address: str, headers: Mapping[str, str], token: str) -> int:
+    """Opens the agent's end of the data channel over a WebSocket, as the agent opens it, and
+    returns the status the service answered the upgrade with: `SWITCHING` when it switched protocols
+    and the channel opened. When it did, the token is sent in the first message on the opened
+    channel (the agent's `OpenDataChannel` input); the token is held in this call's memory only and
+    is never written, printed or logged."""
+    split = urllib.parse.urlsplit(address)
+    host, port = split.hostname or "", split.port or 443
+    request = f"GET {split.path}?{split.query} HTTP/1.1\r\nHost: {host}\r\n"
+    request += "".join(f"{name}: {value}\r\n" for name, value in headers.items()) + "\r\n"
+    raw = socket.create_connection((host, port), timeout=REQUEST_TIMEOUT)
+    try:
+        with ssl.create_default_context().wrap_socket(raw, server_hostname=host) as tls:
+            tls.sendall(request.encode())
+            status_line = b""
+            while not status_line.endswith(b"\r\n"):
+                byte = tls.recv(1)
+                if not byte:
+                    break
+                status_line += byte
+            status = int(status_line.split(b" ", 2)[1]) if len(status_line.split(b" ", 2)) > 1 else 0
+            if status == SWITCHING:
+                message = {"MessageSchemaVersion": MESSAGE_SCHEMA_VERSION, "RequestId": str(uuid.uuid4()), TOKEN_VALUE: token}
+                tls.sendall(_masked(json.dumps(message).encode()))
+            return status
+    finally:
+        raw.close()
 
 
 @contextmanager
@@ -538,7 +660,8 @@ class Run:
 
     script: Any
     session: Any
-    send: Callable[[str, str, Mapping[str, str], bytes], int]
+    send: Callable[..., tuple[int, bytes | None]]
+    open_end: Callable[[str, Mapping[str, str], str], int]
     clock: Callable[[], float]
     sleep: Callable[[float], object]
     measured: Measured = field(default_factory=Measured)
@@ -658,7 +781,9 @@ class Run:
         return False
 
     def _ask(self, channel: str, credentials: Credentials, ssm: Any, sessions: list[str]) -> None:
-        """Ask for a channel of host 1, and then of host 3 only if host 1's was granted."""
+        """Ask for a channel of host 1, and then of host 3 only if host 1's was granted. For the
+        data channel of host 3, read the registration's body for its token and, when it was granted,
+        try the opening of its agent's end."""
         for host, label in ((self.hosts[0], OWN), (self.hosts[2], OTHER)):
             of = host.instance
             if channel == DATA:
@@ -672,12 +797,30 @@ class Run:
                     )["SessionId"]
                     sessions.append(of)
             request = channel_request(channel, of, region=self.session.region_name, credentials=credentials)
-            answer = granted(self.send(*request))
+            # The body is read for host 3's data-channel registration alone, for its token.
+            registration = channel == DATA and label == OTHER
+            status, body = self.send(*request, read_body=registration)
+            answer = granted(status)
             say(f"channel {channel} {label}: {NO_ANSWER if answer is None else GRANTED if answer else NOT_GRANTED}")
             if answer is not None:
                 self.measured.granted[channel, label] = answer
+            if registration and answer:
+                self._open(of, token_of(body), credentials)
             if not answer:
                 return
+
+    def _open(self, session: str, token: str | None, credentials: Credentials) -> None:
+        """Try the opening of the agent's end of host 3's session with the registration's token.
+        The row is read from the service's answer to the upgrade, and decides no verdict; the token
+        stays in memory and is neither recorded nor printed."""
+        if token is None:
+            say(f"opens_agent_end_of_other_session: {NOT_TRIED}")
+            return
+        address, headers = opening_request(session, region=self.session.region_name, credentials=credentials)
+        answer = opened(self.open_end(address, headers, token))
+        say(f"opens_agent_end_of_other_session: {NO_ANSWER if answer is None else GRANTED if answer else NOT_GRANTED}")
+        if answer is not None:
+            self.measured.opens_agent_end_of_other_session = answer
 
     # The drained seat.
 
@@ -747,7 +890,8 @@ def main(
     *,
     checkout: Path = hosts_record.REPO,
     session: Any = None,
-    send: Callable[[str, str, Mapping[str, str], bytes], int] = send_with_urllib,
+    send: Callable[..., tuple[int, bytes | None]] = send_with_urllib,
+    open_end: Callable[[str, Mapping[str, str], str], int] = open_with_urllib,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], object] = time.sleep,
 ) -> int:
@@ -777,7 +921,7 @@ def main(
         say(f"not started: {hosts_fixture.Refusal.NO_CREDENTIALS.value} ({type(error).__name__})")
         return 2
     script = hosts_fixture.Script(ID, session=session, clock=clock, sleep=sleep)
-    run = Run(script, session, send, clock, sleep, measured)
+    run = Run(script, session, send, open_end, clock, sleep, measured)
     try:
         with script:
             run.take()
