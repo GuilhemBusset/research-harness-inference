@@ -74,22 +74,26 @@ on the caller's host (section 4.3; evidence E37). The data channel's rows are th
 and decide nothing.
 
 **The opening** (`opens_agent_end_of_other_session`). When host 3's data-channel registration was
-granted, the script opens the agent's end of that session on host 3, with host 1's role credentials
-and the token that registration answered, as the agent opens its end: a SigV4-signed WebSocket
-upgrade on the data-channel address of `aws/amazon-ssm-agent`, then the token in the first message
-on the opened channel (`agent/session/service/service.go` and the plugin's source, evidence E37).
-The row is read from the service's own answer to the upgrade: **101 Switching Protocols reads as
-opened** (true), and only when the answer completes the handshake of RFC 6455 (section 4.1): its
-header ends, `Upgrade` is `websocket`, `Connection` holds `Upgrade`, and `Sec-WebSocket-Accept`
-answers the key that was sent. **A status from 400 to 499 but a throttled one reads as refused**
-(false). Any other answer, a header cut short among them, is neither and leaves the row out. It is
-tried only when that registration was granted, is kept apart from the registration's row, and
-decides nothing: it shows whether a condition on the opening could ever bind a host to its own
-sessions (section 13). The body of host 3's data-channel registration answer is the only body
-read, for its token; no redirect is followed, since following one reads its body; only the header
-of the answer to the upgrade is read; what `StartSession` answered beyond the session's ID is not
-read. The token is held in this process's memory only and is never printed, logged or recorded
-(section 10).
+granted, the script opens the agent's end of that session on host 3, with host 1's role credentials,
+as the agent opens its end (`aws/amazon-ssm-agent`, `DataChannel.Open`). First a SigV4-signed
+WebSocket upgrade on the data-channel address; the upgrade **establishes the transport, it does not
+open the channel.** When it completed the handshake of RFC 6455 (section 4.1) — its header ends,
+`Upgrade` is `websocket`, `Connection` holds `Upgrade`, `Sec-WebSocket-Accept` answers the key sent,
+and no subprotocol the client never offered is selected — the agent's complete `OpenDataChannel`
+input is sent as the first message on it: the token the registration answered, the same `ClientId`
+the registration carried, and host 3's instance as the `ClientInstanceId`. **The row is read from
+the service's own answer to that message, not from the upgrade:** a text or a binary frame, the
+service's acknowledgement, **reads as opened** (true); a close frame, the service's refusal of the
+message, **reads as refused** (false), and so does a status from 400 to 499 but a throttled one that
+refuses the upgrade outright. Any other answer — a header cut short, an upgrade that did not
+complete the handshake, no frame after the message — is neither and leaves the row out. It is tried
+only when that registration was granted, is kept apart from the registration's row, and decides
+nothing: it shows whether a condition on the opening could ever bind a host to its own sessions
+(section 13). The service answers `CreateDataChannel` with XML, so host 3's data-channel
+registration answer is parsed for its `TokenValue`; it is the only answer body read; no redirect is
+followed, since following one reads its body; of the answer to the upgrade only its header is read;
+what `StartSession` answered beyond the session's ID is not read. The token is held in this
+process's memory only and is never printed, logged or recorded (section 10).
 
 The sessions are ended, a call that failed being made again, `END_TRIES` times at most: no signal
 is taken between the start of a session and its record, nor while the sessions are ended, so an
@@ -144,6 +148,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NoReturn
+from xml.etree import ElementTree
 
 from botocore.auth import SigV4Auth
 from botocore.awsrequest import AWSRequest
@@ -291,14 +296,25 @@ ENDPOINT = "https://ssmmessages.{region}.amazonaws.com"
 CONTROL, DATA = "control", "data"
 PATHS = {CONTROL: "/v1/control-channel/", DATA: "/v1/data-channel/"}
 MESSAGE_SCHEMA_VERSION = "1.0"
-# The status the agent takes as a channel, the one the service answers a WebSocket upgrade with
-# when the channel opened, and the one of a request the service throttled, which is no refusal.
+# The status the agent takes as a channel, the one a WebSocket upgrade answers with when it
+# switched protocols, and the one of a request the service throttled, which is no refusal.
 CREATED = 201
 SWITCHING = 101
 THROTTLED = 429
-# The role the agent opens the data channel in, and the token it holds in the registration's answer.
+# The least and the most of a WebSocket close code (RFC 6455, section 7.4.1): the service's answer
+# to the first message is a close frame when it refuses the opening, and its code reads as a refusal.
+CLOSE_LEAST = 1000
+CLOSE_MOST = 4999
+# The code stood in for a close frame that carried none, so that a bodyless close still reads as one.
+CLOSE_NO_CODE = 1005
+# The role the agent opens the data channel in, and the fields of its registration and its opening.
 OPEN_ROLE = "publish_subscribe"
 TOKEN_VALUE = "TokenValue"
+CLIENT_ID = "ClientId"
+CLIENT_INSTANCE_ID = "ClientInstanceId"
+# The WebSocket opcodes the opening reads: a text or a binary frame is the service's acknowledgement,
+# a close frame is its refusal (RFC 6455, section 5.6 and 5.5.1).
+OPCODE_TEXT, OPCODE_BINARY, OPCODE_CLOSE = 0x1, 0x2, 0x8
 # The GUID RFC 6455 joins to the key to answer a handshake, and the longest header of an answer to
 # the upgrade that is read before the answer is taken as none.
 WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -557,14 +573,14 @@ def send_with_urllib(
 
 
 def channel_request(
-    channel: str, of: str, *, region: str, credentials: Credentials
+    channel: str, of: str, *, region: str, credentials: Credentials, client_id: str | None = None
 ) -> tuple[str, str, dict[str, str], bytes]:
     """The agent's request for a channel, signed with `credentials`: its method, its address, its
     headers and its body. `of` is an instance's ID for the control channel and a session's ID for
-    the data channel."""
+    the data channel. A data channel carries `client_id`, the same the opening then sends."""
     fields = {"MessageSchemaVersion": MESSAGE_SCHEMA_VERSION, "RequestId": str(uuid.uuid4())}
     if channel == DATA:
-        fields["ClientId"] = str(uuid.uuid4())
+        fields[CLIENT_ID] = client_id or str(uuid.uuid4())
     url = ENDPOINT.format(region=region) + PATHS[channel] + urllib.parse.quote(of, safe="")
     body = json.dumps(fields).encode()
     request = AWSRequest(method="POST", url=url, data=body, headers={"Content-Type": "application/json"})
@@ -581,23 +597,31 @@ def granted(status: int) -> bool | None:
 
 
 def opened(status: int) -> bool | None:
-    """Whether the service's answer to the WebSocket upgrade opened the channel: true for the
-    status the agent takes as an opening, false for a refusal, None for an answer that is neither,
-    which leaves the row out."""
+    """Whether the service's answer to the opening opened the channel: true when it acknowledged the
+    first message (`SWITCHING`, which `open_with_urllib` returns only for that), false for a refusal
+    (a status from 400 to 499 but a throttled one, or a close frame's code), None for an answer that
+    is neither, which leaves the row out."""
     if status == SWITCHING:
         return True
-    return False if 400 <= status < 500 and status != THROTTLED else None
+    if CLOSE_LEAST <= status <= CLOSE_MOST or (400 <= status < 500 and status != THROTTLED):
+        return False
+    return None
 
 
 def token_of(body: bytes | None) -> str | None:
-    """The token a registration answered, from its body, or None when the body holds none. It is
-    returned to be held in memory only: nothing here writes, prints or logs it."""
+    """The token a registration answered, from its body, or None when the body holds none. The
+    service answers `CreateDataChannel` with XML (`aws/amazon-ssm-agent`, `CreateDataChannelOutput`),
+    so the body is parsed as XML and `TokenValue` is read whatever its namespace. The parser
+    resolves no external entity. It is returned to be held in memory only: nothing here writes,
+    prints or logs it."""
     try:
-        held = json.loads(body or b"")
-        token = held.get(TOKEN_VALUE)
-    except (ValueError, AttributeError):
+        root = ElementTree.fromstring(body or b"")
+    except ElementTree.ParseError:
         return None
-    return token if isinstance(token, str) and token else None
+    for element in root.iter():
+        if element.tag.rsplit("}", 1)[-1] == TOKEN_VALUE and element.text and element.text.strip():
+            return element.text.strip()
+    return None
 
 
 def opening_request(session: str, *, region: str, credentials: Credentials) -> tuple[str, dict[str, str]]:
@@ -663,16 +687,52 @@ def _upgrade_status(header: bytes | None, sent: Mapping[str, str]) -> int:
         fields.get("upgrade", "").lower() == "websocket"
         and "upgrade" in (token.strip().lower() for token in fields.get("connection", "").split(","))
         and fields.get("sec-websocket-accept") == accept
+        # The client offered no subprotocol, so a selected one is unsolicited: the handshake fails
+        # and the channel is not opened (RFC 6455, section 4.1).
+        and "sec-websocket-protocol" not in fields
     )
     return status if complete else 0
 
 
-def open_with_urllib(address: str, headers: Mapping[str, str], token: str) -> int:
-    """Opens the agent's end of the data channel over a WebSocket, as the agent opens it, and
-    returns the status the service answered the upgrade with: `SWITCHING` when it switched protocols
-    and the channel opened. When it did, the token is sent in the first message on the opened
-    channel (the agent's `OpenDataChannel` input); the token is held in this call's memory only and
-    is never written, printed or logged."""
+def _opening_answer(tls: socket.socket) -> int:
+    """The service's answer to the first message on the opened transport: `SWITCHING` when it
+    acknowledged it with a text or a binary frame, the code of a close frame when it refused the
+    message with one, 0 for no frame or any other, which leaves the row out. A frame from the
+    service is never masked (RFC 6455, section 5.1), so only its first two bytes are read to tell
+    its kind, and a close frame's code from the two that follow."""
+    head = _recv_exactly(tls, 2)
+    if head is None:
+        return 0
+    opcode, length = head[0] & 0x0F, head[1] & 0x7F
+    if opcode == OPCODE_CLOSE:
+        code = _recv_exactly(tls, min(length, 2))
+        return int.from_bytes(code, "big") if code and len(code) == 2 else CLOSE_NO_CODE
+    return SWITCHING if opcode in (OPCODE_TEXT, OPCODE_BINARY) else 0
+
+
+def _recv_exactly(tls: socket.socket, count: int) -> bytes | None:
+    """The next `count` bytes, or None when the peer closed the transport before that many came."""
+    data = b""
+    while len(data) < count:
+        chunk = tls.recv(count - len(data))
+        if not chunk:
+            return None
+        data += chunk
+    return data
+
+
+def open_with_urllib(
+    address: str, headers: Mapping[str, str], token: str, *, client_id: str, instance_id: str
+) -> int:
+    """Opens the agent's end of the data channel over a WebSocket, as the agent opens it. The
+    upgrade establishes the transport; it does not open the channel. When it completed the
+    handshake, the agent's complete `OpenDataChannel` input is sent as the first message, with the
+    token, the `ClientId` the registration carried and the agent's `ClientInstanceId`
+    (`aws/amazon-ssm-agent`, `DataChannel.Open`). The row is read from the service's answer to that
+    message, which `_opening_answer` returns: `SWITCHING` when it acknowledged it, a close code when
+    it refused it. Returns that answer, or the upgrade's status when the upgrade did not complete a
+    handshake. The token is held in this call's memory only and is never written, printed or
+    logged."""
     split = urllib.parse.urlsplit(address)
     host, port = split.hostname or "", split.port or 443
     request = f"GET {split.path}?{split.query} HTTP/1.1\r\nHost: {host}\r\n"
@@ -682,14 +742,17 @@ def open_with_urllib(address: str, headers: Mapping[str, str], token: str) -> in
         with ssl.create_default_context().wrap_socket(raw, server_hostname=host) as tls:
             tls.sendall(request.encode())
             status = _upgrade_status(_header_of(tls), headers)
-            if status == SWITCHING:
-                message = {
-                    "MessageSchemaVersion": MESSAGE_SCHEMA_VERSION,
-                    "RequestId": str(uuid.uuid4()),
-                    TOKEN_VALUE: token,
-                }
-                tls.sendall(_masked(json.dumps(message).encode()))
-            return status
+            if status != SWITCHING:
+                return status
+            message = {
+                "MessageSchemaVersion": MESSAGE_SCHEMA_VERSION,
+                "RequestId": str(uuid.uuid4()),
+                TOKEN_VALUE: token,
+                CLIENT_INSTANCE_ID: instance_id,
+                CLIENT_ID: client_id,
+            }
+            tls.sendall(_masked(json.dumps(message).encode()))
+            return _opening_answer(tls)
     finally:
         raw.close()
 
@@ -723,7 +786,7 @@ class Run:
     script: Any
     session: Any
     send: Callable[..., tuple[int, bytes | None]]
-    open_end: Callable[[str, Mapping[str, str], str], int]
+    open_end: Callable[..., int]
     clock: Callable[[], float]
     sleep: Callable[[float], object]
     measured: Measured = field(default_factory=Measured)
@@ -848,6 +911,8 @@ class Run:
         try the opening of its agent's end."""
         for host, label in ((self.hosts[0], OWN), (self.hosts[2], OTHER)):
             of = host.instance
+            # A data channel carries a ClientId; the opening sends the same one back to the service.
+            client_id = str(uuid.uuid4()) if channel == DATA else None
             if channel == DATA:
                 # Only the session's ID is taken of the answer: its address and its token are not
                 # read. No signal is taken between the session's start and its record.
@@ -858,7 +923,9 @@ class Run:
                         Parameters={name: list(values) for name, values in hosts_fixture.SSH_PARAMETERS.items()},
                     )["SessionId"]
                     sessions.append(of)
-            request = channel_request(channel, of, region=self.session.region_name, credentials=credentials)
+            request = channel_request(
+                channel, of, region=self.session.region_name, credentials=credentials, client_id=client_id
+            )
             # The body is read for host 3's data-channel registration alone, for its token.
             registration = channel == DATA and label == OTHER
             status, body = self.send(*request, read_body=registration)
@@ -867,19 +934,22 @@ class Run:
             if answer is not None:
                 self.measured.granted[channel, label] = answer
             if registration and answer:
-                self._open(of, token_of(body), credentials)
+                self._open(of, token_of(body), credentials, client_id, host.instance)
             if not answer:
                 return
 
-    def _open(self, session: str, token: str | None, credentials: Credentials) -> None:
-        """Try the opening of the agent's end of host 3's session with the registration's token.
-        The row is read from the service's answer to the upgrade, and decides no verdict; the token
-        stays in memory and is neither recorded nor printed."""
+    def _open(
+        self, session: str, token: str | None, credentials: Credentials, client_id: str | None, instance: str
+    ) -> None:
+        """Try the opening of the agent's end of host 3's session with the registration's token, the
+        same ClientId the registration carried and host 3's instance as the ClientInstanceId. The
+        row is read from the service's answer to the agent's first message, and decides no verdict;
+        the token stays in memory and is neither recorded nor printed."""
         if token is None:
             say(f"opens_agent_end_of_other_session: {NOT_TRIED}")
             return
         address, headers = opening_request(session, region=self.session.region_name, credentials=credentials)
-        answer = opened(self.open_end(address, headers, token))
+        answer = opened(self.open_end(address, headers, token, client_id=client_id, instance_id=instance))
         say(f"opens_agent_end_of_other_session: {NO_ANSWER if answer is None else GRANTED if answer else NOT_GRANTED}")
         if answer is not None:
             self.measured.opens_agent_end_of_other_session = answer
@@ -953,7 +1023,7 @@ def main(
     checkout: Path = hosts_record.REPO,
     session: Any = None,
     send: Callable[..., tuple[int, bytes | None]] = send_with_urllib,
-    open_end: Callable[[str, Mapping[str, str], str], int] = open_with_urllib,
+    open_end: Callable[..., int] = open_with_urllib,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], object] = time.sleep,
 ) -> int:

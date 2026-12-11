@@ -146,12 +146,14 @@ class Sent:
 
 @dataclass
 class Opened:
-    """One opening of the agent's end that the stand-in was asked for: its address, its headers and
-    the token it was given."""
+    """One opening of the agent's end that the stand-in was asked for: its address, its headers, the
+    token it was given, the ClientId the registration carried, and host 3's instance."""
 
     url: str
     headers: dict[str, str]
     token: str
+    client_id: str
+    instance_id: str
 
 
 @dataclass
@@ -302,14 +304,18 @@ class World:
         status = self.statuses.get((channel, OWN if owner == 1 else OTHER), 201 if signer == owner else 403)
         body_out = None
         if read_body:
-            held = {"TokenValue": identifying(f"channel-token-{digest(of)}")} if self.registration_token else {}
-            body_out = json.dumps(held).encode()
+            # The service answers CreateDataChannel with XML, as the pinned agent decodes it.
+            token = identifying(f"channel-token-{digest(of)}")
+            inner = f"<TokenValue>{token}</TokenValue>" if self.registration_token else ""
+            body_out = f"<CreateDataChannelResponse>{inner}</CreateDataChannelResponse>".encode()
         return status, body_out
 
-    def open_end(self, url: str, headers: Mapping[str, str], token: str) -> int:
+    def open_end(
+        self, url: str, headers: Mapping[str, str], token: str, *, client_id: str, instance_id: str
+    ) -> int:
         """The opening of the agent's end: it keeps what it was asked and answers with a status."""
         self.events.append("open")
-        self.opened_calls.append(Opened(url, dict(headers), token))
+        self.opened_calls.append(Opened(url, dict(headers), token, client_id, instance_id))
         return self.opening
 
 
@@ -973,6 +979,10 @@ def test_the_opening_row_reads_the_service_s_answer_and_decides_nothing(
     opened = world.opened_calls[0]
     assert f"AWS4-HMAC-SHA256 Credential={held['AccessKeyId']}/" in opened.headers["Authorization"]
     assert opened.token == f"channel-token-{digest(next(s for s, host in world.sessions.items() if host == 3))}"
+    # The opening carries the same ClientId the registration sent, and host 3's instance.
+    registration = next(sent for sent in world.sent if sent.read_body)
+    assert opened.client_id == json.loads(registration.body)["ClientId"]
+    assert opened.instance_id == world.hosts[2].instance
     # 101 reads as opened, a 4xx that is no throttle as refused, anything else leaves no row.
     if expected is None:
         assert taken.rows("opens_agent_end_of_other_session") == {}
@@ -1112,47 +1122,126 @@ def _accept(key: str) -> str:
     return base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
 
 
-@pytest.mark.parametrize(
-    ("reply", "expected"),
-    [
-        (
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n",
-            True,
-        ),
-        ("HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\n{{}}", False),
-        # A 101 whose header is cut short, or that does not complete the handshake, is no opening.
-        ("HTTP/1.1 101 Switching Protocols\r\n", None),
-        (
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n",
-            None,
-        ),
-        ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n", None),
-        (
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: wrong\r\n\r\n",
-            None,
-        ),
-        ("", None),
-    ],
-)
-def test_the_opening_reads_a_complete_handshake(
-    monkeypatch: pytest.MonkeyPatch, reply: str, expected: bool | None
-) -> None:
+# A WebSocket close frame (opcode 0x8) that carries the policy-violation code 1008, and a bodyless
+# text frame (opcode 0x1), as a server sends them, unmasked (RFC 6455, sections 5.5.1 and 5.6).
+CLOSE_FRAME = bytes([0x88, 0x02]) + (1008).to_bytes(2, "big")
+ACK_FRAME = bytes([0x81, 0x00])
+
+
+def _unmask(frame: bytes) -> bytes:
+    """The payload of a masked client frame (RFC 6455, section 5.3)."""
+    length, offset = frame[1] & 0x7F, 2
+    if length == 126:
+        length, offset = int.from_bytes(frame[2:4], "big"), 4
+    elif length == 127:
+        length, offset = int.from_bytes(frame[2:10], "big"), 10
+    mask, body = frame[offset : offset + 4], frame[offset + 4 : offset + 4 + length]
+    return bytes(byte ^ mask[index % 4] for index, byte in enumerate(body))
+
+
+def _opened(
+    monkeypatch: pytest.MonkeyPatch, build: Callable[[str], bytes], *, token: str = "a-token"
+) -> tuple[Upgrade, int]:
+    """Drive `open_with_urllib` against a transport whose answer `build` makes from the key the
+    script sent, so the handshake it answers is the one that was asked. Returns the transport and
+    the status `open_with_urllib` gave back."""
     address, headers = s16.opening_request("session", region=REGION, credentials=Credentials("AKIDEXAMPLE", "secret"))
-    transport = Upgrade(reply.format(accept=_accept(headers["Sec-WebSocket-Key"])).encode())
+    transport = Upgrade(build(headers["Sec-WebSocket-Key"]))
     tls = SimpleNamespace(wrap_socket=lambda *_, **__: nullcontext(transport))
     monkeypatch.setattr(s16.socket, "create_connection", lambda *_, **__: transport)
     monkeypatch.setattr(s16.ssl, "create_default_context", lambda: tls)
+    status = s16.open_with_urllib(address, headers, token, client_id="a-client", instance_id="an-instance")
+    return transport, status
 
-    status = s16.open_with_urllib(address, headers, "a-token")
+
+def _handshake(key: str) -> bytes:
+    return (
+        f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        f"Sec-WebSocket-Accept: {_accept(key)}\r\n\r\n"
+    ).encode()
+
+
+# A reply the opening reads, built from the key the script sent, and the row it leaves.
+HANDSHAKES: list[tuple[Callable[[str], bytes], bool | None]] = [
+    # A completed handshake, then the service's acknowledgement of the first message: it opens.
+    (lambda key: _handshake(key) + ACK_FRAME, True),
+    (lambda _: b"HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\n{}", False),
+    # A 101 whose header is cut short, or that does not complete the handshake, is no opening.
+    (lambda _: b"HTTP/1.1 101 Switching Protocols\r\n", None),
+    (
+        lambda key: f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {_accept(key)}\r\n".encode(),
+        None,
+    ),
+    (lambda _: b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n", None),
+    (
+        lambda _: b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: wrong\r\n\r\n",
+        None,
+    ),
+    (lambda _: b"", None),
+]
+
+
+@pytest.mark.parametrize(("build", "expected"), HANDSHAKES)
+def test_the_opening_reads_a_complete_handshake(
+    monkeypatch: pytest.MonkeyPatch, build: Callable[[str], bytes], expected: bool | None
+) -> None:
+    transport, status = _opened(monkeypatch, build)
 
     assert s16.opened(status) is expected
-    # The token is sent only on a channel that opened, and the answer is read no further than its
-    # header: a refusal's body stays unread.
+    # The first message is sent only on a completed handshake, and the upgrade's answer is read no
+    # further than its header: a refusal's body stays unread.
     request, frame = transport.sent.split(b"\r\n\r\n", 1)
     assert request.startswith(b"GET /v1/data-channel/session?role=publish_subscribe HTTP/1.1\r\n")
     assert bool(frame) is (expected is True)
     if expected is False:
         assert transport.reply.read() == b"{}"
+
+
+def test_the_opening_sends_the_agent_s_first_message_with_its_client_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    # On a completed handshake the first message carries the token, the registration's ClientId and
+    # the agent's ClientInstanceId (E1130-2-2): a transport that only upgrades captures that frame.
+    transport, _ = _opened(monkeypatch, _handshake, token="the-token")
+
+    _, frame = transport.sent.split(b"\r\n\r\n", 1)
+    message = json.loads(_unmask(frame))
+    assert message["TokenValue"] == "the-token"
+    assert message["ClientId"] == "a-client"
+    assert message["ClientInstanceId"] == "an-instance"
+
+
+def test_a_peer_that_rejects_the_first_message_is_no_opening(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The handshake completes, the first message is sent, and the service answers it with a close
+    # frame: it is a refusal, never an opening (E1130-2-3).
+    transport, status = _opened(monkeypatch, lambda key: _handshake(key) + CLOSE_FRAME)
+
+    assert s16.opened(status) is False
+    # The first message was sent before the close was read: the transport did carry it.
+    assert transport.sent.split(b"\r\n\r\n", 1)[1]
+
+
+def test_an_unsolicited_subprotocol_fails_the_handshake(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The client offered no subprotocol, so a 101 that selects one is no handshake: no first message
+    # is sent and the row is left out (E1130-2-4).
+    def build(key: str) -> bytes:
+        return (
+            f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: {_accept(key)}\r\nSec-WebSocket-Protocol: unrequested\r\n\r\n"
+        ).encode() + ACK_FRAME
+
+    transport, status = _opened(monkeypatch, build)
+
+    assert s16.opened(status) is None
+    assert transport.sent.split(b"\r\n\r\n", 1)[1] == b""
+
+
+def test_the_token_is_read_from_the_xml_registration_answer() -> None:
+    # The service answers CreateDataChannel with XML, so the token is read from XML, not JSON
+    # (E1130-2-1). A JSON body, or XML with no TokenValue, yields no token.
+    xml = b"<CreateDataChannelResponse><TokenValue>a-token</TokenValue></CreateDataChannelResponse>"
+    assert s16.token_of(xml) == "a-token"
+    assert s16.token_of(b'{"TokenValue": "a-token"}') is None
+    assert s16.token_of(b"<CreateDataChannelResponse></CreateDataChannelResponse>") is None
+    assert s16.token_of(None) is None
 
 
 def test_the_drained_seat(take: Callable[..., Taken]) -> None:
