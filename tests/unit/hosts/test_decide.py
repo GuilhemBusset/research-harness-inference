@@ -467,6 +467,27 @@ def test_an_instance_of_a_rows_launch_that_another_row_names_is_a_sighting_of_it
         )
 
 
+def test_an_instance_two_rows_of_one_launch_would_take_is_written_to_neither_nor_ended_under_the_other() -> None:
+    first = row(1, created_at=NOW - 5 * MINUTE, ends_at=NOW + 5 * MINUTE, seat=2)
+    second = dataclasses.replace(row(2, created_at=NOW - 3 * MINUTE, seat=3), launch_id=first.launch_id)
+    shared = instance("instance-shared", 1)
+    # Neither row is given it: it stays a sighting of both, and no row's to terminate.
+    assert decide(world((first, second), (shared,))) == Decision()
+    # The first ended at its end: still neither's to write, and the ending row's rule leaves alone
+    # the instance the second, still launching, finds.
+    ended = dataclasses.replace(first, state=ENDING, ending_since=NOW + 5 * MINUTE)
+    assert decide(world((ended, second), (shared,), now=NOW + 5 * MINUTE)) == Decision()
+    # Rows that both name it, as an earlier write may have left them: the same.
+    placed = {"instance_id": shared.instance_id, "private_address": "10.0.0.1", "zone": "us-east-1a"}
+    named = tuple(dataclasses.replace(r, **placed) for r in (ended, second))
+    assert decide(world(named, (shared,), now=NOW + 5 * MINUTE)).terminations == ()
+    # Once the second ends too, the instance goes.
+    both = (ended, dataclasses.replace(second, state=ENDING, ending_since=NOW))
+    assert decide(world(both, (shared,), now=NOW + 5 * MINUTE)).terminations == (
+        terminate("instance-shared", TerminationReason.ENDING),
+    )
+
+
 def _carry(inputs: Inputs, decision: Decision) -> Inputs:
     """The next run's inputs: the marks the decision wrote, on the rows and the seats."""
     marks = {(m.github_id, m.name): m.unseen_since for m in (*decision.row_marks_set, *decision.row_marks_cleared)}

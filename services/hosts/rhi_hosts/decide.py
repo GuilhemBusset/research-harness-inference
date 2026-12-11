@@ -37,6 +37,9 @@ for want of a row. Only when the first launched of them is written to a `launchi
 others named by no row. An instance any row names is never terminated for want of a row, whatever
 the order of the rows. An instance that carries a row's launch ID and that another row names is
 not that row's to act on, and still a sighting of its launch: the row's instance is not absent.
+An instance is written to one row at most: the instances of a launch ID that several rows naming
+none carry are written to none of them. An `ending` row terminates no instance that a row staying `launching` or
+`ready` names or finds, and waits for it to go.
 
 **One end, one reason.** Only a `launching` or `ready` row is ended, with the first reason of
 `EndReason`'s order, and gets no other rule of a row in that run. The rules of an instance hold
@@ -351,6 +354,34 @@ def decide(inputs: Inputs) -> Decision:
     # Gathered whole before any is checked, so the order of the rows changes nothing.
     named: set[str] = set(written)
 
+    # Each row's reason to end, before any rule: which rows stay `launching` or `ready` in this run.
+    reasons: dict[tuple[int, str], EndReason | None] = {}
+    for row in inputs.rows:
+        ending = row.state is HostState.ENDING
+        reasons[(row.github_id, row.name)] = None if ending else _end_reason(row, inputs, instances_of(row))
+
+    # An instance is written to one row at most: the instances of a launch ID that several rows
+    # naming none carry are no one row's to write, and stay a sighting of each of them.
+    unplaced = Counter(row.launch_id for row in inputs.rows if row.instance_id is None)
+
+    def to_write(row: HostRow) -> Instance | None:
+        """The instance the rule of a `launching` row with no instance writes to it."""
+        if row.state is not HostState.LAUNCHING or row.instance_id is not None or now - row.created_at <= grace:
+            return None
+        if reasons[(row.github_id, row.name)] is not None or unplaced[row.launch_id] > 1:
+            return None
+        found = instances_of(row)
+        return found[0] if found and found[0].private_address is not None else None
+
+    # The instances a row that stays `launching` or `ready` holds: the one written to it in this run,
+    # or every one it names or finds. An `ending` row terminates none of them.
+    held: set[str] = set()
+    for row in inputs.rows:
+        if row.state is HostState.ENDING or reasons[(row.github_id, row.name)] is not None:
+            continue
+        found = to_write(row)
+        held.update([found.instance_id] if found is not None else (each.instance_id for each in instances_of(row)))
+
     for row in inputs.rows:
         instances = instances_of(row)
         seen = sighted(row)
@@ -360,7 +391,7 @@ def decide(inputs: Inputs) -> Decision:
             marks_cleared.append(_mark(row, None))
         # The four reasons to end, for a row not already ending; an ended row gets no other rule.
         if row.state is not HostState.ENDING:
-            reason = _end_reason(row, inputs, instances)
+            reason = reasons[(row.github_id, row.name)]
             if reason is not None:
                 ends.append(End(row.github_id, row.name, row.launch_id, row.state, row.version, now, reason))
                 if reason is EndReason.READY_TIMEOUT:
@@ -372,8 +403,8 @@ def decide(inputs: Inputs) -> Decision:
             enrolments.append(_request(row, HostAction.ENROL))
         elif row.state is HostState.LAUNCHING and now - row.created_at > grace:
             if instances:
-                first = instances[0]
-                if first.private_address is not None:
+                first = to_write(row)
+                if first is not None and first.private_address is not None:
                     # The first launched is the row's; the others are named by no row.
                     claimed = {first.instance_id}
                     writes.append(
@@ -397,7 +428,7 @@ def decide(inputs: Inputs) -> Decision:
             if not key_done:
                 revocations.append(_request(row, HostAction.REVOKE))
             for instance in instances:
-                if instance.state not in GONE:
+                if instance.state not in GONE and instance.instance_id not in held:
                     terminations.setdefault(instance.instance_id, TerminationReason.ENDING)
             if seen:
                 # A row that names no instance knows it has every one only from a complete read.
