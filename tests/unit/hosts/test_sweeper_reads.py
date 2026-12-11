@@ -16,7 +16,7 @@ from rhi_common.host_records import ClassRecord, HostRow, HostState, ItemKind, S
 from rhi_common.keys import key_hash
 from rhi_common.students import RevocationGeneration, generation_key
 from rhi_hosts.decide import InstanceState
-from rhi_hosts.sweeper_reads import KEY_READS, read
+from rhi_hosts.sweeper_reads import EC2_PAGE, KEY_READS, read
 
 NOW = 1_800_000_000
 SEAT_GROUPS = {1: "sg-1234567890abcdef0", 2: "sg-0abcdef1234567890"}
@@ -196,7 +196,9 @@ def test_every_read_asks_for_every_page_with_consistent_reads(setting: Setting) 
     ]
     described = [call for operation, call in setting.ec2.calls if operation == "DescribeInstances"]
     assert len(described) == 2
-    assert described[0] == {"Filters": [{"Name": "tag-key", "Values": ["rhi-host"]}]}
+    assert described[0] == {"Filters": [{"Name": "tag-key", "Values": ["rhi-host"]}], "MaxResults": EC2_PAGE}
+    # Each EC2 call asks for pages, so that EC2 pages its answer.
+    assert all(call["MaxResults"] == EC2_PAGE for _, call in setting.ec2.calls)
 
     # Only the draining seat's group, both pages counted.
     asked = [call for operation, call in setting.ec2.calls if operation == "DescribeNetworkInterfaces"]
@@ -276,3 +278,42 @@ def test_no_draining_seat_asks_for_no_network_interface(setting: Setting, world:
 
     assert all(operation != "DescribeNetworkInterfaces" for operation, _ in setting.ec2.calls)
     assert found.reads.network_interfaces and found.interfaces == {}
+
+
+@dataclass
+class Answering:
+    """A hosts table that answers every scan with `items` and `LastEvaluatedKey` `last`."""
+
+    items: list[dict[str, Any]]
+    last: dict[str, Any] | None = None
+    calls: list[dict[str, Any]] = field(default_factory=list)
+
+    def scan(self, **call: Any) -> dict[str, Any]:
+        self.calls.append(call)
+        if len(self.calls) > 1:
+            raise failure("Scan")
+        return {"Items": self.items, **({"LastEvaluatedKey": self.last} if self.last is not None else {})}
+
+
+def test_an_empty_last_evaluated_key_ends_the_scan(setting: Setting) -> None:
+    hosts = Answering([Seat(1, SeatState.FREE, None, None, None).to_item()], last={})
+
+    found = read(setting.ec2, hosts, setting.keys, SEAT_GROUPS)
+
+    assert len(hosts.calls) == 1
+    assert found.reads.hosts_table and found.errors == {}
+
+
+def test_an_unreadable_item_makes_its_read_incomplete_and_keeps_the_rest(setting: Setting) -> None:
+    unreadable_seat = Seat(1, SeatState.FREE, None, None, None).key()
+    hosts = Answering([unreadable_seat, Seat(2, SeatState.FREE, None, None, None).to_item()])
+    unreadable_instance = instance(1)["Instances"][0]
+    del unreadable_instance["LaunchTime"]
+    setting.ec2.instances = [[{"Instances": [unreadable_instance, instance(2)["Instances"][0]]}]]
+
+    found = read(setting.ec2, hosts, setting.keys, SEAT_GROUPS)
+
+    assert not found.reads.hosts_table and not found.reads.instances
+    assert found.errors == {"hosts_table": "RecordError", "instances": "RecordError"}
+    assert [seat.number for seat in found.seats] == [2]
+    assert [i.instance_id for i in found.instances] == ["i-00000002"]

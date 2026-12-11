@@ -15,7 +15,9 @@ security group by the seat's number, as the run reads them from the seats' varia
 
 **Complete or not.** A read that failed, or that did not return every page, is incomplete, and what
 it did return is still given to the decision, which withholds whatever rests on an absence from it.
-An item the read cannot take as its record makes the read incomplete too: it is not an absence.
+An item the read cannot take as its record makes the read incomplete too: it is not an absence,
+and the rest of the read is still taken. Each EC2 call asks for pages of `EC2_PAGE` (`MaxResults`)
+and follows `NextToken`; the scan follows a non-empty `LastEvaluatedKey`.
 The class record is `None` when the scan is incomplete and found none; a complete scan that found
 none reads it as `closed` (`class_record_from_item`). A call is retried only as the AWS SDK retries
 it. The key records and the generations are one `BatchGetItem` read, in requests of at most
@@ -60,6 +62,8 @@ from rhi_hosts.ec2 import HOST_TAG
 KEY_READS = 3
 # How many keys one BatchGetItem request may name.
 BATCH_KEYS = 100
+# How many results one page of an EC2 describe call asks for: its API's most.
+EC2_PAGE = 1000
 
 # The names of the four reads, in `errors`.
 HOSTS_TABLE = "hosts_table"
@@ -68,8 +72,8 @@ NETWORK_INTERFACES = "network_interfaces"
 KEYS_TABLE = "keys_table"
 
 _HASH = KEYS.partition_key.name
-# Errors that make a read incomplete: the SDK's, and an item that is not its record.
-_READ_ERRORS = (ClientError, BotoCoreError, RecordError)
+# The SDK's errors, which end a read and make it incomplete.
+_AWS_ERRORS = (ClientError, BotoCoreError)
 
 
 @dataclass(frozen=True)
@@ -118,25 +122,32 @@ def _scan(hosts: Any) -> Iterator[dict[str, Any]]:
     while True:
         answer = hosts.scan(**scan)
         yield from answer.get("Items") or []
-        if "LastEvaluatedKey" not in answer:
+        if not answer.get("LastEvaluatedKey"):
             return
         scan["ExclusiveStartKey"] = answer["LastEvaluatedKey"]
 
 
-def _hosts_table(hosts: Any, found: _Table) -> None:
+def _hosts_table(hosts: Any, found: _Table) -> str | None:
+    """Every item into `found`; the class of the first error of an item that is not its record."""
+    unreadable: str | None = None
     for item in _scan(hosts):
-        kind = item_kind(item)
-        if kind is ItemKind.HOST_ROW:
-            found.rows.append(HostRow.from_item(item))
-        elif kind is ItemKind.STUDENT:
-            found.students.append(StudentRecord.from_item(item))
-        elif kind is ItemKind.SEAT:
-            found.seats.append(Seat.from_item(item))
-        else:
-            found.class_record = ClassRecord.from_item(item)
+        try:
+            kind = item_kind(item)
+            if kind is ItemKind.HOST_ROW:
+                found.rows.append(HostRow.from_item(item))
+            elif kind is ItemKind.STUDENT:
+                found.students.append(StudentRecord.from_item(item))
+            elif kind is ItemKind.SEAT:
+                found.seats.append(Seat.from_item(item))
+            else:
+                found.class_record = ClassRecord.from_item(item)
+        except RecordError as error:
+            unreadable = unreadable or type(error).__name__
+    return unreadable
 
 
 def _ec2_pages(call: Any, key: str, **parameters: object) -> Iterator[dict[str, Any]]:
+    parameters = {**parameters, "MaxResults": EC2_PAGE}
     while True:
         answer = call(**parameters)
         yield from answer.get(key) or []
@@ -162,10 +173,17 @@ def _instance(instance: Mapping[str, Any]) -> Instance:
         raise RecordError("EC2 listed an instance the sweeper cannot read") from None
 
 
-def _instances(ec2: Any, found: list[Instance]) -> None:
+def _instances(ec2: Any, found: list[Instance]) -> str | None:
+    """Every instance into `found`; the class of the first error of one the sweeper cannot read."""
+    unreadable: str | None = None
     pages = _ec2_pages(ec2.describe_instances, "Reservations", Filters=[{"Name": "tag-key", "Values": [HOST_TAG]}])
     for reservation in pages:
-        found.extend(_instance(instance) for instance in reservation.get("Instances") or [])
+        for instance in reservation.get("Instances") or []:
+            try:
+                found.append(_instance(instance))
+            except RecordError as error:
+                unreadable = unreadable or type(error).__name__
+    return unreadable
 
 
 def _interfaces(ec2: Any, groups: Mapping[str, int], found: dict[int, int]) -> None:
@@ -202,10 +220,14 @@ def read(ec2: Any, hosts: Any, keys: Any, seat_groups: Mapping[int, str]) -> Swe
     errors: dict[str, str] = {}
 
     def attempt(name: str, call: Any, *arguments: object) -> bool:
+        """Whether the read was complete: no AWS error, every key answered, and no unreadable item."""
         try:
             answered = call(*arguments)
-        except _READ_ERRORS as error:
+        except _AWS_ERRORS as error:
             errors[name] = type(error).__name__
+            return False
+        if isinstance(answered, str):
+            errors[name] = answered
             return False
         return answered is not False
 
