@@ -1,6 +1,8 @@
-"""The hosts stack (agent hosts design, sections 6.5, 8.2 and 12): two seats in the network stack's
-VPC, each a security group that admits only itself, and the stack the stage deploys last. Its one
-other security group is the group of the image's builds, which `test_hosts_image.py` reads.
+"""The hosts stack (agent hosts design, sections 2, 6.5, 8.2, 8.5 and 12): the hosts table, on demand
+and protected, and the configuration's `seats` seats in the network stack's VPC, each a security
+group that admits only itself, both kept parked under the same logical IDs, and the stack the stage
+deploys last. Its one other security group is the group of the image's builds, which
+`test_hosts_image.py` reads.
 
 The CDK is imported inside the tests, after `app_module` has started jsii (see conftest.py).
 """
@@ -15,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from rhi import config
+from rhi_common.tables import HOSTS as HOSTS_TABLE
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
@@ -29,6 +32,12 @@ OTHERS = {NETWORK, "Rhi-Access", "Rhi-Observability", "Rhi-Pools", "Rhi-Gateway"
 GROUP = "AWS::EC2::SecurityGroup"
 RULE = "AWS::EC2::SecurityGroupIngress"
 SEAT_TAG = "rhi-seat"
+TABLE = "AWS::DynamoDB::Table"
+# The seats of the example configuration.
+EXAMPLE_SEATS = 48
+# The logical IDs of the first two seats, as the stack that built only those two deployed them: a
+# group cannot be replaced while a network interface is in it.
+FIRST_SEATS = {1: "SeatsSeat153062BC0", 2: "SeatsSeat267D886B7"}
 
 
 def of_type(template: Mapping[str, Any], kind: str) -> dict[str, dict[str, Any]]:
@@ -76,11 +85,17 @@ def seats(template: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     }
 
 
-def test_two_seats_each_admit_only_themselves(hosts: dict[str, Any]) -> None:
+def numbers(groups: Mapping[str, dict[str, Any]]) -> dict[int, str]:
+    """Each seat's logical ID, by the number its tag holds."""
+    return {int(tag["Value"]): name for name, g in groups.items() for tag in g["Tags"] if tag["Key"] == SEAT_TAG}
+
+
+def test_the_example_s_seats_each_admit_only_themselves(hosts: dict[str, Any]) -> None:
     groups, rules = seats(hosts), of_type(hosts, RULE)
-    assert sorted(tag["Value"] for g in groups.values() for tag in g["Tags"] if tag["Key"] == SEAT_TAG) == ["1", "2"]
-    assert len(groups) == 2
-    assert len(rules) == 2
+    assert sorted(numbers(groups)) == list(range(1, EXAMPLE_SEATS + 1))
+    assert len(groups) == EXAMPLE_SEATS
+    assert len(rules) == EXAMPLE_SEATS
+    assert {number: numbers(groups)[number] for number in FIRST_SEATS} == FIRST_SEATS
     for name, group in groups.items():
         itself = {"Fn::GetAtt": [name, "GroupId"]}
         assert "SecurityGroupIngress" not in group, name
@@ -99,6 +114,26 @@ def test_two_seats_each_admit_only_themselves(hosts: dict[str, Any]) -> None:
     (build_group,) = of_type(hosts, GROUP).keys() - groups.keys()
     (launch_template,) = of_type(hosts, "AWS::EC2::LaunchTemplate")
     assert of_ec2 == groups.keys() | rules.keys() | {build_group, launch_template}
+
+
+def test_the_stack_holds_one_protected_hosts_table(hosts: dict[str, Any]) -> None:
+    (resource,) = [r for r in hosts["Resources"].values() if r["Type"] == TABLE]
+    assert HOSTS_TABLE.sort_key is not None
+    properties = resource["Properties"]
+    assert properties["KeySchema"] == [
+        {"AttributeName": HOSTS_TABLE.partition_key.name, "KeyType": "HASH"},
+        {"AttributeName": HOSTS_TABLE.sort_key.name, "KeyType": "RANGE"},
+    ]
+    assert sorted(properties["AttributeDefinitions"], key=lambda a: a["AttributeName"]) == [
+        {"AttributeName": "entry", "AttributeType": "S"},
+        {"AttributeName": "partition", "AttributeType": "S"},
+    ]
+    assert "GlobalSecondaryIndexes" not in properties
+    assert properties["TimeToLiveSpecification"] == {"AttributeName": "expires_at", "Enabled": True}
+    assert properties["BillingMode"] == "PAY_PER_REQUEST"
+    assert properties["PointInTimeRecoverySpecification"] == {"PointInTimeRecoveryEnabled": True}
+    assert properties["DeletionProtectionEnabled"] is True
+    assert (resource["DeletionPolicy"], resource["UpdateReplacePolicy"]) == ("Retain", "Retain")
 
 
 def test_the_stack_imports_the_vpc_id_and_the_builds_subnet_and_nothing_else(
@@ -127,26 +162,45 @@ def test_the_pipeline_deploys_the_stack_last(templates: dict[str, dict[str, Any]
     assert min(orders[HOSTS]) > max(order for stack in OTHERS for order in orders[stack])
 
 
-@pytest.mark.parametrize("parked", [False, True])
-def test_the_stack_depends_on_every_other_stack_with_the_same_seats(
-    app_module: ModuleType, tmp_path: Path, hosts: dict[str, Any], parked: bool
+@pytest.mark.parametrize("seat_count", [None, 3], ids=["example", "three-seats"])
+@pytest.mark.parametrize("parked", [False, True], ids=["unparked", "parked"])
+def test_the_stack_depends_on_every_other_stack_with_the_same_table_and_seats(
+    app_module: ModuleType, tmp_path: Path, hosts: dict[str, Any], parked: bool, seat_count: int | None
 ) -> None:
+    """Parked or not, with the example's seats or with 3, the table and every seat the stack builds
+    are the example's unparked ones, under the same logical IDs; each seat's group is given by its
+    number."""
     import aws_cdk as cdk
 
     from rhi.stage import EndpointStage
 
     context = json.loads((REPO / "cdk.json").read_text(encoding="utf-8"))["context"] | {"aws:cdk:bundling-stacks": []}
     app = cdk.App(outdir=str(tmp_path), context=context, analytics_reporting=False)
-    configuration = dataclasses.replace(config.load({"RHI_CONFIG": "example"}), parked=parked)
+    example = config.load({"RHI_CONFIG": "example"})
+    assert example.hosts.seats == EXAMPLE_SEATS
+    hosts_settings = example.hosts if seat_count is None else dataclasses.replace(example.hosts, seats=seat_count)
+    configuration = dataclasses.replace(example, parked=parked, hosts=hosts_settings)
     stage = EndpointStage(app, "Rhi", config=configuration)
     assert stage.hosts is stage.stack("Hosts")
+    stack = stage.hosts
+    groups = {number: group.node.default_child for number, group in stack.seats.by_number.items()}
+    by_number = {n: stack.resolve(stack.get_logical_id(g)) for n, g in groups.items() if isinstance(g, cdk.CfnElement)}
     stacks = app.synth().get_nested_assembly(stage.artifact_id).stacks
     names = {stack.id: stack.stack_name for stack in stacks}
     (artifact,) = [stack for stack in stacks if stack.stack_name == HOSTS]
     assert {names[d.id] for d in artifact.dependencies if d.id in names} == OTHERS
     built = artifact.template
-    assert (seats(built), of_type(built, RULE)) == (seats(hosts), of_type(hosts, RULE))
-    assert len(seats(built)) == 2
+    count = hosts_settings.seats
+    assert len(seats(built)) == len(of_type(built, RULE)) == count == (seat_count or EXAMPLE_SEATS)
+    # Each seat and its rule as the example's, under the same logical ID: fewer seats are its first.
+    assert {name: seats(hosts).get(name) for name in seats(built)} == seats(built)
+    assert {name: of_type(hosts, RULE).get(name) for name in of_type(built, RULE)} == of_type(built, RULE)
+    assert by_number == numbers(seats(built))
+    assert sorted(by_number) == list(range(1, count + 1))
+    assert {number: by_number[number] for number in FIRST_SEATS} == FIRST_SEATS
+    assert {n: r for n, r in built["Resources"].items() if r["Type"] == TABLE} == {
+        n: r for n, r in hosts["Resources"].items() if r["Type"] == TABLE
+    }
 
 
 def test_a_third_seat_leaves_the_first_two_under_their_logical_ids(app_module: ModuleType) -> None:
@@ -165,3 +219,39 @@ def test_a_third_seat_leaves_the_first_two_under_their_logical_ids(app_module: M
     assert len(two) == 4
     assert len(three) == 6
     assert {name: three.get(name) for name in two} == two
+
+
+@pytest.mark.parametrize("parked", [False, True], ids=["unparked", "parked"])
+def test_renaming_the_table_s_construct_breaks_the_stateful_record(
+    app_module: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parked: bool
+) -> None:
+    """The hosts table is recorded under its logical ID: built under another construct ID, parked
+    or not, the stateful invariant of `tests/policy/` finds the new table unrecorded and the
+    recorded one gone."""
+    import importlib.util
+
+    import aws_cdk as cdk
+
+    from rhi.hosts import table
+    from rhi.stage import EndpointStage
+
+    spec = importlib.util.spec_from_file_location("stateful", REPO / "tests" / "policy" / "test_stateful_resources.py")
+    assert spec is not None and spec.loader is not None
+    stateful = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(stateful)
+
+    built = table.protected_table
+    monkeypatch.setattr(table, "protected_table", lambda scope, _, schema: built(scope, "HostEntries", schema))
+    context = json.loads((REPO / "cdk.json").read_text(encoding="utf-8"))["context"] | {"aws:cdk:bundling-stacks": []}
+    app = cdk.App(outdir=str(tmp_path), context=context, analytics_reporting=False)
+    configuration = dataclasses.replace(config.load({"RHI_CONFIG": "example"}), parked=parked)
+    EndpointStage(app, "Rhi", config=configuration)
+    stacks = stateful.stage_stacks(app.synth())
+    (renamed,) = [name for name, r in stacks[HOSTS]["Resources"].items() if r["Type"] == TABLE]
+    record = stateful.read_record(stateful.RECORD)
+    (recorded,) = record[HOSTS]
+    assert renamed != recorded
+    assert stateful.violations(stacks, record) == [
+        (HOSTS, renamed, stateful.NOT_RECORDED),
+        (HOSTS, recorded, stateful.NO_LONGER_HELD),
+    ]

@@ -26,11 +26,13 @@ SEAT_TAG = "rhi-seat"
 
 
 class Seats(Construct):
-    """`count` seats in `vpc`, numbered from 1, as `groups` in the order of their numbers."""
+    """`count` seats in `vpc`, numbered from 1, as `groups` in the order of their numbers, and each
+    seat's group by its number, the number a seat item of the hosts table holds, as `by_number`."""
 
     def __init__(self, scope: Construct, construct_id: str, *, vpc: ec2.IVpc, count: int) -> None:
         super().__init__(scope, construct_id)
         self.groups: list[ec2.SecurityGroup] = []
+        self.by_number: dict[int, ec2.SecurityGroup] = {}
         for number in range(1, count + 1):
             # A group's description admits no apostrophe (CloudFormation's pattern for it).
             seat = ec2.SecurityGroup(
@@ -43,3 +45,4 @@ class Seats(Construct):
             seat.add_ingress_rule(seat, ec2.Port.all_traffic(), "The hosts of the seat, from each other")
             cdk.Tags.of(seat).add(SEAT_TAG, str(number))
             self.groups.append(seat)
+            self.by_number[number] = seat
