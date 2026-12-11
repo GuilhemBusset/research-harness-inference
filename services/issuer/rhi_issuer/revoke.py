@@ -18,6 +18,14 @@ fails and a second one, with the same condition otherwise, revokes the key witho
   catches up. Each is revoked by that same write, without the condition on the kind; a key
   revoked in the meantime keeps its own time.
 
+Before it reads a key, `revoke_all` raises the student's revocation generation by one, with
+`raise_generation` (agent-hosts design, section 6.3; `rhi_common.students.RevocationGeneration`):
+a host launched before the revocation, which has no key yet, is then never given one, and the
+sweeper ends it. When the raise fails, nothing is revoked. `rhi revoke --all` (the issuer's
+`POST /auth/revoke-all`), a removal from the roster and the admin's revocation reach this one
+function; the erase makes the same update, `generation_raise`, in a transaction with its own guard
+(`rhi_admin.privacy`).
+
 This module logs nothing, and a key is never written: only its SHA-256 names its item.
 """
 
@@ -30,10 +38,31 @@ from botocore.exceptions import ClientError
 
 from rhi_common import retention
 from rhi_common.keys import is_valid_key, key_hash
-from rhi_common.students import KIND, KeyKind
+from rhi_common.students import GENERATION, KIND, KeyKind, generation_key
 from rhi_common.tables import BY_STUDENT, EXPIRES_AT, KEYS
 from rhi_issuer.redeem import Refusal, Refused
 from rhi_issuer.rules import every_key
+
+
+def generation_raise(github_id: int, course_end: datetime.date) -> dict[str, Any]:
+    """The parts of the update that raises the student's revocation generation by one, less the table's name.
+
+    DynamoDB's `ADD` counts an absent item, or an absent count, as 0. The update also sets the
+    item's expiry to the course end plus 90 days (`rhi_common.retention`): its key holds the
+    student's GitHub ID.
+    """
+    return {
+        "Key": generation_key(github_id),
+        "UpdateExpression": "ADD #generation :one SET #expires = :expires",
+        "ExpressionAttributeNames": {"#generation": GENERATION, "#expires": EXPIRES_AT},
+        "ExpressionAttributeValues": {":one": 1, ":expires": retention.expires_at(course_end)},
+    }
+
+
+def raise_generation(github_id: int, *, keys: Any, course_end: datetime.date) -> int:
+    """Raises the student's revocation generation by one, in one `UpdateItem`; the new generation."""
+    answer = keys.update_item(**generation_raise(github_id, course_end), ReturnValues="UPDATED_NEW")
+    return int(answer["Attributes"][GENERATION])
 
 
 def _mark_revoked(hashed: str, now: int, keys: Any, course_end: datetime.date, *, refuse_host: bool = False) -> bool:
@@ -95,7 +124,11 @@ def revoke_key(key: object, *, keys: Any, now: int, course_end: datetime.date) -
 
 
 def revoke_all(github_id: int, *, keys: Any, now: int, course_end: datetime.date) -> int:
-    """Revokes every key of the student that is not revoked yet, its hosts' keys too; how many this call revoked."""
+    """Revokes every key of the student that is not revoked yet, its hosts' keys too; how many this call revoked.
+
+    The student's revocation generation is raised first; when that write fails, no key is read or revoked.
+    """
+    raise_generation(github_id, keys=keys, course_end=course_end)
     return sum(
         _mark_revoked(record.key_hash, now, keys, course_end)
         for record in every_key(github_id, keys)

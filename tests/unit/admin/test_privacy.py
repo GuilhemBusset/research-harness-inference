@@ -26,7 +26,7 @@ from rhi_admin import keys as admin_keys
 from rhi_admin import main, privacy
 from rhi_admin import roster as admin_roster
 from rhi_common.keys import key_hash
-from rhi_common.students import UsageDay
+from rhi_common.students import UsageDay, generation_key, generation_of
 from rhi_common.tables import KEYS, ROSTER, USAGE, Table
 from rhi_gateway.auth import CACHE_SECONDS
 from rhi_gateway.budget import DynamoDBLedger
@@ -149,8 +149,23 @@ class Deployed:
     def rows(self, github_id: int) -> list[dict[str, Any]]:
         tables = (self.admin.roster, self.admin.keys, self.usage)
         found = [item for table in tables for item in table.scan(ConsistentRead=True)["Items"]]
-        lock = rules.lock_key(github_id)[KEYS.partition_key.name]
-        return [item for item in found if item.get("github_id") == github_id or item.get("key_hash") == lock]
+        named = {key(github_id)[KEYS.partition_key.name] for key in (rules.lock_key, generation_key)}
+        return [item for item in found if item.get("github_id") == github_id or item.get("key_hash") in named]
+
+    def generation(self, github_id: int) -> int:
+        item = self.admin.keys.get_item(Key=generation_key(github_id), ConsistentRead=True).get("Item")
+        return generation_of(item)
+
+    def transactions(self) -> list[list[tuple[str, dict[str, Any]]]]:
+        """Every transaction of the keys table's client from now on, each as its writes: the operation and its request."""
+        sent: list[list[tuple[str, dict[str, Any]]]] = []
+
+        def record(params: dict[str, Any], **_: Any) -> None:
+            items = json.loads(params["body"])["TransactItems"]
+            sent.append([next(iter(item.items())) for item in items])
+
+        self.admin.keys.meta.client.meta.events.register("before-call.dynamodb.TransactWriteItems", record)
+        return sent
 
 
 @pytest.fixture
@@ -410,6 +425,61 @@ def test_an_erase_refuses_what_is_no_github_id_before_it_writes_anything(deploye
 def test_an_erase_run_again_removes_a_login_s_lock_left_alone(deployed: Deployed) -> None:
     deployed.admin.roster.delete_item(Key={"github_id": OTTER})
     deployed.admin.keys.put_item(Item={**rules.lock_key(OTTER), "locked_at": NOW, "holder": "a-login"})
+
+    status, printed = deployed.run("erase", str(OTTER))
+
+    assert status == 0, printed
+    assert deployed.rows(OTTER) == []
+
+
+def test_an_erase_raises_the_generation_with_its_guard_first_and_deletes_it_last(deployed: Deployed) -> None:
+    issue(deployed, OTTER)
+    issue(deployed, OTTER)
+    deployed.admin.keys.put_item(Item={**rules.lock_key(OTTER), "locked_at": NOW, "holder": "a-login"})
+    sent = deployed.transactions()
+    raised: list[int] = []
+    deployed.during_sleep.append(lambda: raised.append(deployed.generation(OTTER)))
+
+    status, printed = deployed.run("erase", str(OTTER))
+
+    assert status == 0, printed
+    # Raised at the start, and again with the second revocation; then deleted.
+    assert raised == [1] and deployed.generation(OTTER) == 0 and deployed.rows(OTTER) == []
+    counter = {KEYS.partition_key.name: {"S": generation_key(OTTER)[KEYS.partition_key.name]}}
+    # The erase's transactions with the keys table; the roster's own, which holds the alias back, aside.
+    ours = [items for items in sent if any(request["TableName"] == deployed.admin.keys.name for _, request in items)]
+    writes = [(n, op, request["Key"] == counter) for n, items in enumerate(ours) for op, request in items[1:]]
+    guards = {(op, request["TableName"]) for items in ours for op, request in items[:1]}
+    assert guards == {("ConditionCheck", deployed.admin.roster.name)}
+    raises = [n for n, op, ours in writes if (op, ours) == ("Update", True)]
+    revocations = [n for n, op, ours in writes if (op, ours) == ("Update", False)]
+    deletes = [n for n, op, _ in writes if op == "Delete"]
+    assert len(raises) == 2 and raises[0] < min(revocations)
+    # The keys, the lock and the usage rows, then the counter.
+    assert [n for n, op, ours in writes if (op, ours) == ("Delete", True)] == [max(deletes)]
+    assert len(deletes) == 4
+
+
+def test_an_erase_taken_over_raises_the_generation_no_more(deployed: Deployed) -> None:
+    issue(deployed, OTTER)
+    seen: list[int] = []
+
+    def taken_over() -> None:
+        admin_roster.begin_erase(OTTER, roster=deployed.admin.roster, token="another-erase", until=NOW + 3600)
+        seen.append(deployed.generation(OTTER))
+
+    deployed.during_sleep.append(taken_over)
+
+    status, printed = deployed.run("erase", str(OTTER))
+
+    assert status == 1 and admin_roster.ERASE_TAKEN_OVER in printed
+    assert seen == [1] and deployed.generation(OTTER) == 1
+
+
+def test_an_erase_run_again_removes_a_generation_left_alone(deployed: Deployed) -> None:
+    deployed.admin.roster.delete_item(Key={"github_id": OTTER})
+    admin_keys.revoke(OTTER, keys=deployed.admin.keys, course_end=COURSE_END, now=NOW)
+    assert deployed.rows(OTTER) != []
 
     status, printed = deployed.run("erase", str(OTTER))
 

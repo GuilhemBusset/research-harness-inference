@@ -9,12 +9,12 @@ import pytest
 
 from rhi_common import records, students, tables
 from rhi_common.records import InstanceHeartbeat, ScalerNote, Session
-from rhi_common.students import Lease, RosterEntry, StudentKey, UsageDay
+from rhi_common.students import Lease, RevocationGeneration, RosterEntry, StudentKey, UsageDay
 from rhi_common.tables import HEARTBEATS, KEYS, POOL_STATE, ROSTER, USAGE, AttributeType, KeyAttribute, Table
 
 NOW = 1_800_000_000
 
-type Record = StudentKey | RosterEntry | UsageDay | ScalerNote | Session | InstanceHeartbeat
+type Record = StudentKey | RosterEntry | UsageDay | RevocationGeneration | ScalerNote | Session | InstanceHeartbeat
 
 # One of every item of `rhi_common.students` and `rhi_common.records`, with the table it goes to.
 ITEMS: list[tuple[Table, Record]] = [
@@ -51,6 +51,7 @@ ITEMS: list[tuple[Table, Record]] = [
             leases={"req-1": Lease(expires=NOW + 1800)},
         ),
     ),
+    (KEYS, RevocationGeneration(github_id=4242, generation=1, expires_at=NOW + 86400)),
     (POOL_STATE, ScalerNote(pool="mock", capacity_asked=1, no_capacity_at=None, written_at=NOW)),
     (
         POOL_STATE,
