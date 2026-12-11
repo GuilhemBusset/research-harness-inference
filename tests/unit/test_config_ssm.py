@@ -17,6 +17,7 @@ import botocore.exceptions
 import pytest
 
 from rhi import config
+from rhi_common.host_settings import HostSettings
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -68,13 +69,17 @@ def example_parameters() -> dict[str, str]:
     # One parameter per pool, its entry as a JSON object; the table has none.
     entries = {f"/rhi/config/pools/{name}": json.dumps(entry) for name, entry in values.pop("pools").items()}
     # A boolean as the owner types it, `true` or `false`, and a list as a JSON array.
-    # The rate-limits table is a TOML inline table.
+    # The rate limits and the hosts' settings are each a TOML inline table: a string in it quoted,
+    # and a table in it inline too.
     def typed(value: object) -> str:
         if type(value) is bool:
             return str(value).lower()
         if isinstance(value, dict):
-            return "{ " + ", ".join(f"{name} = {limit}" for name, limit in value.items()) + " }"
+            return "{ " + ", ".join(f"{name} = {within(item)}" for name, item in value.items()) + " }"
         return json.dumps(value) if type(value) is list else str(value)
+
+    def within(value: object) -> str:
+        return json.dumps(value) if isinstance(value, str) else typed(value)
 
     return {f"/rhi/config/{key}": typed(value) for key, value in values.items()} | entries
 
@@ -217,6 +222,29 @@ def test_the_retired_nightly_stop_parameter_loads_only_as_a_time_of_day() -> Non
     assert not any("nightly_stop" in name for name in written.parameters)
 
 
+# The hosts' settings with every entry away from its default, and within the rules.
+HOSTS_EVERY_ENTRY_CHANGED = HostSettings(
+    family="m7i",
+    max_per_student={"small": 4, "medium": 3, "large": 2, "xlarge": 1},
+    max_vcpus=128,
+    seats=40,
+    lifetime_default_minutes=90,
+    lifetime_min_minutes=15,
+    ready_timeout_minutes=12,
+    launch_grace_minutes=3,
+    seat_drain_minutes=11,
+    ending_row_hours=3,
+    sweeper_alarm_minutes=6,
+    enrolment_interval_seconds=7,
+    api_reserved_concurrency=12,
+    student_launches_per_minute=4,
+    throttled_retry_seconds=25,
+    retry_after_capacity_unavailable_seconds=90,
+    retry_after_busy_seconds=15,
+    retry_after_not_ready_seconds=8,
+)
+
+
 def test_a_written_configuration_reads_back_as_the_same_object(tmp_path: Path) -> None:
     other = dataclasses.replace(
         EXAMPLE,
@@ -226,7 +254,9 @@ def test_a_written_configuration_reads_back_as_the_same_object(tmp_path: Path) -
         course_end=datetime.date(2031, 2, 3),
         https_listener=False,
         rate_limits=config.RateLimits(per_address=5000, issuer=20, grafana=150, nat_address=7000),
+        hosts=HOSTS_EVERY_ENTRY_CHANGED,
     )
+    assert all(getattr(other.hosts, name) != getattr(EXAMPLE.hosts, name) for name in vars(EXAMPLE.hosts))
     stand_in = StandIn()
     for written in (EXAMPLE, other):  # the second writing goes over the first
         config.write_ssm(written, stand_in)
@@ -235,6 +265,22 @@ def test_a_written_configuration_reads_back_as_the_same_object(tmp_path: Path) -
         config.write_file(written, tmp_path / "written.toml")
         from_file = config.load({"RHI_CONFIG": "file", "RHI_CONFIG_FILE": str(tmp_path / "written.toml")})
         assert from_file == written
+
+
+def test_the_hosts_settings_are_one_parameter_and_load_their_defaults_without_it(tmp_path: Path) -> None:
+    written = StandIn()
+    config.write_ssm(EXAMPLE, written)
+    _, text = written.parameters["/rhi/config/hosts"]
+    assert text == example_parameters()["/rhi/config/hosts"]
+    assert text.startswith('{ family = "m7i-flex", max_per_student = { small = 3, medium = 2, large = 1, xlarge = 0 }, ')
+
+    # The configuration deployed before the key has no parameter: it loads the defaults, and the
+    # file the pipeline's synth step writes from it loads them too.
+    del written.parameters["/rhi/config/hosts"]
+    loaded = config.read_ssm(written)
+    assert loaded.hosts == HostSettings()
+    config.write_file(loaded, tmp_path / "written.toml")
+    assert config.load({"RHI_CONFIG": "file", "RHI_CONFIG_FILE": str(tmp_path / "written.toml")}).hosts == HostSettings()
 
 
 def test_the_two_lists_of_zones_are_written_and_read_back(tmp_path: Path) -> None:
@@ -311,6 +357,11 @@ def test_the_two_lists_of_zones_are_written_and_read_back(tmp_path: Path) -> Non
         ("'zones'", {"/rhi/config/zones": f"zone{MARK}-a"}),
         ("'zones'", {"/rhi/config/zones": f'["zone{MARK}-a", "zone{MARK}-b", "zone{MARK}-c"]'}),
         ("'zones'", {"/rhi/config/zones": None}),
+        # The hosts' settings: a text that is no table, and entries of the wrong type.
+        ("'hosts'", {"/rhi/config/hosts": f"seats{MARK}"}),
+        ("'hosts'", {"/rhi/config/hosts": f"{{ family = {MARK} }}"}),
+        ("'hosts'", {"/rhi/config/hosts": "{ seats = true }"}),
+        ("'hosts'", {"/rhi/config/hosts": f'{{ max_vcpus = "{MARK}" }}'}),
     ],
 )
 def test_a_missing_an_unknown_or_a_wrongly_typed_parameter_raises(
