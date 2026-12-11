@@ -90,9 +90,19 @@ taken is left to the file that has it. Where the spare cannot be made, on a disk
 write for one, nothing is written and the file is as it was. A write that stops part of the way is
 undone: what the file held is written over it again, and if that stops too the spare takes the
 file's name, with the file's owner, access list and mode where they can be given, and its owner's
-alone where not. A write that ends removes the spare. Either way a file that could not be changed
-holds what it held, byte for byte. A file that did not exist is made for the command alone, and
-goes if it cannot be written.
+alone where not: a list the spare got from its folder goes first, so that the file's mode opens it
+to nobody the file was closed to. A write that ends removes the spare. Either way a file that could
+not be changed holds what it held, byte for byte. A file that did not exist is made for the command
+alone, and goes if it cannot be written.
+
+**A file saved meanwhile.** A lock holds off another `rhi`, not an editor, which saves a file by
+putting a new one in its place: the name is then that program's file, and the one the command holds
+is nobody's. So the command looks at the name again (`_named`) before it undoes a write, and takes
+nothing away from a name that is no longer its file's: what the other program saved stays, whole.
+It looks once more after a write that ended: if the name went meanwhile, the command starts again
+on the file that has it, and says so in a `HarnessError` when `WAIT` seconds have gone. A command
+that says it wrote a file has written the one the harness reads. No name can be held between a look
+and the step after it: a save that lands in that instant is the one case left to the other program.
 """
 
 from __future__ import annotations
@@ -149,6 +159,8 @@ PI_PROVIDERS = "providers"
 WAIT = 10.0
 # The attribute that holds a file's access list.
 ACCESS_LIST = "system.posix_acl_access"
+# What reading or removing it says of a file that has none, and on a disk that keeps none.
+NO_LIST = (errno.ENODATA, errno.ENOTSUP)
 LEFT = "it is left as it is"
 
 # What a command makes of a file's text: the text to write, or None when the file is to stay as it is.
@@ -257,7 +269,9 @@ def _like(fd: int, spare: Path) -> None:
     """Give the spare the file's owner, access list and mode, as far as each can be given.
 
     A file with an access list shows in its mode what the list allows at most, not what its group may do: the
-    mode alone would open the spare wider. Where the list cannot be read or given, the spare stays its owner's.
+    mode alone would open the spare wider. That holds for the spare's own list too, the one a folder gives each
+    file made in it: where the file has none, the spare's goes before the mode is given. Where a list cannot be
+    read, given or taken away, the spare stays its owner's.
     """
     status = os.fstat(fd)
     with contextlib.suppress(OSError):
@@ -265,33 +279,53 @@ def _like(fd: int, spare: Path) -> None:
     try:
         access = os.getxattr(fd, ACCESS_LIST)
     except OSError as error:
-        if error.errno not in (errno.ENODATA, errno.ENOTSUP):
+        if error.errno not in NO_LIST:
             return
         access = None  # the file has no list of its own
     with contextlib.suppress(OSError):
         if access is not None:
             os.setxattr(spare, ACCESS_LIST, access)
+        else:
+            try:
+                os.removexattr(spare, ACCESS_LIST)
+            except OSError as error:
+                if error.errno not in NO_LIST:
+                    raise
         os.chmod(spare, stat.S_IMODE(status.st_mode))
 
 
+def _named(fd: int, target: Path) -> bool:
+    """Whether that name is still the open file's: a program that saves a file by putting a new one in its place
+    takes the name away, and what the name then holds is that program's."""
+    try:
+        return os.path.samestat(os.fstat(fd), os.stat(target))
+    except OSError:
+        return False
+
+
 def _put_back(fd: int, target: Path, held: bytes, spare: Path | None, new: bool) -> str:
-    """After a write that stopped: make the file hold what it held again, and say what is left of it."""
+    """After a write that stopped: make the file hold what it held again, and say what is left of it.
+
+    Nothing is taken from a name that is no longer the file's: what another program saved there meanwhile stays.
+    """
     if new:
         # The command made the file, and it held nothing.
         with contextlib.suppress(OSError):
-            target.unlink()
+            if _named(fd, target):
+                target.unlink()
         return LEFT
     if spare is None:
         return LEFT  # no byte of it was written over
     try:
         _fill(fd, held)
     except OSError:
-        try:
-            _like(fd, spare)
-            os.replace(spare, target)
-        except OSError:
-            return f"what it held is in {spare}"
-        return LEFT
+        if _named(fd, target):
+            try:
+                _like(fd, spare)
+                os.replace(spare, target)
+            except OSError:
+                return f"what it held is in {spare}"
+            return LEFT
     with contextlib.suppress(OSError):
         spare.unlink()
     return LEFT
@@ -384,7 +418,11 @@ def _change(path: Path, edit: Edit) -> Path | None:
             if spare is not None:
                 with contextlib.suppress(OSError):
                     spare.unlink()
-            return path
+            if _named(fd, target):
+                return path
+            # Another program put a file of its own in this one's place while it was written: that one is edited.
+            if time.monotonic() >= until:
+                raise HarnessError(f"{path} is saved by another program again and again: {LEFT}.")
         finally:
             os.close(fd)
 

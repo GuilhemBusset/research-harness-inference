@@ -287,13 +287,19 @@ def test_a_new_file_that_cannot_be_written_whole_is_not_left(
 ACCESS_LIST = "system.posix_acl_access"
 
 
+def access_list(owner: int, group: int) -> bytes:
+    """An access list as the disk keeps it: what the owner may do, this user by name may read, the group may do
+    `group`, the list allows reading at most, and others nothing."""
+    entries = [(1, owner, 0xFFFFFFFF), (2, 4, os.getuid()), (4, group, 0xFFFFFFFF), (16, 4, 0xFFFFFFFF)]
+    return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *one) for one in [*entries, (32, 0, 0xFFFFFFFF)])
+
+
 def keep_to_one_reader(path: Path) -> tuple[int, bytes | None]:
     """Give the file the mode 640 and, where the disk keeps access lists, one that lets its group read nothing;
     the access it then has."""
-    entries = [(1, 6, 0xFFFFFFFF), (2, 4, os.getuid()), (4, 0, 0xFFFFFFFF), (16, 4, 0xFFFFFFFF), (32, 0, 0xFFFFFFFF)]
     path.chmod(0o640)
     with contextlib.suppress(OSError):
-        os.setxattr(path, ACCESS_LIST, struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *one) for one in entries))
+        os.setxattr(path, ACCESS_LIST, access_list(6, 0))
     return access(path)
 
 
@@ -455,6 +461,113 @@ def test_a_file_that_another_program_holds_is_left_as_it_is(
         assert str(path) in refused(run(capsys, "on", "pi"))
     assert path.read_text(encoding="utf-8") == BEFORE["pi"]
     assert run(capsys, "on", "pi") == (0, f"Wrote {path}\n", "")
+
+
+def test_a_file_put_back_from_its_copy_opens_to_no_reader_that_its_folder_s_list_names(
+    student: Path, gateway: Gateway, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A folder can give each file made in it an access list that names one more reader, and the copy is made in
+    it: when no write reaches the file and the copy takes its name, the file has the access it had and no list."""
+    path = student / FILES["pi"]
+    assert run(capsys, "on", "pi")[0] == 0
+    path.chmod(0o640)
+    with contextlib.suppress(OSError):  # a disk that keeps no access lists gives the copy none
+        os.setxattr(path.parent, "system.posix_acl_default", access_list(7, 4))
+    before, file = path.read_bytes(), path.stat()
+
+    def faulty_write(fd: int, data: Any, offset: int) -> int:
+        if os.path.samestat(os.fstat(fd), file):
+            raise OSError(errno.EIO, "no write reaches this file")
+        return write(fd, data, offset)
+
+    write = os.pwrite
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "pwrite", faulty_write)
+        assert str(path) in refused(run(capsys, "off", "pi"))
+
+    assert not os.path.samestat(path.stat(), file)
+    assert (path.read_bytes(), access(path)) == (before, (0o640, None))
+    assert [*path.parent.iterdir()] == [path]
+
+
+def saved_meanwhile(path: Path, patch: pytest.MonkeyPatch, *, fails: bool) -> bytes:
+    """Another program saves the file during the command's first write to it, as an editor does: a new file takes
+    the name. With `fails`, no write then reaches the file the command holds. What that program saved: the
+    course's provider at another address, and one of the student's that no file held before."""
+    saved = json.dumps({"providers": {"rhi": {"baseUrl": ENDPOINT + "/v0"}, "theirs": OTHER}}).encode()
+    left: list[os.stat_result] = []
+
+    def write(fd: int, data: Any, offset: int) -> int:
+        file = os.fstat(fd)
+        if not left and path.exists() and os.path.samestat(file, path.stat()):
+            left.append(file)
+            new = path.with_name("the editor's")
+            new.write_bytes(saved)
+            new.replace(path)
+        if fails and left and os.path.samestat(file, left[0]):
+            raise OSError(errno.EIO, "this write does not reach the disk")
+        return pwrite(fd, data, offset)
+
+    pwrite = os.pwrite
+    patch.setattr(os, "pwrite", write)
+    return saved
+
+
+@pytest.mark.parametrize("state", STATES)
+def test_a_write_that_fails_takes_nothing_from_what_another_program_saved_meanwhile(
+    state: str, home: Path, gateway: Gateway, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`on` makes the file here and `off` writes over the one that is there: undoing either write, the command
+    neither removes the file that has the name by then nor puts an older one in its place."""
+    path = home / FILES["pi"]
+    if state == "off":
+        assert run(capsys, "on", "pi")[0] == 0
+
+    with monkeypatch.context() as patch:
+        saved = saved_meanwhile(path, patch, fails=True)
+        assert str(path) in refused(run(capsys, state, "pi"))
+
+    assert path.read_bytes() == saved
+    assert [*path.parent.iterdir()] == [path]
+
+
+@pytest.mark.parametrize("state", STATES)
+def test_a_command_that_says_it_wrote_has_written_the_file_another_program_saved_meanwhile(
+    state: str, student: Path, gateway: Gateway, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = student / FILES["pi"]
+    if state == "off":
+        assert run(capsys, "on", "pi")[0] == 0
+
+    with monkeypatch.context() as patch:
+        saved_meanwhile(path, patch, fails=False)
+        assert run(capsys, state, "pi") == (0, f"Wrote {path}\n", "")
+
+    course = {"rhi": harness.pi_entry(ENDPOINT)} if state == "on" else {}
+    assert held(student, "pi") == {"providers": {**course, "theirs": OTHER}}
+    assert [*path.parent.iterdir()] == [path]
+
+
+def test_a_file_that_another_program_saves_at_every_write_is_one_sentence(
+    student: Path, gateway: Gateway, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, saved = student / FILES["pi"], BEFORE["pi"].encode() + b"\n"
+
+    def write(fd: int, data: Any, offset: int) -> int:
+        if os.path.samestat(os.fstat(fd), path.stat()):
+            new = path.with_name("the editor's")
+            new.write_bytes(saved)
+            new.replace(path)
+        return pwrite(fd, data, offset)
+
+    pwrite = os.pwrite
+    monkeypatch.setattr(harness, "WAIT", 0.1)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "pwrite", write)
+        assert str(path) in refused(run(capsys, "on", "pi"))
+
+    assert path.read_bytes() == saved
+    assert [*path.parent.iterdir()] == [path]
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="no file is read-only to root")
