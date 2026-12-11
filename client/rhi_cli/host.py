@@ -40,6 +40,7 @@ import datetime
 import re
 import secrets
 import sys
+import threading
 import time
 import urllib.parse
 from collections.abc import Callable
@@ -179,13 +180,35 @@ class _Api:
     def call(
         self, route: tuple[str, str], left: float, name: str | None = None, fields: dict[str, Any] | None = None
     ) -> Any:
-        """The answer to one call, which waits for it `left` seconds at most."""
+        """The answer to one call, which waits for the whole of it `left` seconds at most.
+
+        A transport's timeout bounds each wait on the connection, not the answer: one that keeps
+        arriving, slowly, would outlast it. So the call runs on its own thread, and an answer not
+        whole after `left` seconds is a call that did not answer (`login.LoginError`); its thread
+        is left to end with the transport's own timeout, or with the command.
+        """
         method, path = route
         if name is not None:
             path = path.replace("<name>", urllib.parse.quote(name, safe=""))
         headers = {"Authorization": f"Bearer {self.key}"}
         call = login.Call(method, self.address + path, fields, headers=headers, timeout=left)
-        return self.transport(call)
+        answer: list[Any] = []
+        failure: list[BaseException] = []
+
+        def calling() -> None:
+            try:
+                answer.append(self.transport(call))
+            except BaseException as error:  # noqa: BLE001 - raised again on the command's thread
+                failure.append(error)
+
+        thread = threading.Thread(target=calling, name="rhi-host-call", daemon=True)
+        thread.start()
+        thread.join(max(0.0, left))
+        if failure:
+            raise failure[0]
+        if not answer:
+            raise login.LoginError("the call was not answered in time")
+        return answer[0]
 
 
 MINUTES = READY_TIMEOUT_SECONDS // 60
@@ -219,14 +242,21 @@ class _Waiting:
                 last = str(error)
             else:
                 host = _host(body) if status == 200 else None
-                if host is not None:
-                    if self.clock() >= deadline:
-                        raise _Failed(f"{self._named(host)} was accepted only after {MINUTES} minutes: stopped waiting")
-                    return host
                 cause = _cause(body)
-                if cause is not None and cause != BUSY:
-                    raise _Failed(login.refusal(status, body))
-                last = login.refusal(status, body) if cause else f"an answer the client cannot read (HTTP {status})"
+                if host is None and cause is None:
+                    last = f"an answer the client cannot read (HTTP {status})"
+                else:
+                    last = login.refusal(status, body) if host is None else None
+                    if self.clock() >= deadline:  # an answer after the ten minutes, whatever it says
+                        named = "the launch" if host is None else self._named(host)
+                        raise _Failed(
+                            f"{named} was answered only after {MINUTES} minutes: stopped waiting"
+                            + (f" ({last})" if last else "")
+                        )
+                    if host is not None:
+                        return host
+                    if cause != BUSY:
+                        raise _Failed(login.refusal(status, body))
             # Ten seconds from the answer, `busy`'s Retry-After; none once the ten minutes are past.
             self._until(
                 self.clock() + RETRY_SECONDS, deadline, f"the launch was not accepted within {MINUTES} minutes: {last}"
@@ -318,16 +348,17 @@ def up(
     return 1 if failed else 0
 
 
+# A value the parser refuses is not repeated in its message: it may be the key, pasted in the wrong place.
 def _length(text: str) -> int:
     try:
         return length_minutes(text)
     except ValueError:
-        raise argparse.ArgumentTypeError(f"{text!r} is no length: write hours and minutes, as 90m, 2h or 1h30m")
+        raise argparse.ArgumentTypeError("not a length: write hours and minutes, as 90m, 2h or 1h30m") from None
 
 
 def _count(text: str) -> int:
-    if not text.isdigit() or int(text) < 1:
-        raise argparse.ArgumentTypeError(f"{text!r} is no number of hosts: write 1 or more")
+    if not text.isascii() or not text.isdigit() or int(text) < 1:
+        raise argparse.ArgumentTypeError("not a number of hosts: write 1 or more")
     return int(text)
 
 

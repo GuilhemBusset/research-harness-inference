@@ -13,11 +13,13 @@ import itertools
 import json
 import re
 import secrets
+import socket
+import threading
 import time
 import urllib.request
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from http.client import IncompleteRead, RemoteDisconnected
+from http.client import HTTPResponse, IncompleteRead, RemoteDisconnected
 from pathlib import Path
 from typing import Any
 
@@ -216,7 +218,11 @@ def run(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
         monkeypatch.setattr(time, "sleep", api.sleep)
         monkeypatch.setattr(time, "monotonic", api.clock)
         monkeypatch.setattr(time, "time", lambda: NOW + api.now)
-        code = main.main(["host", "up", *arguments])
+        try:
+            code = main.main(["host", "up", *arguments])
+        except SystemExit as exit:  # the parser's refusal
+            assert isinstance(exit.code, int)
+            code = exit.code
         out, err = capsys.readouterr()
         assert api.key not in out + err
         return code, out.splitlines(), err.splitlines()
@@ -279,6 +285,7 @@ def test_a_host_not_ready_after_ten_minutes_stops_the_wait(run) -> None:
         HostsApi(script=["busy"], oversleep=600),  # a late wakeup before a launch sent again
         HostsApi(ready_after=None, oversleep=600),  # a late wakeup before a read
         HostsApi(script=["busy"] * 27, ready_after=0, latency=12),  # a ready host accepted at 606 seconds
+        HostsApi(script=[*["busy"] * 27, "host_limit"], latency=12),  # a refusal answered at 606 seconds
     ],
 )
 def test_nothing_is_sent_or_taken_after_the_ten_minutes(run, api: HostsApi) -> None:
@@ -355,6 +362,52 @@ def test_a_launch_the_connection_drops_is_sent_again(monkeypatch: pytest.MonkeyP
     assert (first.body, first.at, again.at) == (again.body, 0, 10)
 
 
+def test_an_answer_still_arriving_at_the_ten_minutes_stops_the_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A read whose body keeps coming, a byte at a time, through the standard library's HTTP client."""
+    api = HostsApi(ready_after=None)
+    jumped: list[float] = []  # the first sleep takes the clock to 1 second before the ten minutes
+
+    def sleep(seconds: float) -> None:
+        if not jumped:
+            jumped.append(time.monotonic())
+
+    def clock() -> float:
+        return 599 + time.monotonic() - jumped[0] if jumped else api.now
+
+    client, server = socket.socketpair()
+    done = threading.Event()
+
+    def drip() -> None:
+        server.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n")
+        while not done.wait(0.1):
+            server.sendall(b" ")
+
+    class Opener:
+        def open(self, request: urllib.request.Request, timeout: float) -> HTTPResponse:
+            client.settimeout(timeout)
+            threading.Thread(target=drip, daemon=True).start()
+            answer = HTTPResponse(client, method=request.get_method())
+            answer.begin()
+            return answer
+
+    def transport(call: login.Call) -> tuple[int, Any]:
+        return api(call) if call.method == "POST" else login.http_transport(call)
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_: Opener())
+    monkeypatch.setattr(login, "signed_in", lambda: (ENDPOINT, api.key))
+    err = io.StringIO()
+    try:
+        code = host.up(name="web", transport=transport, sleep=sleep, clock=clock, wall=lambda: NOW, err=err)
+        stopped = clock()
+    finally:
+        done.set()
+        client.close()
+        server.close()
+    assert code == 1
+    assert "not ready 10 minutes after its launch" in err.getvalue()
+    assert 600 <= stopped < 601  # the body would take 4 seconds more
+
+
 def test_an_incomplete_answer_is_sent_again(run) -> None:
     # A host without its size and times, then an error without its sentence: neither can be read.
     api = HostsApi(script=["partial_host", "no_sentence"], ready_after=0)
@@ -408,9 +461,14 @@ def test_a_length_is_read_as_whole_minutes_and_its_bounds_left_to_the_api(writte
 @pytest.mark.parametrize("written", ["", "abc", "1.5h", "30s", "90", "m", "1h 30m", "-1h"])
 def test_a_length_it_cannot_read_is_refused_before_any_call(run, written: str) -> None:
     api = HostsApi()
-    with pytest.raises(SystemExit) as exit:
-        run(api, "--for", written)
-    assert exit.value.code == 2
+    assert run(api, "--for", written)[0] == 2
+    assert api.calls == []
+
+
+@pytest.mark.parametrize("option", ["--for", "--count"])
+def test_an_option_it_cannot_read_does_not_repeat_its_value(run, option: str) -> None:
+    api = HostsApi()
+    assert run(api, option, api.key)[0] == 2  # the run asserts the key is in no line
     assert api.calls == []
 
 
