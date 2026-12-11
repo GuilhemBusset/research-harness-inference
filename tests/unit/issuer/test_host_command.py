@@ -8,14 +8,20 @@ stand-in that plays scripted invocations, and the clock is one that moves only w
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import secrets
+import threading
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from typing import Any
 
 import boto3
 import pytest
+from botocore import UNSIGNED
+from botocore.awsrequest import AWSResponse
+from botocore.config import Config
 from botocore.exceptions import ClientError
 from moto import mock_aws
 
@@ -23,7 +29,7 @@ import hosts_fixture
 from rhi_common.host_records import HostRow, HostState
 from rhi_common.host_settings import SIZE_NAMES
 from rhi_common.tables import HOSTS_PARTITION_KEY, HOSTS_SORT_KEY
-from rhi_issuer.host_command import WAIT_SECONDS, EnrolCause, Enrolled, run_host_command
+from rhi_issuer.host_command import POLL_SECONDS, WAIT_SECONDS, EnrolCause, Enrolled, run_host_command
 
 NOW = 1_800_000_000
 INSTANCE = "i-1234567890abcdef0"
@@ -56,14 +62,15 @@ IN_PROGRESS = {"Status": "InProgress", "StatusDetails": "InProgress", "ResponseC
 
 
 class Clock:
-    def __init__(self) -> None:
+    def __init__(self, oversleep: float = 0.0) -> None:
         self.time = 0.0
+        self.oversleep = oversleep
 
     def now(self) -> float:
         return self.time
 
     def sleep(self, seconds: float) -> None:
-        self.time += seconds
+        self.time += seconds + self.oversleep
 
 
 class RunCommand:
@@ -165,7 +172,74 @@ def test_an_attempt_waits_at_most_five_seconds_reading_every_second(table: Any) 
 
     assert run_host_command(row, table, ssm, clock, DOCUMENT) is EnrolCause.NO_RESULT
     assert clock.time <= WAIT_SECONDS
-    assert len(ssm.read) == int(WAIT_SECONDS) + 1
+    assert len(ssm.read) == int(WAIT_SECONDS / POLL_SECONDS)
+
+    # A pause that overruns the wait starts no read after it.
+    ssm = RunCommand({"cmd-1": [IN_PROGRESS]}, ["cmd-1"])
+    assert run_host_command(row, table, ssm, Clock(oversleep=WAIT_SECONDS), DOCUMENT) is EnrolCause.NO_RESULT
+    assert len(ssm.read) == 1
+
+
+def test_a_read_that_does_not_answer_is_not_waited_for_past_the_wait(table: Any) -> None:
+    release = threading.Event()
+
+    class Stuck(RunCommand):
+        def get_command_invocation(self, *, CommandId: str, InstanceId: str) -> dict[str, Any]:
+            if len(self.read) == int(WAIT_SECONDS / POLL_SECONDS) - 1:
+                release.wait(30)
+            return super().get_command_invocation(CommandId=CommandId, InstanceId=InstanceId)
+
+    # The last read starts one second before the end of the wait, and never answers in time.
+    ssm = Stuck(
+        {"cmd-1": [NOT_SHOWN, NOT_SHOWN, NOT_SHOWN, NOT_SHOWN, ended("Success", "Success", 0, VALID)]}, ["cmd-1"]
+    )
+    began = time.monotonic()
+    try:
+        assert run_host_command(put_row(table), table, ssm, Clock(), DOCUMENT) is EnrolCause.NO_RESULT
+    finally:
+        release.set()
+    assert time.monotonic() - began < POLL_SECONDS + 1
+
+
+def sdk_ssm(replies: list[tuple[int, dict[str, Any]]], sent: list[str]) -> Any:
+    """A client of the SDK, with its retries on, whose requests never leave the process: each is
+    answered by the next reply."""
+    ssm = boto3.session.Session().client(
+        "ssm",
+        region_name="us-east-1",
+        endpoint_url="https://ssm.example.com",
+        config=Config(signature_version=UNSIGNED, retries={"mode": "standard", "total_max_attempts": 3}),
+    )
+
+    def answer(request: Any, **_: Any) -> AWSResponse:
+        sent.append(request.headers["X-Amz-Target"].decode().split(".")[-1])
+        status, body = replies.pop(0) if len(replies) > 1 else replies[0]
+        raw = type("Raw", (), {"stream": lambda self, **_: iter([json.dumps(body).encode()])})()
+        return AWSResponse("https://ssm.example.com", status, {}, raw)
+
+    ssm.meta.events.register("before-send.ssm", answer)
+    return ssm
+
+
+def test_the_sdk_sends_each_call_once_and_logs_no_body(table: Any, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    lost = (500, {"__type": "InternalServerError", "message": SECRET})
+    sent: list[str] = []
+    # A send whose answer is lost is not sent again by the SDK: it may be a command already.
+    assert run_host_command(put_row(table), table, sdk_ssm([lost], sent), Clock(), DOCUMENT) is EnrolCause.SEND_FAILED
+    assert sent == ["SendCommand"]
+
+    # A read that fails is read again only after the second between reads.
+    sent.clear()
+    success = {**ended("Success", "Success", 0, VALID), "StandardErrorContent": SECRET}
+    # The SDK checks a command ID's length: 36 characters, as Run Command gives them.
+    replies = [(200, {"Command": {"CommandId": "00000000-0000-4000-8000-000000000001"}}), lost, (200, success)]
+    clock = Clock()
+    assert run_host_command(put_row(table), table, sdk_ssm(replies, sent), clock, DOCUMENT) == Enrolled(HASH, KEY)
+    assert sent == ["SendCommand", "GetCommandInvocation", "GetCommandInvocation"]
+    assert clock.time == POLL_SECONDS
+    assert SECRET not in caplog.text
+    assert HASH not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -252,7 +326,16 @@ def test_nothing_returned_raised_or_logged_holds_the_output_or_an_aws_message(
         unplaced = replace(row, instance_id=None, private_address=None, zone=None)
         run_host_command(unplaced, table, RunCommand({}, []), Clock(), DOCUMENT)
 
-    assert all(isinstance(result, EnrolCause) for result in results[:-1])
+    # A note that fails otherwise is named by its class, not by the code the service gave it.
+    class Unavailable:
+        def update_item(self, **_: Any) -> None:
+            raise aws_error("ServiceUnavailable", "UpdateItem")
+
+    ssm = RunCommand({"cmd-3": [ended("Cancelled", "Cancelled")]}, ["cmd-3"])
+    results.append(run_host_command(row, Unavailable(), ssm, Clock(), DOCUMENT))
+    assert "ServiceUnavailable" not in caplog.text
+
+    assert all(isinstance(result, EnrolCause) for result in results[:-2])
     assert caplog.records
     shown = [repr(result) for result in results] + [str(refused.value)]
     shown += [record.getMessage() for record in caplog.records]

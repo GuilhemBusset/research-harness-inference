@@ -10,7 +10,13 @@ that launch, still names that instance, is still `launching`, and still names th
 function read, or none. A note whose condition fails changes nothing here: another attempt sent at
 the same moment, the program run again prints the same two lines, and step 5's conditions let one
 attempt succeed. So the function still waits for its own command and goes on. It then reads the
-invocation every second for at most `WAIT_SECONDS`.
+invocation every second for at most `WAIT_SECONDS`: no read starts after that, and a read that has
+not answered by then is left behind, its answer unread.
+
+The send and each read are one request each: on a client of the SDK, the function turns off the
+SDK's own retries of those two operations, as the spikes' `one_request` does. Sent again after an
+answer that was lost, a send would be a second command, and a read sent again would not wait the
+second between reads.
 
 A row that already names a command is read first, for the same wait. Only an end that failed or
 timed out, `RESEND`, is sent again. A command that has not ended is not, and neither is one Run
@@ -26,7 +32,8 @@ after it, which decodes to the type's name and the 32 bytes of an ed25519 key, w
 writes it. Anything else is one cause of `EnrolCause`.
 
 Nothing the function returns, raises or logs holds the command's output or an AWS error's message:
-an error is named by its class.
+an error is named by its class. While it runs, the SDK's own loggers write nothing below a warning,
+since their debug records hold each response's body.
 """
 
 from __future__ import annotations
@@ -35,8 +42,10 @@ import base64
 import binascii
 import logging
 import re
+import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol
@@ -63,6 +72,11 @@ ENDED = frozenset({"Success", "Cancelled", "TimedOut", "Failed"})
 SUCCESS = "Success"
 FAILED = "Failed"
 CANCELLED = "Cancelled"
+# The events on which the SDK decides to send a call again: the send and the read are one request each.
+ONE_REQUEST = ("needs-retry.ssm.SendCommand", "needs-retry.ssm.GetCommandInvocation")
+# The SDK's loggers, quiet below this level while the exchange runs: their debug records hold bodies.
+SDK_LOGGERS = ("botocore", "boto3")
+SDK_QUIET_LEVEL = logging.WARNING
 
 _HOST_KEY = re.compile(r"ssh-ed25519 ([A-Za-z0-9+/]+={0,2})")
 _KEY_START = (11).to_bytes(4) + b"ssh-ed25519" + (32).to_bytes(4)
@@ -168,24 +182,89 @@ def _code(error: BaseException) -> str | None:
     return error.response.get("Error", {}).get("Code") if isinstance(error, ClientError) else None
 
 
-def _end(ssm: Any, command: str, instance: str, clock: Clock) -> Mapping[str, Any] | None:
-    """The invocation once it has ended, read every second for at most the wait; None when it has
-    not ended by then, or was never shown."""
-    began = clock.now()
-    while True:
+class _QuietSdk:
+    """Raises the SDK's loggers to `SDK_QUIET_LEVEL` while any exchange, or any read it left
+    behind, still runs, and puts back their levels when the last one ends."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._depth = 0
+        self._saved: dict[str, int] = {}
+
+    def _loggers(self) -> list[logging.Logger]:
+        names = {name for name in logging.Logger.manager.loggerDict if name.split(".")[0] in SDK_LOGGERS}
+        return [logging.getLogger(name) for name in sorted(names | set(SDK_LOGGERS))]
+
+    @contextmanager
+    def __call__(self) -> Generator[None]:
+        with self._lock:
+            if self._depth == 0:
+                for logger in self._loggers():
+                    self._saved[logger.name] = logger.level
+                    logger.setLevel(max(logger.level, SDK_QUIET_LEVEL))
+            self._depth += 1
         try:
-            invocation = ssm.get_command_invocation(CommandId=command, InstanceId=instance)
-        except Exception as error:  # noqa: BLE001 - any read that fails is read again, as the spikes do
-            if _code(error) not in NOT_THERE_YET:
-                LOGGER.info("enrolment read failed: %s", type(error).__name__)
-            invocation = {}
-        if clock.now() - began > WAIT_SECONDS:
-            return None
-        if invocation.get("Status") in ENDED:
+            yield
+        finally:
+            with self._lock:
+                self._depth -= 1
+                if self._depth == 0:
+                    for name, level in self._saved.items():
+                        logging.getLogger(name).setLevel(level)
+                    self._saved.clear()
+
+
+_quiet_sdk = _QuietSdk()
+
+
+def _no_retry(**_event: object) -> bool:
+    """What the function answers the SDK when it asks whether to send a call again."""
+    return False
+
+
+def _one_request(ssm: Any) -> None:
+    """Makes each send and each read of a client of the SDK one request. A stand-in has no events."""
+    events = getattr(getattr(ssm, "meta", None), "events", None)
+    if events is not None:
+        for event in ONE_REQUEST:
+            events.register_first(event, _no_retry, unique_id=f"{__name__}-{event}")
+
+
+def _within(call: Callable[[], Mapping[str, Any]], seconds: float) -> Mapping[str, Any] | None:
+    """What a call answered within the seconds, or None when it had not answered by then or failed.
+    A call still running is left behind, quiet, and its answer is never read."""
+    answer: list[Mapping[str, Any]] = []
+
+    def run() -> None:
+        with _quiet_sdk():
+            try:
+                answer.append(call())
+            except Exception as error:  # noqa: BLE001 - any read that fails is read again, as the spikes do
+                if _code(error) not in NOT_THERE_YET:
+                    LOGGER.info("enrolment read failed: %s", type(error).__name__)
+
+    reader = threading.Thread(target=run, name="enrolment-read", daemon=True)
+    reader.start()
+    reader.join(max(seconds, 0.0))
+    if reader.is_alive():
+        LOGGER.info("enrolment read late")
+        return None
+    return answer[0] if answer else None
+
+
+def _end(ssm: Any, command: str, instance: str, clock: Clock) -> Mapping[str, Any] | None:
+    """The invocation once it has ended, read every second until the wait is over; None when it has
+    not ended by then, or was never shown. No read starts at or after the deadline, and none is
+    waited for past it."""
+    deadline = clock.now() + WAIT_SECONDS
+    while (left := deadline - clock.now()) > 0:
+        invocation = _within(lambda: ssm.get_command_invocation(CommandId=command, InstanceId=instance), left)
+        if invocation is not None and invocation.get("Status") in ENDED:
             return invocation
-        if clock.now() + POLL_SECONDS - began > WAIT_SECONDS:
+        if deadline - clock.now() <= POLL_SECONDS:
             return None
         clock.sleep(POLL_SECONDS)
+    return None
 
 
 def _result(invocation: Mapping[str, Any] | None) -> Enrolled | EnrolCause:
@@ -222,7 +301,7 @@ def _note(table: Any, row: HostRow, instance: str, command: str) -> None:
         )
     except Exception as error:  # noqa: BLE001 - a note not written leaves the attempt waiting for its command
         # The command is sent: whatever the note's fate, its result is waited for (module docstring).
-        LOGGER.info("enrolment command not noted: %s", _code(error) or type(error).__name__)
+        LOGGER.info("enrolment command not noted: %s", type(error).__name__)
 
 
 def _send(table: Any, row: HostRow, instance: str, ssm: Any, clock: Clock, document: str) -> Enrolled | EnrolCause:
@@ -241,12 +320,14 @@ def run_host_command(row: HostRow, table: Any, ssm: Any, clock: Clock, document:
     if row.state is not HostState.LAUNCHING or row.instance_id is None:
         raise ValueError("the row is not a launching host that names an instance")
     instance = row.instance_id
-    if row.enrolment_command is None:
-        result = _send(table, row, instance, ssm, clock, document)
-    else:
-        result = _result(_end(ssm, row.enrolment_command, instance, clock))
-        if result in RESEND:
+    _one_request(ssm)
+    with _quiet_sdk():
+        if row.enrolment_command is None:
             result = _send(table, row, instance, ssm, clock, document)
+        else:
+            result = _result(_end(ssm, row.enrolment_command, instance, clock))
+            if result in RESEND:
+                result = _send(table, row, instance, ssm, clock, document)
     if isinstance(result, EnrolCause):
         LOGGER.info("enrolment attempt failed: %s", result.value)
     return result
