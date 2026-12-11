@@ -23,9 +23,11 @@ redirect, so the key goes to that address only. An ask lasts at most until the n
 power-off is due, so that no stalled ask holds them back. Ten minutes and two minutes before
 that end it runs `wall` once each, with fixed text that gives the minutes left, fewer when a warning is written
 late; an end that moves gets its own two warnings, and when both are due at once only the two-minute
-one is written. The warnings written are kept in a file under /var/lib with the instance's ID, so a
-start after another one on the same instance does not write them again. What it does next is `next_act`, a
-pure function of the time and of what it knows.
+one is written. The warnings `wall` wrote are kept in a file under /var/lib with the instance's ID,
+so a start after another one on the same instance does not write them again, and one that `wall`
+failed to write is written by the next start while it is still due. The file is written at most
+until the power-off is due, so that no stalled write holds it back. What it does next is
+`next_act`, a pure function of the time and of what it knows.
 
 At the stored time it runs `systemctl poweroff` once and exits, whatever the API answered: no answer
 moves that time, and no ask delays it, since an ask gets no longer than what is left of it. A time
@@ -313,9 +315,10 @@ def minutes_left(now: datetime, end: datetime) -> str:
     return "1 minute" if minutes == 1 else f"{minutes} minutes"
 
 
-def warn(now: datetime, end: datetime, seconds: float) -> None:
+def warn(now: datetime, end: datetime, seconds: float) -> bool:
     """Write the warning to every terminal of the host: the time left until `end`, which is the
-    warning's own ten or two minutes when it is written on time, and less when it is written late."""
+    warning's own ten or two minutes when it is written on time, and less when it is written late.
+    The result is whether wall wrote it."""
     message = WARNING.format(minutes=minutes_left(now, end))
     # What wall writes is not the program's: only fixed lines go to the unit's log.
     try:
@@ -330,9 +333,19 @@ def warn(now: datetime, end: datetime, seconds: float) -> None:
         )
     except (OSError, subprocess.SubprocessError):
         print("rhi-host-expiry: wall cannot be run.", file=sys.stderr)
-        return
+        return False
     if ran.returncode != 0:
         print("rhi-host-expiry: wall failed.", file=sys.stderr)
+        return False
+    return True
+
+
+def keep_warnings(record: Path, instance: str, written: Collection[tuple[datetime, Act]]) -> None:
+    """Write the warnings written to the file; a file that cannot be written is said in a fixed line."""
+    try:
+        store_warnings(record, instance, written)
+    except OSError:
+        print(f"rhi-host-expiry: {WARNED} cannot be written.", file=sys.stderr)
 
 
 def watch(
@@ -348,10 +361,14 @@ def watch(
     `folder` is the CLI's folder of the user `ubuntu`. The clock is read again after each sleep. An
     ask lasts at most until the act after it is due, a warning or the power-off, and a warning at
     most until `poweroff_at`. `record`, when given, is the file of the warnings written on
-    `instance`: they are not written again, and each warning is added to it before it is written.
+    `instance`: they are not written again, and each warning wall wrote is added to it, a write that
+    lasts at most until `poweroff_at`. A warning that wall failed to write is not tried again by
+    this start, and is left to the next one.
     """
     end: datetime | None = None
-    warned = set() if record is None else stored_warnings(record, instance)
+    # The warnings wall wrote, which the file keeps; and those this start tried, which it does not try again.
+    written = set() if record is None else stored_warnings(record, instance)
+    warned = set(written)
     last_ask: datetime | None = None
     while True:
         moment = now()
@@ -373,13 +390,13 @@ def watch(
                 print(f"rhi-host-expiry: the host ends at {end.strftime(_FORM)}.", file=sys.stderr)
         elif end is not None:  # a warning is due only for an end that is known
             warned.add((end, act))
-            if record is not None:
-                # Only the warnings of ends still to come are worth keeping.
-                try:
-                    store_warnings(record, instance, {(each, done) for each, done in warned if each > moment})
-                except OSError:
-                    print(f"rhi-host-expiry: {WARNED} cannot be written.", file=sys.stderr)
-            warn(moment, end, seconds)
+            if warn(moment, end, seconds):
+                written.add((end, act))
+                if record is not None:
+                    # Only the warnings of ends still to come are worth keeping.
+                    kept = {(each, done) for each, done in written if each > moment}
+                    left = max(0.0, (poweroff_at - now()).total_seconds())
+                    _bounded(functools.partial(keep_warnings, record, instance, kept), left)
 
 
 def poweroff() -> int:

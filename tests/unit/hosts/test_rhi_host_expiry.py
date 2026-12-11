@@ -558,6 +558,43 @@ def test_a_start_after_another_does_not_write_a_warning_again(host: Host, monkey
     assert [clock for clock, _, _ in host.walls()][2:] == [E - 10 * MINUTE]
 
 
+def test_a_warning_wall_failed_to_write_is_written_by_the_next_start(host: Host, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(expiry, "ask_end", lambda folder, seconds: E)
+    wall = host.wall_log.parent / "bin" / "wall"
+    working = wall.read_text(encoding="utf-8")
+    wall.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    host.boot(FIRST, launched=LAUNCH, now=E - 10 * MINUTE)
+    with pytest.raises(Rebooted):
+        host.start(reboot)
+    # The unit starts the program again a minute later, with wall working: the ten-minute warning
+    # is still due, and written with the nine minutes left.
+    wall.write_text(working, encoding="utf-8")
+    host.clock = E - 9 * MINUTE
+    assert host.start() == 0
+    walls = host.walls()
+    assert [clock for clock, _, _ in walls] == [E - 9 * MINUTE, E - 2 * MINUTE]
+    assert " 9 minutes" in walls[0][2]
+
+
+def test_a_stalled_write_of_the_warnings_does_not_delay_the_power_off(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The two-minute warning is due half a second before the power-off, and the disk then stalls.
+    expiry.store_time(host.file, FIRST, P)
+    host.boot(FIRST, launched=LAUNCH, now=P)
+    monkeypatch.setattr(expiry, "ask_end", lambda folder, seconds: P + MINUTE)
+    monkeypatch.setattr(os, "fsync", lambda descriptor: time.sleep(5))
+    started = time.monotonic()
+
+    def clock() -> datetime:
+        return P - timedelta(seconds=0.5 - (time.monotonic() - started))
+
+    assert expiry.start(metadata=host.url, root=host.root, now=clock, sleep=time.sleep) == 0
+    assert time.monotonic() - started < 2
+    assert [" 2 minutes" in message for _, _, message in host.walls()] == [True]
+    assert host.calls() == ["poweroff"]
+
+
 class Answers(ThreadingHTTPServer):
     """Answers every GET with `status`, and a redirect to `location` when it is set; records whether
     each call carried an Authorization header."""
