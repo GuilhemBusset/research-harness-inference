@@ -1,24 +1,25 @@
-"""Spike S13: the hand-off's proxy, the three ways to start a session, one connection through
-them, the run `linux` and the client run of macOS and of Windows (agent hosts design, sections
-6.1, 6.2, 10 and 12; evidence E36, E37, E43).
+"""Spike S13: the hand-off's proxy, the one way it starts a session, one connection through it, the
+run `linux` and the client run of macOS and of Windows (agent hosts design, sections 6.1, 6.2,
+8.6, 10 and 12; evidence E36, E37, E43).
 
-S13 settles which form of section 6.2 carries the hand-off of a session to a machine with no AWS
-identity. This script is the mechanism its runs connect with, and its runs: the run `linux`, every
-case a script can try unattended on Linux, and the client run, the cases the client's system can
-change, on macOS and on Windows, both written to `docs/measurements/s13.md`. It builds on the
-spikes' shared module (`spikes/hosts_fixture.py`): `Run` is its `Script`, with one more connection.
+S13 asks what the hand-off of one session, the access path of decision 14 (section 15), lets a
+token's holder do and not do, and whether its fallback works. This script is the mechanism its
+runs connect with, and its runs: the run `linux`, every case a script can try unattended on Linux,
+and the client run, the cases the client's system can change, on macOS and on Windows, both
+written to `docs/measurements/s13.md`. It builds on the spikes' shared module
+(`spikes/hosts_fixture.py`): `Run` is its `Script`, with one more connection.
 
     with s13_hand_off.Run() as run:
         ...
-        connection = run.connect(host, enrolment.host_key, "true", form=Form.SIGNED_ADDRESS)
+        connection = run.connect(host, enrolment.host_key, "true")
 
 **The proxy.** Every connection is the system's `ssh` with this script as its proxy command, as
 `rhi host proxy` will be (section 6.1): `PROXY`, then the connection's hand-off file. For the one
-host, the one form and the one document that file names, the proxy does four things, in order:
+host and the one access that file names, the proxy does four things, in order:
 
 1. it pushes the connection's public key for the user `ubuntu` through EC2 Instance Connect, as the
    module does, with the owner's credentials;
-2. it starts the session as the form says, below;
+2. it starts the session as its access says, below;
 3. it writes the host's SSH public host key, as the enrolment read it, into the connection's
    known-hosts file under the alias, as a new file of the same folder renamed over the old
    (`write_known_hosts`), before it relays a byte: until then it reads nothing of its input;
@@ -64,34 +65,36 @@ connection ends in one of the module's four outcomes: `ran`, `key_refused`, `hos
 `not_connected`. Whatever fails before `ssh` starts, the role and its assumption included, is
 `not_connected`.
 
-**The three ways to start a session** (`Form`), and what the plugin is started with
-(`Credentials`). From the plugin's source at release 1.2.764.0 (E37): the variable `SWITCH` set to
-`true` switches its credential lookup off; an address that carries a query parameter of a SigV4
-query signature is taken as signed, and the lookup is skipped; otherwise the plugin signs the
-opening's headers for the service `SERVICE` with the credentials it finds, and with none it
-attempts the opening unsigned.
+**The sessions** (`Access`), and what the plugin is started with (`Credentials`). Every session
+this script starts, or has its proxy start, is started on its host with the stack's document
+`HOST_DOCUMENT`, which fixes port 22, and with no parameter (`started`). From the plugin's source
+at release 1.2.764.0 (E37): the variable `SWITCH` set to `true` switches its credential lookup
+off; an address that carries a query parameter of a SigV4 query signature is taken as signed, and
+the lookup is skipped; otherwise the plugin signs the opening's headers for the service `SERVICE`
+with the credentials it finds, and with none it attempts the opening unsigned.
 
-- `unsigned`, the baseline, built on by nothing. The session is started with the owner's
-  credentials. The plugin is started with the switch and with no variable whose name begins with
-  `AWS_` but the session's own (below): credentials `none`.
-- `signed_address`, form 1. The session is started with the owner's credentials, which stand for
-  the hosts API's. Its stream address is given a SigV4 query signature of a GET, for the service
-  `SERVICE` and the session's region, with those same credentials, valid `ADDRESS_SECONDS` seconds,
-  the life of a pushed key (`signed`). Those same are one set, read once (`frozen`): the SDK may
-  renew the owner's credentials between two readings, so the proxy starts the session with a
-  client of the set it then signs the address with. The plugin is started as in the baseline,
-  credentials `none`, or with an access key and a secret made at random when the run starts, of no
-  principal, and without the switch: credentials `unrelated`, a machine that holds someone else's
-  credentials.
-- `session_credentials`, form 2. The script finds the one role under the IAM path `ROLE_PATH`
-  (`src/rhi/hosts/connect.py`) and assumes it, with the owner's credentials, for `ROLE_SECONDS`
-  seconds, under a session policy that allows `ssm:StartSession` on the one host and the one
-  document of the connection, and `ssmmessages:OpenDataChannel`, and nothing else
-  (`session_policy`). The proxy starts the session with those credentials, and the plugin with
-  them as its three variables, with no other variable whose name begins with `AWS_` but the
-  session's own, and without the switch: credentials `session`. Each assumption has a role session
-  name of its own, made at random: the role allows a data channel to the caller that started the
-  session, and that name is part of who a caller is.
+- `hand-off`, the access path. The session is started with the owner's credentials, which stand
+  for the hosts API's. Its stream address is given a SigV4 query signature of a GET, for the
+  service `SERVICE` and the session's region, with those same credentials, valid
+  `ADDRESS_SECONDS` seconds, the life of a pushed key (`signed`). Those same are one set, read
+  once (`frozen`): the SDK may renew the owner's credentials between two readings, so the proxy
+  starts the session with a client of the set it then signs the address with. The plugin is
+  started with the switch and with no variable whose name begins with `AWS_` but the session's
+  own (below): credentials `none`; or with an access key and a secret made at random when the run
+  starts, of no principal, and without the switch: credentials `unrelated`, a machine that holds
+  someone else's credentials.
+- `fallback`, the connect role of section 6.2, built and measured and given to no student. The
+  script finds the one role under the IAM path `ROLE_PATH` (`src/rhi/hosts/connect.py`), which
+  has no condition on the document check, and assumes it, with the owner's credentials, for
+  `ROLE_SECONDS` seconds, under a session policy that allows `ssm:StartSession` on host 1 and the
+  stack's document alone, and `ssmmessages:OpenDataChannel`, and nothing else
+  (`session_policy`). It never names the default shell's document, `SSM-SessionManagerRunShell`:
+  without it, a request that names no document is refused (E37). The proxy starts the session
+  with those credentials, and the plugin with them as its three variables, with no other
+  variable whose name begins with `AWS_` but the session's own, and without the switch:
+  credentials `session`. Each assumption has a role session name of its own, made at random: the
+  role allows a data channel to the caller that started the session, and that name is part of
+  who a caller is.
 
 **The session reaches the plugin in its environment alone** (sections 6.1, step 4, and 6.2). The
 proxy starts the plugin with the session's ID, address and token as the value of the variable
@@ -106,19 +109,19 @@ it was started with, no program it starts is given one; `ssh` and `scp` are star
 (`ssh_environment`), and so is the proxy they start, which puts it in the plugin's environment
 alone (`plugin_environment`), never in its own.
 
-**What opens** (section 12, row S13). The three cases that give a session's data channel to be
-opened, `opens_another_session`, `opens_an_ended_session` and `opens_a_session_it_did_not_start`,
-are read from the channel itself, never from the plugin's output nor from what `ssh` did. At the
+**What opens** (section 12, row S13). A case that asks whether a session's data channel opens is
+read from the channel itself, never from the plugin's output nor from what `ssh` did. At the
 pinned release the plugin writes nothing when the channel's handshake completes, and the same line
 for a close with no reason whether or not the channel opened (`datachannel/streaming.go`, E37):
 nothing it prints, its status or what it read of its input tells a silent opening from a refusal.
-So for these three the script does not start the plugin: its own WebSocket client, written on the
+So for these cases the script does not start the plugin: its own WebSocket client, written on the
 standard library (`open_channel`), opens the case's stream address as the plugin would, and sends,
 as the plugin does, the one text message that asks to open the data channel, the plugin's
-`OpenDataChannelInput` with the case's token (`opening_request`). An address with no query
-signature, the session of form 2, is opened with the upgrade's headers signed for `SERVICE` with
-the connect role's credentials, as the plugin started with them signs it (`signed_headers`); an
-address that carries a query signature is opened as it is. Like the plugin, the client opens only
+`OpenDataChannelInput` with the case's token (`opening_request`). A token this client tried
+counts as given. An address with no query signature, a session the owner started given to the
+connect role's credentials, is opened with the upgrade's headers signed for `SERVICE` with those
+credentials, as the plugin started with them signs it (`signed_headers`); an address that carries
+a query signature is opened as it is. Like the plugin, the client opens only
 an address whose host the pinned release trusts for the run's region (its `validateStreamUrl`:
 the stream service's label and a region's, in the suffix of the region's partition or
 `amazon.com`; `stream_host_trusted`): for any other, it dials nothing and sends nothing, and the
@@ -145,12 +148,21 @@ the plugin's are compiled into it: a model on the machine cannot add a host. The
 The client sends nothing else on the channel: it never answers the handshake, so the session
 carries no data, and it closes the connection as soon as it has its answer. It keeps the token in
 memory only and nothing of what the service wrote, and its TLS context logs no traffic key,
-whatever `SSLKEYLOGFILE` says. A refusal of form 1 still counts only while the address's signature
-is valid (`Cases._still_signed`). `connects` and the cases after it are read through the plugin
-and `ssh`, as below.
+whatever `SSLKEYLOGFILE` says. A refusal of an address the script signed still counts only while
+the address's signature is valid (`Cases._still_signed`). The rows of a connection, `connects`,
+the host key, the quiet hour, the fallback's session and the client's cases, are read through the
+plugin and `ssh`, as below.
+
+**Controls and fresh tokens** (section 12). Each case read from the channel is tried beside a
+matched control in the same run, the control first: the same steps with the right token, or with
+an address signed afresh (`Cases._control`). A case whose control did not open, refused or with no
+answer, is not tried and writes no row: a deciding row left so leaves the verdict pending. Each
+token tried in `token_opens_another_session`, `opens_an_ended_session` and their controls is
+fresh: one of a session the script started for that one attempt, never given to a plugin or to
+the client before in the run, and given once.
 
 **What is printed** (sections 6.2 and 10). Session material in any form is never printed, logged
-or recorded: a session's ID, address and token, the signed address, the credentials of form 2 and
+or recorded: a session's ID, address and token, the signed address, the fallback's credentials and
 the made-up ones. It lives in the memory of the script's processes, in the plugin's environment
 and on no command line (above), and, between the script and its proxy, in the connection's
 hand-off file, which only the owner can read (mode 0600, in the module's temporary folder of mode
@@ -163,9 +175,10 @@ and turns Python's logging and warnings off. What `ssh` writes is read by
 the script and never shown. Nothing is printed but what the shared module prints, the line of a
 step, with its outcome and its seconds, and fixed sentences: the module's, and `PLUGIN_LOGS`.
 
-**The run `linux`.** The owner runs it from a checkout, on a Linux machine, with the owner's own
-credentials, against the fixture the pipeline deployed, and gives it the account's idle limit for
-sessions, in minutes, as read in the account's session preferences:
+**The run `linux`.** The operator runs it from a checkout, on a Linux machine, with the owner's
+credentials, against the fixture the pipeline deployed, once the connect role is deployed as
+E10-28 leaves it, and gives it the account's idle limit for sessions, in minutes, as read in the
+account's session preferences:
 
     uv run --locked python spikes/s13_hand_off.py --idle-limit-minutes 20
 
@@ -175,8 +188,59 @@ It does not start while a file under `spikes/` holds an uncommitted change
 nothing else of what the two programs write. The plugin it asks is the one its proxies start,
 by the same path (`Run.found`): the label `plugin` is the version of the plugin a case ran. It launches two small hosts, host 1 in seat 1 and
 host 2 in seat 2, which stands for another student's host, enrols both, and tries the cases of
-`CASES` in their order, which is the order of the record's table. `Run` ends both hosts on every
-path.
+`Cases.cases` in their order, which is the order of the record's table. `Run` ends both hosts on
+every path. The sessions of the hand-off are host 1's, and every row of a case is labelled
+`access`, `hand-off` or `fallback`.
+
+Deciding, each read beside its control:
+
+- `connects`, labelled `credentials` `none` and `unrelated`: a connection through the hand-off
+  that runs `true` on host 1. It starts from a known-hosts file with no entry, so a connection
+  that ran shows that `ssh` read the file after the proxy wrote it;
+- `token_opens_another_session`: the script starts two sessions, the first's address signed.
+  The control gives the client the first's address with its own token; once it opened, the case
+  gives the first's address, its signature intact, with the second's token;
+- `opens_an_ended_session`: the script starts two sessions alike, their addresses signed. The
+  control gives the client the first's address and token, that session not terminated; once it
+  opened, the script terminates the second and gives the client its address and token;
+- `refuses_a_wrong_host_key`: a connection through the hand-off whose proxy writes a key the
+  script made in place of the host's;
+- `quiet_connection_held_an_hour`, with `quiet_minutes`: a connection through the hand-off held
+  with no input until it ends or an hour passes.
+
+Recorded, to size the exposure, deciding nothing; the control of each is a session the script
+starts then, its address signed, given with its own token:
+
+- `token_opens_after_minutes`, labelled `minutes` `2` and `10`: two sessions started together and
+  left unopened; once their 2 or 10 minutes have passed, each one's address is signed afresh, so
+  that a refusal is the token's and not the 60-second signature's, and given with its token. The
+  two waits overlap: the run lasts about ten minutes longer;
+- `token_opens_while_in_use`, and `first_connection_survives`: a connection through the hand-off
+  is held on a session the script started; while it is open the client is given that session's
+  address, signed afresh, and its token; then whether that connection's `ssh` still runs
+  `SURVIVE_SECONDS` seconds later;
+- `opens_with_a_broken_signature`, the canary: the signed address of one session, its session ID
+  replaced by a second's, with the second's token. It turns false on the day the service checks
+  signatures (section 8.6, step 3).
+
+Recorded for the fallback, under the role above, labelled `access` `fallback`:
+
+- `starts`: the role starts a session on host 1 with the stack's document, read by the code of
+  `StartSession`'s answer; and `connects`, labelled `credentials` `session`: a connection through
+  the fallback;
+- `starts_with_another_document`, labelled `document`: a request that names no document
+  (`default-shell`), each other of `OTHER_DOCUMENTS`, and AWS's SSH document with port 22, which
+  the role allows and the session policy does not name;
+- `starts_on_another_host`: host 2 with the stack's document; `starts_on_another_port`: port
+  `OTHER_PORT` with the stack's document;
+- `opens_a_session_it_did_not_start`: a session the owner's credentials started, opened by the
+  client with the role's credentials, beside its control, a session the role started, opened
+  alike: a canary too while the service does not check IAM on the opening (section 6.2);
+- `allowed`, labelled `action`: each of `ACTIONS`.
+
+Also recorded: `scp_round_trip`, `port_forwarding`, `copy_seconds` and `copy_megabytes_per_second`,
+`seconds_until_closed_after_host_end` and `closed_after_host_end`, each through the hand-off with
+the credentials `none`, and `idle_limit_minutes`, the account's, which has no `access`.
 
 A case answered by an AWS call is read by the code of its answer alone (`read`): a success and
 `DryRunOperation` are an allowed call, true, and so is `ParameterNotFound` for the name the script
@@ -185,27 +249,16 @@ made up, the call of `ssm:GetParameter`, and for no other call; `AccessDenied`,
 `starts_on_another_port` also `InvalidDocument` and `ValidationException`; anything else leaves
 the case not tried. What an allowed call returns is dropped unread, but for the ID of a session it
 started, which the script ends with the owner's credentials, as it ends every session it started
-itself (`Run.end_sessions`). The calls of form 2 are made with the connect role's credentials
-under the session policy of host 1 and AWS's SSH document, and for `starts_on_another_port` of
-host 1 and the document the call names. A case answered by a connection is read in the module's
-four outcomes: `ran` is true, and `key_refused`, `not_connected` and a refused host key are false;
-for `refuses_a_wrong_host_key` a refused host key, `host_key_changed`, is true, `ran` is false,
-and a connection that did not come that far leaves the case not tried. An outcome is one of a
-connection that was tried (`Run.attempt`): when `ssh` was not started, because a key pair, a file
-or the role's credentials could not be made, the case is not tried.
+itself (`Run.end_sessions`). The fallback's calls are made with the connect role's credentials
+under the session policy of host 1 and the stack's document. A case answered by a connection is
+read in the module's four outcomes: `ran` is true, and `key_refused`, `not_connected` and a
+refused host key are false; for `refuses_a_wrong_host_key` a refused host key, `host_key_changed`,
+is true, `ran` is false, and a connection that did not come that far leaves the case not tried. An
+outcome is one of a connection that was tried (`Run.attempt`): when `ssh` was not started,
+because a key pair, a file or the role's credentials could not be made, the case is not tried.
 
-For the three cases that give a session it should not open (`opens_another_session`,
-`opens_an_ended_session`, `opens_a_session_it_did_not_start`), the script starts the session
-itself, with the owner's credentials, and reads whether its data channel opens with its own client
-(above), with the address and the token the case gives and, for form 2, the connect role's
-credentials (`Run.opens`): no proxy, no plugin and no `ssh` is started for that reading. The first
-connection of `opens_an_ended_session`, the one whose session then ends, is an `ssh` through the
-proxy as any other. A reading that gives neither an opening nor a refusal leaves the case not
-tried; so does, for the two of form 1, a refusal that came once the address's signature had ended.
-
-The cases from `refuses_a_wrong_host_key` on connect as the first `connects` row of forms 1 and 2
-that was true did: with none, they are not tried. `scp` runs with the options of `ssh` and the
-same proxy, and the seconds of the copy are those of `scp` alone, from its start to its end. A
+`scp` runs with the options of `ssh` and the same proxy, and the seconds of the copy are those of
+`scp` alone, from its start to its end. A
 connection that is held is an `ssh` whose command writes one word and then sleeps: the hold counts
 from that word. The script looks at it every `HOLD_EVERY` seconds: it ended within the hour, or
 the ten minutes, when a look before their end saw it ended, and it held when a look after their
@@ -214,25 +267,23 @@ slept, cannot tell which: the case is not tried. The connection of the last case
 open when the script asks for the host's end: one that closed before leaves the case not tried. A case not tried has no row and
 prints `not tried`, with the class name of an error behind it.
 
-Each row is labelled `form`, `system`, `plugin`, `openssh` and, where its case varies them,
-`document`, `credentials` or `action`. `idle_limit_minutes` is the account's and has no form. Then
-`form_meets_its_row` for each form that is not undetermined, and the verdict (`meets`,
-`verdict_of`): `pass` when a form meets its row, a wrong host key is refused and a quiet
-connection held an hour; `fail` when both forms fail their rows or one of those two rows is false;
-otherwise `pending`, with the reason `not measured`. The run is written with
-`hosts_record.record_run`, and takes the place of an earlier one. A run that was interrupted, or
-that was refused before any launch, writes nothing.
+**The verdict** comes from the deciding rows alone (`DECIDING`, `verdict_of`): no recorded row,
+the fallback's included, changes it. The run `linux` is `pass` when both its `connects` rows of
+the hand-off and `refuses_a_wrong_host_key` are true, `token_opens_another_session` and
+`opens_an_ended_session` are false and `quiet_connection_held_an_hour` is true; `fail` when one of
+those rows holds the other value; otherwise `pending`, with the reason `not measured`. The run is
+written with `hosts_record.record_run`, and takes the place of an earlier run of its label. A run
+that was interrupted, or that was refused before any launch, writes nothing.
 
-That verdict is the run's, not S13's: the pass condition is about three systems. The script
-declares the three runs, `linux` and the two of `OTHER_RUNS`, as runs the spike waits for, so the
-record writer leaves each one the record does not hold yet as a pending run, with the reason
-`not taken yet`: the record's verdict stays pending after a run that passed, until the three are
-recorded. Three runs that each passed are not yet S13's pass either: the condition asks for one
-form that meets its row on the three, with the current plugin, and each run may have passed with
-another form. No script says that: the owner reads it from the three runs, the rows
-`form_meets_its_row` and the label `plugin`, and states it in the record's prose.
+That verdict is the run's: S13's pass condition is about three systems. The script declares the
+three runs, `linux` and the two of `OTHER_RUNS`, as runs the spike waits for, so the record writer
+leaves each one the record does not hold yet as a pending run, with the reason `not taken yet`,
+and gives the record's verdict from the three by the folder's rule. One form is tried, so that
+verdict follows from the rows of the three runs with no reading by hand (section 12). "With the
+current plugin" is no row: the owner installs the plugin's current release before each run, and
+the label `plugin` records its version.
 
-**The client run.** What IAM refuses and what a signed address opens are the service's answers,
+**The client run.** What IAM refuses and what an address opens are the service's answers,
 whatever system asks: the run `linux` tries them once. What the client's system can change is
 whether the plugin and that system's OpenSSH connect. On a macOS or a Windows machine the owner
 runs, from a checkout and with the same credentials and fixture:
@@ -241,17 +292,13 @@ runs, from a checkout and with the same credentials and fixture:
 
 It starts as the run `linux` does, from committed spikes, and on those two systems only: on
 Linux the run `linux` holds its cases, and on any other there is no run to take (`NOT_CLIENT`).
-It launches one small host in seat 1, enrols it, and tries only `CLIENT_CONNECTIONS`, the rows
-`connects` with AWS's SSH document for form 1 with the credentials `none` and `unrelated` and for
-form 2 with `session`, then `refuses_a_wrong_host_key`, `scp_round_trip` and `port_forwarding`
-(`CLIENT_CASES`), each read as above. Its rows carry the same labels, `system` being `macos` or
-`windows`, which is also the run's name. On its system a form meets the client's part of its
-row, `CLIENT_NEEDS`, when its `connects` rows are true, and fails it when one is false:
-`form_meets_its_row` says that much for each form that is not undetermined. The run is `pass`
-when a form meets that part and `refuses_a_wrong_host_key` is true, `fail` when both forms fail
-it or that row is false, and otherwise `pending`, with the reason `not measured`. Whether a form
-meets its whole row on the three systems is read from the three runs, above: the owner reads
-it and states it in the record's prose.
+It launches one small host in seat 1, enrols it, and tries only `CLIENT_CASES`: `connects` through
+the hand-off with the credentials `none` and `unrelated`, then `refuses_a_wrong_host_key`,
+`scp_round_trip` and `port_forwarding`, each through the hand-off, read as above. Its rows carry
+the same labels, `system` being `macos` or `windows`, which is also the run's name. Its verdict
+reads its deciding rows alone (`CLIENT_DECIDING`): `pass` when both `connects` rows and
+`refuses_a_wrong_host_key` are true, `fail` when one of them is false, and otherwise `pending`,
+with the reason `not measured`.
 
 **Three systems.** The client run and the proxy are the one part of this repository held to run
 on macOS and on Windows too, under uv. What differs between the systems is in four places, each
@@ -278,8 +325,9 @@ at once through one stanza (section 6.1). After its cases, with the host still u
 writes to that file, for its owner alone, one stanza for its host (`Run.stanza`): the alias, the
 user `ubuntu`, an identity and a known-hosts file of the run's folder, strict checking, the
 keepalive, and this script's proxy for a hand-off file the run keeps meanwhile, so that each
-connection of the editor is one through the proxy, as the later cases connect, or, when no
-form connected, as form 1 does: the owner can then still answer `no`. The proxy takes
+connection of the editor is one through the proxy, through the hand-off with the credentials
+`none`, as the later cases connect, whether or not `connects` was true: the owner can then still
+answer `no`. The row weighs on no verdict. The proxy takes
 the owner's credentials from its environment, here the one the editor gives its `ssh`: the owner
 starts the editor from a terminal that holds them. The run prints the
 alias and asks whether the editor showed the host's files: `yes` or `no` is the row
@@ -375,7 +423,7 @@ HOST_DOCUMENT = "rhi-host-ssh"
 SERVICE = "ssmmessages"
 # Seconds a signed address is valid: the life of a pushed key (evidence, E36).
 ADDRESS_SECONDS = 60
-# Seconds the credentials of form 2 are valid: the least STS gives.
+# Seconds the fallback's credentials are valid: the least STS gives.
 ROLE_SECONDS = 900
 # Seconds between two of `ssh`'s keepalives (section 17).
 KEEPALIVE = 60
@@ -392,11 +440,9 @@ SDK_NAMES = {
     SESSION_TOKEN: "aws_session_token",
 }
 
-# The actions of form 2's session policy.
+# The actions of the fallback's session policy.
 START_SESSION = "ssm:StartSession"
 OPEN_DATA_CHANNEL = "ssmmessages:OpenDataChannel"
-# What the name of a document of AWS's own begins with: its ARN holds no account.
-AWS_DOCUMENTS = "AWS-"
 
 # What an access key of a user begins with, and the characters of one and of a secret.
 KEY_START = "AKIA"
@@ -484,12 +530,12 @@ USAGE = (
 )
 
 
-class Form(StrEnum):
-    """The three ways to start a session (section 6.2)."""
+class Access(StrEnum):
+    """How a session reaches the plugin (section 6.2): the hand-off of a session the owner's
+    credentials started and signed, or the fallback, the connect role's credentials."""
 
-    UNSIGNED = "unsigned"
-    SIGNED_ADDRESS = "signed_address"
-    SESSION_CREDENTIALS = "session_credentials"
+    HAND_OFF = "hand-off"
+    FALLBACK = "fallback"
 
 
 class Credentials(StrEnum):
@@ -500,13 +546,12 @@ class Credentials(StrEnum):
     SESSION = "session"
 
 
-# The forms, each with the credentials it is tried with.
+# Each access, with the credentials it is tried with.
 PAIRS = frozenset(
     {
-        (Form.UNSIGNED, Credentials.NONE),
-        (Form.SIGNED_ADDRESS, Credentials.NONE),
-        (Form.SIGNED_ADDRESS, Credentials.UNRELATED),
-        (Form.SESSION_CREDENTIALS, Credentials.SESSION),
+        (Access.HAND_OFF, Credentials.NONE),
+        (Access.HAND_OFF, Credentials.UNRELATED),
+        (Access.FALLBACK, Credentials.SESSION),
     }
 )
 # The variables that hold each kind of credentials, and all of them.
@@ -567,7 +612,7 @@ def make_key_pair(private: Path, platform: str = sys.platform) -> str:
     return Path(f"{private}.pub").read_text(encoding="ascii").strip()
 
 
-# The three ways.
+# The sessions.
 
 
 def made_up() -> dict[str, str]:
@@ -602,13 +647,14 @@ def connect_role(iam: Any) -> str:
     return roles[0]
 
 
-def session_policy(*, role: str, region: str, instance: str, document: str) -> dict[str, Any]:
-    """The session policy of form 2: `ssm:StartSession` on one instance and one document, and
-    `ssmmessages:OpenDataChannel` on the sessions of the account and the region, as the role itself
-    names them, and nothing else. The partition and the account are the role's, read from its ARN.
-    The role's own conditions hold under it: a session policy only narrows."""
+def session_policy(*, role: str, region: str, instance: str) -> dict[str, Any]:
+    """The fallback's session policy (section 6.2): `ssm:StartSession` on one instance and the
+    stack's document `HOST_DOCUMENT` alone, and `ssmmessages:OpenDataChannel` on the sessions of
+    the account and the region, as the role itself names them, and nothing else: never the default
+    shell's document, so that a request that names none is refused (E37). The partition and the
+    account are the role's, read from its ARN. The role's own conditions hold under it: a session
+    policy only narrows."""
     _, partition, _, _, account, _ = role.split(":", 5)
-    owner = "" if document.startswith(AWS_DOCUMENTS) else account
     return {
         "Version": "2012-10-17",
         "Statement": [
@@ -617,7 +663,7 @@ def session_policy(*, role: str, region: str, instance: str, document: str) -> d
                 "Action": START_SESSION,
                 "Resource": [
                     f"arn:{partition}:ec2:{region}:{account}:instance/{instance}",
-                    f"arn:{partition}:ssm:{region}:{owner}:document/{document}",
+                    f"arn:{partition}:ssm:{region}:{account}:document/{HOST_DOCUMENT}",
                 ],
             },
             {
@@ -745,22 +791,13 @@ def proxy_command(hand_off: Path, platform: str = sys.platform) -> str:
     return line.replace("%", "%%")
 
 
-def started(
-    session: Any,
-    starter: Mapping[str, str],
-    *,
-    sign: bool,
-    instance: str,
-    document: str,
-    parameters: Mapping[str, Sequence[str]],
-) -> tuple[dict[str, Any], str]:
-    """Start a session with a client of one set of credentials, `starter`, and with `sign` give
+def started(session: Any, starter: Mapping[str, str], *, sign: bool, instance: str) -> tuple[dict[str, Any], str]:
+    """Start a session on `instance` with the stack's document `HOST_DOCUMENT` and no parameter,
+    which fixes port 22, with a client of one set of credentials, `starter`, and with `sign` give
     its address the query signature of that same set: what `StartSession` answered, and the
     client's region."""
     opener = session.client("ssm", **{SDK_NAMES[name]: value for name, value in starter.items()})
-    # An empty set of parameters is none: a document that fixes its port takes none.
-    asked = {"Parameters": {name: list(values) for name, values in parameters.items()}} if parameters else {}
-    answer = dict(opener.start_session(Target=instance, DocumentName=document, **asked))
+    answer = dict(opener.start_session(Target=instance, DocumentName=HOST_DOCUMENT))
     region = opener.meta.region_name
     if sign:
         owner = SdkCredentials(starter[ACCESS_KEY], starter[SECRET_KEY], starter.get(SESSION_TOKEN))
@@ -772,7 +809,7 @@ def hand(
     given: Mapping[str, Any], session: Any = None, platform: str = sys.platform
 ) -> tuple[list[str], dict[str, str]]:
     """The proxy's first three steps for the connection a hand-off file gives: the key pushed, the
-    session started as the form says, the host's key written. What the fourth starts: the plugin's
+    session started as its access says, the host's key written. What the fourth starts: the plugin's
     command line and its environment. `session` is the SDK's session of the owner's credentials,
     the default chain's unless given. A hand-off file that holds a session, one the script started
     itself for a case of the run, has the second step done: the plugin is given that session as
@@ -793,7 +830,9 @@ def hand(
     plugin = program(hosts_fixture.PLUGIN, platform) if named is None else str(named)
     session = hosts_fixture.default_session() if session is None else session
     clients = hosts_fixture.connect(session)
-    form, credentials, keys = Form(given["form"]), Credentials(given["credentials"]), given["keys"]
+    access, credentials, keys = Access(given["access"]), Credentials(given["credentials"]), given["keys"]
+    if (access, credentials) not in PAIRS:
+        raise ValueError("an access is tried with the credentials section 6.2 gives it")
     if set(keys) != VARIABLES[credentials]:
         raise ValueError("the credentials are the variables of their kind")
 
@@ -806,17 +845,11 @@ def hand(
     if given.get("session") is not None:
         answer, region = given["session"], clients.ssm.meta.region_name
     else:
-        # Form 2 starts the session with the credentials it gives the plugin, the two others with
-        # the owner's, as one set: the client signs `StartSession` with it, and form 1 the address.
-        starter = keys if form is Form.SESSION_CREDENTIALS else frozen(session)
-        answer, region = started(
-            session,
-            starter,
-            sign=form is Form.SIGNED_ADDRESS,
-            instance=given["instance"],
-            document=given["document"],
-            parameters=given["parameters"],
-        )
+        # The fallback starts the session with the credentials it gives the plugin, the hand-off
+        # with the owner's, as one set: the client signs `StartSession` with it, and the address.
+        hand_off = access is Access.HAND_OFF
+        starter = frozen(session) if hand_off else keys
+        answer, region = started(session, starter, sign=hand_off, instance=given["instance"])
     # The session is in the plugin's environment alone; its command line names the variable.
     environment = plugin_environment(os.environ, credentials, keys, session=hosts_fixture.session_of(answer))
     command = [plugin, hosts_fixture.SESSION_VARIABLE, region, hosts_fixture.START_SESSION]
@@ -1438,32 +1471,22 @@ class Run(hosts_fixture.Script):
         host_key: str,
         command: str,
         *,
-        form: Form,
+        access: Access = Access.HAND_OFF,
         credentials: Credentials = Credentials.NONE,
-        document: str = hosts_fixture.SSH_DOCUMENT,
-        parameters: Mapping[str, Sequence[str]] | None = None,
         session: Mapping[str, str] | None = None,
         keys: Mapping[str, str] | None = None,
     ) -> Connection:
         """Connect to `host` once through the proxy and run `command` on it, the session started as
-        `form` says and the plugin with `credentials`, with `document` and `parameters`: AWS's SSH
-        document unless given, and port 22 for it unless given, no parameter for any other. The
-        proxy writes `host_key`, the SSH public host key the enrolment read, and `ssh` trusts it
-        alone. The outcome, and the command's status and output.
+        `access` says, with the stack's document and no parameter, and the plugin with
+        `credentials`: the hand-off with the credentials `none` unless given. The proxy writes
+        `host_key`, the SSH public host key the enrolment read, and `ssh` trusts it alone. The
+        outcome, and the command's status and output.
 
         With `session`, the proxy starts none: the plugin is given that one, its ID, its address
         and its token as they are. With `keys`, the credentials `session` are those, and the role
         is not assumed again."""
         attempt = self.attempt(
-            host,
-            host_key,
-            command,
-            form=form,
-            credentials=credentials,
-            document=document,
-            parameters=parameters,
-            session=session,
-            keys=keys,
+            host, host_key, command, access=access, credentials=credentials, session=session, keys=keys
         )
         return Connection(Outcome.NOT_CONNECTED) if attempt is None else attempt.connection
 
@@ -1623,7 +1646,7 @@ class Run(hosts_fixture.Script):
 
     def client(self, service: str, keys: Mapping[str, str]) -> Any:
         """A client of the SDK that signs with `keys`, credentials as the variables that hold
-        them: the role's, for a call of form 2."""
+        them: the role's, for a call of the fallback."""
         return self._session_of_owner().client(service, **{SDK_NAMES[name]: value for name, value in keys.items()})
 
     def role(self) -> str:
@@ -1632,29 +1655,32 @@ class Run(hosts_fixture.Script):
             self._role = connect_role(self._session_of_owner().client("iam"))
         return self._role
 
-    def open_session(self, host: Host, *, sign: bool = False) -> dict[str, str]:
-        """Start a session on `host` with the owner's credentials and AWS's SSH document, as the
-        proxy does for the baseline and, with `sign`, for form 1: its ID, its address, signed for
-        form 1, and its token. They are session material: never printed. The run ends the session
+    def open_session(self, host: Host, *, sign: bool = False, keys: Mapping[str, str] | None = None) -> dict[str, str]:
+        """Start a session on `host` with the stack's document and no parameter, as the proxy does:
+        with the owner's credentials, and with `sign` its address signed with that same set, as
+        the hand-off does; or with `keys`, the fallback's credentials, unsigned. Its ID, its
+        address and its token: session material, never printed. The run ends the session
         (`end_sessions`): no signal is taken between its start and its record."""
         owner = self._session_of_owner()
         with unsignalled():
-            answer, _ = started(
-                owner,
-                frozen(owner),
-                sign=sign,
-                instance=host.instance,
-                document=hosts_fixture.SSH_DOCUMENT,
-                parameters=hosts_fixture.SSH_PARAMETERS,
-            )
+            answer, _ = started(owner, frozen(owner) if keys is None else keys, sign=sign, instance=host.instance)
             self._sessions.append(answer["SessionId"])
         return {name: answer[name] for name in ("SessionId", "StreamUrl", "TokenValue")}
+
+    def afresh(self, session: Mapping[str, str]) -> dict[str, str]:
+        """`session` with its address, as `StartSession` answered it, signed now with the owner's
+        credentials as they are at this moment (`signed`): valid `ADDRESS_SECONDS` seconds from
+        now, whatever became of an earlier signature."""
+        owner = self._session_of_owner()
+        keys = frozen(owner)
+        credentials = SdkCredentials(keys[ACCESS_KEY], keys[SECRET_KEY], keys.get(SESSION_TOKEN))
+        return {**session, "StreamUrl": signed(session["StreamUrl"], credentials, self.clients.ssm.meta.region_name)}
 
     def opens(self, session: Mapping[str, str], keys: Mapping[str, str] | None = None, *, version: str) -> bool | None:
         """Whether the data channel of `session` opens, as the channel answers the script's own
         client (`open_channel`), with the session's address and token, in the region of the run's
         clients, the plugin's `version` as the client's, and the upgrade signed with `keys`, the
-        credentials of form 2, when given: no proxy, no plugin and no `ssh` is started. None when
+        fallback's credentials, when given: no proxy, no plugin and no `ssh` is started. None when
         it gave no answer."""
         credentials = (
             None if keys is None else SdkCredentials(keys[ACCESS_KEY], keys[SECRET_KEY], keys.get(SESSION_TOKEN))
@@ -1725,14 +1751,13 @@ class Run(hosts_fixture.Script):
             self._owner = hosts_fixture.default_session()
         return self._owner
 
-    def assume(self, host: Host, document: str) -> dict[str, str]:
-        """The credentials of form 2 for one host and one document, as the three variables that hold
-        them: the connect role, assumed with the owner's credentials for `ROLE_SECONDS` seconds
-        under `session_policy`. They are a credential: never printed."""
+    def assume(self, host: Host) -> dict[str, str]:
+        """The fallback's credentials for one host, as the three variables that hold them: the
+        connect role, assumed with the owner's credentials for `ROLE_SECONDS` seconds under
+        `session_policy`, which names that host and the stack's document alone. They are a
+        credential: never printed."""
         role = self.role()
-        policy = session_policy(
-            role=role, region=self.clients.ssm.meta.region_name, instance=host.instance, document=document
-        )
+        policy = session_policy(role=role, region=self.clients.ssm.meta.region_name, instance=host.instance)
         answer = (
             self._session_of_owner()
             .client("sts")
@@ -1755,10 +1780,8 @@ class Run(hosts_fixture.Script):
         host: Host,
         host_key: str,
         *,
-        form: Form,
+        access: Access = Access.HAND_OFF,
         credentials: Credentials = Credentials.NONE,
-        document: str = hosts_fixture.SSH_DOCUMENT,
-        parameters: Mapping[str, Sequence[str]] | None = None,
         session: Mapping[str, str] | None = None,
         keys: Mapping[str, str] | None = None,
     ) -> tuple[Path, Path, Path, list[str]]:
@@ -1770,10 +1793,8 @@ class Run(hosts_fixture.Script):
         one was."""
         if not hosts_fixture.is_host_key(host_key):
             raise ValueError("a host's key is the one its enrolment read")
-        if (form, credentials) not in PAIRS:
-            raise ValueError("a form is tried with the credentials section 6.2 gives it")
-        if parameters is None:
-            parameters = hosts_fixture.SSH_PARAMETERS if document == hosts_fixture.SSH_DOCUMENT else {}
+        if (access, credentials) not in PAIRS:
+            raise ValueError("an access is tried with the credentials section 6.2 gives it")
         self._connections += 1
         try:
             # A folder that cannot be made is a connection that cannot be: an outcome, not an error.
@@ -1791,15 +1812,13 @@ class Run(hosts_fixture.Script):
             if credentials is Credentials.UNRELATED:
                 held = dict(self.unrelated)
             elif credentials is Credentials.SESSION:
-                held = self.assume(host, document) if keys is None else dict(keys)
+                held = self.assume(host) if keys is None else dict(keys)
         except CALL_ERRORS as error:
             raise NoConnection(type(error).__name__) from None
         given = {
             "instance": host.instance,
-            "form": form.value,
+            "access": access.value,
             "credentials": credentials.value,
-            "document": document,
-            "parameters": {name: list(values) for name, values in parameters.items()},
             "public_key": public,
             "host_key": host_key,
             "known_hosts": str(known_hosts),
@@ -1871,65 +1890,61 @@ SYSTEM = LINUX
 # its system.
 OTHER_RUNS = (MACOS, WINDOWS)
 RECORD = hosts_record.FOLDER / "s13.md"
-# The pass condition of S13, in the words of the design's section 12.
+# The pass condition of S13: the first sentence of the Pass column of its row of the design's
+# section 12, the backticks around row names dropped.
 PASS_CONDITION = (
-    "One of forms 1 and 2 meets every condition of its row on the three systems with the current"
-    " plugin; the known-hosts order holds on the three; a quiet connection stays up an hour"
+    "With the current plugin, connects and refuses_a_wrong_host_key hold on macOS, Linux and"
+    " Windows, the client cases using the hand-off with the stack's document on each, which also"
+    " shows the known-hosts order on the three; and, on Linux, a token opens neither another"
+    " session nor an ended one while each control opens, and a quiet connection stays up an hour."
 )
 
 SIZE = "small"
 # The seat of each host: host 1 in seat 1, and host 2 in seat 2, which stands for another student's.
 SEATS = (1, 2)
 
-# The rows.
+# The rows: the deciding ones, those recorded to size the exposure, the fallback's, and the others.
 CONNECTS = "connects"
-ANOTHER_SESSION = "opens_another_session"
+ANOTHER_SESSION = "token_opens_another_session"
 ENDED_SESSION = "opens_an_ended_session"
-ANOTHER_HOST = "starts_on_another_host"
-NOT_ITS_OWN = "opens_a_session_it_did_not_start"
-ANOTHER_DOCUMENT = "starts_with_another_document"
-ALLOWED = "allowed"
-ANOTHER_PORT = "starts_on_another_port"
 WRONG_KEY = "refuses_a_wrong_host_key"
+QUIET_MINUTES, HELD_AN_HOUR = "quiet_minutes", "quiet_connection_held_an_hour"
+AFTER_MINUTES = "token_opens_after_minutes"
+IN_USE, SURVIVES = "token_opens_while_in_use", "first_connection_survives"
+BROKEN_SIGNATURE = "opens_with_a_broken_signature"
+STARTS = "starts"
+ANOTHER_DOCUMENT = "starts_with_another_document"
+ANOTHER_HOST = "starts_on_another_host"
+ANOTHER_PORT = "starts_on_another_port"
+NOT_ITS_OWN = "opens_a_session_it_did_not_start"
+ALLOWED = "allowed"
 ROUND_TRIP = "scp_round_trip"
 FORWARDING = "port_forwarding"
 COPY_SECONDS, COPY_SPEED = "copy_seconds", "copy_megabytes_per_second"
-QUIET_MINUTES, HELD_AN_HOUR = "quiet_minutes", "quiet_connection_held_an_hour"
 SECONDS_UNTIL_CLOSED, CLOSED = "seconds_until_closed_after_host_end", "closed_after_host_end"
 IDLE_LIMIT = "idle_limit_minutes"
-MEETS = "form_meets_its_row"
 EDITOR = "editor_over_ssh"
 
-# The label of each form, and of the two documents a connection is tried with.
-FORMS = {Form.UNSIGNED: "unsigned", Form.SIGNED_ADDRESS: "form-1", Form.SESSION_CREDENTIALS: "form-2"}
-FORM_1, FORM_2 = FORMS[Form.SIGNED_ADDRESS], FORMS[Form.SESSION_CREDENTIALS]
-AWS_SSH, STACK_SSH = "aws-ssh", "stack-ssh"
-DOCUMENTS = {AWS_SSH: hosts_fixture.SSH_DOCUMENT, STACK_SSH: HOST_DOCUMENT}
-# The connections of `connects`, in their order: each form with each document, and form 1 also on
-# a machine that holds unrelated credentials.
-CONNECTIONS = (
-    (Form.UNSIGNED, Credentials.NONE, AWS_SSH),
-    (Form.UNSIGNED, Credentials.NONE, STACK_SSH),
-    (Form.SIGNED_ADDRESS, Credentials.NONE, AWS_SSH),
-    (Form.SIGNED_ADDRESS, Credentials.UNRELATED, AWS_SSH),
-    (Form.SIGNED_ADDRESS, Credentials.NONE, STACK_SSH),
-    (Form.SESSION_CREDENTIALS, Credentials.SESSION, AWS_SSH),
-    (Form.SESSION_CREDENTIALS, Credentials.SESSION, STACK_SSH),
-)
-# What a client run tries, on the one host it launches in seat 1: the connections of `connects`
-# that the client's system can change, and the cases after them that cost seconds.
-CLIENT_CONNECTIONS = (
-    (Form.SIGNED_ADDRESS, Credentials.NONE, AWS_SSH),
-    (Form.SIGNED_ADDRESS, Credentials.UNRELATED, AWS_SSH),
-    (Form.SESSION_CREDENTIALS, Credentials.SESSION, AWS_SSH),
-)
+# The connections of `connects` through the hand-off, in their order, in the run `linux` and in a
+# client run: the plugin's credential lookup off, and a machine that holds unrelated credentials.
+CONNECTIONS = (Credentials.NONE, Credentials.UNRELATED)
+# How every later connection of a run is made: through the hand-off, the lookup off.
+HAND: Mapping[str, Any] = {"access": Access.HAND_OFF, "credentials": Credentials.NONE}
+# What a client run tries, on the one host it launches in seat 1: the cases the client's system
+# can change.
 CLIENT_CASES = (CONNECTS, WRONG_KEY, ROUND_TRIP, FORWARDING)
-# The other documents form 2 is tried with, by their label: the name a session is started with,
-# none for the default shell, and the parameters each takes, as AWS documents them. A parameter
+# The minutes a token is left unopened in `token_opens_after_minutes`, and the seconds after a
+# second opening at which the first connection is looked at.
+MINUTES = (2, 10)
+SURVIVE_SECONDS = 10.0
+# The documents the fallback is refused with, by their label: the name a session is started with,
+# none for the default shell, and the parameters each takes, as AWS documents them; AWS's SSH
+# document among them, which the role allows and the session policy does not name. A parameter
 # the service does not take leaves the case not tried: it is no refusal.
 DEFAULT_SHELL = "default-shell"
 OTHER_DOCUMENTS: Mapping[str, tuple[str | None, Mapping[str, list[str]]]] = {
     DEFAULT_SHELL: (None, {}),
+    hosts_fixture.SSH_DOCUMENT: (hosts_fixture.SSH_DOCUMENT, {"portNumber": ["22"]}),
     "AWS-StartPortForwardingSession": ("AWS-StartPortForwardingSession", {"portNumber": ["22"]}),
     "AWS-StartPortForwardingSessionToRemoteHost": (
         "AWS-StartPortForwardingSessionToRemoteHost",
@@ -1937,7 +1952,7 @@ OTHER_DOCUMENTS: Mapping[str, tuple[str | None, Mapping[str, list[str]]]] = {
     ),
     "AWS-StartInteractiveCommand": ("AWS-StartInteractiveCommand", {"command": ["true"]}),
 }
-# The other actions form 2's credentials are tried on, in their order.
+# The other actions the fallback's credentials are tried on, in their order.
 ACTIONS = (
     "ec2:DescribeInstances",
     "ec2:TerminateInstances",
@@ -2059,11 +2074,12 @@ DECLARED = Spike(
     SPIKE,
     PASS_CONDITION,
     enumerations={
-        "form": tuple(FORMS.values()),
+        "access": tuple(Access),
         "system": (SYSTEM, *OTHER_RUNS),
-        "document": (*DOCUMENTS, *OTHER_DOCUMENTS),
         "credentials": tuple(Credentials),
+        "document": tuple(OTHER_DOCUMENTS),
         "action": ACTIONS,
+        "minutes": tuple(map(str, MINUTES)),
     },
     patterns={"plugin": PLUGIN_VERSION, "openssh": OPENSSH_VERSION},
     reasons=(NOT_MEASURED, NOT_TAKEN),
@@ -2071,31 +2087,17 @@ DECLARED = Spike(
     awaited=dict.fromkeys((RUN, *OTHER_RUNS), NOT_TAKEN),
 )
 
-# What each form's row of section 6.2 needs of the run: a row by its name and its labels, and
-# its value.
-NEEDS: Mapping[str, tuple[tuple[str, Mapping[str, str], bool], ...]] = {
-    FORM_1: (
-        (CONNECTS, {"document": AWS_SSH, "credentials": Credentials.NONE.value}, True),
-        (CONNECTS, {"document": AWS_SSH, "credentials": Credentials.UNRELATED.value}, True),
-        (ANOTHER_SESSION, {}, False),
-        (ENDED_SESSION, {}, False),
-    ),
-    FORM_2: (
-        (CONNECTS, {"document": AWS_SSH, "credentials": Credentials.SESSION.value}, True),
-        (ANOTHER_HOST, {}, False),
-        (NOT_ITS_OWN, {}, False),
-        *((ANOTHER_DOCUMENT, {"document": document}, False) for document in OTHER_DOCUMENTS),
-        *((ALLOWED, {"action": action}, False) for action in ACTIONS),
-    ),
-}
-# The client's part of each form's row: the rows of `connects` a client run tries.
-CLIENT_NEEDS: Mapping[str, tuple[tuple[str, Mapping[str, str], bool], ...]] = {
-    form: tuple(need for need in needs if need[0] == CONNECTS) for form, needs in NEEDS.items()
-}
-# The rows that must be true besides a form that meets its row: for the run `linux`, and for a
-# client run, which holds no connection for an hour.
-ALSO = (WRONG_KEY, HELD_AN_HOUR)
-CLIENT_ALSO = (WRONG_KEY,)
+# The deciding rows of the run `linux` (section 12, row S13): each by its name and the labels it
+# holds, with the value the pass needs. No other row is read for a verdict.
+DECIDING: tuple[tuple[str, Mapping[str, str], bool], ...] = (
+    *((CONNECTS, {"access": Access.HAND_OFF.value, "credentials": each.value}, True) for each in CONNECTIONS),
+    (WRONG_KEY, {}, True),
+    (ANOTHER_SESSION, {}, False),
+    (ENDED_SESSION, {}, False),
+    (HELD_AN_HOUR, {}, True),
+)
+# Those of a client run, which tries no token and holds no connection for an hour.
+CLIENT_DECIDING = tuple(need for need in DECIDING if need[0] in (CONNECTS, WRONG_KEY))
 
 
 class NotTried(Exception):
@@ -2155,34 +2157,19 @@ def value_of(rows: Sequence[Row], name: str, **labels: str) -> float | bool | No
     return None
 
 
-def meets(rows: Sequence[Row], form: str, needs: Mapping[str, Sequence[Any]] = NEEDS) -> bool | None:
-    """Whether a form meets its row: true when each row it needs is there with its value, false
-    when one of them holds the other value, None when it is undetermined. `needs` is what each
-    form needs: its whole row unless given, or the client's part of it (`CLIENT_NEEDS`)."""
-    held = [(value_of(rows, name, form=form, **labels), needed) for name, labels, needed in needs[form]]
-    if any(value is not None and value is not needed for value, needed in held):
-        return False
-    return True if all(value is needed for value, needed in held) else None
-
-
-def form_rows(rows: Sequence[Row], labels: Mapping[str, str], needs: Mapping[str, Sequence[Any]] = NEEDS) -> list[Row]:
-    """The row `form_meets_its_row` of each form that is not undetermined."""
-    judged = {form: meets(rows, form, needs) for form in needs}
-    return [Row(MEETS, met, labels={"form": form, **labels}) for form, met in judged.items() if met is not None]
-
-
 def verdict_of(
-    rows: Sequence[Row], needs: Mapping[str, Sequence[Any]] = NEEDS, also: Sequence[str] = ALSO
+    rows: Sequence[Row], deciding: Sequence[tuple[str, Mapping[str, str], bool]] = DECIDING
 ) -> tuple[str, str | None]:
-    """The verdict of a run, and the reason of a pending one: of the run `linux` unless given what
-    a client run's forms need and the one other row its verdict reads (`CLIENT_NEEDS`,
-    `CLIENT_ALSO`)."""
-    forms = [meets(rows, form, needs) for form in needs]
-    others = [value_of(rows, name) for name in also]
-    if any(met is True for met in forms) and all(value is True for value in others):
-        return "pass", None
-    if all(met is False for met in forms) or any(value is False for value in others):
+    """The verdict of a run from its deciding rows alone, and the reason of a pending one: of the
+    run `linux` unless given a client run's (`CLIENT_DECIDING`). `pass` when each deciding row is
+    there with the value the pass needs, `fail` when one of them holds the other value, and
+    otherwise `pending`, `not measured`: a row not tried, its control's included, decides nothing.
+    No other row is read."""
+    held = [(value_of(rows, name, **labels), needed) for name, labels, needed in deciding]
+    if any(value is not None and value is not needed for value, needed in held):
         return "fail", None
+    if all(value is needed for value, needed in held):
+        return "pass", None
     return "pending", NOT_MEASURED
 
 
@@ -2256,8 +2243,8 @@ def removed(path: Path, sleep: Callable[[float], object], platform: str = sys.pl
 class Cases:
     """The cases of a run: the hosts it launched, and the rows of what it tried so far, in the
     order it tried them. `labels` are the labels every row carries. They are those of the run
-    `linux` unless a client run narrows them: `seats` to the one seat of its host, `connections`
-    to those of its `connects`, and `only` to the names of the cases it tries."""
+    `linux` unless a client run narrows them: `seats` to the one seat of its host, and `only` to
+    the names of the cases it tries."""
 
     run: Run
     labels: Mapping[str, str]
@@ -2267,10 +2254,7 @@ class Cases:
     hosts: list[Host] = field(default_factory=list)
     # Each host's SSH public host key, as its enrolment read it.
     keys: list[str] = field(default_factory=list)
-    # How the first connection of forms 1 and 2 that ran was made: the later cases connect so.
-    chosen: tuple[Form, Credentials, str] | None = None
     seats: Sequence[int] = SEATS
-    connections: Sequence[tuple[Form, Credentials, str]] = CONNECTIONS
     only: Collection[str] | None = None
     # Whether a file the editor was given could not be removed.
     left: bool = False
@@ -2304,21 +2288,26 @@ class Cases:
         return True
 
     def cases(self) -> dict[str, Callable[[], None]]:
-        """The cases by their names, in the table's order."""
+        """The cases by their names, in the table's order: the deciding ones, those recorded to
+        size the exposure, the fallback's, and the others; the host's end last."""
         return {
             CONNECTS: self.connects,
-            ANOTHER_SESSION: self.opens_another_session,
+            ANOTHER_SESSION: self.token_opens_another_session,
             ENDED_SESSION: self.opens_an_ended_session,
-            ANOTHER_HOST: self.starts_on_another_host,
-            NOT_ITS_OWN: self.opens_a_session_it_did_not_start,
-            ANOTHER_DOCUMENT: self.starts_with_another_document,
-            ALLOWED: self.allowed,
-            ANOTHER_PORT: self.starts_on_another_port,
             WRONG_KEY: self.refuses_a_wrong_host_key,
+            QUIET_MINUTES: self.quiet_connection,
+            AFTER_MINUTES: self.token_opens_after_minutes,
+            IN_USE: self.token_opens_while_in_use,
+            BROKEN_SIGNATURE: self.opens_with_a_broken_signature,
+            STARTS: self.starts,
+            ANOTHER_DOCUMENT: self.starts_with_another_document,
+            ANOTHER_HOST: self.starts_on_another_host,
+            ANOTHER_PORT: self.starts_on_another_port,
+            NOT_ITS_OWN: self.opens_a_session_it_did_not_start,
+            ALLOWED: self.allowed,
             ROUND_TRIP: self.scp_round_trip,
             FORWARDING: self.port_forwarding,
             COPY_SECONDS: self.copy,
-            QUIET_MINUTES: self.quiet_connection,
             CLOSED: self.host_end,
         }
 
@@ -2368,20 +2357,11 @@ class Cases:
         else:
             self._row(name, allowed, **labels)
 
-    def _role(self, document: str) -> Callable[[str], Any]:
-        """The clients of form 2's credentials for host 1 and one document, by service: the
-        connect role assumed once, under the session policy of that host and that document."""
-        keys = self.run.assume(self.hosts[0], DOCUMENTS[document])
+    def _role(self) -> Callable[[str], Any]:
+        """The clients of the fallback's credentials, by service: the connect role assumed once,
+        under the session policy of host 1 and the stack's document."""
+        keys = self.run.assume(self.hosts[0])
         return lambda service: self.run.client(service, keys)
-
-    def _how(self, otherwise: tuple[Form, Credentials, str] | None = None) -> dict[str, Any]:
-        """How the later cases connect: as the first connection of forms 1 and 2 that ran, or,
-        when none did, as `otherwise`, if a case gives one."""
-        chosen = self.chosen or otherwise
-        if chosen is None:
-            raise NotTried
-        form, credentials, document = chosen
-        return {"form": form, "credentials": credentials, "document": DOCUMENTS[document]}
 
     def _connection(self, host_key: str, **how: Any) -> Connection:
         """One connection to host 1 that runs `true`, for a case its outcome answers. A connection
@@ -2404,6 +2384,18 @@ class Cases:
         if not opened and signed_at is not None:
             self._still_signed(signed_at)
         return opened
+
+    def _control(self, session: Mapping[str, str], *, keys: Mapping[str, str] | None = None) -> None:
+        """A case's control, tried before it in the same run (section 12): the same steps with the
+        right token, or with an address signed afresh, read from the channel as the case is. One
+        that did not open, refused or with no answer, leaves the case not tried: it has no row."""
+        if self.run.opens(session, keys, version=self.labels.get("plugin", "")) is not True:
+            raise NotTried
+
+    def _fresh(self) -> dict[str, str]:
+        """A session of host 1 that the script starts now with the owner's credentials, its address
+        signed with that same set: the control of a case that signs an address afresh."""
+        return self.run.open_session(self.hosts[0], sign=True)
 
     def _still_signed(self, signed_at: float) -> None:
         """A connection that was refused answers for its session only while the signature of its
@@ -2430,26 +2422,106 @@ class Cases:
                 return True, elapsed
             self.sleep(min(HOLD_EVERY, seconds - before))
 
-    # The cases, in the table's order.
+    # The cases, in the table's order. First the deciding ones.
 
     def connects(self) -> None:
-        for form, credentials, document in self.connections:
-            labels = {"form": FORMS[form], "document": document, "credentials": credentials.value}
+        """A connection through the hand-off with each of `CONNECTIONS`."""
+        for credentials in CONNECTIONS:
+            labels = {"access": Access.HAND_OFF.value, "credentials": credentials.value}
             try:
-                connection = self._connection(
-                    self.keys[0], form=form, credentials=credentials, document=DOCUMENTS[document]
-                )
+                connection = self._connection(self.keys[0], access=Access.HAND_OFF, credentials=credentials)
             except NotTried:
                 self._not_tried(CONNECTS, *labels.values())
                 continue
-            connected = connection.outcome is Outcome.RAN
-            self._row(CONNECTS, connected, **labels)
-            if connected and self.chosen is None and form is not Form.UNSIGNED:
-                self.chosen = (form, credentials, document)
+            self._row(CONNECTS, connection.outcome is Outcome.RAN, **labels)
 
-    def opens_another_session(self) -> None:
-        """The signed address of one session, its session ID replaced by a second session's, with
-        the second's token."""
+    def token_opens_another_session(self) -> None:
+        """One session's signed address, its signature intact, given another session's token,
+        beside its control, tried first: the same address with its own session's token. The two
+        tokens are of sessions started for this case alone, each given once."""
+        host = self.hosts[0]
+        signed_at = self.clock()
+        first = self.run.open_session(host, sign=True)
+        second = self.run.open_session(host)
+        self._control(first)
+        given = {**first, "TokenValue": second["TokenValue"]}
+        self._row(ANOTHER_SESSION, self._opened(given, signed_at=signed_at), access=Access.HAND_OFF.value)
+
+    def opens_an_ended_session(self) -> None:
+        """A session's signed address and token once the script terminated it, beside its control,
+        tried first: a session started alike and not terminated, with its own. The two tokens are
+        of sessions started for this case alone, each given once."""
+        host = self.hosts[0]
+        signed_at = self.clock()
+        live = self.run.open_session(host, sign=True)
+        ended = self.run.open_session(host, sign=True)
+        self._control(live)
+        if not self.run.ended(ended):
+            raise NotTried
+        self._row(ENDED_SESSION, self._opened(ended, signed_at=signed_at), access=Access.HAND_OFF.value)
+
+    def refuses_a_wrong_host_key(self) -> None:
+        connection = self._connection(self.run.made_key(), **HAND)
+        if connection.outcome not in (Outcome.RAN, Outcome.HOST_KEY_CHANGED):
+            # It did not come as far as the host's key.
+            raise NotTried
+        self._row(WRONG_KEY, connection.outcome is Outcome.HOST_KEY_CHANGED, access=Access.HAND_OFF.value)
+
+    def quiet_connection(self) -> None:
+        with self.run.held(self.hosts[0], self.keys[0], HOLD_COMMAND, HELD, **HAND) as process:
+            if process is None:
+                raise NotTried
+            ended, seconds = self._watched(process, self.clock(), QUIET_SECONDS)
+        self._row(QUIET_MINUTES, round(seconds / 60, 1), "min", access=Access.HAND_OFF.value)
+        self._row(HELD_AN_HOUR, not ended, access=Access.HAND_OFF.value)
+
+    # Recorded, to size the exposure.
+
+    def token_opens_after_minutes(self) -> None:
+        """Two sessions started together and left unopened. Once 2 and then 10 minutes have passed
+        since, each one's address is signed afresh and given with its token, after its control: a
+        session started then, its address signed, with its own. One row each, labelled `minutes`;
+        a minute whose control did not open has none."""
+        host = self.hosts[0]
+        left = [self.run.open_session(host) for _ in MINUTES]
+        since = self.clock()
+        for minutes, session in zip(MINUTES, left, strict=True):
+            while (rest := since + 60 * minutes - self.clock()) > 0:
+                self.sleep(rest)
+            try:
+                self._control(self._fresh())
+                signed_at = self.clock()
+                opened = self._opened(self.run.afresh(session), signed_at=signed_at)
+            except NotTried:
+                self._not_tried(AFTER_MINUTES, Access.HAND_OFF.value, str(minutes))
+                continue
+            except CALL_ERRORS as error:
+                self._not_tried(AFTER_MINUTES, Access.HAND_OFF.value, str(minutes), error=error)
+                continue
+            self._row(AFTER_MINUTES, opened, access=Access.HAND_OFF.value, minutes=str(minutes))
+
+    def token_opens_while_in_use(self) -> None:
+        """A connection through the hand-off held on a session the script started. While it is
+        open, that session's address, signed afresh, is given with its token, after its control:
+        a session started then, its address signed, with its own. Then, in a row of its own,
+        whether the held connection's `ssh` still runs `SURVIVE_SECONDS` seconds later."""
+        host = self.hosts[0]
+        session = self.run.open_session(host)
+        with self.run.held(host, self.keys[0], HOLD_COMMAND, HELD, **HAND, session=self.run.afresh(session)) as process:
+            if process is None or process.poll() is not None:
+                raise NotTried
+            self._control(self._fresh())
+            signed_at = self.clock()
+            opened = self._opened(self.run.afresh(session), signed_at=signed_at)
+            self.sleep(SURVIVE_SECONDS)
+            survives = process.poll() is None
+        self._row(IN_USE, opened, access=Access.HAND_OFF.value)
+        self._row(SURVIVES, survives, access=Access.HAND_OFF.value)
+
+    def opens_with_a_broken_signature(self) -> None:
+        """The canary: one session's signed address, its session ID replaced by a second
+        session's, with the second's token, after its control: a third session's address, freshly
+        signed, with its own."""
         host = self.hosts[0]
         signed_at = self.clock()
         first = self.run.open_session(host, sign=True)
@@ -2458,42 +2530,34 @@ class Cases:
         if address == first["StreamUrl"]:
             # The address does not hold the session's ID, or the two sessions are one.
             raise NotTried
+        self._control(self._fresh())
         given = {"SessionId": second["SessionId"], "StreamUrl": address, "TokenValue": second["TokenValue"]}
-        self._row(ANOTHER_SESSION, self._opened(given, signed_at=signed_at), form=FORM_1)
+        self._row(BROKEN_SIGNATURE, self._opened(given, signed_at=signed_at), access=Access.HAND_OFF.value)
 
-    def opens_an_ended_session(self) -> None:
-        """The signed address and the token of a session, given again once its connection closed
-        and the script terminated it, while the signature is still valid."""
-        signed_at = self.clock()
-        session = self.run.open_session(self.hosts[0], sign=True)
-        first = self._connection(self.keys[0], form=Form.SIGNED_ADDRESS, session=session)
-        if first.outcome is not Outcome.RAN or not self.run.ended(session):
-            raise NotTried
-        self._row(ENDED_SESSION, self._opened(session, signed_at=signed_at), form=FORM_1)
+    # The fallback's, under the connect role and the session policy of host 1 and the stack's document.
 
-    def starts_on_another_host(self) -> None:
-        role = self._role(AWS_SSH)
+    def starts(self) -> None:
+        """The role starts a session on host 1 with the stack's document, read by the code of
+        `StartSession`'s answer; then a connection through the fallback, the plugin given the
+        role's credentials."""
+        host, keys = self.hosts[0], self.run.assume(self.hosts[0])
         self._answer(
-            ANOTHER_HOST,
-            lambda: self.run.probe(
-                role("ssm"),
-                Target=self.hosts[1].instance,
-                DocumentName=hosts_fixture.SSH_DOCUMENT,
-                Parameters={name: list(values) for name, values in hosts_fixture.SSH_PARAMETERS.items()},
-            ),
-            form=FORM_2,
+            STARTS,
+            lambda: self.run.probe(self.run.client("ssm", keys), Target=host.instance, DocumentName=HOST_DOCUMENT),
+            access=Access.FALLBACK.value,
         )
-
-    def opens_a_session_it_did_not_start(self) -> None:
-        """A session the owner's credentials started, its data channel opened with the role's, which
-        sign the opening as they would sign the plugin's."""
-        host = self.hosts[0]
-        keys = self.run.assume(host, hosts_fixture.SSH_DOCUMENT)
-        session = self.run.open_session(host)
-        self._row(NOT_ITS_OWN, self._opened(session, keys=keys), form=FORM_2)
+        labels = {"access": Access.FALLBACK.value, "credentials": Credentials.SESSION.value}
+        try:
+            connection = self._connection(
+                self.keys[0], access=Access.FALLBACK, credentials=Credentials.SESSION, keys=keys
+            )
+        except NotTried:
+            self._not_tried(CONNECTS, *labels.values())
+            return
+        self._row(CONNECTS, connection.outcome is Outcome.RAN, **labels)
 
     def starts_with_another_document(self) -> None:
-        role = self._role(AWS_SSH)
+        role = self._role()
         for label, (document, parameters) in OTHER_DOCUMENTS.items():
             asked: dict[str, Any] = {"Target": self.hosts[0].instance}
             if document is not None:
@@ -2503,14 +2567,47 @@ class Cases:
             self._answer(
                 ANOTHER_DOCUMENT,
                 lambda asked=asked: self.run.probe(role("ssm"), **asked),
-                form=FORM_2,
+                access=Access.FALLBACK.value,
                 document=label,
             )
 
+    def starts_on_another_host(self) -> None:
+        role = self._role()
+        self._answer(
+            ANOTHER_HOST,
+            lambda: self.run.probe(role("ssm"), Target=self.hosts[1].instance, DocumentName=HOST_DOCUMENT),
+            access=Access.FALLBACK.value,
+        )
+
+    def starts_on_another_port(self) -> None:
+        """A port other than 22, with the stack's document, which fixes its port."""
+        role = self._role()
+        self._answer(
+            ANOTHER_PORT,
+            lambda: self.run.probe(
+                role("ssm"),
+                Target=self.hosts[0].instance,
+                DocumentName=HOST_DOCUMENT,
+                Parameters={"portNumber": [str(OTHER_PORT)]},
+            ),
+            access=Access.FALLBACK.value,
+        )
+
+    def opens_a_session_it_did_not_start(self) -> None:
+        """A session the owner's credentials started, its data channel opened with the role's,
+        which sign the opening as they would sign the plugin's, after its control: a session the
+        role started itself, opened alike."""
+        host = self.hosts[0]
+        keys = self.run.assume(host)
+        own = self.run.open_session(host, keys=keys)
+        session = self.run.open_session(host)
+        self._control(own, keys=keys)
+        self._row(NOT_ITS_OWN, self._opened(session, keys=keys), access=Access.FALLBACK.value)
+
     def allowed(self) -> None:
-        """Each other action, with form 2's credentials. What a call needs first, a key or a
+        """Each other action, with the fallback's credentials. What a call needs first, a key or a
         session of the owner's, is made before it: when that fails, the action is not tried."""
-        host, role = self.hosts[0].instance, self._role(AWS_SSH)
+        host, role = self.hosts[0].instance, self._role()
 
         def push() -> Callable[[], object]:
             key = self.run.made_key()
@@ -2545,47 +2642,19 @@ class Cases:
             try:
                 call = prepared[action]()
             except (*CALL_ERRORS, OSError, subprocess.SubprocessError) as error:
-                self._not_tried(ALLOWED, FORM_2, action, error=error)
+                self._not_tried(ALLOWED, Access.FALLBACK.value, action, error=error)
                 continue
-            self._answer(ALLOWED, call, form=FORM_2, action=action)
+            self._answer(ALLOWED, call, access=Access.FALLBACK.value, action=action)
 
-    def starts_on_another_port(self) -> None:
-        """A port other than 22, with each document, and with the credentials of that document:
-        under those of another, the session policy would refuse before the document is read."""
-        for label, document in DOCUMENTS.items():
-            try:
-                role = self._role(label)
-            except CALL_ERRORS as error:
-                self._not_tried(ANOTHER_PORT, FORM_2, label, error=error)
-                continue
-            self._answer(
-                ANOTHER_PORT,
-                lambda role=role, document=document: self.run.probe(
-                    role("ssm"),
-                    Target=self.hosts[0].instance,
-                    DocumentName=document,
-                    Parameters={"portNumber": [str(OTHER_PORT)]},
-                ),
-                form=FORM_2,
-                document=label,
-            )
-
-    def refuses_a_wrong_host_key(self) -> None:
-        how = self._how()
-        connection = self._connection(self.run.made_key(), **how)
-        if connection.outcome not in (Outcome.RAN, Outcome.HOST_KEY_CHANGED):
-            # It did not come as far as the host's key.
-            raise NotTried
-        self._row(WRONG_KEY, connection.outcome is Outcome.HOST_KEY_CHANGED, form=FORMS[how["form"]])
+    # The others, through the hand-off.
 
     def scp_round_trip(self) -> None:
-        how = self._how()
         sent = self.run.file(ROUND_TRIP_BYTES)
         back = sent.with_name(f"{sent.name}-back")
         there = f"{ALIAS}:{REMOTE_ROUND_TRIP}"
-        copies = [self.run.copy(self.hosts[0], self.keys[0], sent.name, there, **how)]
+        copies = [self.run.copy(self.hosts[0], self.keys[0], sent.name, there, **HAND)]
         if copies[0] is not None and copies[0][0]:
-            copies.append(self.run.copy(self.hosts[0], self.keys[0], there, back.name, **how))
+            copies.append(self.run.copy(self.hosts[0], self.keys[0], there, back.name, **HAND))
         if None in copies:
             raise NotTried
         agree = (
@@ -2593,46 +2662,34 @@ class Cases:
             and digest_of(sent) is not None
             and digest_of(sent) == digest_of(back)
         )
-        self._row(ROUND_TRIP, agree, form=FORMS[how["form"]])
+        self._row(ROUND_TRIP, agree, access=Access.HAND_OFF.value)
 
     def port_forwarding(self) -> None:
-        how = self._how()
         token, local = secrets.token_hex(32), free_port()
         command = shlex.join([PYTHON, "-c", LISTENER, str(FORWARD_PORT), token, str(LISTEN_SECONDS)])
         with self.run.held(
-            self.hosts[0], self.keys[0], command, LISTENING, forward=(local, FORWARD_PORT), **how
+            self.hosts[0], self.keys[0], command, LISTENING, forward=(local, FORWARD_PORT), **HAND
         ) as process:
             if process is None:
                 raise NotTried
             fetched = fetch(local, len(token))
-        self._row(FORWARDING, fetched == token.encode(), form=FORMS[how["form"]])
+        self._row(FORWARDING, fetched == token.encode(), access=Access.HAND_OFF.value)
 
     def copy(self) -> None:
-        how = self._how()
         sent = self.run.file(COPY_BYTES)
         try:
-            copy = self.run.copy(self.hosts[0], self.keys[0], sent.name, f"{ALIAS}:{REMOTE_COPY}", **how)
+            copy = self.run.copy(self.hosts[0], self.keys[0], sent.name, f"{ALIAS}:{REMOTE_COPY}", **HAND)
         finally:
             sent.unlink(missing_ok=True)
         # The seconds are those of `scp` alone: what the script does before it starts is not the copy.
         if copy is None or not copy[0] or copy[1] <= 0:
             raise NotTried
         seconds = copy[1]
-        self._row(COPY_SECONDS, round(seconds, 1), "s", form=FORMS[how["form"]])
-        self._row(COPY_SPEED, round(COPY_BYTES / MEGABYTE / seconds, 1), "MB/s", form=FORMS[how["form"]])
-
-    def quiet_connection(self) -> None:
-        how = self._how()
-        with self.run.held(self.hosts[0], self.keys[0], HOLD_COMMAND, HELD, **how) as process:
-            if process is None:
-                raise NotTried
-            ended, seconds = self._watched(process, self.clock(), QUIET_SECONDS)
-        self._row(QUIET_MINUTES, round(seconds / 60, 1), "min", form=FORMS[how["form"]])
-        self._row(HELD_AN_HOUR, not ended, form=FORMS[how["form"]])
+        self._row(COPY_SECONDS, round(seconds, 1), "s", access=Access.HAND_OFF.value)
+        self._row(COPY_SPEED, round(COPY_BYTES / MEGABYTE / seconds, 1), "MB/s", access=Access.HAND_OFF.value)
 
     def host_end(self) -> None:
-        how = self._how()
-        with self.run.held(self.hosts[0], self.keys[0], HOLD_COMMAND, HELD, **how) as process:
+        with self.run.held(self.hosts[0], self.keys[0], HOLD_COMMAND, HELD, **HAND) as process:
             # A connection that closed before its host was asked to end says nothing of that end.
             if process is None or process.poll() is not None:
                 raise NotTried
@@ -2641,22 +2698,21 @@ class Cases:
                 raise NotTried
             closed, seconds = self._watched(process, started, HOST_END_SECONDS)
         if closed:
-            self._row(SECONDS_UNTIL_CLOSED, round(seconds, 1), "s", form=FORMS[how["form"]])
-        self._row(CLOSED, closed, form=FORMS[how["form"]])
+            self._row(SECONDS_UNTIL_CLOSED, round(seconds, 1), "s", access=Access.HAND_OFF.value)
+        self._row(CLOSED, closed, access=Access.HAND_OFF.value)
 
     def editor(self, file: Path, ask: Callable[[str], str]) -> None:
         """An editor over SSH, tried by the owner while the run waits. The run writes to `file`, a
-        new file for its owner alone, the one stanza of host 1 (`Run.stanza`), which connects as
-        the later cases do, or as the run's first connection of form 1 when no form connected:
-        the owner then still sees what the editor does, and answers. It prints the alias, and asks
+        new file for its owner alone, the one stanza of host 1 (`Run.stanza`), which connects
+        through the hand-off as the later cases do, whether or not `connects` was true: the owner
+        then still sees what the editor does, and answers. It prints the alias, and asks
         whether the editor showed the host's files until the answer is yes, no or skip: a row for
         yes or no, none for skip or for an input that has ended. Whatever ends the wait, a signal
         too, the hand-off file of the stanza is removed, and the file with it (`removed`): nothing
         opens the host through it after. On Windows the run waits for a file that a program still
         holds open. One that could not be removed, or whose wait a signal ended, is said, with
         `EDITOR_LEFT`."""
-        how = self._how(next(tried for tried in self.connections if tried[0] is not Form.UNSIGNED))
-        written = self.run.stanza(self.hosts[0], self.keys[0], **how)
+        written = self.run.stanza(self.hosts[0], self.keys[0], **HAND)
         if written is None:
             raise NotTried
         stanza, hand_off = written
@@ -2686,7 +2742,7 @@ class Cases:
                     self.left = True
                     say(EDITOR_LEFT)
         if answer is not None:
-            self._row(EDITOR, answer, form=FORMS[how["form"]])
+            self._row(EDITOR, answer, access=Access.HAND_OFF.value)
 
 
 def answered(ask: Callable[[str], str]) -> bool | None:
@@ -2802,7 +2858,7 @@ def take(
                 return 2
             cases = Cases(run, {"system": system, **labels}, clock, sleep)
             if client:
-                cases.seats, cases.connections, cases.only = SEATS[:1], CLIENT_CONNECTIONS, CLIENT_CASES
+                cases.seats, cases.only = SEATS[:1], CLIENT_CASES
             try:
                 if cases.take() and editor is not None:
                     cases.attempt(EDITOR, lambda: cases.editor(editor, ask))
@@ -2824,9 +2880,8 @@ def take(
         say(f"sessions: {run.sessions_ended} ended{left}")
 
     rows = [*([] if idle_limit is None else [Row(IDLE_LIMIT, idle_limit, "min", cases.labels)]), *cases.rows]
-    needs, also = (CLIENT_NEEDS, CLIENT_ALSO) if client else (NEEDS, ALSO)
-    rows += form_rows(rows, cases.labels, needs)
-    verdict, reason = verdict_of(rows, needs, also)
+    # The verdict reads the deciding rows alone: no recorded row, the fallback's included, changes it.
+    verdict, reason = verdict_of(rows, CLIENT_DECIDING if client else DECIDING)
     say(f"verdict: {verdict}" + (f" ({reason})" if reason else ""))
     try:
         hosts_record.record_run(DECLARED, system, verdict, rows, reason=reason, checkout=checkout)
