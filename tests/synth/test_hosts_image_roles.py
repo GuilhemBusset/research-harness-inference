@@ -490,7 +490,9 @@ def test_parked_keeps_the_log_group_under_its_logical_id_and_neither_role_nor_th
     assert (roles.execution_role, roles.build_role, roles.instance_profile) == (None, None, None)
     stacks = {stack.stack_name: stack.template for stack in app.synth().get_nested_assembly(stage.artifact_id).stacks}
     built = stacks["Rhi-Hosts"]
-    assert of_type(built, LOG_GROUP) == {log_group: of_type(hosts, LOG_GROUP)[log_group]}
+    # The build's log group as unparked, under its logical ID; any other is too (the host issuer's).
+    assert of_type(built, LOG_GROUP)[log_group] == of_type(hosts, LOG_GROUP)[log_group]
+    assert {name: of_type(hosts, LOG_GROUP).get(name) for name in of_type(built, LOG_GROUP)} == of_type(built, LOG_GROUP)
     assert of_type(built, ROLE) == {}
     assert of_type(built, POLICY) == {}
     for name, template in stacks.items():

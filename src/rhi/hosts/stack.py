@@ -8,7 +8,8 @@ command that makes a host ready (`rhi.hosts.enrolment`), and the image with what
 its archive, its two Image Builder components and its recipe, and the infrastructure configuration
 its build runs in (`rhi.hosts.image`), and the launch template of a host, which names that image and
 the hosts' instance profile (`rhi.hosts.launch_template`). Each later construct of the fixture is
-added beside them. Nothing in the stack launches a host.
+added beside them. Beside the fixture, the host issuer, its function and its role, behind no route
+(`rhi.hosts.issuer`), which nothing invokes yet. Nothing in the stack launches a host.
 
 **The image is built in the stack's deployment.** The deployment that creates the image, or
 replaces it because a file of `services/hosts/image/` or of the CLI changed, starts a build and
@@ -17,20 +18,27 @@ design, section 4.2). The stack deploys last, so nothing of the endpoint waits f
 build that fails, fails the execution after the endpoint's stacks have changed. So a pull request
 that changes a file of `services/hosts/image/` changes nothing else.
 
-**It reads the VPC, and nothing reads it.** The stack takes the network stack's VPC, by its ID,
-and, for the image's builds, the ID of the first zone's private subnet, and reads nothing else of
-another stack. It declares no output and exports nothing, so no stack reads from it, and the stage
-deploys it last (`rhi.stage`).
+**It reads other stacks through their outputs, and nothing reads it.** The stack takes the network
+stack's VPC, by its ID, and, for the image's builds, the ID of the first zone's private subnet; for
+the host issuer, the names of the roster and keys tables of the access stack, and the metrics
+workspace's ID and address of the observability stack. It declares no output and exports nothing,
+so no stack reads from it, and the stage deploys it last (`rhi.stage`).
+
+Every such read is weak: an `Fn::GetStackOutput` of the other stack's output, never an import of
+its export (agent hosts design, section 8.2). The stack cannot deploy, parked, before the stacks it
+reads from, since it reads the VPC both ways, and a later read of what parking deletes, imported,
+would stop the other stack's parking; read through an output, it holds no export in use. The CDK
+takes the strength per consuming stack, so the whole stack reads so. The network stack keeps the
+exports of the VPC and of the subnets, which the pools stack imports.
 
 **No deployment writes an item of the table**: an absent class record reads as `closed` and an
 absent seat as free, so launches are closed until the admin opens them (`rhi_common.host_records`).
 
 **Parked** (the configuration's `parked`; agent hosts design, section 8.5), the table and the seats
 stay: the stack builds the same table and the same seats both ways, under the same logical IDs.
-Parking keeps the VPC under its logical ID and its export, so that import holds both ways. The
-subnet's is dropped: the network stack keeps every private subnet under its logical ID and, for the
-pools stack, under its export (`rhi.pools.stack`), so its update, which comes before this stack's,
-deletes no export in use. The stage's parked order therefore has no entry for this stack. The
+Parking keeps the VPC under its logical ID, so that read holds both ways. The subnet's is dropped.
+The stack imports no export, so the update of a stack it reads deletes no export in use, and the
+stage's parked order has no entry for this stack. The
 instance role and its profile go: the profile is for the launch template, which parking removes, and
 nothing uses the role while parked. The two roles of the image's build and the build instance's
 profile go with them, for the same reason: parking removes the image. A parked stage holds no
@@ -41,7 +49,9 @@ stage may keep roles and not documents. The enrolment document goes for the same
 stage has no host to enrol. Nothing of `rhi.hosts.image` is built: a parked stage holds no archive,
 no component and no recipe, and no infrastructure configuration, build's security group or image.
 Unparking builds the image again. The launch template goes with the image and the profile it names:
-a parked stage holds no launch template.
+a parked stage holds no launch template. The host issuer's function and its role go, as section 8.5
+requires of the hosts' three functions, and its log group stays under its logical ID: it has a fixed
+name.
 """
 
 from __future__ import annotations
@@ -49,21 +59,24 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import aws_cdk as cdk
+from constructs import Construct
 
 from rhi.hosts.connect import Connect
 from rhi.hosts.enrolment import HostEnrolment
 from rhi.hosts.image import Image, ImageRecipe
 from rhi.hosts.image_roles import ImageRoles
+from rhi.hosts.issuer import HostIssuer
+from rhi.hosts.issuer import log_group as issuer_log_group
 from rhi.hosts.launch_template import HostLaunchTemplate
 from rhi.hosts.role import HostRole
 from rhi.hosts.seats import Seats
 from rhi.hosts.table import HostsTable
 
 if TYPE_CHECKING:
-    from constructs import Construct
-
+    from rhi.access.stack import AccessStack
     from rhi.config import Config
     from rhi.network.stack import NetworkStack
+    from rhi.observability.stack import ObservabilityStack
 
 
 class HostsStack(cdk.Stack):
@@ -73,16 +86,28 @@ class HostsStack(cdk.Stack):
     build, as `image_roles`, the connect role with the SSH document, as `connect`, the enrolment
     document, as `enrolment`, the image's recipe with its two components and its archive, as
     `image_recipe`, the image with where its build runs, as `image`, and the launch template of a host,
-    as `launch_template`. Of `config`, `parked`, `domain` and `hosts.seats` are read, the domain for the
-    address the enrolment document carries: parked, the table, the seats and the build's log group are
-    the same, `host_role`, `connect`, `enrolment`, `image_recipe`, `image` and `launch_template` are
-    None and `image_roles` holds no role."""
+    as `launch_template`, and the host issuer, as `issuer`, which reads the tables of `access` and the
+    workspace of `observability`. Of `config`, `parked`, `domain`, `course_end` and `hosts.seats` are
+    read, the domain for the address the enrolment document carries: parked, the table, the seats,
+    the build's log group and the host issuer's log group are the same, `host_role`, `connect`,
+    `enrolment`, `image_recipe`, `image`, `launch_template` and `issuer` are None and `image_roles`
+    holds no role."""
 
-    def __init__(self, scope: Construct, construct_id: str, *, config: Config, network: NetworkStack) -> None:
+    def __init__(
+        self,
+        scope: Construct,
+        construct_id: str,
+        *,
+        config: Config,
+        network: NetworkStack,
+        access: AccessStack,
+        observability: ObservabilityStack,
+    ) -> None:
         super().__init__(scope, construct_id)
-        # The VPC is the network stack's: this stack imports its ID through an export, the CDK's
-        # default, stated here. Network cannot drop the export while this stack imports it.
-        cdk.CrossStackReferences.of(self).consume(cdk.ReferenceStrength.STRONG)
+        # Every read of another stack goes through its outputs, never its exports: this stack cannot
+        # deploy, parked, before the stacks it reads, and an export it imported would stop their
+        # parking (see the module's docstring). The setting is the stack's, for every construct.
+        cdk.CrossStackReferences.of(self).consume(cdk.ReferenceStrength.WEAK)
         self.config = config
         # The table and the seats both ways, at one path each: parking keeps them.
         self.tables = HostsTable(self, "Tables")
@@ -110,3 +135,17 @@ class HostsStack(cdk.Stack):
             if self.image is None or self.host_role is None
             else HostLaunchTemplate(self, "LaunchTemplate", image=self.image, role=self.host_role)
         )
+        # The host issuer, behind no route, unless parked; its log group both ways, at one path.
+        self.issuer: HostIssuer | None = None
+        if config.parked:
+            issuer_log_group(Construct(self, "Issuer"))
+        else:
+            self.issuer = HostIssuer(
+                self,
+                "Issuer",
+                config=config,
+                hosts=self.tables.hosts,
+                roster=access.tables.roster,
+                keys=access.tables.keys,
+                workspace=observability.prometheus,
+            )
