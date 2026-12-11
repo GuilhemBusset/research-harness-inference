@@ -43,7 +43,7 @@ NOW = 1_800_000_000
 INSTANCE = "i-1234567890abcdef0"
 DOCUMENT = "rhi-host-enrol"
 # Planted in every output, error stream and AWS error message: it must never come back out.
-SECRET = "planted-sentinel-7f3a"
+PLANTED = "planted-sentinel-7f3a"
 HASH = "ab" * 32
 KEY = "ssh-ed25519 " + base64.b64encode((11).to_bytes(4) + b"ssh-ed25519" + (32).to_bytes(4) + bytes(range(32))).decode(
     "ascii"
@@ -51,7 +51,7 @@ KEY = "ssh-ed25519 " + base64.b64encode((11).to_bytes(4) + b"ssh-ed25519" + (32)
 VALID = f"{HASH}\n{KEY}\n"
 
 
-def ended(status: str, details: str = "", code: int = -1, output: str = "", error: str = SECRET) -> dict[str, Any]:
+def ended(status: str, details: str = "", code: int = -1, output: str = "", error: str = PLANTED) -> dict[str, Any]:
     return {
         "Status": status,
         "StatusDetails": details,
@@ -62,7 +62,7 @@ def ended(status: str, details: str = "", code: int = -1, output: str = "", erro
 
 
 def aws_error(code: str, operation: str) -> ClientError:
-    return ClientError({"Error": {"Code": code, "Message": SECRET}}, operation)
+    return ClientError({"Error": {"Code": code, "Message": PLANTED}}, operation)
 
 
 NOT_SHOWN = aws_error("InvocationDoesNotExist", "GetCommandInvocation")
@@ -284,7 +284,7 @@ def sdk_ssm(replies: list[tuple[int, dict[str, Any]]], sent: list[str]) -> Any:
 
 def test_the_sdk_sends_each_call_once_and_logs_no_body(table: Any, caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.DEBUG)
-    lost = (500, {"__type": "InternalServerError", "message": SECRET})
+    lost = (500, {"__type": "InternalServerError", "message": PLANTED})
     sent: list[str] = []
     # A send whose answer is lost is not sent again by the SDK: it may be a command already.
     assert run_host_command(put_row(table), table, sdk_ssm([lost], sent), Clock(), DOCUMENT) is EnrolCause.SEND_FAILED
@@ -292,14 +292,14 @@ def test_the_sdk_sends_each_call_once_and_logs_no_body(table: Any, caplog: pytes
 
     # A read that fails is read again only after the second between reads.
     sent.clear()
-    success = {**ended("Success", "Success", 0, VALID), "StandardErrorContent": SECRET}
+    success = {**ended("Success", "Success", 0, VALID), "StandardErrorContent": PLANTED}
     # The SDK checks a command ID's length: 36 characters, as Run Command gives them.
     replies = [(200, {"Command": {"CommandId": "00000000-0000-4000-8000-000000000001"}}), lost, (200, success)]
     clock = Clock()
     assert run_host_command(put_row(table), table, sdk_ssm(replies, sent), clock, DOCUMENT) == Enrolled(HASH, KEY)
     assert sent == ["SendCommand", "GetCommandInvocation", "GetCommandInvocation"]
     assert clock.time == POLL_SECONDS
-    assert SECRET not in caplog.text
+    assert PLANTED not in caplog.text
     assert HASH not in caplog.text
 
 
@@ -357,7 +357,7 @@ def test_the_send_is_refused_or_fails_by_its_cause(table: Any) -> None:
     for error, cause in (
         (aws_error("InvalidInstanceId", "SendCommand"), EnrolCause.SEND_REFUSED),
         (aws_error("ThrottlingException", "SendCommand"), EnrolCause.SEND_FAILED),
-        (ValueError(SECRET), EnrolCause.SEND_FAILED),
+        (ValueError(PLANTED), EnrolCause.SEND_FAILED),
     ):
         assert run_host_command(row, table, RunCommand({}, [error]), Clock(), DOCUMENT) is cause
     assert stored(table, row).enrolment_command is None
@@ -370,12 +370,12 @@ def test_nothing_returned_raised_or_logged_holds_the_output_or_an_aws_message(
     row = put_row(table)
     read_error = aws_error("InternalServerError", "GetCommandInvocation")
     cases = [
-        RunCommand({"cmd-1": [read_error, ended("Success", "Success", 0, f"{SECRET}\n")]}, ["cmd-1"]),
-        RunCommand({"cmd-1": [ended("Failed", "Failed", 1, SECRET)]}, ["cmd-1"]),
-        RunCommand({"cmd-1": [ended("Failed", SECRET, 1)]}, ["cmd-1"]),
+        RunCommand({"cmd-1": [read_error, ended("Success", "Success", 0, f"{PLANTED}\n")]}, ["cmd-1"]),
+        RunCommand({"cmd-1": [ended("Failed", "Failed", 1, PLANTED)]}, ["cmd-1"]),
+        RunCommand({"cmd-1": [ended("Failed", PLANTED, 1)]}, ["cmd-1"]),
         RunCommand({"cmd-1": [read_error]}, ["cmd-1"]),
         RunCommand({}, [aws_error("InvalidInstanceId", "SendCommand")]),
-        RunCommand({}, [RuntimeError(SECRET)]),
+        RunCommand({}, [RuntimeError(PLANTED)]),
     ]
     results = [run_host_command(row, table, ssm, Clock(), DOCUMENT) for ssm in cases]
     # A note that fails its condition logs that it did, and nothing of DynamoDB's message.
@@ -400,7 +400,7 @@ def test_nothing_returned_raised_or_logged_holds_the_output_or_an_aws_message(
     assert caplog.records
     shown = [repr(result) for result in results] + [str(refused.value)]
     shown += [record.getMessage() for record in caplog.records]
-    assert not [text for text in shown if SECRET in text]
+    assert not [text for text in shown if PLANTED in text]
 
 
 # One table of standard outputs, given to this reading and to the spikes'.
