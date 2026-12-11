@@ -166,7 +166,12 @@ def _label(name: str | None, key: str, otherwise: str) -> str:
 
 
 class _Failed(Exception):
-    """A host that is not ready, and why; the message never holds the key."""
+    """A host that is not ready, and why; printed only through `_redacted`."""
+
+
+def _redacted(line: str, key: str) -> str:
+    """The line with every occurrence of the key taken out: an answer may echo what it was sent."""
+    return line.replace(key, "[the key]") if key else line
 
 
 class _TooLate(Exception):
@@ -214,7 +219,7 @@ class _Api:
 
         thread = threading.Thread(target=calling, name="rhi-host-call", daemon=True)
         thread.start()
-        thread.join(max(0.0, left))
+        thread.join(max(0.0, deadline - self.clock()))  # from now: the thread's start takes no time off the wait
         if failure:
             raise failure[0]
         if not answer:
@@ -234,6 +239,9 @@ class _Waiting:
     clock: Callable[[], float]
     wall: Callable[[], float]
     out: TextIO
+
+    def _say(self, line: str) -> None:
+        print(_redacted(line, self.api.key), file=self.out, flush=True)
 
     def _named(self, host: Host) -> str:
         return _label(host.name, self.api.key, "the host")
@@ -318,10 +326,10 @@ class _Waiting:
         deadline = first + READY_TIMEOUT_SECONDS
         host = self.launch(request, first, deadline)
         accepted = self.clock()
-        print(f"{self._named(host)}: launch accepted in {_took(accepted - first)}", file=self.out, flush=True)
+        self._say(f"{self._named(host)}: launch accepted in {_took(accepted - first)}")
         host = self.ready(host, accepted, deadline)
         took = _took(self.clock() - accepted)
-        print(f"{self._named(host)}: ready in {took}, ends {_when(host.ends_at)}", file=self.out, flush=True)
+        self._say(f"{self._named(host)}: ready in {took}, ends {_when(host.ends_at)}")
 
 
 def up(
@@ -362,7 +370,7 @@ def up(
         except _Failed as failure:
             failed += 1
             label = _label(named, key, "host" if count is None else f"host {number}")
-            print(f"rhi host up: {label}: {failure}", file=err, flush=True)
+            print(_redacted(f"rhi host up: {label}: {failure}", key), file=err, flush=True)
     return 1 if failed else 0
 
 

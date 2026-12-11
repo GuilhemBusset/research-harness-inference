@@ -124,7 +124,7 @@ def http_transport(call: Call) -> tuple[int, Any]:
         raise LoginError(f"{host} could not be reached: check the address and your connection.") from error
     try:
         return status, json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):  # not JSON, or nested deeper than the decoder goes
         return status, None
 
 

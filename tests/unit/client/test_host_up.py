@@ -305,6 +305,20 @@ def test_a_refusal_is_printed_as_its_cause_and_sentence(run) -> None:
     assert len(api.calls) == 1
 
 
+def test_a_refusal_that_echoes_the_key_does_not_print_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    key = generate_key()
+    monkeypatch.setattr(login, "signed_in", lambda: (ENDPOINT, key))
+
+    def transport(call: login.Call) -> tuple[int, Any]:
+        bearer = (call.headers or {})["Authorization"]
+        return 400, {"error": {"code": "request_refused", "message": f"Refused ({bearer})."}}
+
+    out, err = io.StringIO(), io.StringIO()
+    assert host.up(transport=transport, out=out, err=err) == 1
+    assert "request_refused" in err.getvalue()
+    assert key not in out.getvalue() + err.getvalue()
+
+
 def test_a_request_sent_again_carries_the_same_launch_id(run) -> None:
     # Each answer takes four seconds; the next request goes ten seconds after it.
     api = HostsApi(script=["busy", "not_json", "no_answer", "accept"], ready_after=0, latency=4)
@@ -324,7 +338,7 @@ def test_a_request_sent_again_carries_the_same_launch_id(run) -> None:
     assert all(sent.at < 600 for sent in launches) and launches[-1].at + 4 + 10 >= 600
 
 
-@pytest.mark.parametrize("dropped", ["before the answer", "during the answer"])
+@pytest.mark.parametrize("dropped", ["before the answer", "during the answer", "nested past the decoder"])
 def test_a_launch_the_connection_drops_is_sent_again(monkeypatch: pytest.MonkeyPatch, dropped: str) -> None:
     api = HostsApi(ready_after=0)
 
@@ -349,6 +363,8 @@ def test_a_launch_the_connection_drops_is_sent_again(monkeypatch: pytest.MonkeyP
                 api.calls.append(Sent(call.method, "/hosts", fields or {}, api.now, timeout))
                 if dropped == "before the answer":
                     raise RemoteDisconnected("closed")
+                if dropped == "nested past the decoder":
+                    return Answer(200, b"[" * 100_000)
                 return Cut(200, b"")
             status, body = api(call)
             return Answer(status, json.dumps(body).encode())
