@@ -1311,8 +1311,8 @@ def git(checkout: Path, *arguments: str) -> None:
 
 @pytest.fixture
 def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """A checkout with one commit, which holds the script and the record as they are committed. No
-    git variable of the caller and no user or system git configuration reaches it. git stays on
+    """A checkout with one commit, which holds the script as it is committed and the record with
+    no run. No git variable of the caller and no user or system git configuration reaches it. git stays on
     the `PATH` a `World` then makes, for the record writer."""
     for name in [name for name in os.environ if name.startswith("GIT_")]:
         monkeypatch.delenv(name)
