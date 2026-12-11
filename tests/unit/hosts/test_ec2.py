@@ -394,15 +394,23 @@ def test_a_gone_row_takes_no_instance(table: Any) -> None:
     assert result is HostCause.BUSY
 
 
-@pytest.mark.parametrize("lands", [True, False])
-def test_an_instance_write_that_times_out_reads_the_row_again(table: Any, lands: bool) -> None:
+def test_an_instance_write_that_times_out_reads_the_row_again(table: Any) -> None:
     row = begun(table)
 
-    result, _ = run(table, row, [answered()], through=Failing(table, ":instance", lands=lands))
+    result, _ = run(table, row, [answered()], through=Failing(table, ":instance", lands=True))
 
     assert isinstance(result, HostRow)
     assert result == stored(table, row)
-    assert (result.instance_id == INSTANCE) is lands
+    assert result.instance_id == INSTANCE
+
+
+def test_an_instance_write_that_times_out_unwritten_raises(table: Any) -> None:
+    """A row read again that names no instance leaves the outcome unknown: the error is raised."""
+    row = begun(table)
+
+    with pytest.raises(ReadTimeoutError):
+        run(table, row, [answered()], through=Failing(table, ":instance", lands=False))
+    assert stored(table, row) == row
 
 
 def test_a_change_of_end_in_between_does_not_stop_the_next_attempt(table: Any) -> None:

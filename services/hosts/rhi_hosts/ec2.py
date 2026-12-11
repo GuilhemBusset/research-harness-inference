@@ -21,7 +21,9 @@ What EC2 answers decides the rest, by its error code:
 | Anything else: another code, a timeout, a lost connection, an answer with no instance it can read | Leaves the row, the counts and the seat as they are: `busy` |
 
 A write to the table whose condition fails reads the row again, and one that times out or loses
-its connection leaves the outcome unknown, as above. Any other error of the table, a throttled call
+its connection leaves the outcome unknown, as above, except the write of the instance: it reads the
+row again, and returns it when it names an instance, the launch placed, or else raises the error
+it got, since no answer then says what the launch came to. Any other error of the table, a throttled call
 among them, is raised to the caller as the SDK gave it: the row, the counts and the seat stay as
 they are, and the caller tells a throttled call (`busy`) from an error its alarm must count. Only
 a timeout or a lost connection (`TRANSPORT`) is an unknown outcome, of a call to EC2 as of a write:
@@ -246,8 +248,9 @@ def _write_instance(
 ) -> HostRow | None:
     """Writes the instance to the row, with the version raised by one, on the conditions that the
     row is that launch, `launching` and names no instance; `on_placed` is given the row written
-    when that write lands. When the write fails, or its outcome is unknown, the row as it stands;
-    `None` when it is gone."""
+    when that write lands, or when its outcome is unknown and the row read again names this
+    instance. When its condition fails, the row as it stands, `None` when it is gone; when its
+    outcome is unknown, the row as it stands if it names an instance, else the error is raised."""
     try:
         answer = table.update_item(
             Key=row.key(),
@@ -269,7 +272,17 @@ def _write_instance(
             raise
         return _stored(table, row)
     except TRANSPORT:
-        return _stored(table, row)
+        # The write's outcome is unknown: the row read again decides it. A row that names this
+        # instance was placed by this write (another writer's call, under the same token, would
+        # name the same instance, and the line is then logged twice at worst); a row that names
+        # another was placed by another writer; a row that names none, or cannot be read, leaves
+        # the outcome unknown, and the error is raised so that the function's errors count it.
+        stored = _stored(table, row)
+        if stored is None or stored.instance_id is None:
+            raise
+        if stored.instance_id == instance.instance_id and on_placed is not None:
+            on_placed(stored)
+        return stored
     placed = HostRow.from_item(answer["Attributes"])
     if on_placed is not None:
         on_placed(placed)
@@ -308,7 +321,8 @@ def launch(
     """Asks EC2 for the launch's instance: the row with its instance, or a `HostRefusal` with
     `capacity_unavailable` or `busy`. `on_placed`, when given, is called with the row once, when
     this call's write of the instance lands, and not when the row already named one or another
-    writer's write did.
+    writer's write did. A write of the instance whose outcome stays unknown, the row read again
+    naming no instance, raises the SDK's error.
 
     `ec2` is a client of the SDK for EC2, `table` the hosts table as the table resource of the
     SDK, `row` the launch's row as `rhi_hosts.launch.begin` returned it, `zones` the zones in the

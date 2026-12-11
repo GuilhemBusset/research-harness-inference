@@ -9,7 +9,7 @@ import json
 from typing import Any
 
 import pytest
-from botocore.exceptions import ClientError, ParamValidationError
+from botocore.exceptions import ClientError, ParamValidationError, ReadTimeoutError
 
 from rhi_common.host_causes import HostCause
 from rhi_common.host_records import HostState, Launches
@@ -456,3 +456,37 @@ def test_one_line_per_launch(world: Any, capsys: pytest.CaptureFixture[str]) -> 
         }
         for row in rows
     ]
+
+
+@pytest.mark.parametrize("lands", [True, False])
+def test_a_placement_whose_reply_is_lost(
+    world: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], lands: bool
+) -> None:
+    """A write of the instance that times out: when the row read again names this request's
+    instance, the launch is answered and logged once; when it names none, the timeout reaches the
+    function, with no answer and no line."""
+    timeout = ReadTimeoutError(endpoint_url="https://example.com")
+    update = world.hosts.update_item
+
+    def lose_reply(**call: Any) -> Any:
+        if lands:
+            update(**call)
+        raise timeout
+
+    monkeypatch.setattr(world.hosts, "update_item", lose_reply)
+    api = world.api(SETTINGS)
+    if not lands:
+        with pytest.raises(ReadTimeoutError) as raised:
+            launch(world, api, world.key(), name="web")
+        assert raised.value is timeout
+        row = world.row("web")
+        assert row is not None and row.instance_id is None
+        assert capsys.readouterr().out == ""
+        return
+    answer, outcome = launch(world, api, world.key(), name="web")
+    row = world.row("web")
+    assert row is not None and row.instance_id is not None
+    status, host = world.answered(answer)
+    assert (status, host["private_address"], outcome) == (200, row.private_address, LaunchOutcome("small", None))
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [(line["act"], line["instance_id"]) for line in lines] == [("launch", row.instance_id)]
