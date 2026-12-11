@@ -13,6 +13,10 @@ its `expires_at` is the first second of the next day, in UTC. The function is gi
 no time zone. A key item is personal data, and its table deletes it at its `expires_at`: that is
 never later than the course end plus 90 days, when every personal row expires
 (`rhi_common.retention`, section 6.6).
+
+An agent host's key expires earlier still (agent-hosts design, section 6.3): `host_expiry` gives
+the earliest of the host's latest end, eight hours after the launch time EC2 reports, and `expiry`
+of the course end.
 """
 
 from __future__ import annotations
@@ -23,6 +27,9 @@ from dataclasses import dataclass
 from rhi_common import retention
 from rhi_common.keys import generate_key, key_hash
 from rhi_common.students import RosterEntry, StudentKey
+
+# The longest a host's key outlives its host's launch, in seconds.
+HOST_KEY_SECONDS = 8 * 3600
 
 
 @dataclass(frozen=True)
@@ -43,6 +50,14 @@ def expiry(course_end: datetime.date) -> int:
     day_after = course_end + datetime.timedelta(days=1)
     end_of_day = int(datetime.datetime.combine(day_after, datetime.time.min, datetime.UTC).timestamp())
     return min(end_of_day, retention.expires_at(course_end))
+
+
+def host_expiry(latest_end: int, launch_time: int, course_end: datetime.date) -> int:
+    """When a host's key stops working: the earliest of the host's latest end, eight hours after its launch, and `expiry`.
+
+    `latest_end` and `launch_time`, the launch time EC2 reports, are whole seconds since the epoch.
+    """
+    return min(latest_end, launch_time + HOST_KEY_SECONDS, expiry(course_end))
 
 
 def held_to_validity(expires_at: int, course_end: datetime.date) -> int:

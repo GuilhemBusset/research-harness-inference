@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Mapping
-from dataclasses import fields
+from collections.abc import Callable, Mapping
+from dataclasses import fields, replace
 from decimal import Decimal
 
 import pytest
@@ -12,7 +12,7 @@ import pytest
 from rhi_common import students
 from rhi_common.keys import generate_key, key_hash
 from rhi_common.records import RecordError
-from rhi_common.students import Lease, RosterEntry, StudentKey, UsageDay, utc_day
+from rhi_common.students import KIND, LAUNCH_ID, KeyKind, Lease, RosterEntry, StudentKey, UsageDay, utc_day
 
 NOW = 1_800_000_000
 COURSE_END = NOW + 90 * 86400
@@ -27,6 +27,19 @@ KEY = StudentKey(
     expires_at=COURSE_END,
     revoked_at=NOW + 60,
     concurrency_limit=4,
+)
+# An agent host's key: no installation, and the host's kind and launch ID.
+HOST_KEY = StudentKey(
+    key_hash=key_hash(generate_key()),
+    github_id=4242,
+    alias="otter",
+    installation=None,
+    issued_at=NOW,
+    expires_at=NOW + 8 * 3600,
+    revoked_at=None,
+    concurrency_limit=4,
+    kind=KeyKind.HOST,
+    launch_id="launch-1",
 )
 ROSTER = RosterEntry(
     github_id=4242,
@@ -45,8 +58,11 @@ USAGE = UsageDay(
     rebalance_applied={"coursework": 7},
 )
 FULL = [KEY, ROSTER, USAGE]
+# Together with FULL, a sample of every attribute: a student's key and a host's key have each their own.
+SAMPLES = [*FULL, HOST_KEY]
 
-# The attributes of each item, written out here and not read from the module.
+# The attributes of each item, written out here and not read from the module, but for the two of a
+# host's key, whose names the module alone writes.
 LISTED: dict[type, set[str]] = {
     StudentKey: {
         "key_hash",
@@ -57,6 +73,9 @@ LISTED: dict[type, set[str]] = {
         "expires_at",
         "revoked_at",
         "concurrency_limit",
+        # The two attributes a host's key adds, named once in the module.
+        KIND,
+        LAUNCH_ID,
     },
     RosterEntry: {"github_id", "alias", "concurrency_limit", "added_at", "expires_at"},
     UsageDay: {
@@ -124,6 +143,52 @@ def test_a_key_item_without_a_required_attribute_is_refused(name: str) -> None:
     del item[name]
     with pytest.raises(RecordError):
         StudentKey.from_item(item)
+
+
+def test_a_host_key_converts_with_its_kind_and_launch_id() -> None:
+    item = HOST_KEY.to_item()
+    assert (item[KIND], item[LAUNCH_ID]) == (KeyKind.HOST.value, "launch-1")
+    assert StudentKey.from_item(item) == HOST_KEY
+    assert StudentKey.from_item(as_read(item)) == HOST_KEY
+
+
+def test_an_item_with_no_kind_is_a_student_key_written_back_as_it_was() -> None:
+    # An item of today's form, as the issuer and the admin CLI write it.
+    item = as_read(KEY.to_item())
+    assert KIND not in item
+    record = StudentKey.from_item(item)
+    assert (record.kind, record.launch_id) == (KeyKind.STUDENT, None)
+    assert as_read(record.to_item()) == item
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: replace(HOST_KEY, launch_id=None),
+        lambda: replace(HOST_KEY, launch_id=""),
+        lambda: replace(KEY, launch_id="launch-1"),
+        lambda: StudentKey.from_item({**HOST_KEY.to_item(), LAUNCH_ID: None}),
+        lambda: StudentKey.from_item({**HOST_KEY.to_item(), LAUNCH_ID: ""}),
+        lambda: StudentKey.from_item({**KEY.to_item(), LAUNCH_ID: "launch-1"}),
+        lambda: StudentKey.from_item({**HOST_KEY.to_item(), KIND: "admin"}),
+        lambda: StudentKey.from_item({**HOST_KEY.to_item(), KIND: 1}),
+        lambda: StudentKey.from_item({**KEY.to_item(), KIND: None}),
+    ],
+    ids=[
+        "host-without-launch",
+        "host-with-empty-launch",
+        "student-with-launch",
+        "host-item-without-launch",
+        "host-item-with-empty-launch",
+        "student-item-with-launch",
+        "other-kind",
+        "mistyped-kind",
+        "null-kind",
+    ],
+)
+def test_a_key_of_no_kind_or_with_the_wrong_launch_id_is_refused(make: Callable[[], StudentKey]) -> None:
+    with pytest.raises(RecordError):
+        make()
 
 
 def written_names(item: Mapping[str, object]) -> set[str]:
@@ -241,10 +306,13 @@ def test_attributes_are_the_listed_ones() -> None:
     item_classes = {cls for _, cls in inspect.getmembers(students, inspect.isclass) if hasattr(cls, "to_item")}
     assert item_classes == set(LISTED), "an item of the module has no list of attributes here"
     assert {type(record) for record in FULL} == set(LISTED)
-    for record in FULL:
+    for cls, listed in LISTED.items():
+        samples = [record for record in SAMPLES if type(record) is cls]
         # A sample that leaves an attribute out would not show it being written.
-        assert all(getattr(record, attribute.name) not in (None, {}) for attribute in fields(record))
-        assert unlisted(record.to_item(), LISTED[type(record)]) == set()
+        for attribute in fields(samples[0]):
+            assert any(getattr(record, attribute.name) not in (None, {}) for record in samples), attribute.name
+        for record in samples:
+            assert unlisted(record.to_item(), listed) == set()
 
 
 def test_an_attribute_outside_the_lists_is_reported() -> None:

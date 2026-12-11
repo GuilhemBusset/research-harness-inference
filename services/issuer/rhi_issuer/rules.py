@@ -16,6 +16,10 @@ every key of the student through the keys table's index by student, then:
   holds the new key beside an unrevoked old key of its installation. A revoked key keeps its
   item, with `revoked_at` set, which the gateway refuses.
 
+Both rules count the student's keys of kind student only (agent-hosts design, section 6.3): a
+key of an agent host, active or revoked, uses up neither the two installations nor the issuances
+of a day, and a login never revokes one. The admin's keys are of kind student and count.
+
 Two logins of one student may run at the same time, in two workers of the function. The rules
 hold across them because a student's issuances happen one after the other: every key issued at
 a login names, in its item's `successor`, the key issued next to the same student, and the write
@@ -56,7 +60,7 @@ from botocore.exceptions import ClientError
 
 from rhi_common import retention
 from rhi_common.records import RecordError
-from rhi_common.students import RosterEntry, StudentKey
+from rhi_common.students import KeyKind, RosterEntry, StudentKey
 from rhi_common.tables import BY_STUDENT, EXPIRES_AT, KEYS
 from rhi_issuer.mint import Minted, held_to_validity, mint
 from rhi_issuer.redeem import Refusal, Refused
@@ -200,8 +204,14 @@ def _is_active(record: StudentKey, now: int) -> bool:
     return record.revoked_at is None and record.expires_at > now
 
 
+def _is_students(record: StudentKey) -> bool:
+    """Whether the key is one the rules count: a student's, not an agent host's."""
+    return record.kind is KeyKind.STUDENT
+
+
 def _apply_rules(records: list[StudentKey], installation: str, now: int, issuances_per_day: int) -> None:
-    """Raises `Refused` when a rule forbids a new key on that installation."""
+    """Raises `Refused` when a rule forbids a new key on that installation; a host's key counts for neither rule."""
+    records = [record for record in records if _is_students(record)]
     active = [record for record in records if _is_active(record, now)]
     others = {record.installation for record in active if record.installation not in (None, installation)}
     if len(others) >= MAX_INSTALLATIONS:
@@ -424,7 +434,9 @@ def issue(
                 _release_lock(entry.github_id, holder, keys)
             raise
         key, record = mint(entry, installation, course_end=course_end, now=now)
-        replaced = [old for old in existing if _is_active(old, now) and old.installation == installation]
+        replaced = [
+            old for old in existing if _is_students(old) and _is_active(old, now) and old.installation == installation
+        ]
         if _store(record, _ledger(record, existing, replaced, now), replaced, latest, holder, now, keys, course_end):
             previous = max((old.issued_at for old in existing), default=None)
             return Minted(
