@@ -4,7 +4,7 @@ absent items and keys."""
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from decimal import Decimal
 
 import pytest
@@ -172,6 +172,8 @@ REFUSALS = {
     "key hash in upper case": (READY, {"key_hash": KEY_HASH.upper()}),
     "key hash too short": (READY, {"key_hash": KEY_HASH[:-2]}),
     "key hash not hexadecimal": (READY, {"key_hash": "g" * 64}),
+    "key hash as bytes": (READY, {"key_hash": b"ab" * 32}),
+    "ready with an empty instance": (READY, {"instance_id": ""}),
 }
 
 
@@ -206,6 +208,27 @@ ITEM_REFUSALS = {
 def test_an_item_that_breaks_its_record_is_refused(kind: type[Record], item: dict[str, object]) -> None:
     with pytest.raises(RecordError):
         kind.from_item(item)
+
+
+# Records made with a value of another type than their item holds: `to_item` would write it.
+WRONG_TYPES = {
+    "a row created at True": lambda: dataclasses.replace(LAUNCHING, created_at=True),
+    "a row with an alias as bytes": lambda: dataclasses.replace(LAUNCHING, alias=b"otter"),
+    "a row asked at a Decimal": lambda: dataclasses.replace(LAUNCHING, enrolment_asked_at=Decimal(NOW)),
+    "a student launching at True": lambda: dataclasses.replace(STUDENT_FULL, recent_launches=(True,)),
+    "a student expiring at text": lambda: dataclasses.replace(STUDENT_FULL, expires_at=str(EXPIRY)),
+    "a seat held by True": lambda: dataclasses.replace(SEAT_FULL, holder=True),
+    "a class record using True vCPUs": lambda: dataclasses.replace(CLASS_FULL, vcpus_in_use=True),
+    "a class record with a negative cutoff": lambda: dataclasses.replace(CLASS_FULL, cutoff=-1),
+    "the seat True, read from seat 1": lambda: seat_from_item(True, dataclasses.replace(SEAT_FULL, number=1).to_item()),
+    "the seat True, absent": lambda: seat_from_item(True, None),
+}
+
+
+@pytest.mark.parametrize("make", WRONG_TYPES.values(), ids=WRONG_TYPES.keys())
+def test_a_record_made_with_a_value_of_the_wrong_type_is_refused(make: Callable[[], object]) -> None:
+    with pytest.raises(RecordError):
+        make()
 
 
 @pytest.mark.parametrize("kind", [HostRow, StudentRecord, Seat, ClassRecord])

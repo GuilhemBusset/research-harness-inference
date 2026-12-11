@@ -63,7 +63,8 @@ group each seat number is comes from the stack.
 `int`, `from_item` also takes the `Decimal` boto3 gives back, a time is whole seconds since the
 epoch, and what is not known is `None` in the record and absent from the item. A size is one of the
 four of `rhi_common.host_settings`. A record that breaks its rules is refused with a `RecordError`,
-when made and when read: `from_item` also refuses an item of another kind, one that lacks an
+when made and when read: a record made with an attribute of another type than its item holds (a
+boolean for a number, bytes or an empty string for a text) is refused, and `from_item` also refuses an item of another kind, one that lacks an
 attribute or holds one of the wrong type, and a state, a setting of launches, a seat state or a size
 outside its list.
 """
@@ -207,6 +208,27 @@ def _at_least_one(value: int, name: str) -> None:
         raise RecordError(f"`{name}` is not a whole number from 1")
 
 
+def _check_text(value: object, name: str, *, optional: bool = False) -> None:
+    """A record's text, as its reader takes it: a non-empty string (or `None`, when optional)."""
+    if not (optional and value is None) and (not isinstance(value, str) or not value):
+        raise RecordError(f"`{name}` is not a non-empty string")
+
+
+def _check_whole(value: object, name: str, *, optional: bool = False) -> None:
+    """A record's count or time, as its item writes it: an `int`, zero or more (or `None`)."""
+    if optional and value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise RecordError(f"`{name}` is not a whole number, zero or more")
+
+
+def _check_fields(record: object, texts: tuple[str, ...], wholes: tuple[str, ...], *, optional: bool) -> None:
+    for name in texts:
+        _check_text(getattr(record, name), name, optional=optional)
+    for name in wholes:
+        _check_whole(getattr(record, name), name, optional=optional)
+
+
 def _set_optional(item: Item, name: str, value: str | int | None) -> None:
     if value is not None:
         item[name] = value
@@ -248,6 +270,13 @@ class HostRow:
     expires_at: int
 
     def __post_init__(self) -> None:
+        # Every attribute's type first, as `from_item` reads it, so that `to_item` writes no other.
+        texts = ("name", "alias", "launch_id", "attempt_subnet")
+        wholes = ("github_id", "created_at", "ends_at", "latest_end", "generation", "expires_at")
+        _check_fields(self, texts, wholes, optional=False)
+        texts = ("instance_id", "private_address", "zone", "enrolment_command", "key_hash", "ssh_host_key")
+        wholes = ("enrolment_asked_at", "ending_since", "unseen_since")
+        _check_fields(self, texts, wholes, optional=True)
         _size(self.size)
         if not isinstance(self.state, HostState):
             raise RecordError("`state` is not a host state")
@@ -351,7 +380,12 @@ class StudentRecord:
     def __post_init__(self) -> None:
         # Every size, in the order of `SIZE_NAMES`, a size not given counting 0.
         object.__setattr__(self, "hosts", _counts(self.hosts))
+        _check_fields(self, (), ("github_id", "expires_at"), optional=False)
         _at_least_one(self.seat, "seat")
+        if not isinstance(self.recent_launches, tuple):
+            raise RecordError("`recent_launches` is not a tuple")
+        for at in self.recent_launches:
+            _check_whole(at, "recent_launches")
 
     def count(self, size: str) -> int:
         """The student's count of hosts of that size."""
@@ -406,6 +440,7 @@ class Seat:
 
     def __post_init__(self) -> None:
         _at_least_one(self.number, "number")
+        _check_fields(self, (), ("holder", "empty_since", "expires_at"), optional=True)
         if not isinstance(self.state, SeatState):
             raise RecordError("`state` is not a seat state")
         free = self.state is SeatState.FREE
@@ -437,6 +472,7 @@ class Seat:
 
 def seat_from_item(number: int, item: Mapping[str, object] | None) -> Seat:
     """The seat of that number, from its item: an absent item reads as free, with no holder."""
+    _at_least_one(number, "number")
     if item is None:
         return Seat(number=number, state=SeatState.FREE, holder=None, empty_since=None, expires_at=None)
     seat = Seat.from_item(item)
@@ -455,6 +491,8 @@ class ClassRecord:
     cutoff: int | None
 
     def __post_init__(self) -> None:
+        _check_whole(self.vcpus_in_use, "vcpus_in_use")
+        _check_whole(self.cutoff, "cutoff", optional=True)
         if not isinstance(self.launches, Launches):
             raise RecordError("`launches` is not a setting of launches")
 
