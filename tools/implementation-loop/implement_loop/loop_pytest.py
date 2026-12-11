@@ -36,6 +36,7 @@ from __future__ import annotations
 import atexit
 import json
 import os
+import shlex
 import sys
 import threading
 import time
@@ -227,9 +228,22 @@ def _asks_for_information(config) -> bool:
     file it names (`fromfile_prefix_chars`), which can make what follows a file (`--`) or a value:
     such a token before the request is not read here, and that answer stays unfinished. So does a
     request that pytest took for a file (it is in `file_or_dir`): the project's configuration and
-    PYTEST_ADDOPTS come before the invocation's own arguments, and a `--` there makes them files."""
+    PYTEST_ADDOPTS come before the invocation's own arguments, and a `--` there makes them files.
+    When they ask for help before that `--`, pytest stops at the help and never reads what
+    follows, so `file_or_dir` stays empty: no answer is counted when the configuration's `addopts`
+    (`pytest.ini`, `-o addopts=...`) or PYTEST_ADDOPTS holds `--` or a token that starts with `@`,
+    wherever it stands, nor when either cannot be read as pytest reads it."""
     args = getattr(getattr(config, "invocation_params", None), "args", None)
     if args is None:
+        return False
+    try:
+        configured = config.getini("addopts")
+        if not isinstance(configured, (list, tuple)):
+            return False
+        before = [str(word) for word in configured] + shlex.split(os.environ.get("PYTEST_ADDOPTS", ""))
+    except Exception:  # noqa: BLE001 - whatever keeps them from being read, the answer is not counted
+        return False
+    if any(word == "--" or word.startswith("@") for word in before):
         return False
     optparser = getattr(getattr(config, "_parser", None), "optparser", None)
     actions = getattr(optparser, "_option_string_actions", None) or {}
