@@ -9,7 +9,9 @@ The CDK is imported inside the tests, after `app_module` has started jsii (see c
 
 from __future__ import annotations
 
+import copy
 import dataclasses
+import fnmatch
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -27,6 +29,8 @@ HOSTS = "Rhi-Hosts"
 # What stands for the deploying partition, region and account where a template names them.
 PSEUDO = {"AWS::Partition": "P", "AWS::Region": "R", "AWS::AccountId": "A"}
 HERE = "P:{service}:R:A"
+# The action that invokes a function, as IAM matches it: case aside.
+INVOKE = "lambda:invokefunction"
 ROUTES = ("AWS::Lambda::Permission", "AWS::Lambda::Url", "AWS::ElasticLoadBalancingV2::TargetGroup")
 
 
@@ -197,6 +201,26 @@ def test_the_role_holds_section_8_4_s_row_and_nothing_else(unparked: Stage) -> N
     assert "ssm:StartSession" not in actions
 
 
+def invocation_grants(template: dict[str, Any]) -> list[dict[str, Any]]:
+    """Each statement of an identity policy of `template` that allows an action `lambda:InvokeFunction`
+    matches, as IAM matches a wildcard, case and all, or that allows every action but some."""
+
+    def invokes(statement: dict[str, Any]) -> bool:
+        if "NotAction" in statement:
+            return not any(fnmatch.fnmatch(INVOKE, str(a).lower()) for a in as_list(statement["NotAction"]))
+        return any(fnmatch.fnmatch(INVOKE, str(a).lower()) for a in as_list(statement.get("Action", [])))
+
+    documents = []
+    for resource in template["Resources"].values():
+        properties = resource.get("Properties", {})
+        if resource["Type"] in ("AWS::IAM::Policy", "AWS::IAM::ManagedPolicy"):
+            documents.append(properties["PolicyDocument"])
+        if resource["Type"] == "AWS::IAM::Role":
+            documents.extend(p["PolicyDocument"] for p in properties.get("Policies", []))
+    return [s for d in documents for s in as_list(d["Statement"]) if s["Effect"] == "Allow" and invokes(s)]
+
+
+
 def test_no_route_and_no_permission_names_the_function(unparked: Stage) -> None:
     hosts = unparked.templates[HOSTS]
     function = unparked.logical_id(unparked.stage.hosts.issuer.function)
@@ -210,7 +234,19 @@ def test_no_route_and_no_permission_names_the_function(unparked: Stage) -> None:
     ]
     assert named == []
     assert of_type(hosts, "AWS::Lambda::Permission") == of_type(hosts, "AWS::Lambda::Url") == {}
-    assert "lambda:InvokeFunction" not in json.dumps(hosts)
+    # No role of the stack is granted to invoke a function.
+    assert invocation_grants(hosts) == []
+
+
+def test_a_denial_of_invocation_is_no_grant_and_an_allowance_is(unparked: Stage) -> None:
+    hosts = copy.deepcopy(unparked.templates[HOSTS])
+    statements = hosts["Resources"][unparked.logical_id(unparked.stage.hosts.issuer.role.node.find_child("DefaultPolicy"))][
+        "Properties"
+    ]["PolicyDocument"]["Statement"]
+    statements.append({"Effect": "Deny", "Action": "lambda:InvokeFunction", "Resource": "*"})
+    assert invocation_grants(hosts) == []
+    statements.append(allowed := {"Effect": "Allow", "Action": "Lambda:Invoke*", "Resource": "*"})
+    assert invocation_grants(hosts) == [allowed]
 
 
 def test_parked_keeps_the_log_group_alone_and_neither_stack_imports(stages: dict[bool, Stage]) -> None:

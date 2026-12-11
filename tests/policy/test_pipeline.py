@@ -1572,7 +1572,9 @@ def starts_an_instance(templates: Templates, path: str, role: str) -> bool:
     )
 
 
-def named_in_a_start(value: Any, path: str, templates: Templates, groups: list[tuple[str, str]]) -> str | None:
+def named_in_a_start(
+    value: Any, path: str, templates: Templates, groups: list[tuple[str, str]], depth: int = 0
+) -> str | None:
     """A resource of a statement of the template at `path`, as a pattern `overlaps` reads, for the
     admission of an image's execution role. A pseudo parameter of an ARN's field is `FIELD`. A
     reference to a security group of the app, or to its ID, in the template, through an import or
@@ -1581,10 +1583,11 @@ def named_in_a_start(value: Any, path: str, templates: Templates, groups: list[t
     which deployment chooses, is `*`. None when the resource cannot be read: a function other than
     these, an import of what no template of the app exports, a read of an output that no one stack
     of the app gives in the deploying region, or text that IAM or CloudFormation fills in, a policy
-    variable or a dynamic reference."""
+    variable or a dynamic reference, or outputs that read one another more deeply than
+    `resource_of_the_app` follows them."""
     if isinstance(value, str):
         return None if "$" in value or GROUP in value else value
-    if not isinstance(value, dict) or len(value) != 1:
+    if depth > 8 or not isinstance(value, dict) or len(value) != 1:
         return None
     ((function, argument),) = value.items()
 
@@ -1603,7 +1606,7 @@ def named_in_a_start(value: Any, path: str, templates: Templates, groups: list[t
         return referred(*argument) if all(isinstance(part, str) for part in argument) else None
     if function == "Fn::ImportValue" and isinstance(argument, str) and argument in (exports := exported(templates)):
         value, exporter = exports[argument]
-        return named_in_a_start(value, exporter, templates, groups)
+        return named_in_a_start(value, exporter, templates, groups, depth)
     if (
         function == "Fn::GetStackOutput"
         and isinstance(argument, dict)
@@ -1619,7 +1622,7 @@ def named_in_a_start(value: Any, path: str, templates: Templates, groups: list[t
             if stack_name(where) == argument["StackName"] and argument["OutputName"] in template.get("Outputs", {})
         ]
         if len(outputs) == 1 and isinstance(outputs[0][1], dict):
-            return named_in_a_start(outputs[0][1].get("Value"), outputs[0][0], templates, groups)
+            return named_in_a_start(outputs[0][1].get("Value"), outputs[0][0], templates, groups, depth + 1)
         return None
     if function == "Fn::Sub":
         # The text alone, or the text and the values it gives its own names.
@@ -1638,7 +1641,7 @@ def named_in_a_start(value: Any, path: str, templates: Templates, groups: list[t
             if name.startswith("!"):
                 return None
             if name in own:
-                named = named_in_a_start(own[name], path, templates, groups)
+                named = named_in_a_start(own[name], path, templates, groups, depth)
             else:
                 named = referred(name.partition(".")[0], name.partition(".")[2] or None)
             if named is None:
@@ -1646,7 +1649,7 @@ def named_in_a_start(value: Any, path: str, templates: Templates, groups: list[t
             read += named + piece
         return read
     if function == "Fn::Join" and isinstance(argument, list) and len(argument) == 2 and isinstance(argument[1], list):
-        parts = [named_in_a_start(part, path, templates, groups) for part in argument[1]]
+        parts = [named_in_a_start(part, path, templates, groups, depth) for part in argument[1]]
         if isinstance(argument[0], str) and "$" not in argument[0] and all(isinstance(part, str) for part in parts):
             return argument[0].join(part for part in parts if part is not None)
     return None
@@ -4189,6 +4192,7 @@ def test_admits_the_image_execution_role_only_for_a_build(given: dict[str, dict[
         pytest.param({"StackName": "elsewhere"}, False, id="an output of a stack the app does not hold"),
         pytest.param({"Region": "eu-west-1"}, False, id="an output of another region"),
         pytest.param({"RoleArn": "arn:aws:iam::123456789012:role/reader"}, False, id="an output read with a role"),
+        pytest.param({"OutputName": "Loop"}, False, id="an output that reads itself"),
     ],
 )
 def test_reads_the_build_subnet_through_an_output_of_a_stack_of_the_app(changed: dict[str, Any], admitted: bool) -> None:
@@ -4200,6 +4204,7 @@ def test_reads_the_build_subnet_through_an_output_of_a_stack_of_the_app(changed:
     given = a_build(a_group_s_arn(BUILD_ID), subnet)
     given["other.template.json"]["Resources"]["Subnet"] = {"Type": "AWS::EC2::Subnet", "Properties": {}}
     given["other.template.json"]["Outputs"]["Subnet"] = {"Value": {"Ref": "Subnet"}}
+    given["other.template.json"]["Outputs"]["Loop"] = {"Value": {"Fn::GetStackOutput": output}}
     read = named_in_a_start(subnet, "build.template.json", given, [])
     assert read == (f"arn:{FIELD}:ec2:{FIELD}:{FIELD}:subnet/*" if admitted else None)
     assert (promotion_breaches(given) == []) is admitted
