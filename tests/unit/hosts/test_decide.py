@@ -415,14 +415,24 @@ def test_a_row_that_names_no_instance_has_every_instance_of_its_launch() -> None
         instance("instance-2b", 2, InstanceState.SHUTTING_DOWN),
     )
     decision = decide(world((starting, ending), instances))
-    # The first launched is the launching row's; the other is named by no row. Every instance of
-    # the ending row is its own: terminated unless already going, and the row stays while one runs.
+    # The first launched is written to the launching row; the other stays the row's until a run
+    # reads the write. Every instance of the ending row is its own: terminated unless already
+    # going, and the row stays while one runs.
     assert decision == Decision(
         instance_writes=(write(starting, instances[0]),),
-        terminations=(
-            terminate("instance-1b", TerminationReason.NO_ROW),
-            terminate("instance-2a", TerminationReason.ENDING),
-        ),
+        terminations=(terminate("instance-2a", TerminationReason.ENDING),),
+    )
+    # The write read back: the other is named by no row.
+    written = dataclasses.replace(row(1, instance="instance-1a"), seat=2)
+    assert decide(world((written,), instances[:2])) == Decision(
+        enrolments=(request(written, HostAction.ENROL),),
+        terminations=(terminate("instance-1b", TerminationReason.NO_ROW),),
+    )
+    # The hosts API placed the other first, and the write lost its condition: the placed one stays.
+    placed = dataclasses.replace(written, instance_id="instance-1b")
+    assert decide(world((placed,), instances[:2])) == Decision(
+        enrolments=(request(placed, HostAction.ENROL),),
+        terminations=(terminate("instance-1a", TerminationReason.NO_ROW),),
     )
     going = dataclasses.replace(instances[2], state=InstanceState.TERMINATED)
     gone = decide(world((ending,), (going, instances[3])))
@@ -481,7 +491,13 @@ def test_an_instance_two_rows_of_one_launch_would_take_is_written_to_neither_nor
     placed = {"instance_id": shared.instance_id, "private_address": "10.0.0.1", "zone": "us-east-1a"}
     named = tuple(dataclasses.replace(r, **placed) for r in (ended, second))
     assert decide(world(named, (shared,), now=NOW + 5 * MINUTE)).terminations == ()
-    # Once the second ends too, the instance goes.
+    # The second timed out in this run: its end may be refused, by a write that made it ready, so
+    # the instance stays until a run reads the second ending.
+    timed_out = tuple(dataclasses.replace(r, created_at=NOW - 10 * MINUTE) for r in named)
+    decision = decide(world(timed_out, (shared,), now=NOW + 5 * MINUTE))
+    assert decision.ends == (end(timed_out[1], EndReason.READY_TIMEOUT, NOW + 5 * MINUTE),)
+    assert decision.terminations == ()
+    # Once the second is read ending too, the instance goes.
     both = (ended, dataclasses.replace(second, state=ENDING, ending_since=NOW))
     assert decide(world(both, (shared,), now=NOW + 5 * MINUTE)).terminations == (
         terminate("instance-shared", TerminationReason.ENDING),

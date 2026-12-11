@@ -33,13 +33,14 @@ An `ending` row whose instance EC2 does not list is deleted only at a complete r
 
 **A row's instance** is the one it names. A row that names none has every listed instance that
 carries its launch ID and that no other row names: each of them can end it, and none is terminated
-for want of a row. Only when the first launched of them is written to a `launching` row are the
-others named by no row. An instance any row names is never terminated for want of a row, whatever
+for want of a row. The first launched of them is written to a `launching` row, and the others are
+named by no row once a run reads the row naming it: a write is conditional, and the hosts API may
+have placed another of them first. An instance any row names is never terminated for want of a row, whatever
 the order of the rows. An instance that carries a row's launch ID and that another row names is
 not that row's to act on, and still a sighting of its launch: the row's instance is not absent.
 An instance is written to one row at most: the instances of a launch ID that several rows naming
-none carry are written to none of them. An `ending` row terminates no instance that a row staying `launching` or
-`ready` names or finds, and waits for it to go.
+none carry are written to none of them. An `ending` row terminates no instance that a row read `launching` or
+`ready` names or finds, even one this run ends, as the end may be refused; it waits for it to go.
 
 **One end, one reason.** Only a `launching` or `ready` row is ended, with the first reason of
 `EndReason`'s order, and gets no other rule of a row in that run. The rules of an instance hold
@@ -373,14 +374,15 @@ def decide(inputs: Inputs) -> Decision:
         found = instances_of(row)
         return found[0] if found and found[0].private_address is not None else None
 
-    # The instances a row that stays `launching` or `ready` holds: the one written to it in this run,
-    # or every one it names or finds. An `ending` row terminates none of them.
-    held: set[str] = set()
-    for row in inputs.rows:
-        if row.state is HostState.ENDING or reasons[(row.github_id, row.name)] is not None:
-            continue
-        found = to_write(row)
-        held.update([found.instance_id] if found is not None else (each.instance_id for each in instances_of(row)))
+    # The instances a row read `launching` or `ready` holds: every one it names or finds. An `ending`
+    # row terminates none of them. An end or a write of this run is conditional and may be refused,
+    # so neither lets an instance go before a later run reads the row it made.
+    held = {
+        each.instance_id
+        for row in inputs.rows
+        if row.state is not HostState.ENDING
+        for each in instances_of(row)
+    }
 
     for row in inputs.rows:
         instances = instances_of(row)
@@ -405,8 +407,9 @@ def decide(inputs: Inputs) -> Decision:
             if instances:
                 first = to_write(row)
                 if first is not None and first.private_address is not None:
-                    # The first launched is the row's; the others are named by no row.
-                    claimed = {first.instance_id}
+                    # The first launched is written to the row. The others are named by no row only
+                    # once a later run reads the row naming it: until then, the write may lose its
+                    # condition to another that placed one of them, and each stays the row's.
                     writes.append(
                         InstanceWrite(
                             row.github_id,
