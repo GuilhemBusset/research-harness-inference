@@ -37,8 +37,8 @@ the run wrote, with the stand-in `ssh`.
 
 The stand-in plugin takes its session, as AWS's does, from the variable its first argument names,
 and removes it. Its channel then answers: SSH's first line for an opening, the channel's close
-message for a refusal. A world can set either answer, or neither, apart from what the service
-would answer, and can have the host refuse the key of one `ssh` whatever its proxy gave
+message with no reason for a refusal. A world can set either answer, or neither, or a close with a
+reason, which is no refusal, apart from what the service would answer, and can have the host refuse the key of one `ssh` whatever its proxy gave
 (`World`'s `channel` and `drops`).
 
 The stand-in plugin writes first, as AWS's does, a line that names its session, and the stand-in
@@ -318,8 +318,8 @@ elif program == "session-manager-plugin":
     sys.stderr.write(world["plugin_errors"])
     # As AWS's plugin does, it first names the session on its output, whatever comes of it. Then
     # the channel answers: SSH's first line when it opened, its close message when the service
-    # closed it, or, from a world that says so for the plugin started so many times before,
-    # neither, an error of the plugin's own.
+    # closed it, or, from a world that says so for the plugin started so many times before, a
+    # close with a reason (the host's port, after the channel's handshake) or an error of its own.
     sys.stdout.write("\nStarting session with SessionId: " + session["SessionId"] + "\n")
     before = sum(line["by"] == program for line in lines_of()) - 1
     answer = world["channel"][before] if before < len(world["channel"]) else None
@@ -329,6 +329,8 @@ elif program == "session-manager-plugin":
         sys.stdout.write("SSH-2.0-a-stand-in\r\n")
     elif answer == "refused":
         sys.stdout.write("\n\nExiting session with sessionId: " + session["SessionId"] + ".\n\n")
+    elif answer == "reason":
+        sys.stdout.write("\n\nSessionId: " + session["SessionId"] + " : the host's port is not open\n\n")
     else:
         sys.stdout.write("Cannot perform start session: a stand-in's error\n")
 else:
@@ -798,14 +800,14 @@ def test_the_proxy_gives_ssh_only_what_follows_ssh_s_first_line(size: int) -> No
     assert given(b"\nStarting session with SessionId: " + SESSION["SessionId"].encode() + b"\nSSH is next\n" + ssh) == ssh
     assert given(ssh) == ssh
     # A plugin that never comes as far as SSH gives nothing. Each line it dropped is heard whole,
-    # in whatever parts it came, and only the channel's close message for the session it was
-    # given is a refusal.
+    # in whatever parts it came, and only the channel's close message with no reason, for the
+    # session it was given, is a refusal: a reason may be a failure after the channel opened.
     named = SESSION["SessionId"].encode()
     closed = b"\nStarting session with SessionId: %s\n\n\nExiting session with sessionId: %s.\n\n" % (named, named)
     assert given(closed + b"SS") == b""
     assert heard == [b"", b"Starting session with SessionId: " + named, b"", b"", heard[4], b""]
     assert [s13_hand_off.closes(line, SESSION["SessionId"]) for line in heard] == [False] * 4 + [True, False]
-    assert s13_hand_off.closes(b"SessionId: " + named + b" : the channel's words\r", SESSION["SessionId"])
+    assert not s13_hand_off.closes(b"SessionId: " + named + b" : the host's port is not open\r", SESSION["SessionId"])
     assert not s13_hand_off.closes(heard[4], a_session(1)["SessionId"])
     assert not s13_hand_off.closes(b"Cannot perform start session: an error", SESSION["SessionId"])
     assert given(b"") == b""
@@ -998,7 +1000,9 @@ OPENINGS = {"opens_another_session": 0, "opens_an_ended_session": 1, "opens_a_se
 
 
 @pytest.mark.parametrize("name", list(OPENINGS))
-@pytest.mark.parametrize(("answer", "row"), [("opened", True), ("refused", False), ("neither", None)])
+@pytest.mark.parametrize(
+    ("answer", "row"), [("opened", True), ("refused", False), ("reason", None), ("neither", None)]
+)
 def test_an_opening_is_read_from_the_channel(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1019,9 +1023,27 @@ def test_an_opening_is_read_from_the_channel(
     (last,) = [line for line in printed if line.startswith("connect: ")][at:]
     assert last.startswith("connect: key_refused" if answer == "opened" else "connect: not_connected")
     # The row is the channel's answer: true for an opening, false for a refusal, and none for a
-    # plugin that gave neither, which leaves the case not tried.
+    # plugin that gave neither, a close with a reason among them, which leaves the case not tried.
     assert values(tried.rows, name, "form") == ({} if row is None else {(FORM_OF[name],): row})
     assert (f"{name}: {s13_hand_off.NOT_TRIED}" in printed) is (row is None)
+
+
+def test_no_program_the_script_asks_is_given_a_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Whatever the script was started with, the programs whose versions it reads are started
+    # without the session's variable, as `ssh` is when it connects.
+    monkeypatch.setenv(hosts_fixture.SESSION_VARIABLE, hosts_fixture.session_of(SESSION))
+    programs, marker = tmp_path / "programs", tmp_path / "given"
+    programs.mkdir()
+    for name, flag, said in (("ssh", "-V", OPENSSH["linux"] + '" >&2'), (hosts_fixture.PLUGIN, "--version", '1.2.896.0"')):
+        found = programs / name
+        found.write_text(
+            f'#!/bin/sh\n[ "$1" = {flag} ] || exit 1\n'
+            f'echo "{name}=${{{hosts_fixture.SESSION_VARIABLE}+present}}" >> "{marker}"\necho "{said}\n'
+        )
+        found.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{programs}{os.pathsep}{os.environ['PATH']}")
+    assert s13_hand_off.versions("linux") == {"plugin": "1.2.896.0", "openssh": "9.6p1"}
+    assert sorted(marker.read_text().split()) == sorted(f"{name}=" for name in ("ssh", hosts_fixture.PLUGIN))
 
 
 def test_the_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -111,15 +111,20 @@ connection the script gave a session reads it from the lines the plugin writes (
 - an opening is SSH's first line, the one that begins with `SSH-`, coming from the plugin: only a
   data channel that opened carries the host's bytes. It is read before `ssh` is given a byte of
   it, so an `ssh` that fails after, its key refused, say, changes nothing of it;
-- a refusal is the channel's close message for that session, before SSH's first line: the line
-  the plugin writes when the service closes the data channel, `CHANNEL_CLOSED` or
-  `CHANNEL_CLOSED_WITH` with the session's ID (`closes`; `datachannel/streaming.go` at the
-  pinned release, E37);
+- a refusal is the channel's close message for that session with no words after it, before
+  SSH's first line: `CHANNEL_CLOSED`, the line the plugin writes when the service closes the
+  data channel and gives no reason, the session's ID in it (`closes`; `datachannel/streaming.go`
+  at the pinned release, E37). The service closed the session's channel before a byte of the
+  host came through it, with nothing of the host's side to say: the session gave the plugin
+  nothing;
 - anything else is neither: a plugin that ended without one of those two, and so one that only
   named the session, wrote its own error (`Cannot perform start session`, which it also writes
-  for a failure after the channel opened), or was ended by a signal. At the pinned release, a
-  plugin whose opening the service refused at the websocket's upgrade writes that only to its own
-  log, which a run keeps off, tries again and then waits: that is neither too.
+  for a failure after the channel opened), or was ended by a signal. So is the close message
+  with words after it, `SessionId: <ID> : <words>`: at the pinned release the plugin writes it
+  for whatever reason the close carries, the agent's failure to reach the host's port after the
+  channel's handshake among them, so it says nothing of whether the channel opened. A plugin
+  whose opening the service refused at the websocket's upgrade writes that only to its own log,
+  which a run keeps off, tries again and then waits: that is neither too.
 
 The proxy writes the first answer it reads, one word, `opened` or `refused`, to a file beside the
 connection's hand-off file, for the owner alone (`channel_file`), and nothing when it reads
@@ -394,10 +399,10 @@ SSH_START = b"SSH-"
 RELAY_BYTES = 1 << 16
 # The most of a line of the plugin's own that the proxy reads before it drops it.
 LINE_BYTES = 1 << 12
-# What the plugin writes when the service closes a session's data channel, with or without the
-# channel's own words after it, the session's ID in place of `%s` (E37).
+# What the plugin writes when the service closes a session's data channel and gives no reason,
+# the session's ID in place of `%s` (E37). With a reason, it writes `SessionId: <ID> : <reason>`
+# instead, which is no refusal (the module's docstring).
 CHANNEL_CLOSED = b"Exiting session with sessionId: %s."
-CHANNEL_CLOSED_WITH = b"SessionId: %s : "
 # The name of the file of the channel's answer: the hand-off file's, and this.
 CHANNEL_SUFFIX = ".channel"
 # How often a rename over a file, or the removal of one, is tried while Windows refuses it because
@@ -510,6 +515,7 @@ def make_key_pair(private: Path, platform: str = sys.platform) -> str:
         capture_output=True,
         timeout=hosts_fixture.KEYGEN_TIMEOUT,
         check=True,
+        env=ssh_environment(os.environ),
     )
     return Path(f"{private}.pub").read_text(encoding="ascii").strip()
 
@@ -814,11 +820,12 @@ def channel_file(hand_off: Path) -> Path:
 
 def closes(line: bytes, session: str) -> bool:
     """Whether a line the plugin wrote before SSH's first is the channel's close message for
-    `session`: what the plugin writes when the service closes the data channel, `CHANNEL_CLOSED`
-    or `CHANNEL_CLOSED_WITH`, the session's ID in it (`datachannel/streaming.go` at the pinned
-    release, E37)."""
+    `session` with no reason: what the plugin writes when the service closes the data channel and
+    gives none, `CHANNEL_CLOSED`, the session's ID in it (`datachannel/streaming.go` at the pinned
+    release, E37). A close with a reason is not one: its reason may be a failure after the
+    channel opened."""
     named, text = session.encode(), line.rstrip(b"\r")
-    return text == CHANNEL_CLOSED % named or text.startswith(CHANNEL_CLOSED_WITH % named)
+    return text == CHANNEL_CLOSED % named
 
 
 @dataclass
@@ -1741,6 +1748,8 @@ def versions(platform: str = sys.platform, plugin: str | None = None) -> dict[st
                 text=True,
                 timeout=hosts_fixture.PLUGIN_TIMEOUT,
                 check=False,
+                # No program the script asks is given a session, whatever the script was started with.
+                env=ssh_environment(os.environ),
             )
         except (OSError, subprocess.SubprocessError, UnicodeError):
             return None
