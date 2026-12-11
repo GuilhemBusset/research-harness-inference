@@ -219,3 +219,36 @@ def test_a_third_seat_leaves_the_first_two_under_their_logical_ids(app_module: M
     assert len(two) == 4
     assert len(three) == 6
     assert {name: three.get(name) for name in two} == two
+
+
+def test_renaming_the_table_s_construct_breaks_the_stateful_record(
+    app_module: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The hosts table is recorded under its logical ID: built under another construct ID, the
+    stateful invariant of `tests/policy/` finds the new table unrecorded and the recorded one gone."""
+    import importlib.util
+
+    import aws_cdk as cdk
+
+    from rhi.hosts import table
+    from rhi.stage import EndpointStage
+
+    spec = importlib.util.spec_from_file_location("stateful", REPO / "tests" / "policy" / "test_stateful_resources.py")
+    assert spec is not None and spec.loader is not None
+    stateful = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(stateful)
+
+    built = table.protected_table
+    monkeypatch.setattr(table, "protected_table", lambda scope, _, schema: built(scope, "HostEntries", schema))
+    context = json.loads((REPO / "cdk.json").read_text(encoding="utf-8"))["context"] | {"aws:cdk:bundling-stacks": []}
+    app = cdk.App(outdir=str(tmp_path), context=context, analytics_reporting=False)
+    EndpointStage(app, "Rhi", config=config.load({"RHI_CONFIG": "example"}))
+    stacks = stateful.stage_stacks(app.synth())
+    (renamed,) = [name for name, r in stacks[HOSTS]["Resources"].items() if r["Type"] == TABLE]
+    record = stateful.read_record(stateful.RECORD)
+    (recorded,) = record[HOSTS]
+    assert renamed != recorded
+    assert stateful.violations(stacks, record) == [
+        (HOSTS, renamed, stateful.NOT_RECORDED),
+        (HOSTS, recorded, stateful.NO_LONGER_HELD),
+    ]
