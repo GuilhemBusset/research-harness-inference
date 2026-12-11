@@ -201,21 +201,55 @@ def test_the_role_holds_section_8_4_s_row_and_nothing_else(unparked: Stage) -> N
     assert "ssm:StartSession" not in actions
 
 
-def invocation_grants(template: dict[str, Any]) -> list[dict[str, Any]]:
-    """Each statement of an identity policy of `template` that allows an action `lambda:InvokeFunction`
-    matches, as IAM matches a wildcard, case and all, or that allows every action but some."""
+# The identity policies a template can hold: a resource that is a policy, and one that embeds its own.
+POLICIES = ("AWS::IAM::Policy", "AWS::IAM::ManagedPolicy", "AWS::IAM::RolePolicy", "AWS::IAM::UserPolicy", "AWS::IAM::GroupPolicy")
+EMBEDDING = ("AWS::IAM::Role", "AWS::IAM::User", "AWS::IAM::Group")
+# The function's name as a resource pattern meets it: its physical name is the deployment's, so only
+# a wildcard matches it.
+UNKNOWN_NAME = "\0function"
+
+
+def invocation_grants(template: dict[str, Any], function: str) -> list[dict[str, Any]]:
+    """Each statement of an identity policy of `template` that allows invoking the function of the
+    logical ID `function`: an action `lambda:InvokeFunction` matches, as IAM matches a wildcard, case
+    aside, or every action but some; and a resource that names the function, by a reference to it or
+    by a pattern its ARN, or a version's, matches, case and all. A form of a resource this cannot
+    read counts as naming it."""
+    arn = "arn:" + HERE.format(service="lambda") + ":function:" + UNKNOWN_NAME
+    targets = (arn, arn + ":\0qualifier")
+
+    def text(value: Any) -> str:
+        if isinstance(value, str):
+            return value
+        if isinstance(value, dict) and len(value) == 1:
+            ((intrinsic, argument),) = value.items()
+            if intrinsic == "Ref":
+                return PSEUDO.get(argument, UNKNOWN_NAME if argument == function else f"<{argument}>")
+            if intrinsic == "Fn::GetAtt":
+                name, attribute = argument if isinstance(argument, list) else argument.split(".", 1)
+                return arn if (name, attribute) == (function, "Arn") else f"<{name}.{attribute}>"
+            if intrinsic == "Fn::Join":
+                return argument[0].join(text(part) for part in argument[1])
+        return "*"
+
+    def matches(patterns: Any) -> bool:
+        return any(fnmatch.fnmatchcase(t, text(p)) for p in as_list(patterns) for t in targets)
 
     def invokes(statement: dict[str, Any]) -> bool:
         if "NotAction" in statement:
-            return not any(fnmatch.fnmatch(INVOKE, str(a).lower()) for a in as_list(statement["NotAction"]))
-        return any(fnmatch.fnmatch(INVOKE, str(a).lower()) for a in as_list(statement.get("Action", [])))
+            action = not any(fnmatch.fnmatch(INVOKE, str(a).lower()) for a in as_list(statement["NotAction"]))
+        else:
+            action = any(fnmatch.fnmatch(INVOKE, str(a).lower()) for a in as_list(statement.get("Action", [])))
+        if "NotResource" in statement:
+            return action and not matches(statement["NotResource"])
+        return action and matches(statement.get("Resource", []))
 
     documents = []
     for resource in template["Resources"].values():
         properties = resource.get("Properties", {})
-        if resource["Type"] in ("AWS::IAM::Policy", "AWS::IAM::ManagedPolicy"):
+        if resource["Type"] in POLICIES:
             documents.append(properties["PolicyDocument"])
-        if resource["Type"] == "AWS::IAM::Role":
+        if resource["Type"] in EMBEDDING:
             documents.extend(p["PolicyDocument"] for p in properties.get("Policies", []))
     return [s for d in documents for s in as_list(d["Statement"]) if s["Effect"] == "Allow" and invokes(s)]
 
@@ -234,19 +268,44 @@ def test_no_route_and_no_permission_names_the_function(unparked: Stage) -> None:
     ]
     assert named == []
     assert of_type(hosts, "AWS::Lambda::Permission") == of_type(hosts, "AWS::Lambda::Url") == {}
-    # No role of the stack is granted to invoke a function.
-    assert invocation_grants(hosts) == []
+    # No role of the stack is granted to invoke it.
+    assert invocation_grants(hosts, function) == []
 
 
-def test_a_denial_of_invocation_is_no_grant_and_an_allowance_is(unparked: Stage) -> None:
+def test_a_grant_counts_when_it_allows_invoking_the_function_in_any_policy(unparked: Stage) -> None:
     hosts = copy.deepcopy(unparked.templates[HOSTS])
-    statements = hosts["Resources"][unparked.logical_id(unparked.stage.hosts.issuer.role.node.find_child("DefaultPolicy"))][
+    resources = hosts["Resources"]
+    function = unparked.logical_id(unparked.stage.hosts.issuer.function)
+    statements = resources[unparked.logical_id(unparked.stage.hosts.issuer.role.node.find_child("DefaultPolicy"))][
         "Properties"
     ]["PolicyDocument"]["Statement"]
-    statements.append({"Effect": "Deny", "Action": "lambda:InvokeFunction", "Resource": "*"})
-    assert invocation_grants(hosts) == []
-    statements.append(allowed := {"Effect": "Allow", "Action": "Lambda:Invoke*", "Resource": "*"})
-    assert invocation_grants(hosts) == [allowed]
+    # A denial, and an allowance of another function only, by its reference, name or pattern.
+    resources["Other"] = copy.deepcopy(resources[function])
+    lambdas = "arn:${AWS::Partition}:lambda:*:*:function:"
+    statements += [
+        {"Effect": "Deny", "Action": "lambda:InvokeFunction", "Resource": "*"},
+        {"Effect": "Allow", "Action": "lambda:InvokeFunction", "Resource": {"Fn::GetAtt": ["Other", "Arn"]}},
+        {
+            "Effect": "Allow",
+            "Action": "lambda:InvokeFunction",
+            "Resource": {"Fn::Join": ["", ["arn:", {"Ref": "AWS::Partition"}, ":lambda:*:*:function:other*"]]},
+        },
+        {"Effect": "Allow", "Action": "lambda:InvokeFunction", "NotResource": "*"},
+    ]
+    assert invocation_grants(hosts, function) == []
+    # An allowance that reaches the function, from a policy of any kind.
+    allowed = [
+        {"Effect": "Allow", "Action": "Lambda:Invoke*", "Resource": "*"},
+        {"Effect": "Allow", "Action": "lambda:InvokeFunction", "Resource": {"Fn::GetAtt": [function, "Arn"]}},
+        {"Effect": "Allow", "NotAction": "s3:*", "Resource": {"Fn::Join": ["", [{"Fn::GetAtt": [function, "Arn"]}, ":*"]]}},
+        {"Effect": "Allow", "Action": "lambda:InvokeFunction", "NotResource": {"Fn::GetAtt": ["Other", "Arn"]}},
+        {"Effect": "Allow", "Action": "lambda:InvokeFunction", "Resource": {"Fn::Sub": lambdas + "*"}},
+    ]
+    resources["RolePolicy"] = {
+        "Type": "AWS::IAM::RolePolicy",
+        "Properties": {"RoleName": "example", "PolicyName": "example", "PolicyDocument": {"Statement": allowed}},
+    }
+    assert invocation_grants(hosts, function) == allowed
 
 
 def test_parked_keeps_the_log_group_alone_and_neither_stack_imports(stages: dict[bool, Stage]) -> None:
