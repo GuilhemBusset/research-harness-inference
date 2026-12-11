@@ -89,76 +89,58 @@ attempts the opening unsigned.
   document of the connection, and `ssmmessages:OpenDataChannel`, and nothing else
   (`session_policy`). The proxy starts the session with those credentials, and the plugin with
   them as its three variables, with no other variable whose name begins with `AWS_` but the
-  session's own and without the switch: credentials `session`. Each assumption has a role session name of its own, made at
-  random: the role allows a data channel to the caller that started the session, and that name is
-  part of who a caller is.
+  session's own, and without the switch: credentials `session`. Each assumption has a role session
+  name of its own, made at random: the role allows a data channel to the caller that started the
+  session, and that name is part of who a caller is.
 
 **The session reaches the plugin in its environment alone** (sections 6.1, step 4, and 6.2). The
 proxy starts the plugin with the session's ID, address and token as the value of the variable
 `AWS_SSM_START_SESSION_RESPONSE` (`hosts_fixture.SESSION_VARIABLE`, `hosts_fixture.session_of`),
 in the environment it gives the plugin and in no other, and with that variable's name as the
-plugin's first argument, its region and `StartSession` after it. The plugin reads the variable and
-then removes it (E37). A command line is never where a session goes: any user of the machine can
-read every process's command line. So the session is on no command line, and the variable is in
-no environment but the plugin's: the script removes it from its own environment as it starts
-(`main`), so that whatever it was started with no program it starts, `git` among them, is given
-one; `ssh` and `scp` are started without it (`ssh_environment`), and so is the proxy they start,
-which puts it in the plugin's environment alone (`plugin_environment`), never in its own.
+plugin's first argument, its region and `StartSession` after it, as the AWS CLI starts it. The
+plugin reads the variable and then removes it (E37). A command line is never where a session goes:
+any user of the machine can read every process's command line, while a process's environment is
+its user's. So the session is on no command line, and the variable is in no environment but the
+plugin's: the script removes it from its own environment as it starts (`main`), so that whatever
+it was started with, no program it starts is given one; `ssh` and `scp` are started without it
+(`ssh_environment`), and so is the proxy they start, which puts it in the plugin's environment
+alone (`plugin_environment`), never in its own.
 
-**What opens.** Whether the plugin opened a session's data channel is read from the channel, as the
-plugin writes its answer, never from what `ssh` did after (section 12, row S13). The proxy of a
-connection the script gave a session reads it from the lines the plugin writes (`Answer`):
+**What opens** (section 12, row S13). The three cases that give a session's data channel to be
+opened, `opens_another_session`, `opens_an_ended_session` and `opens_a_session_it_did_not_start`,
+are read from the channel itself, never from the plugin's output nor from what `ssh` did. At the
+pinned release the plugin writes nothing when the channel's handshake completes, and the same line
+for a close with no reason whether or not the channel opened (`datachannel/streaming.go`, E37):
+nothing it prints, its status or what it read of its input tells a silent opening from a refusal.
+So for these three the script does not start the plugin: its own WebSocket client, written on the
+standard library (`open_channel`), opens the case's stream address as the plugin would, and sends,
+as the plugin does, the one text message that asks to open the data channel, the plugin's
+`OpenDataChannelInput` with the case's token (`opening_request`). An address with no query
+signature, the session of form 2, is opened with the upgrade's headers signed for `SERVICE` with
+the connect role's credentials, as the plugin started with them signs it (`signed_headers`); an
+address that carries a query signature is opened as it is. Then:
 
-- an opening is SSH's first line, the one that begins with `SSH-`, coming from the plugin: only a
-  data channel that opened carries the host's bytes. It is read before `ssh` is given a byte of
-  it, so an `ssh` that fails after, its key refused, say, changes nothing of it. So is a plugin
-  that took bytes of its input, which `ssh` gives it from the start, its own first line: at the
-  pinned release the plugin reads its input only once the channel's handshake completed
-  (`portsession/standardstreamforwarding.go`, after `session/session.go` has waited for the
-  session's type, E37), so the channel opened, whatever the plugin wrote after. The proxy reads
-  what waits unread on its input, which it shares with the plugin and never reads itself, when the
-  plugin names the session and again once it ended (`waiting`, `Answer.settle`);
-- a refusal is the channel's close message for that session with no words after it,
-  `CHANNEL_CLOSED`, the line the plugin writes when the service closes the data channel and gives
-  no reason, the session's ID in it (`closes`; `datachannel/streaming.go` at the pinned release,
-  E37), coming right after the line the plugin writes before it opens the channel, the one that
-  names the session (`NAMED`, `session/session.go`), with nothing between but the two empty lines
-  the close message itself begins with, from a plugin that ended with every byte its input held
-  as it named the session still unread. The close alone is not one: the plugin writes nothing
-  when the handshake completes, and that same close when a channel that opened closes before the
-  host's first byte; but a plugin whose handshake completed reads its input, and this one read
-  none of it. The service closed the session's channel before its handshake: the session gave the
-  plugin nothing. The one close this misreads is one that reaches the plugin in the instant after
-  its handshake completed and before its next step read its input;
-- anything else is neither: a plugin that ended without one of those, and so one that only named
-  the session, wrote its own error (`Cannot perform start session`, which it also writes for a
-  failure after the channel opened), or was ended by a signal, with its input untaken. So is the
-  close with no reason when the input held nothing as the plugin named the session, or held more
-  when it ended, and on a system that cannot say what waits on it (Windows). So is the close
-  message with words after it, `SessionId: <ID> : <words>`: at the pinned release the plugin
-  writes it for whatever reason the close carries, the agent's failure to reach the host's port
-  after the channel's handshake among them, so it says nothing of whether the channel opened. So
-  is the close with no reason when any other line came between the line that names the session
-  and it: the plugin writes that close whatever the channel carried before, and a host may send
-  lines before SSH's first (RFC 4253, section 4.2), which the proxy cannot tell from the plugin's
-  own, so the channel may have opened. Once the plugin has written a close message or its error
-  (`ends`), nothing it writes after is an answer, and `ssh` is given none of it: the words of a
-  reason or of an error may run over several lines, and a line of them that begins with `SSH-`
-  is not the host's. A plugin whose opening the service refused at the websocket's upgrade writes
-  that only to its own log, which a run keeps off, tries again and then waits: that is neither
-  too.
+- an opening is a data message from the service on that channel, any binary frame that comes after
+  the request: the agent's handshake request is the first the plugin expects, and no handshake
+  completes without it;
+- a refusal is the upgrade refused, an HTTP status other than 101, or a close frame from the
+  service before any data message;
+- anything else within `CHANNEL_SECONDS` seconds, a timeout, a network error, an answer to the
+  upgrade the client cannot check or a frame it cannot read, is no answer: the case is not tried,
+  and has no row.
 
-The proxy writes the first answer it reads, one word, `opened` or `refused`, to a file beside the
-connection's hand-off file, for the owner alone (`channel_file`), and nothing when it reads
-neither; the script reads that word once `ssh` has ended, and removes the file. The file holds
-nothing of the session.
+The client sends nothing else on the channel: it never answers the handshake, so the session
+carries no data, and it closes the connection as soon as it has its answer. It keeps the token in
+memory only and nothing of what the service wrote. A refusal of form 1 still counts only while the
+address's signature is valid (`Cases._still_signed`). `connects` and the cases after it are read
+through the plugin and `ssh`, as below.
 
 **What is printed** (sections 6.2 and 10). Session material in any form is never printed, logged
 or recorded: a session's ID, address and token, the signed address, the credentials of form 2 and
 the made-up ones. It lives in the memory of the script's processes, in the plugin's environment
-and in no command line (above), and, between the script and its proxy, in the connection's
+and on no command line (above), and, between the script and its proxy, in the connection's
 hand-off file, which only the owner can read (mode 0600, in the module's temporary folder of mode
-0700). The file of the channel's answer beside it holds one word and nothing of the session. The script removes
+0700). The script removes
 that file when the connection has ended, and the folder when it ends. A run starts only on a
 machine whose plugin has no logging configuration (above). What the plugin writes reaches only
 `ssh`, and of what it writes to its output only SSH's own lines and bytes do; the proxy points
@@ -198,16 +180,14 @@ and a connection that did not come that far leaves the case not tried. An outcom
 connection that was tried (`Run.attempt`): when `ssh` was not started, because a key pair, a file
 or the role's credentials could not be made, the case is not tried.
 
-For the three cases that give the plugin a session it should not open (`opens_another_session`,
+For the three cases that give a session it should not open (`opens_another_session`,
 `opens_an_ended_session`, `opens_a_session_it_did_not_start`), the script starts the session
-itself, with the owner's credentials, and the connection's hand-off file carries it: the proxy
-then starts none, and its three other steps are as for any connection. These cases ask what the
-plugin opens, and are read from the channel's answer (above), never from the outcome of `ssh`: an
-opening is true, a refusal false, whatever `ssh` did after. Each needs a plugin that was started:
-a proxy that failed before it, or that the system could not start the plugin for, leaves the
-known-hosts file with no entry (`take_back`), and the case not tried. So does a channel that gave
-neither answer, and, for the two of form 1, a refusal that came once the address's signature had
-ended.
+itself, with the owner's credentials, and reads whether its data channel opens with its own client
+(above), with the address and the token the case gives and, for form 2, the connect role's
+credentials (`Run.opens`): no proxy, no plugin and no `ssh` is started for that reading. The first
+connection of `opens_an_ended_session`, the one whose session then ends, is an `ssh` through the
+proxy as any other. A reading that gives neither an opening nor a refusal leaves the case not
+tried; so does, for the two of form 1, a refusal that came once the address's signature had ended.
 
 The cases from `refuses_a_wrong_host_key` on connect as the first `connects` row of forms 1 and 2
 that was true did: with none, they are not tried. `scp` runs with the options of `ssh` and the
@@ -313,6 +293,7 @@ editor, the alias, what to do, the question, `EDITOR_HELD` and `EDITOR_LEFT`.
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import hashlib
 import json
@@ -325,19 +306,23 @@ import shlex
 import shutil
 import signal
 import socket
+import ssl
 import string
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import uuid
 import warnings
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
+from urllib.parse import parse_qs, urlsplit
 
-from botocore.auth import SigV4QueryAuth
+from botocore.auth import SigV4Auth, SigV4QueryAuth
 from botocore.awsrequest import AWSRequest
 from botocore.credentials import Credentials as SdkCredentials
 
@@ -419,24 +404,26 @@ WINDOWS_NULL = "NUL"
 # SSH's. And the bytes the proxy reads of the plugin's output at a time.
 SSH_START = b"SSH-"
 RELAY_BYTES = 1 << 16
-# The most of a line of the plugin's own that the proxy reads before it drops it.
-LINE_BYTES = 1 << 12
-# What the plugin writes when the service closes a session's data channel and gives no reason,
-# the session's ID in place of `%s` (E37). With a reason, it writes `SessionId: <ID> : <reason>`
-# instead, which is no refusal (the module's docstring).
-CHANNEL_CLOSED = b"Exiting session with sessionId: %s."
-# The line that names the session, which the plugin writes before it opens the data channel, and
-# the lines the close message itself begins with: a refusal is that close coming right after the
-# line that names the session, with these and nothing else between, while the plugin has taken
-# nothing of its input (the module's docstring).
-NAMED = b"Starting session with SessionId: %s"
-CLOSE_LEADS = [b"", b""]
-# How the close message with a reason begins, the session's ID in place of `%s`, and how the
-# plugin's own error begins (E37): after either, nothing the plugin writes is an answer.
-CLOSED_WITH_REASON = b"SessionId: %s : "
-PLUGIN_ERROR = b"Cannot perform start session"
-# The name of the file of the channel's answer: the hand-off file's, and this.
-CHANNEL_SUFFIX = ".channel"
+
+# The script's own WebSocket client, which reads whether a session's data channel opens (the
+# module's docstring, "What opens"). The most seconds it waits for the channel's answer, from its
+# dial to the first frame that answers: anything else within them is no answer.
+CHANNEL_SECONDS = 30
+# The scheme and the port of a stream address, and the query parameter of a SigV4 query signature.
+WSS, TLS_PORT = "wss", 443
+QUERY_SIGNATURE = "X-Amz-Signature"
+# The upgrade's answer (RFC 6455, section 4): the status of a switch, the GUID of its accept value,
+# the end of its head and the most bytes the client reads of a head.
+SWITCHING = 101
+WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+HTTP_END = b"\r\n\r\n"
+HEAD_BYTES = 1 << 14
+# The opcodes of RFC 6455, section 5.2, and the most bytes the client reads past of a frame that
+# answers nothing.
+CONTINUATION, TEXT, BINARY, CLOSE, PING, PONG = 0x0, 0x1, 0x2, 0x8, 0x9, 0xA
+FRAME_BYTES = 1 << 20
+# The schema version of the plugin's `OpenDataChannelInput` at the pinned release (E37).
+OPENING_SCHEMA = "1.0"
 # How often a rename over a file, or the removal of one, is tried while Windows refuses it because
 # another program holds the file open, and the seconds between two tries. A removal that Windows
 # still refuses then is tried on, every `HELD_OPEN_WAIT` seconds, until the file is let go.
@@ -810,27 +797,17 @@ def hand(
     return command, environment
 
 
-def relayed(read: Callable[[int], bytes], heard: Callable[[bytes], object] = lambda _line: None) -> Iterator[bytes]:
+def relayed(read: Callable[[int], bytes]) -> Iterator[bytes]:
     """What the plugin writes, as `read` gives it, from SSH's first line on: the first line that
     begins with `SSH_START`, and every byte after it. The lines before it are the plugin's own,
-    the session's ID among them, and are dropped; so is everything, when no such line comes.
-    Each line dropped is given to `heard` once its end has come, without it and cut to
-    `LINE_BYTES`, before anything after it is given. When `heard` answers true, the plugin is
-    ending with words of its own: everything after that line is dropped too, read to its end, a
-    line among them that begins like SSH's included."""
-    held, line = b"", None  # `line`: what came of a line that is not SSH's, whose end has not come
+    the session's ID among them, and are dropped; so is everything, when no such line comes."""
+    held, inside = b"", False  # `inside`: in a line that is not SSH's, whose end has not come
     while more := read(RELAY_BYTES):
         held += more
         while held:
-            if line is not None:
-                part, ended, held = held.partition(b"\n")
-                line = (line + part)[:LINE_BYTES]
-                if ended:
-                    if heard(line):
-                        while read(RELAY_BYTES):
-                            pass
-                        return
-                    line = None
+            if inside:
+                _, ended, held = held.partition(b"\n")
+                inside = not ended
             elif held.startswith(SSH_START):
                 yield held
                 while more := read(RELAY_BYTES):
@@ -839,132 +816,15 @@ def relayed(read: Callable[[int], bytes], heard: Callable[[bytes], object] = lam
             elif SSH_START.startswith(held):
                 break  # too few bytes to tell
             else:
-                line = b""
+                inside = True
 
 
-class Channel(StrEnum):
-    """The plugin's or the channel's own answer to the opening of a session's data channel."""
-
-    OPENED = "opened"
-    REFUSED = "refused"
-
-
-def channel_file(hand_off: Path) -> Path:
-    """Where the proxy of a connection that was given a session writes the channel's answer,
-    beside the hand-off file, for the owner alone: one word of `Channel`, or no file."""
-    return hand_off.with_name(f"{hand_off.name}{CHANNEL_SUFFIX}")
-
-
-def closes(line: bytes, session: str) -> bool:
-    """Whether a line the plugin wrote before SSH's first is the channel's close message for
-    `session` with no reason: what the plugin writes when the service closes the data channel and
-    gives none, `CHANNEL_CLOSED`, the session's ID in it (`datachannel/streaming.go` at the pinned
-    release, E37). A close with a reason is not one: its reason may be a failure after the
-    channel opened."""
-    named, text = session.encode(), line.rstrip(b"\r")
-    return text == CHANNEL_CLOSED % named
-
-
-def ends(line: bytes, session: str) -> bool:
-    """Whether a line the plugin wrote before SSH's first begins the close message for `session`
-    with a reason, or the plugin's own error: what the plugin writes as it ends, whose words may
-    run over several lines, so that nothing it writes after is an answer of the channel's."""
-    return line.startswith((CLOSED_WITH_REASON % session.encode(), PLUGIN_ERROR))
-
-
-def waiting(descriptor: int = 0) -> int | None:
-    """How many bytes wait unread on `descriptor`, the proxy's input, which it shares with the
-    plugin and never reads itself; None where the system cannot say (Windows)."""
-    if sys.platform == "win32":
-        return None
-    # Neither module is on Windows.
-    import fcntl
-    import termios
-
-    try:
-        return int.from_bytes(fcntl.ioctl(descriptor, termios.FIONREAD, bytes(4)), sys.byteorder, signed=True)
-    except OSError:
-        return None
-
-
-@dataclass
-class Answer:
-    """The channel's answer for one connection, `session` its session's ID, as the proxy reads it:
-    the first of an opening and a refusal it reads is written once to `path` (`tell`), when the
-    script gave the connection its session; with no `path`, nothing is written. Once the plugin has
-    written a close message or its own error (`closes`, `ends`), nothing it writes is an answer any
-    more: `ended`. What the plugin took of its input, read by `waiting` when it named the session
-    (`named`) and once it ended (`settle`), is: the plugin reads it only once the channel's
-    handshake completed (`portsession` at the pinned release, E37).
-
-    A close with no reason is a refusal only when it comes right after the line that names the
-    session (`NAMED`), with the close's own leading lines (`CLOSE_LEADS`) and nothing else between
-    (`silent`), and when the plugin ended with every byte its input held as it named the session
-    still unread there. Any other line there may be bytes of the host, which SSH allows before its
-    first line (RFC 4253, section 4.2); and a plugin that took bytes of its input had its handshake
-    completed: the channel opened, whatever it wrote."""
-
-    path: Path | None
-    session: str
-    waiting: Callable[[], int | None] = field(default=lambda: None)
-    given: Channel | None = None
-    ended: bool = False
-    between: list[bytes] | None = None
-    named: int | None = None
-    silent: bool = False
-
-    def heard(self, line: bytes) -> bool:
-        """A line of the plugin's own, before SSH's first, and whether the plugin is ending with
-        it: then nothing it writes after is the channel's, nor given to `ssh`."""
-        if self.ended:
-            return True
-        if closes(line, self.session):
-            self.silent = self.between == CLOSE_LEADS
-            self.ended = True
-        elif ends(line, self.session):
-            self.ended = True
-        elif line.rstrip(b"\r") == NAMED % self.session.encode():
-            self.between, self.named = [], self.waiting()
-        elif self.between is not None and len(self.between) <= len(CLOSE_LEADS):
-            self.between.append(line)
-        return self.ended
-
-    def settle(self) -> None:
-        """Once the plugin has ended: what it took of its input, against what waited there as it
-        named the session, answers when nothing else did. Fewer bytes left is an opening; as many,
-        after a close with no reason right after the naming, a refusal; anything else, neither."""
-        left = self.waiting()
-        if not self.named or left is None:
-            return
-        if left < self.named:
-            self.tell(Channel.OPENED)
-        elif left == self.named and self.silent:
-            self.tell(Channel.REFUSED)
-
-    def tell(self, channel: Channel) -> None:
-        if self.given is not None:
-            return
-        self.given = channel
-        if self.path is None:
-            return
-        # For the owner alone from its making, like the folder it is in. A file not written is no
-        # answer, and the case is not tried.
-        with (
-            contextlib.suppress(OSError),
-            os.fdopen(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file,
-        ):
-            file.write(channel.value)
-
-
-def relay(plugin: subprocess.Popen[bytes], answer: Answer | None = None) -> int:
+def relay(plugin: subprocess.Popen[bytes]) -> int:
     """The proxy's fourth step once the plugin is started: give `ssh`, on the proxy's output, what
     the plugin writes from SSH's first line on (`relayed`), until the plugin's output ends, and
     return the plugin's status. A signal the module takes goes on to the plugin, which Windows can
     only end: `ssh` sends its proxy command one when it ends. When `ssh` reads no more, the plugin
-    is ended. With `answer`, the channel's answer is told it: an opening when SSH's first line
-    comes, before a byte of it is given to `ssh`, the plugin's own lines before it (`Answer`),
-    after the one that ends it of which `ssh` is given nothing, and, once the plugin has ended,
-    what it took of its input."""
+    is ended."""
 
     def pass_on(number: int, _frame: object) -> None:
         with contextlib.suppress(OSError):
@@ -982,10 +842,7 @@ def relay(plugin: subprocess.Popen[bytes], answer: Answer | None = None) -> int:
         try:
             # The proxy's output as bytes, on every system.
             with open(1, "wb", buffering=0, closefd=False) as output:
-                read = plugin.stdout.read if plugin.stdout is not None else lambda _: b""
-                for part in relayed(read, (lambda _line: False) if answer is None else answer.heard):
-                    if answer is not None:
-                        answer.tell(Channel.OPENED)
+                for part in relayed(plugin.stdout.read if plugin.stdout is not None else lambda _: b""):
                     left = memoryview(part)
                     while left:
                         left = left[output.write(left) :]
@@ -995,8 +852,6 @@ def relay(plugin: subprocess.Popen[bytes], answer: Answer | None = None) -> int:
         if plugin.stdout is not None:
             plugin.stdout.close()
         status = plugin.wait()
-        if answer is not None:
-            answer.settle()
     finally:
         for number, handler in before.items():
             signal.signal(number, handler)
@@ -1020,10 +875,6 @@ def proxy(hand_off: Path, *, session: Any = None, platform: str = sys.platform) 
         os.close(null)
         given = json.loads(hand_off.read_text(encoding="utf-8"))
         command, environment = hand(given, session, platform)
-        # Every connection reads the plugin's own lines, of the session it gives the plugin; only
-        # one the script gave a session writes the channel's answer.
-        named = json.loads(environment[hosts_fixture.SESSION_VARIABLE])["SessionId"]
-        answer = Answer(None if given.get("session") is None else channel_file(hand_off), str(named), waiting)
         try:
             # The descriptor 0 is the pipe `ssh` gave the proxy, for the plugin alone to read.
             plugin = subprocess.Popen(
@@ -1032,9 +883,194 @@ def proxy(hand_off: Path, *, session: Any = None, platform: str = sys.platform) 
         except BaseException:
             take_back(Path(given["known_hosts"]))
             raise
-        return relay(plugin, answer)
+        return relay(plugin)
     except Exception:  # noqa: BLE001 - see above; nothing of it is written
         return 1
+
+
+# The channel's own answer (the module's docstring, "What opens").
+
+
+class Unread(Exception):
+    """What the service wrote on the channel that the client cannot read: no answer."""
+
+
+def dial(host: str, port: int, seconds: float) -> Any:
+    """A TLS connection to `host` on `port`, its certificate checked for that name, within
+    `seconds`: the socket the client reads the channel on."""
+    connection = socket.create_connection((host, port), timeout=seconds)
+    try:
+        return ssl.create_default_context().wrap_socket(connection, server_hostname=host)
+    except BaseException:
+        connection.close()
+        raise
+
+
+def presigned(address: str) -> bool:
+    """Whether a stream address carries a SigV4 query signature: the plugin then signs nothing."""
+    return QUERY_SIGNATURE in parse_qs(urlsplit(address).query)
+
+
+def signed_headers(address: str, credentials: SdkCredentials, region: str) -> dict[str, str]:
+    """The headers of a GET of `address` signed for the service `SERVICE` and `region` with
+    `credentials`, as the plugin started with those credentials signs its opening of an address
+    with no query signature: the SDK's own header signer."""
+    request = AWSRequest(method="GET", url=address)
+    SigV4Auth(credentials, SERVICE, region).add_auth(request)
+    return {name: str(value) for name, value in request.headers.items()}
+
+
+def opening_request(token: str, version: str) -> bytes:
+    """The one text message the plugin sends to open a session's data channel, its
+    `OpenDataChannelInput`, with the session's token: the plugin's own fields."""
+    return json.dumps(
+        {
+            "MessageSchemaVersion": OPENING_SCHEMA,
+            "RequestId": str(uuid.uuid4()),
+            "TokenValue": token,
+            "ClientId": str(uuid.uuid4()),
+            "ClientVersion": version,
+        }
+    ).encode()
+
+
+def masked_frame(opcode: int, payload: bytes) -> bytes:
+    """One whole frame from the client, masked as a client's must be (RFC 6455, section 5.3)."""
+    size = len(payload)
+    if size < 126:
+        header = struct.pack("!BB", 0x80 | opcode, 0x80 | size)
+    elif size < 1 << 16:
+        header = struct.pack("!BBH", 0x80 | opcode, 0x80 | 126, size)
+    else:
+        header = struct.pack("!BBQ", 0x80 | opcode, 0x80 | 127, size)
+    mask = os.urandom(4)
+    return header + mask + bytes(byte ^ mask[at % 4] for at, byte in enumerate(payload))
+
+
+class Reader:
+    """What the service writes on `connection`, read by the byte count asked, each read within
+    what is left of `deadline` on `clock`. A connection that ended gives `Unread`; a timeout or a
+    network error goes up as the system raised it."""
+
+    def __init__(self, connection: Any, deadline: float, clock: Callable[[], float]) -> None:
+        self.connection, self.deadline, self.clock, self.held = connection, deadline, clock, b""
+
+    def _more(self) -> None:
+        left = self.deadline - self.clock()
+        if left <= 0:
+            raise TimeoutError
+        self.connection.settimeout(left)
+        more = self.connection.recv(RELAY_BYTES)
+        if not more:
+            raise Unread
+        self.held += more
+
+    def exactly(self, size: int) -> bytes:
+        while len(self.held) < size:
+            self._more()
+        taken, self.held = self.held[:size], self.held[size:]
+        return taken
+
+    def head(self) -> bytes:
+        """The answer to the upgrade, up to its empty line, of at most `HEAD_BYTES`."""
+        while HTTP_END not in self.held:
+            if len(self.held) > HEAD_BYTES:
+                raise Unread
+            self._more()
+        head, _, self.held = self.held.partition(HTTP_END)
+        return head
+
+
+def upgraded(head: bytes, key: str) -> bool:
+    """Whether the answer to the upgrade, `head`, is the switch to a WebSocket for the `key` the
+    client sent (RFC 6455, section 4.1): false for an HTTP status other than 101, the upgrade
+    refused; `Unread` for a 101 the client cannot check, or an answer that is no HTTP."""
+    status, *fields = head.decode("latin-1").split("\r\n")
+    words = status.split(" ", 2)
+    if len(words) < 2 or not words[0].startswith("HTTP/") or not words[1].isdigit():
+        raise Unread
+    if int(words[1]) != SWITCHING:
+        return False
+    headers = {name.strip().lower(): value.strip() for name, _, value in (line.partition(":") for line in fields)}
+    expected = base64.b64encode(hashlib.sha1((key + WEBSOCKET_GUID).encode()).digest()).decode()
+    if headers.get("sec-websocket-accept") != expected:
+        raise Unread
+    return True
+
+
+def first_answer(reader: Reader) -> bool:
+    """Read the service's frames until one answers: a data message, a binary frame, is an opening;
+    a close frame before it, a refusal. A ping, a pong or a text message answers nothing and is
+    read past, unanswered. A frame the client cannot read is `Unread`."""
+    while True:
+        first, second = reader.exactly(2)
+        opcode, size = first & 0x0F, second & 0x7F
+        if second & 0x80:
+            raise Unread  # a server's frame is never masked (RFC 6455, section 5.1)
+        if opcode == BINARY:
+            return True
+        if opcode == CLOSE:
+            return False
+        if opcode not in (CONTINUATION, TEXT, PING, PONG):
+            raise Unread
+        if size == 126:
+            (size,) = struct.unpack("!H", reader.exactly(2))
+        elif size == 127:
+            (size,) = struct.unpack("!Q", reader.exactly(8))
+        if size > FRAME_BYTES:
+            raise Unread
+        reader.exactly(size)
+
+
+def open_channel(
+    address: str,
+    token: str,
+    *,
+    region: str,
+    version: str,
+    credentials: SdkCredentials | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> bool | None:
+    """Whether the data channel of the session whose stream address is `address` opens, as the
+    channel itself answers (the module's docstring, "What opens"): true for a data message from
+    the service after the request to open, false for the upgrade refused or a close before any
+    data message, and None for anything else within `CHANNEL_SECONDS`. The upgrade is signed with
+    `credentials`, when given, for an address with no query signature, as the plugin signs it. The
+    one message sent is the request to open, with `token`; the connection is closed at once, and
+    nothing of what either side wrote is kept."""
+    deadline = clock() + CHANNEL_SECONDS
+    parts = urlsplit(address)
+    if parts.scheme != WSS or not parts.hostname:
+        return None
+    host, port = parts.hostname, parts.port or TLS_PORT
+    target = parts.path + (f"?{parts.query}" if parts.query else "")
+    key = base64.b64encode(os.urandom(16)).decode()
+    headers = {"Host": parts.netloc}
+    if credentials is not None and not presigned(address):
+        headers |= signed_headers(address, credentials, region)
+    headers |= {
+        "Upgrade": "websocket",
+        "Connection": "Upgrade",
+        "Sec-WebSocket-Key": key,
+        "Sec-WebSocket-Version": "13",
+    }
+    upgrade = f"GET {target} HTTP/1.1\r\n" + "".join(f"{name}: {value}\r\n" for name, value in headers.items())
+    connection: Any = None
+    try:
+        connection = dial(host, port, max(deadline - clock(), 0.001))
+        connection.sendall(upgrade.encode() + b"\r\n")
+        reader = Reader(connection, deadline, clock)
+        if not upgraded(reader.head(), key):
+            return False
+        connection.sendall(masked_frame(TEXT, opening_request(token, version)))
+        return first_answer(reader)
+    except (OSError, ValueError, UnicodeError, struct.error, Unread):
+        # A timeout, a network or TLS error, or what the client cannot read: no answer.
+        return None
+    finally:
+        if connection is not None:
+            with contextlib.suppress(OSError):
+                connection.close()
 
 
 # The connection.
@@ -1055,12 +1091,10 @@ class Attempt:
     plugin. The proxy writes the host's key once the key is pushed and the session started, and
     then starts the plugin, or takes the entry back when the system could not start it:
     `handed` is whether the known-hosts file held an entry when `ssh` ended. Without it, nothing
-    tried to open the session's data channel. `channel` is the channel's answer, for a connection
-    the script gave a session: what its proxy read (`Answer`), or None when it read neither."""
+    tried to open the session's data channel."""
 
     connection: Connection
     handed: bool
-    channel: Channel | None = None
 
 
 @contextlib.contextmanager
@@ -1377,6 +1411,23 @@ class Run(hosts_fixture.Script):
             self._sessions.append(answer["SessionId"])
         return {name: answer[name] for name in ("SessionId", "StreamUrl", "TokenValue")}
 
+    def opens(self, session: Mapping[str, str], keys: Mapping[str, str] | None = None, *, version: str) -> bool | None:
+        """Whether the data channel of `session` opens, as the channel answers the script's own
+        client (`open_channel`), with the session's address and token, in the region of the run's
+        clients, the plugin's `version` as the client's, and the upgrade signed with `keys`, the
+        credentials of form 2, when given: no proxy, no plugin and no `ssh` is started. None when
+        it gave no answer."""
+        credentials = (
+            None if keys is None else SdkCredentials(keys[ACCESS_KEY], keys[SECRET_KEY], keys.get(SESSION_TOKEN))
+        )
+        return open_channel(
+            session["StreamUrl"],
+            session["TokenValue"],
+            region=self.clients.ssm.meta.region_name,
+            version=version,
+            credentials=credentials,
+        )
+
     def probe(self, client: Any, **asked: Any) -> None:
         """Start a session with `client`, as a call whose answer is read by its code alone. Of
         what an allowed call returns only the session's ID is taken, to end the session, which is
@@ -1560,14 +1611,6 @@ class Run(hosts_fixture.Script):
             # The connection has ended: its proxy has read the file, and nothing else will.
             with contextlib.suppress(OSError):
                 hand_off.unlink(missing_ok=True)
-        # The proxy writes the channel's answer before it gives `ssh` a byte of SSH, or before the
-        # plugin it reads the refusal from ends: by now it is written, if it ever is.
-        channel: Channel | None = None
-        answered = channel_file(hand_off)
-        with contextlib.suppress(OSError, UnicodeError, ValueError):
-            channel = Channel(answered.read_text(encoding="ascii"))
-        with contextlib.suppress(OSError):
-            answered.unlink(missing_ok=True)
         # The proxy writes the host's key last before it starts the plugin, and takes it back
         # if it could not: a file with no entry is a proxy that started no plugin.
         try:
@@ -1577,8 +1620,8 @@ class Run(hosts_fixture.Script):
         # The error stream of `ssh` tells the outcome and goes no further.
         outcome = hosts_fixture.outcome_of(ended.returncode, ended.stderr.decode(errors="replace"))
         if outcome is not Outcome.RAN:
-            return Attempt(Connection(outcome), handed, channel)
-        return Attempt(Connection(outcome, ended.returncode, ended.stdout), handed, channel)
+            return Attempt(Connection(outcome), handed)
+        return Attempt(Connection(outcome, ended.returncode, ended.stdout), handed)
 
 
 # The run `linux`.
@@ -2111,18 +2154,19 @@ class Cases:
             raise NotTried
         return attempt.connection
 
-    def _opened(self, host_key: str, *, signed_at: float | None = None, **how: Any) -> bool:
-        """Whether the plugin opened the data channel of the session `how` gives it, on a
-        connection to host 1, as the channel answered (`Answer`), whatever `ssh` then did: true for
-        an opening, false for a refusal. A connection whose proxy started no plugin, or whose
-        channel gave neither answer, answers nothing: the case is not tried. With `signed_at`, a
-        refusal counts only while the address's signature was valid (`_still_signed`)."""
-        attempt = self.run.attempt(self.hosts[0], host_key, "true", **how)
-        if attempt is None or not attempt.handed or attempt.channel is None:
+    def _opened(
+        self, session: Mapping[str, str], *, signed_at: float | None = None, keys: Mapping[str, str] | None = None
+    ) -> bool:
+        """Whether the data channel of `session` opens, read from the channel alone (`Run.opens`):
+        true for an opening, false for a refusal. A channel that gave neither answers nothing: the
+        case is not tried. With `signed_at`, a refusal counts only while the address's signature
+        was valid (`_still_signed`)."""
+        opened = self.run.opens(session, keys, version=self.labels.get("plugin", ""))
+        if opened is None:
             raise NotTried
-        if attempt.channel is Channel.REFUSED and signed_at is not None:
+        if not opened and signed_at is not None:
             self._still_signed(signed_at)
-        return attempt.channel is Channel.OPENED
+        return opened
 
     def _still_signed(self, signed_at: float) -> None:
         """A connection that was refused answers for its session only while the signature of its
@@ -2178,8 +2222,7 @@ class Cases:
             # The address does not hold the session's ID, or the two sessions are one.
             raise NotTried
         given = {"SessionId": second["SessionId"], "StreamUrl": address, "TokenValue": second["TokenValue"]}
-        opened = self._opened(self.keys[0], signed_at=signed_at, form=Form.SIGNED_ADDRESS, session=given)
-        self._row(ANOTHER_SESSION, opened, form=FORM_1)
+        self._row(ANOTHER_SESSION, self._opened(given, signed_at=signed_at), form=FORM_1)
 
     def opens_an_ended_session(self) -> None:
         """The signed address and the token of a session, given again once its connection closed
@@ -2189,8 +2232,7 @@ class Cases:
         first = self._connection(self.keys[0], form=Form.SIGNED_ADDRESS, session=session)
         if first.outcome is not Outcome.RAN or not self.run.ended(session):
             raise NotTried
-        again = self._opened(self.keys[0], signed_at=signed_at, form=Form.SIGNED_ADDRESS, session=session)
-        self._row(ENDED_SESSION, again, form=FORM_1)
+        self._row(ENDED_SESSION, self._opened(session, signed_at=signed_at), form=FORM_1)
 
     def starts_on_another_host(self) -> None:
         role = self._role(AWS_SSH)
@@ -2206,14 +2248,12 @@ class Cases:
         )
 
     def opens_a_session_it_did_not_start(self) -> None:
-        """A session the owner's credentials started, given to the plugin with the role's."""
+        """A session the owner's credentials started, its data channel opened with the role's, which
+        sign the opening as they would sign the plugin's."""
         host = self.hosts[0]
         keys = self.run.assume(host, hosts_fixture.SSH_DOCUMENT)
         session = self.run.open_session(host)
-        opened = self._opened(
-            self.keys[0], form=Form.SESSION_CREDENTIALS, credentials=Credentials.SESSION, session=session, keys=keys
-        )
-        self._row(NOT_ITS_OWN, opened, form=FORM_2)
+        self._row(NOT_ITS_OWN, self._opened(session, keys=keys), form=FORM_2)
 
     def starts_with_another_document(self) -> None:
         role = self._role(AWS_SSH)
