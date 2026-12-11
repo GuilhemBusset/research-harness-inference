@@ -18,7 +18,9 @@ While it waits for that time by the instance's clock, the program learns the hos
 of it (sections 4.3 and 5.6). Once the `rhi` CLI of the user `ubuntu` holds a key, which
 rhi-host-enrol stores, it asks the hosts API's `GET /hosts/self` for the end every five minutes,
 with that key as a bearer token, at the address of the CLI's configuration, and keeps the last end
-it learned: an error, or an answer it cannot read, leaves it. Ten minutes and two minutes before
+it learned: an error, an answer other than a 200 or one it cannot read leaves it. It follows no
+redirect, so the key goes to that address only. An ask lasts at most until the next warning or the
+power-off is due, so that no stalled ask holds them back. Ten minutes and two minutes before
 that end it runs `wall` once each, with fixed text; an end that moves gets its own two warnings, and
 when both are due at once only the two-minute one is written. What it does next is `next_act`, a
 pure function of the time and of what it knows.
@@ -26,7 +28,7 @@ pure function of the time and of what it knows.
 At the stored time it runs `systemctl poweroff` once and exits, whatever the API answered: no answer
 moves that time, and no ask delays it, since an ask gets no longer than what is left of it. A time
 already past is reached at once. No line it writes holds the key, the address or an answer: each
-is a fixed sentence, at most with a time. A start that cannot read the document says so in one
+is a fixed sentence, at most with a time, and what `wall` and `systemctl` write is discarded. A start that cannot read the document says so in one
 fixed sentence on standard error, writes nothing, powers nothing off and exits 1. The unit
 rhi-host-expiry.service starts the program at every boot and again whenever it exits, so a start
 that failed is tried again, and so is a power-off that left the host running.
@@ -208,7 +210,7 @@ def next_act(
     once that time is reached, whatever else is due. An ask is due five minutes after the last one.
     A warning is due ten or two minutes before the end, once for that end and never once it has
     passed; the ten-minute one is not due once the two-minute one is, so when both are due at once
-    only the two-minute one is written.
+    only the two-minute one is written. Of the acts due already, a warning comes before an ask.
     """
     if now >= poweroff_at:
         return Act.POWEROFF, poweroff_at
@@ -218,7 +220,7 @@ def next_act(
         due.append((two, 1, Act.WARN_TWO))
         if now < two and (end, Act.WARN_TEN) not in warned:
             due.append((end - BEFORE[Act.WARN_TEN], 1, Act.WARN_TEN))
-    at, _, act = min(due, key=lambda each: each[:2])
+    at, _, act = min(due, key=lambda each: (max(each[0], now), each[1]))
     return act, at
 
 
@@ -229,6 +231,21 @@ def _bounded[T](call: Callable[[], T | None], seconds: float) -> T | None:
     worker.start()
     worker.join(seconds)
     return given[0] if given else None
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Follows no redirect: the key goes to the configured address and nowhere else."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: object,
+        code: int,
+        msg: str,
+        headers: object,
+        newurl: str,
+    ) -> None:
+        return None
 
 
 def ask_end(folder: Path, seconds: float) -> datetime | None:
@@ -244,7 +261,10 @@ def ask_end(folder: Path, seconds: float) -> datetime | None:
         return None
     try:
         asked = urllib.request.Request(endpoint + SELF_PATH, headers={"Authorization": f"Bearer {key}"})
-        with urllib.request.urlopen(asked, timeout=seconds) as answer:
+        # A redirect is refused, which urllib raises as an HTTPError.
+        with urllib.request.build_opener(_NoRedirect).open(asked, timeout=seconds) as answer:
+            if answer.status != 200:
+                return None
             ends_at = json.loads(answer.read()).get("ends_at")
         if not isinstance(ends_at, int) or isinstance(ends_at, bool):
             return None
@@ -257,17 +277,30 @@ def ask_end(folder: Path, seconds: float) -> datetime | None:
 def warn(act: Act, seconds: float) -> None:
     """Write the warning to every terminal of the host."""
     message = WARNING.format(minutes=int(BEFORE[act].total_seconds()) // 60)
+    # What wall writes is not the program's: only fixed lines go to the unit's log.
     try:
-        subprocess.run(["wall"], input=message, text=True, check=False, timeout=seconds)
+        ran = subprocess.run(
+            ["wall"],
+            input=message,
+            text=True,
+            check=False,
+            timeout=seconds,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
     except (OSError, subprocess.SubprocessError):
         print("rhi-host-expiry: wall cannot be run.", file=sys.stderr)
+        return
+    if ran.returncode != 0:
+        print("rhi-host-expiry: wall failed.", file=sys.stderr)
 
 
 def watch(poweroff_at: datetime, folder: Path, now: Callable[[], datetime], sleep: Callable[[float], None]) -> None:
     """Ask for the host's end and warn of it until the clock reaches `poweroff_at`, then return.
 
-    `folder` is the CLI's folder of the user `ubuntu`. The clock is read again after each sleep, and
-    an ask or a warning lasts at most until `poweroff_at`.
+    `folder` is the CLI's folder of the user `ubuntu`. The clock is read again after each sleep. An
+    ask lasts at most until the act after it is due, a warning or the power-off, and a warning at
+    most until `poweroff_at`.
     """
     end: datetime | None = None
     warned: set[tuple[datetime, Act]] = set()
@@ -283,6 +316,9 @@ def watch(poweroff_at: datetime, folder: Path, now: Callable[[], datetime], slee
         seconds = min(ANSWER_SECONDS, (poweroff_at - moment).total_seconds())
         if act is Act.ASK:
             last_ask = moment
+            # Overdue warnings come before an ask, so the act after it is still to come.
+            _, upcoming = next_act(moment, end, warned, last_ask, poweroff_at)
+            seconds = min(seconds, (upcoming - moment).total_seconds())
             learned = _bounded(functools.partial(ask_end, folder, seconds), seconds)
             if learned is not None and learned != end:
                 end = learned
@@ -295,11 +331,17 @@ def watch(poweroff_at: datetime, folder: Path, now: Callable[[], datetime], slee
 def poweroff() -> int:
     """Power the host off, which terminates the instance. Never `halt`, which would leave it running."""
     try:
-        # systemctl is on the PATH systemd gives a unit.
-        return 0 if subprocess.run(["systemctl", "poweroff"], check=False).returncode == 0 else 1
+        # systemctl is on the PATH systemd gives a unit; what it writes is not the program's.
+        ran = subprocess.run(
+            ["systemctl", "poweroff"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
     except OSError:
         print("rhi-host-expiry: systemctl cannot be run.", file=sys.stderr)
         return 1
+    if ran.returncode != 0:
+        print("rhi-host-expiry: systemctl poweroff failed.", file=sys.stderr)
+        return 1
+    return 0
 
 
 def start(

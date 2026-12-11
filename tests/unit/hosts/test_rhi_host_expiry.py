@@ -179,7 +179,8 @@ class Host:
             patched.delenv("XDG_CONFIG_HOME", raising=False)
             return store.config_dir()
 
-    def enrol(self, folder: Path, key: str, endpoint: str) -> None:
+    @staticmethod
+    def enrol(folder: Path, key: str, endpoint: str) -> None:
         """What rhi-host-enrol leaves: the endpoint's address in the configuration, and the key."""
         folder.mkdir(parents=True, exist_ok=True)
         (folder / store.CONFIG_FILE).write_text(json.dumps({"endpoint": endpoint, "installation": None}), "utf-8")
@@ -492,6 +493,85 @@ def test_an_ask_left_unanswered_does_not_delay_the_power_off(host: Host, monkeyp
         assert time.monotonic() - started < expiry.ANSWER_SECONDS / 2
     assert host.calls() == ["poweroff"]
     assert host.clock == P
+
+
+def test_a_stalled_ask_does_not_hold_back_a_warning(host: Host, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Of the acts already due, a warning comes before an ask.
+    assert expiry.next_act(E - 9 * MINUTE, E, set(), E - 16 * MINUTE, P) == (A.WARN_TEN, E - 10 * MINUTE)
+    # The first ask learns an end whose ten-minute warning falls one second after the next ask, and
+    # three seconds before the power-off; that ask stalls for as long as it is given.
+    start = P - timedelta(minutes=5, seconds=3)
+    end = start + timedelta(minutes=15, seconds=1)
+    given: list[float] = []
+
+    def ask_end(folder: Path, seconds: float) -> datetime | None:
+        given.append(seconds)
+        if len(given) == 1:
+            return end
+        host.clock += timedelta(seconds=seconds)
+        return None
+
+    monkeypatch.setattr(expiry, "ask_end", ask_end)
+    host.boot(FIRST, launched=LAUNCH, now=start)
+    assert host.start() == 0
+    assert given == [expiry.ANSWER_SECONDS, 1.0]
+    assert [clock for clock, _, _ in host.walls()] == [end - 10 * MINUTE]
+    assert host.calls() == ["poweroff"]
+
+
+class Answers(ThreadingHTTPServer):
+    """Answers every GET with `status`, and a redirect to `location` when it is set; records whether
+    each call carried an Authorization header."""
+
+    def __init__(self, status: int, location: str = "") -> None:
+        super().__init__(("127.0.0.1", 0), AnswersRequest)
+        self.status, self.location, self.authorized = status, location, list[bool]()
+        self.url = f"http://127.0.0.1:{self.server_address[1]}"
+        threading.Thread(target=self.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+
+
+class AnswersRequest(Answering):
+    def do_GET(self) -> None:
+        assert isinstance(self.server, Answers)
+        self.server.authorized.append("Authorization" in self.headers)
+        body = json.dumps({"ends_at": int(E.timestamp())})
+        self.send_response(self.server.status)
+        if self.server.location:
+            self.send_header("Location", self.server.location + "/hosts/self")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+
+def test_only_a_200_of_the_configured_address_gives_an_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("no_proxy", "*")
+    servers = [Answers(200)]
+    servers += [Answers(302, location=servers[0].url), Answers(202)]
+    try:
+        for server, learned in zip(servers, (E, None, None), strict=True):
+            Host.enrol(tmp_path, "rhi-key", server.url)
+            assert expiry.ask_end(tmp_path, 5) == learned
+        # The redirect is not followed: its target never saw the key.
+        assert [server.authorized for server in servers] == [[True], [True], [True]]
+    finally:
+        for server in servers:
+            server.shutdown()
+            server.server_close()
+
+
+def test_what_wall_and_systemctl_write_stays_out_of_its_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    for name in ("wall", "systemctl"):
+        failing = tmp_path / name
+        failing.write_text(f"#!/bin/sh\necho '{name}: /dev/pts/99' ; echo '{name}: /dev/pts/99' >&2\nexit 1\n")
+        failing.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    expiry.warn(A.WARN_TEN, 5)
+    assert expiry.poweroff() == 1
+    written = capfd.readouterr()
+    assert written.out == ""
+    assert written.err.splitlines() == ["rhi-host-expiry: wall failed.", "rhi-host-expiry: systemctl poweroff failed."]
 
 
 def test_the_program_imports_only_the_standard_library() -> None:
