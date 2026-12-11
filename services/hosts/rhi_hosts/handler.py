@@ -1,0 +1,170 @@
+"""The hosts API's function: one load balancer event, one answer (agent hosts, sections 2 and 5.3).
+
+What the function reads from its environment, which the hosts stack sets:
+
+| Variable | What it holds |
+| --- | --- |
+| `RHI_HOSTS_TABLE`, `RHI_KEYS_TABLE` | The names of the hosts table and of the keys table |
+| `RHI_COURSE_END` | The course end date, as YYYY-MM-DD |
+| `RHI_HOST_LAUNCH_TEMPLATE` | The hosts' launch template's ID |
+| `RHI_HOST_SEATS` | A JSON object from each seat's number, a whole number from 1, to its security group's ID |
+| `RHI_HOST_SUBNETS` | A JSON list of `[zone, subnet]` pairs, in the order of the VPC's zones |
+| `RHI_HOST_ISSUER_FUNCTION`, `RHI_SWEEPER_FUNCTION` | The names of the two functions the API invokes |
+| `RHI_HOSTS_SETTINGS` | The JSON form of the configuration's `hosts` table (`rhi_common.host_settings`) |
+
+The subnets are a list, not an object, because a zone's name is a token at synthesis and cannot be
+a JSON object's key there. A variable that is absent or malformed raises, and the function then
+answers nothing: a misconfigured deployment fails loudly, and its errors raise the API's alarm.
+The sweeper reads the same seats and settings with `read_seats` and `read_settings`.
+
+The function is the target of a load balancer: `handler` takes its event (`httpMethod`, `path`,
+`multiValueHeaders` or `headers`, `body`, `isBase64Encoded`) and returns its answer (`statusCode`,
+`multiValueHeaders` or `headers` as the event had them, `body`, `isBase64Encoded`). Its target
+group turns multi-value headers on (the hosts stack): only then does the event show a request
+that sent two `Authorization` headers, which is refused; with them off the load balancer passes
+the last one alone.
+"""
+
+from __future__ import annotations
+
+import datetime
+import functools
+import json
+import os
+import re
+import time
+from collections.abc import Callable, Mapping
+from typing import Any
+
+import boto3
+
+from rhi_common.host_settings import HostSettings, parse_host_settings
+from rhi_hosts.api import Answer, HostsApi
+
+HOSTS_TABLE_VARIABLE = "RHI_HOSTS_TABLE"
+KEYS_TABLE_VARIABLE = "RHI_KEYS_TABLE"
+COURSE_END_VARIABLE = "RHI_COURSE_END"
+LAUNCH_TEMPLATE_VARIABLE = "RHI_HOST_LAUNCH_TEMPLATE"
+SEATS_VARIABLE = "RHI_HOST_SEATS"
+SUBNETS_VARIABLE = "RHI_HOST_SUBNETS"
+HOST_ISSUER_FUNCTION_VARIABLE = "RHI_HOST_ISSUER_FUNCTION"
+SWEEPER_FUNCTION_VARIABLE = "RHI_SWEEPER_FUNCTION"
+SETTINGS_VARIABLE = "RHI_HOSTS_SETTINGS"
+
+# The forms of what the environment names: an EC2 ID has 8 or 17 hexadecimal digits after its prefix.
+_EC2_ID = r"[0-9a-f]{8}(?:[0-9a-f]{9})?"
+_SEAT_NUMBER = re.compile(r"[1-9][0-9]*", re.ASCII)
+_SECURITY_GROUP = re.compile(rf"sg-{_EC2_ID}", re.ASCII)
+_SUBNET = re.compile(rf"subnet-{_EC2_ID}", re.ASCII)
+_LAUNCH_TEMPLATE = re.compile(rf"lt-{_EC2_ID}", re.ASCII)
+_ZONE = re.compile(r"[a-z]{2}(?:-[a-z0-9]+)+-[0-9][a-z]", re.ASCII)
+_TABLE = re.compile(r"[A-Za-z0-9_.-]{3,255}", re.ASCII)
+_FUNCTION = re.compile(r"[A-Za-z0-9_-]{1,64}", re.ASCII)
+
+
+class ConfigurationError(ValueError):
+    """A variable of the environment that is malformed; the message names the variable, never its value."""
+
+    def __init__(self, variable: str, problem: str) -> None:
+        super().__init__(f"{variable} {problem}")
+        self.variable = variable
+
+
+def _json(variable: str, text: str) -> object:
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError):
+        raise ConfigurationError(variable, "is not JSON") from None
+
+
+def read_seats(text: str) -> dict[int, str]:
+    """The seats of `RHI_HOST_SEATS`: each seat's number, a whole number from 1, and its security
+    group's ID. Anything else raises."""
+    seats = _json(SEATS_VARIABLE, text)
+    if not isinstance(seats, dict) or not seats:
+        raise ConfigurationError(SEATS_VARIABLE, "is not a JSON object of seats")
+    found: dict[int, str] = {}
+    for number, group in seats.items():
+        if not _SEAT_NUMBER.fullmatch(number):
+            raise ConfigurationError(SEATS_VARIABLE, "names a seat that is not a whole number from 1")
+        if not isinstance(group, str) or not _SECURITY_GROUP.fullmatch(group):
+            raise ConfigurationError(SEATS_VARIABLE, "gives a seat a value that is not a security group's ID")
+        found[int(number)] = group
+    return found
+
+
+def read_subnets(text: str) -> tuple[tuple[str, str], ...]:
+    """The zones of `RHI_HOST_SUBNETS`, in order, each with its private subnet. Anything else raises."""
+    pairs = _json(SUBNETS_VARIABLE, text)
+    if not isinstance(pairs, list) or not pairs:
+        raise ConfigurationError(SUBNETS_VARIABLE, "is not a JSON list of zones")
+    zones: list[tuple[str, str]] = []
+    for pair in pairs:
+        if not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(part, str) for part in pair):
+            raise ConfigurationError(SUBNETS_VARIABLE, "holds an entry that is not a pair of a zone and a subnet")
+        zone, subnet = pair
+        if not _ZONE.fullmatch(zone) or not _SUBNET.fullmatch(subnet):
+            raise ConfigurationError(SUBNETS_VARIABLE, "holds a zone or a subnet ID that is malformed")
+        zones.append((zone, subnet))
+    if len({zone for zone, _ in zones}) != len(zones) or len({subnet for _, subnet in zones}) != len(zones):
+        raise ConfigurationError(SUBNETS_VARIABLE, "names a zone or a subnet twice")
+    return tuple(zones)
+
+
+def read_settings(text: str) -> HostSettings:
+    """The hosts' settings of `RHI_HOSTS_SETTINGS`; a `HostSettingsError` or an error that names
+    the variable for anything else."""
+    return parse_host_settings(_json(SETTINGS_VARIABLE, text))
+
+
+def _named(variable: str, form: re.Pattern[str], what: str) -> str:
+    value = os.environ[variable]
+    if not form.fullmatch(value):
+        raise ConfigurationError(variable, f"is not {what}")
+    return value
+
+
+@functools.cache
+def _dynamodb() -> Any:
+    """The AWS SDK's DynamoDB resource, made once per execution environment."""
+    return boto3.resource("dynamodb")
+
+
+@functools.cache
+def _client(service: str) -> Any:
+    """A client of the AWS SDK, made once per execution environment."""
+    return boto3.client(service)
+
+
+def from_environment(*, ec2: Any = None, functions: Any = None, clock: Callable[[], float] = time.time) -> HostsApi:
+    """The API its environment describes; a variable that is absent or malformed raises."""
+    hosts_table = _named(HOSTS_TABLE_VARIABLE, _TABLE, "a table's name")
+    keys_table = _named(KEYS_TABLE_VARIABLE, _TABLE, "a table's name")
+    course_end = datetime.date.fromisoformat(os.environ[COURSE_END_VARIABLE])
+    launch_template = _named(LAUNCH_TEMPLATE_VARIABLE, _LAUNCH_TEMPLATE, "a launch template's ID")
+    seats = read_seats(os.environ[SEATS_VARIABLE])
+    zones = read_subnets(os.environ[SUBNETS_VARIABLE])
+    host_issuer = _named(HOST_ISSUER_FUNCTION_VARIABLE, _FUNCTION, "a function's name")
+    sweeper = _named(SWEEPER_FUNCTION_VARIABLE, _FUNCTION, "a function's name")
+    settings = read_settings(os.environ[SETTINGS_VARIABLE])
+    dynamodb = _dynamodb()
+    return HostsApi(
+        hosts=dynamodb.Table(hosts_table),
+        keys=dynamodb.Table(keys_table),
+        ec2=ec2 if ec2 is not None else _client("ec2"),
+        functions=functions if functions is not None else _client("lambda"),
+        settings=settings,
+        course_end=course_end,
+        launch_template_id=launch_template,
+        seats=seats,
+        zones=zones,
+        host_issuer_function=host_issuer,
+        sweeper_function=sweeper,
+        clock=clock,
+    )
+
+
+def handler(event: Mapping[str, Any], context: object) -> Answer:
+    """The function's entry point: one event of the load balancer, one answer. The launch's
+    outcome that `HostsApi.serve` gives beside it is for the metrics, which are not pushed yet."""
+    return from_environment().answer(event)
