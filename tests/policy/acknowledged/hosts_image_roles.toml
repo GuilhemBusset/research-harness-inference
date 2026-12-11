@@ -51,9 +51,9 @@
 #   that tag: the image is made from a build instance, and from no other.
 # - the deletion of an image. Deleting the image resource runs a lifecycle execution of Image
 #   Builder under this role, which the image's deletion settings name, and AWS's execution policy
-#   holds no statement for it: the two statements below follow
-#   EC2ImageBuilderLifecycleExecutionPolicy, version 1, for the deletion of an AMI and its snapshots
-#   alone.
+#   holds no statement for it: the three statements below follow
+#   EC2ImageBuilderLifecycleExecutionPolicy, version 1, for the deletion of an AMI, its snapshots
+#   and Image Builder's image of it alone.
 #   - ec2:DeregisterImage, ec2:DescribeImageAttribute and ec2:DisableImage on image/* of the
 #     deploying region, under the condition that the image carries the tag CreatedBy = EC2 Image
 #     Builder: the image a new one replaces, and no image that Image Builder did not create.
@@ -68,6 +68,20 @@
 #   - ec2:DeleteSnapshot on snapshot/* of the deploying region, under the condition that the
 #     snapshot carries the tag: the snapshots of the image a new one replaces. EC2 asks for this
 #     action of whoever removes an image with its snapshots.
+#   - imagebuilder:DeleteImage on
+#     arn:<partition>:imagebuilder:<region>:<account>:image/rhi-hosts-image-*, the deploying
+#     account and region, under no condition, in a statement of its own: the images of Image
+#     Builder of every recipe of the hosts' image, the replaced one's included, and no other image
+#     of Image Builder. The image's name in its ARN is its recipe's, and every recipe of the hosts'
+#     image is named rhi-hosts-image, a hyphen and a SHA-256 (NAME and recipe_name of
+#     src/rhi/hosts/image.py). The lifecycle execution deletes Image Builder's image of the
+#     replaced recipe under this role, after the AMI and its snapshots: after issue #1115 was
+#     deployed, the next replacement's executions passed the EC2 statements above and each failed
+#     on this action, leaving the replaced image resource behind. AWS's lifecycle policy grants it
+#     on every resource. The new image cannot be named by reference, since it waits for this
+#     policy, and the replaced one's recipe is no longer in the template; no condition on a tag
+#     holds, since no AWS document says Image Builder's image resource carries the tag CreatedBy,
+#     and the template gives it none.
 # - ec2:CreateTags on instance/*, volume/*, network-interface/*, image/* and snapshot/*, under the
 #   conditions that the tags are applied by RunInstances or CreateImage itself (ec2:CreateAction)
 #   and that CreatedBy = EC2 Image Builder is among them: the tags of what a build creates.
@@ -106,9 +120,10 @@
 # - a service-linked role of another service: iam:CreateServiceLinkedRole, which the bootstrap
 #   policies deny in any case;
 # - in iam:PassRole, every role but the build instance's, and every service but EC2.
-# Left out of AWS's lifecycle policy, version 1, which is everything but its deletion of an AMI and
-# its snapshots. The stage holds no lifecycle policy of Image Builder, and the role is given
-# nothing for ECR and nothing on a resource other than an image or a snapshot:
+# Left out of AWS's lifecycle policy, version 1, which is everything but its deletion of an AMI, its
+# snapshots and Image Builder's image of it. The stage holds no lifecycle policy of Image Builder,
+# and the role is given nothing for ECR and nothing on a resource other than an image or a
+# snapshot:
 # - of its statement on images, ec2:EnableImage, ec2:EnableImageDeprecation and
 #   ec2:DisableImageDeprecation: a lifecycle policy's rules that deprecate or disable an image, and
 #   their undoing. The stage has no such rule, and a deletion undoes nothing.
@@ -123,18 +138,18 @@
 #   - tag:GetResources, with which a lifecycle policy finds by their tags the resources its rules
 #     select. The deletion of the image resource is given its one image, the stage has no rule that
 #     selects any, and the action can name no resource, so it would read the tags of everything in
-#     the account.
-#   - imagebuilder:DeleteImage, which removes Image Builder's record of an image, neither an AMI
-#     nor a snapshot. That removal is CloudFormation's deletion of the image resource itself; this
-#     role is asked for the AMI and its snapshots, and on every resource the action would reach
-#     every image record of the account.
+#     the region. The Resource Groups Tagging API lists no resource type for it, and the
+#     executions seen after issue #1115 reached imagebuilder:DeleteImage without asking for it.
+#   - imagebuilder:DeleteImage is not left out: the role holds it on the hosts' images of Image
+#     Builder alone, among the deletion's statements above.
 #   - ec2:DescribeImages is not left out: the role holds it already, for requests in the deploying
 #     region, among the descriptions above.
 # That one build runs under these two roles is seen only in an account, and spike S15 records it.
 # S15 also records that neither of its deletions removed an image or a snapshot, each stopping at
-# ec2:DescribeImageAttribute, which the role did not hold then. That a deletion under the statements
-# above removes the replaced image and its snapshot, with no further action asked of the role, is
-# seen only in an account, at the next replacement of the image.
+# ec2:DescribeImageAttribute, which the role did not hold then; the replacement after issue #1115
+# stopped at imagebuilder:DeleteImage, which the role did not hold then. That a deletion under the
+# statements above removes the replaced image resource, its AMI and its snapshot, with no further
+# action asked of the role, is seen only in an account, at the next replacement of the image.
 
 [nag]
 "AwsSolutions-IAM5[Resource::*]" = "The build instance's role holds the five actions of the Systems Manager agent on every resource, as every instance role of the project does, and AWS grants the describing of EC2's resources and the reading of a command's result only on every resource, which the execution role holds for requests in the deploying region alone; each action is listed with its reason in the wildcard_actions table of this module."
@@ -144,6 +159,7 @@
 "AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ec2:<AWS::Region>:<AWS::AccountId>:network-interface/*]" = "An instance's network interface is created by its start, with an ID EC2 chooses, so the statement names network interfaces by pattern in the deploying account and region."
 "AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ec2:<AWS::Region>::image/*]" = "A build starts its instances from the base image and from the image it made, creates that image and removes the one it replaces, and an image's ID is chosen by EC2 when it is created; creating one holds only in a call that tags it as Image Builder's, and tagging one, describing its attributes, disabling it or removing it only for an image that carries that tag."
 "AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ec2:<AWS::Region>::snapshot/*]" = "An image's snapshots are created with it, with IDs EC2 chooses, and only in a call that tags them as Image Builder's; tagging or deleting one holds only for a snapshot that carries that tag; a start reads the snapshots of the image it starts from."
+"AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:imagebuilder:<AWS::Region>:<AWS::AccountId>:image/rhi-hosts-image-*]" = "The deletion of the replaced image resource deletes Image Builder's image of a recipe the new template no longer holds, and the new image waits for this policy, so neither can be named by reference; the pattern names the images of the hosts' recipes alone, whose names are rhi-hosts-image, a hyphen and a SHA-256, in the deploying account and region, and no other image of Image Builder."
 
 [wildcard_actions]
 "ssm:UpdateInstanceInformation" = "The Systems Manager agent of a build or test instance registers and reports its status with it. A statement can name an instance for this action, but a build's instances have no ID before they start, so the role holds it on every resource with the four actions of the agent's channels, as AWS's own policy for the agent does and as every instance role of the project holds them."

@@ -35,12 +35,22 @@ build, the whole of one and nothing else:
   carries Image Builder's tag already, which this role's creation of an image requires of both;
 - deleting the image resource runs Image Builder's lifecycle execution under this role, which
   the image's deletion settings name, and the execution policy holds no statement for it. The
-  statements of that deletion follow `EC2ImageBuilderLifecycleExecutionPolicy`, version 1, for
-  the deletion of an AMI and its snapshots alone: on an image that carries Image Builder's tag,
-  the reading of its attributes, with which a deletion starts (spike S15), its disabling and its
-  deregistration, and on a snapshot that carries the tag, `ec2:DeleteSnapshot`. The lifecycle's
-  other rules, its tag, its actions of ECR and what that policy holds on every resource are left
-  out.
+  statements of that deletion follow `EC2ImageBuilderLifecycleExecutionPolicy`, version 1: on an
+  image that carries Image Builder's tag, the reading of its attributes, with which a deletion
+  starts (spike S15), its disabling and its deregistration, and on a snapshot that carries the
+  tag, `ec2:DeleteSnapshot`. The execution then deletes Image Builder's own image of the replaced
+  recipe, under this role too, as the deployment after issue #1115 showed. For it the role holds
+  `imagebuilder:DeleteImage` on the images of Image Builder whose name starts with the hosts'
+  recipe name, `NAME` of `rhi.hosts.image` and a hyphen, in the deploying account and region
+  alone: the images of every recipe of the hosts' image, the replaced one's included, and no
+  other. It cannot name the new image by reference, which waits for this policy, and the
+  replaced one is a recipe the new template no longer holds; nor can it hold under a tag, which
+  Image Builder's image resource is not known to carry. `tag:GetResources`, the rest of that
+  policy's statement on every resource, is left out: it can name no resource, so it would read
+  the tags of everything in the region, and Image Builder needs it to find what a lifecycle
+  policy selects by tag, which the stage does not have, the deletion settings giving the
+  execution its one image. The lifecycle's other rules, its tag and its actions of ECR are left
+  out too.
 
 **What is granted with the image.** Each grant is made by the construct that creates its resource,
 once both exist (`rhi.pools.role`). The execution role's start of an instance names no subnet and
@@ -69,6 +79,7 @@ from aws_cdk import aws_iam as iam
 from aws_cdk import aws_logs as logs
 from constructs import Construct
 
+from rhi.hosts.image import NAME
 from rhi.hosts.role import INSTANCE_ROLE_TAG
 from rhi.pools.role import SESSION_ACTIONS
 
@@ -109,6 +120,9 @@ DESCRIBE_ACTIONS = (
 # What the deletion of an image does to it, of `EC2ImageBuilderLifecycleExecutionPolicy`, version 1:
 # no rule of a lifecycle policy, which the stage does not have.
 IMAGE_DELETION_ACTIONS = ("ec2:DescribeImageAttribute", "ec2:DisableImage", "ec2:DeregisterImage")
+# Image Builder's images of every recipe of the hosts' image, whose names `recipe_name` of
+# `rhi.hosts.image` starts with `NAME` and a hyphen: the image's name in its ARN is its recipe's.
+HOSTS_IMAGES = f"image/{NAME}-*"
 # What Systems Manager grants only on every resource: whether an instance's agent has registered,
 # and the result of a command.
 COMMAND_READ_ACTIONS = ("ssm:DescribeInstanceInformation", "ssm:GetCommandInvocation", "ssm:ListCommandInvocations")
@@ -169,6 +183,12 @@ def execution_statements(stack: cdk.Stack, build_role: iam.Role, log_group: logs
         # lifecycle execution of Image Builder: it reads the image's attributes first.
         iam.PolicyStatement(actions=list(IMAGE_DELETION_ACTIONS), resources=[images], conditions=carries_the_tag),
         iam.PolicyStatement(actions=["ec2:DeleteSnapshot"], resources=[snapshots], conditions=carries_the_tag),
+        # And Image Builder's own image of the replaced recipe, which the same execution deletes:
+        # the hosts' images of the deploying account and region, by their name, under no condition.
+        iam.PolicyStatement(
+            actions=["imagebuilder:DeleteImage"],
+            resources=[f"arn:{stack.partition}:imagebuilder:{stack.region}:{stack.account}:{HOSTS_IMAGES}"],
+        ),
         # Tags: in a start or in the creation of an image, Image Builder's own tag among them.
         iam.PolicyStatement(
             actions=["ec2:CreateTags"],
