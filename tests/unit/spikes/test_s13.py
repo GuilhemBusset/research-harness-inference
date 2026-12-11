@@ -1311,8 +1311,8 @@ def git(checkout: Path, *arguments: str) -> None:
 
 @pytest.fixture
 def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """A checkout with one commit, which holds the script and the record as they are committed. No
-    git variable of the caller and no user or system git configuration reaches it. git stays on
+    """A checkout with one commit, which holds the script as it is committed and the record with
+    no run. No git variable of the caller and no user or system git configuration reaches it. git stays on
     the `PATH` a `World` then makes, for the record writer."""
     for name in [name for name in os.environ if name.startswith("GIT_")]:
         monkeypatch.delenv(name)
@@ -1325,6 +1325,11 @@ def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     for file in (Path("spikes") / "s13_hand_off.py", s13_hand_off.RECORD):
         (path / file).parent.mkdir(parents=True, exist_ok=True)
         (path / file).write_bytes((REPO / file).read_bytes())
+    # The record as the spike's issue created it, with no run: what a test expects of the runs is
+    # then the script's alone, whatever runs the committed record holds.
+    record, prose = hosts_record._FORMAT.read((path / s13_hand_off.RECORD).read_text(encoding="utf-8"))
+    record.update(runs=[], rows=[], verdict="pending")
+    (path / s13_hand_off.RECORD).write_text(hosts_record._FORMAT.written(record) + prose, encoding="utf-8")
     git(path, "init", "--quiet", "--initial-branch=main")
     git(path, "add", ".")
     git(path, "commit", "--quiet", "--message=first")
