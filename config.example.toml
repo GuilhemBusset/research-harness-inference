@@ -156,9 +156,59 @@ gateway_error_alarm_minutes = 5
 # scaler. Left out, it is false.
 parked = false
 
+# TOML puts a table after every key above, so the two tables come last: the agent hosts' settings,
+# then the pools.
+#
+# The agent hosts' settings (agent hosts, section 17), whose shape and rules are
+# services/common/rhi_common/host_settings.py's. Each entry is optional, and the values below are
+# the defaults. Every number is a whole number above 0, but the maximums per student, which may be 0.
+[hosts]
+# The family of every size's instance type: "m7i-flex", or "m7i" when the flex family has no
+# capacity (section 13). The sizes are small, medium, large and xlarge, of 2, 4, 8 and 16 vCPUs, on
+# the family's large, xlarge, 2xlarge and 4xlarge. Left out, it is "m7i-flex".
+family = "m7i-flex"
+# The most hosts of each size a student may have at once. A size left out keeps its default: 3
+# small, 2 medium, 1 large and 0 xlarge.
+max_per_student = { small = 3, medium = 2, large = 1, xlarge = 0 }
+# The class cap: the most vCPUs of hosts at once, at least the vCPUs of the largest size a student
+# may launch. Left out, it is 96.
+max_vcpus = 96
+# The seats of the hosts' network. Left out, it is 48.
+seats = 48
+# A host's lifetime when the launch asks none, at most 480 (eight hours after the launch), and the
+# shortest a launch may ask, at most the first, in minutes. Left out, they are 60 and 10.
+lifetime_default_minutes = 60
+lifetime_min_minutes = 10
+# How long a launching host may take to be ready before the sweeper ends it, in minutes. Left out,
+# it is 10.
+ready_timeout_minutes = 10
+# How long the sweeper leaves a new instance that has no record yet, in minutes. Left out, it is 2.
+launch_grace_minutes = 2
+# The least time between the two complete reads, each showing it empty, that free a draining seat,
+# in minutes. Left out, it is 10.
+seat_drain_minutes = 10
+# How long a record of an ending host whose instance EC2 no longer lists is kept, in hours. Left
+# out, it is 2.
+ending_row_hours = 2
+# The alarm after that long without a completed run of the sweeper, in minutes. Left out, it is 5.
+sweeper_alarm_minutes = 5
+# The least time between two enrolment attempts of one host, in seconds. Left out, it is 5.
+enrolment_interval_seconds = 5
+# The hosts API's reserved concurrency. Left out, it is 10.
+api_reserved_concurrency = 10
+# The launches a student may make in a minute. Left out, it is 6.
+student_launches_per_minute = 6
+# How long a throttled launch is retried before it is answered busy, in seconds. Left out, it is 20.
+throttled_retry_seconds = 20
+# The seconds of Retry-After for the hosts API's capacity_unavailable, busy and not_ready. Left
+# out, they are 60, 10 and 5.
+retry_after_capacity_unavailable_seconds = 60
+retry_after_busy_seconds = 10
+retry_after_not_ready_seconds = 5
+
 # One entry per pool, under the model name students choose it by (section 4.2). An empty table,
-# `pools = {}`, has no pool. TOML puts a table after every key above, so the pools come last. They
-# are in the order of their names, which is the order the configuration in SSM is read in.
+# `pools = {}`, has no pool. The pools are in the order of their names, which is the order the
+# configuration in SSM is read in.
 #
 # What any pool may give comes first, then the two pools: coursework, then mock.
 #

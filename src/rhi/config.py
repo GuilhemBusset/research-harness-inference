@@ -17,8 +17,9 @@ it.
 key, and one per entry of the pools table, named `SSM_POOLS_PREFIX` followed by the pool's name:
 an empty table has none. A string is stored as it is, a number in digits, a boolean as `true` or
 `false` (`True` and `False` are read too), a date as YYYY-MM-DD, a list as a JSON array (an empty
-one as `[]`), a pool's entry as a JSON object and the rate limits as a TOML inline table
-(`{ issuer = 100 }`). The prefix holds the configuration and nothing else. The source reads the
+one as `[]`), a pool's entry as a JSON object, and the rate limits and the hosts' settings as a
+TOML inline table (`{ issuer = 100 }`, `{ family = "m7i-flex", max_per_student = { small = 3 } }`).
+The prefix holds the configuration and nothing else. The source reads the
 prefix, in one read by path, and nothing outside it, and refuses a parameter under it that names
 no key, like an unknown key. No value is a credential (system design, section 10), so none is a
 SecureString. The module names no region and no account.
@@ -38,6 +39,11 @@ a value the deployed configuration lacks; given, a pool that lists another type 
 `default_pool`, the pool the gateway maps `claude-*` model names to (sections 5.4 and 6.2), left
 out, is the only pool when there is one and none when there is none; with two pools or more it
 must be given, and given, it must name a pool.
+
+**The hosts' settings.** The `hosts` table holds the agent hosts' settings, each entry optional
+with its default of the agent hosts' section 17. Their shape, their defaults and their rules are
+those of `rhi_common.host_settings`, which the loader parses the table with and which the hosts'
+functions parse it again with, from their environment.
 
 **The zones.** `zones` lists the zones the VPC spans, by name, in the order of its subnets: at
 least three, none named twice, and no two ending in the same letter. A zone's name is its region's
@@ -78,6 +84,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from rhi_common.host_settings import HostSettings, HostSettingsError, parse_host_settings, settings_table
 from rhi_common.pool_config import ZONE_NAME, Pool, PoolConfigError, parse_pools
 
 if TYPE_CHECKING:
@@ -213,6 +220,9 @@ class Config:
     # design, sections 5.6 and 11.2). A deployment flag and nothing else: a pool the admin stops is
     # a record (section 11.3). Only synthesis reads it.
     parked: bool
+    # The agent hosts' settings, each at its default of section 17 when the table leaves it out,
+    # parsed by `rhi_common.host_settings`.
+    hosts: HostSettings
 
 
 def _as_stored(text: str) -> object:
@@ -531,6 +541,11 @@ KEYS: dict[str, Key] = {
     "gateway_error_alarm_percent": Key("a percentage above 0 and at most 100", _percent, _price_from_text),
     "gateway_error_alarm_minutes": _WHOLE_NUMBER,
     "parked": Key("true or false, without quotes", _boolean, _boolean_from_text),
+    "hosts": Key(
+        "a table of the hosts' settings, each entry optional, as rhi_common.host_settings gives them",
+        parse_host_settings,
+        _table_from_text,
+    ),
 }
 
 # Keys a source may still hold though the configuration has none: each is checked with its old
@@ -611,6 +626,9 @@ DEFAULTS: dict[str, object] = {
     # The design gives no default: unparked, so that a configuration written before the key loads
     # unchanged and builds the stage as it was.
     "parked": False,
+    # The agent hosts' section 17, every entry at its default: the configuration deployed before
+    # the key loads unchanged.
+    "hosts": settings_table(HostSettings()),
 }
 
 # Keys a source may leave out without a default: the field is then None. `parse` fills
@@ -665,8 +683,9 @@ def parse(data: Mapping[str, object], source: str) -> Config:
         try:
             values[name] = key.parse(raw)
         except ValueError as error:
-            # The pool parser's message names the pool and the field, never a value.
-            detail = f" ({error})" if isinstance(error, PoolConfigError) else ""
+            # The pool parser's message names the pool and the field, and the hosts' parser's the
+            # entry, never a value.
+            detail = f" ({error})" if isinstance(error, (PoolConfigError, HostSettingsError)) else ""
             raise ConfigError(f"the key {name!r} in {origin} must be {key.expected}{detail}") from None
     values |= _read_against_the_pools(values, origins, source)
     return Config(**values)
@@ -873,6 +892,9 @@ def _ssm_text(value: object) -> str:
     if isinstance(value, RateLimits):
         # A TOML inline table, in SSM as in a file.
         return "{ " + ", ".join(f"{name} = {_ssm_text(limit)}" for name, limit in vars(value).items()) + " }"
+    if isinstance(value, HostSettings):
+        # A TOML inline table too, the family quoted and the maximums an inline table within it.
+        return _bare_key_table(settings_table(value))
     table = _pool_entries(value)
     if table is not None:
         return _json(table)
@@ -881,6 +903,16 @@ def _ssm_text(value: object) -> str:
     if isinstance(value, tuple) and all(type(item) is int for item in value):
         return _json(list(value))
     raise ValueError
+
+
+def _bare_key_table(table: Mapping[str, object]) -> str:
+    """A table whose keys are the module's own names, as a TOML inline table with bare keys: a
+    nested table is inline too, a string a basic string."""
+    items = (
+        f"{name} = {_bare_key_table(item) if isinstance(item, dict) else _toml_value(item)}"
+        for name, item in table.items()
+    )
+    return "{ " + ", ".join(items) + " }"
 
 
 def _toml_value(value: object) -> str:

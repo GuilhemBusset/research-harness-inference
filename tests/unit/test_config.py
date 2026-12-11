@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from rhi import config
+from rhi_common.host_settings import HostSettings, settings_table
 from rhi_common.pool_config import ExpectedValues
 
 EXAMPLE = config.REPO_ROOT / "config.example.toml"
@@ -61,20 +62,28 @@ TARGET_KEYS = {
 
 # The pools' tables in the example: from the first pool's header to the end of the file.
 POOL_TABLES = re.compile(r"^\[pools\..*", re.MULTILINE | re.DOTALL)
+# The hosts' table in the example: its header and every line up to the next table's header.
+HOSTS_TABLE = re.compile(r"^\[hosts\]\n(?:(?!\[).*\n)*", re.MULTILINE)
+# The first table's header: the plain keys are above it.
+FIRST_TABLE = re.compile(r"^\[", re.MULTILINE)
 
 
 def example_with(**lines: str | None) -> str:
     """The example's text with the value of each named key replaced, or the key removed (None).
-    The pools are tables, `[pools.<name>]`, at the end: `pools` removes them all, and a value given
-    for it is written after the other keys."""
+    The hosts' settings, `[hosts]`, and the pools, `[pools.<name>]`, are tables at the end: `hosts`
+    removes its table and `pools` removes them all, and a value given for either is written as a
+    plain key at the top. Any other key is a plain key above the first table."""
     text = EXAMPLE.read_text(encoding="utf-8")
     for key, value in lines.items():
         line = "" if value is None else f"{key} = {value}\n"
-        if key == "pools":
-            text, count = POOL_TABLES.subn("", text)
+        if key in ("pools", "hosts"):
+            text, count = (POOL_TABLES if key == "pools" else HOSTS_TABLE).subn("", text)
             text = line + text
         else:
-            text, count = re.subn(rf"^{key} = .*\n", line, text, flags=re.MULTILINE)
+            first = FIRST_TABLE.search(text)
+            end = len(text) if first is None else first.start()
+            head, count = re.subn(rf"^{key} = .*\n", line, text[:end], flags=re.MULTILINE)
+            text = head + text[end:]
         assert count == 1, key
     return text
 
@@ -609,6 +618,33 @@ def test_rate_limits_refuse_what_waf_would_not_take(tmp_path: Path, value: str) 
     message = refusal(tmp_path, example_with(rate_limits=value))
     assert "'rate_limits'" in message
     assert MARK not in message
+
+
+def test_the_hosts_settings_read_their_defaults_when_left_out(tmp_path: Path) -> None:
+    defaults = HostSettings()
+    example = EXAMPLE.read_text(encoding="utf-8")
+    assert tomllib.loads(example)["hosts"] == config.DEFAULTS["hosts"] == settings_table(defaults)
+    assert config.load({"RHI_CONFIG": "example"}).hosts == defaults
+    assert load_text(tmp_path, example_with(hosts=None)).hosts == defaults
+    assert load_text(tmp_path, example_with(hosts="{}")).hosts == defaults
+    # Each entry is optional on its own, and so is each size of the maximums.
+    partial = load_text(tmp_path, example_with(hosts='{ seats = 40, max_per_student = { xlarge = 1 } }')).hosts
+    expected = dataclasses.replace(
+        defaults, seats=40, max_per_student={"small": 3, "medium": 2, "large": 1, "xlarge": 1}
+    )
+    assert partial == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["{ seats = true }", f"{{ surprise{MARK} = 1 }}", f'{{ family = "m{MARK}" }}', f"{{ max_vcpus = -{MARK} }}",
+     f"{{ max_per_student = {{ huge{MARK} = 1 }} }}", f'"{MARK}"'],
+)
+def test_a_refused_hosts_table_is_named_by_its_key(tmp_path: Path, value: str) -> None:
+    message = refusal(tmp_path, example_with(hosts=value))
+    assert "'hosts'" in message
+    assert MARK not in message
+    assert "true" not in message.lower()
 
 
 # The mock pool's lines, as the example gives them (sections 4.2 and 17, evidence E15).
