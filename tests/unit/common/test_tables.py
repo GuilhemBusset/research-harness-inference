@@ -12,7 +12,7 @@ from rhi_common import host_records, records, students, tables
 from rhi_common.host_records import ClassRecord, HostRow, HostState, Launches, Seat, SeatState, StudentRecord
 from rhi_common.host_settings import SIZE_NAMES
 from rhi_common.records import InstanceHeartbeat, ScalerNote, Session
-from rhi_common.students import Lease, RosterEntry, StudentKey, UsageDay
+from rhi_common.students import Lease, RevocationGeneration, RosterEntry, StudentKey, UsageDay
 from rhi_common.tables import (
     HEARTBEATS,
     HOSTS,
@@ -31,6 +31,7 @@ type Record = (
     StudentKey
     | RosterEntry
     | UsageDay
+    | RevocationGeneration
     | ScalerNote
     | Session
     | InstanceHeartbeat
@@ -76,6 +77,7 @@ ITEMS: list[tuple[Table, Record]] = [
             leases={"req-1": Lease(expires=NOW + 1800)},
         ),
     ),
+    (KEYS, RevocationGeneration(github_id=4242, generation=1, expires_at=NOW + 86400)),
     (POOL_STATE, ScalerNote(pool="mock", capacity_asked=1, no_capacity_at=None, written_at=NOW)),
     (
         POOL_STATE,

@@ -16,7 +16,7 @@ from rhi_admin import main
 from rhi_admin import roster as admin_roster
 from rhi_admin.canary import CANARY_ALIAS, CANARY_GITHUB_ID, CANARY_SECRET
 from rhi_common.keys import is_valid_key, key_hash
-from rhi_common.students import RosterEntry, StudentKey
+from rhi_common.students import RosterEntry, StudentKey, generation_key, generation_of
 
 REPO = Path(__file__).resolve().parents[3]
 NOW = 1_800_000_000
@@ -35,7 +35,8 @@ def items(table: Any) -> list[dict[str, Any]]:
 
 
 def student_keys(admin: main.Admin, github_id: int) -> list[StudentKey]:
-    return [StudentKey.from_item(item) for item in items(admin.keys) if item["github_id"] == github_id]
+    # The keys table's other items, a lock or a revocation generation, name no student by `github_id`.
+    return [StudentKey.from_item(item) for item in items(admin.keys) if item.get("github_id") == github_id]
 
 
 def test_an_entry_is_added_listed_and_removed(admin: main.Admin, capsys: pytest.CaptureFixture[str]) -> None:
@@ -63,6 +64,9 @@ def test_an_entry_is_added_listed_and_removed(admin: main.Admin, capsys: pytest.
     otter_keys = student_keys(admin, OTTER)
     assert len(otter_keys) == 2
     assert all(record.revoked_at == NOW for record in otter_keys)
+    # The removal raised the student's revocation generation, so that no host of theirs gets a key.
+    generation = admin.keys.get_item(Key=generation_key(OTTER), ConsistentRead=True).get("Item")
+    assert generation_of(generation) == 1
     # Once off the roster, the student is issued no key.
     assert cli(admin, capsys, "key", "issue", str(OTTER))[0] == 1
     # What was written under the alias stays the student's: no other entry is given it.

@@ -26,12 +26,16 @@ order leaves none of them a row behind:
    days (`rhi_admin.roster.hold_alias`, `alias_held_until`): a login that reads the roster from
    then on gets no key, and no new entry is given the alias. The admin's own `key issue` writes a
    key only while the very entry it read is there (`rhi_admin.keys`).
-2. Every key is revoked. A login that read the entry a moment before can still store a key until
-   the issuer's function times out, so after `ISSUER_SECONDS` every key is revoked again.
-   `GATEWAY_SECONDS` then outwaits the gateway's 60-second cache.
-3. Then every key item, the issuer's lock of the student and every usage row are deleted, each
-   read with a consistent read, and a last read confirms that none is left; only then is the
-   GitHub ID given back to `roster add` (`rhi_admin.roster.end_erase`).
+2. Every key is revoked, after the student's revocation generation is raised, as
+   `rhi_issuer.revoke.revoke_all` raises it and with the same update, in one transaction with the
+   guard (agent-hosts design, section 6.3). A login that read the entry a moment before can still
+   store a key until the issuer's function times out, so after `ISSUER_SECONDS` the generation is
+   raised and every key revoked again. `GATEWAY_SECONDS` then outwaits the gateway's 60-second cache.
+3. Then every key item, the issuer's lock of the student, every usage row and, last, the item of
+   the revocation generation are deleted, each read with a consistent read, and a last read
+   confirms that none is left; only then is the GitHub ID given back to `roster add`, in one
+   transaction that deletes the revocation generation again, which a revocation made meanwhile
+   may have raised.
 4. A request accepted before the erase reads its key again, past its cache, right after it writes
    its reservation, the write that makes a usage row (`rhi_gateway.auth.Authenticator.confirm`).
    When the key is revoked or gone, the read fails, or the request is cancelled before the read
@@ -82,12 +86,14 @@ from rhi_admin.roster import (
     check_github_id,
     end_erase,
     erasing,
+    erasing_id,
     get,
     hold_alias,
 )
 from rhi_common import retention
-from rhi_common.students import RosterEntry, without_budget
-from rhi_common.tables import BY_STUDENT, EXPIRES_AT, KEYS, USAGE
+from rhi_common.students import RosterEntry, generation_key, without_budget
+from rhi_common.tables import BY_STUDENT, EXPIRES_AT, KEYS, ROSTER, USAGE
+from rhi_issuer.revoke import generation_raise
 from rhi_issuer.rules import every_key, lock_key
 
 # `RETENTION_DAYS` is the retention of the workspace and of the gateway's log group (section 6.6),
@@ -298,7 +304,11 @@ class _Guarded:
 
     def revoke_all(self, github_id: int, keys: Any, now: int, course_end: datetime.date) -> None:
         """Revokes every key of the student not revoked yet, as `rhi_issuer.revoke.revoke_all` does,
-        and holds each one's expiry to the course end plus 90 days (`rhi_common.retention.no_later`)."""
+        and holds each one's expiry to the course end plus 90 days (`rhi_common.retention.no_later`).
+
+        Its first write raises the student's revocation generation, with `rhi_issuer.revoke`'s own update.
+        """
+        self.write("Update", {"table": keys, "TableName": keys.name, **generation_raise(github_id, course_end)})
         for record in every_key(github_id, keys):
             if record.revoked_at is not None:
                 continue
@@ -317,7 +327,8 @@ class _Guarded:
             )
 
     def sweep(self, github_id: int, keys: Any, usage: Any) -> tuple[int, int]:
-        """Deletes every key item of the student, their lock and every usage row; how many keys and rows it deleted."""
+        """Deletes every key item of the student, their lock, every usage row and their revocation generation,
+        in that order; how many keys and rows it deleted."""
         deleted_keys = sum(
             self.delete(keys, {KEYS.partition_key.name: record.key_hash}) for record in every_key(github_id, keys)
         )
@@ -326,14 +337,47 @@ class _Guarded:
         for item in list(_usage_rows(github_id, usage)):
             parts = (USAGE.partition_key, USAGE.sort_key)
             rows += self.delete(usage, {part.name: item[part.name] for part in parts if part is not None})
+        # Last (agent-hosts design, section 6.6).
+        self.delete(keys, generation_key(github_id))
         return deleted_keys, rows
 
 
 def _any_left(github_id: int, keys: Any, usage: Any) -> bool:
-    """Whether a key item, the issuer's lock or a usage row of the student is still there."""
+    """Whether a key item, the issuer's lock, a usage row or the revocation generation of the student is still there."""
     if every_key(github_id, keys) or next(_usage_rows(github_id, usage), None) is not None:
         return True
-    return "Item" in keys.get_item(Key=lock_key(github_id), ConsistentRead=True)
+    return any(
+        "Item" in keys.get_item(Key=key, ConsistentRead=True) for key in (lock_key(github_id), generation_key(github_id))
+    )
+
+
+def _give_back(github_id: int, *, roster: Any, keys: Any, token: str) -> None:
+    """Gives the GitHub ID back to `roster add`, as `rhi_admin.roster.end_erase` does, and in the same
+    transaction deletes the student's revocation generation once more: a revocation (`rhi revoke --all`,
+    `key revoke`) made after the last read and before this write raises it again, and an erase that
+    ends leaves no row of the student. When another erase has taken the GitHub ID over, or given it back,
+    it writes nothing, leaves that erase's rows to it, and raises `ERASE_TAKEN_OVER`: this erase did not end."""
+    release = {
+        "Key": {ROSTER.partition_key.name: erasing_id(github_id)},
+        "ConditionExpression": "#erase = :token",
+        "ExpressionAttributeNames": {"#erase": "erase"},
+        "ExpressionAttributeValues": {":token": token},
+    }
+    try:
+        # The table resource's client, which takes the item's values as the table resource does.
+        roster.meta.client.transact_write_items(
+            TransactItems=[
+                {"Delete": {"TableName": keys.name, "Key": generation_key(github_id)}},
+                {"Delete": {"TableName": roster.name, **release}},
+            ]
+        )
+    except ClientError as error:
+        if error.response.get("Error", {}).get("Code") != "TransactionCanceledException":
+            raise
+        reasons = [reason.get("Code") for reason in error.response.get("CancellationReasons") or []]
+        if reasons[1:2] != ["ConditionalCheckFailed"]:
+            raise
+        raise AdminError(ERASE_TAKEN_OVER) from None
 
 
 def erase(
@@ -354,7 +398,7 @@ def erase(
 
     An erase that was interrupted can be run again: it takes the GitHub ID over and, without the
     entry, deletes what is left. Refused, before anything is written, when the GitHub ID is none,
-    or when there is no row of it at all: no entry, no key, no lock, no usage row.
+    or when there is no row of it at all: no entry, no key, no lock, no usage row, no revocation generation.
     """
     check_github_id(github_id)
     token = uuid.uuid4().hex
@@ -383,7 +427,7 @@ def erase(
     deleted_keys, rows = guarded.sweep(github_id, keys, stores.usage)
     if _any_left(github_id, keys, stores.usage):
         raise AdminError("rows of the student were written during the erase: run it again")
-    end_erase(github_id, roster=roster, token=token)
+    _give_back(github_id, roster=roster, keys=keys, token=token)
     return Erased(
         entry=entry is not None, alias=None if entry is None else entry.alias, keys=deleted_keys, usage_rows=rows
     )
