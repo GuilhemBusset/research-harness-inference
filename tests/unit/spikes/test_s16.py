@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import base64
 import hashlib
+import io
 import json
 import os
 import shlex
@@ -20,12 +21,14 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, NoReturn, Self
 from urllib.parse import urlsplit
+from urllib.response import addinfourl
 
 import pytest
 from botocore.auth import SigV4Auth
@@ -1011,7 +1014,9 @@ def test_the_registration_s_token_is_held_in_memory_only(take: Callable[..., Tak
     # The body is read for host 3's data-channel registration alone, and no other answer's body.
     read_bodies = [sent for sent in world.sent if sent.read_body]
     session3 = next(session for session, host in world.sessions.items() if host == 3)
-    assert [sent.url for sent in read_bodies] == [f"https://ssmmessages.{REGION}.amazonaws.com/v1/data-channel/{session3}"]
+    assert [sent.url for sent in read_bodies] == [
+        f"https://ssmmessages.{REGION}.amazonaws.com/v1/data-channel/{session3}"
+    ]
 
 
 def test_a_session_whose_ending_failed_once_is_ended(take: Callable[..., Taken]) -> None:
@@ -1037,38 +1042,117 @@ def test_a_session_whose_ending_failed_once_is_ended(take: Callable[..., Taken])
 
 def test_only_the_body_that_is_asked_for_is_read(monkeypatch: pytest.MonkeyPatch) -> None:
     token = b'{"TokenValue": "a-token"}'
+    reads: list[str] = []
 
-    class Answer:
-        status = 201
+    class Body(io.BytesIO):
+        def __init__(self, url: str) -> None:
+            super().__init__(token)
+            self.url = url
 
-        def __enter__(self) -> Self:
-            return self
+        def read(self, *args: Any) -> bytes:
+            reads.append(self.url)
+            return super().read(*args)
 
-        def __exit__(self, *_: object) -> None:
-            pass
+        def readline(self, *args: Any) -> bytes:
+            reads.append(self.url)
+            return super().readline(*args)
 
-        def read(self, *_: object) -> bytes:
-            return token
+    class Answer(addinfourl):
+        msg = "Synthetic"
 
     asked: list[urllib.request.Request] = []
+    statuses = {"granted": 201, "refused": 403, "moved": 302}
 
-    def urlopen(request: urllib.request.Request, *, timeout: float) -> Answer:
+    def https_open(_: object, request: urllib.request.Request) -> Answer:
+        # The real opener of urllib, its redirect and error handlers included, sees this answer.
         asked.append(request)
-        if request.full_url.endswith("/refused"):
-            raise urllib.error.HTTPError(request.full_url, 403, "Forbidden", Message(), None)
-        return Answer()
+        status = statuses[request.full_url.rsplit("/", 1)[1]]
+        headers = Message()
+        if status == 302:
+            headers["Location"] = "/granted"
+        return Answer(Body(request.full_url), headers, request.full_url, status)
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
-    # With no `read_body`, the body is never touched and no token comes back.
-    assert s16.send_with_urllib("POST", "https://example.com/granted", {"Content-Type": "application/json"}, b"{}") == (
-        201,
-        None,
-    )
-    assert s16.send_with_urllib("POST", "https://example.com/refused", {}, b"{}") == (403, None)
+    def no_connection(*_: object, **__: object) -> NoReturn:
+        raise AssertionError("a connection was opened")
+
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", https_open)
+    monkeypatch.setattr("socket.create_connection", no_connection)
+    # With no `read_body`, no body is read, whether the answer is granted, refused or a redirect,
+    # and a redirect is not followed: its status is the answer.
+    for name, status in statuses.items():
+        assert s16.send_with_urllib("POST", f"https://example.com/{name}", {}, b"{}") == (status, None)
+    assert reads == []
+    assert len(asked) == 3
     # Only the one request that asks reads the body, for its token; a refusal gives none.
     assert s16.send_with_urllib("POST", "https://example.com/granted", {}, b"{}", read_body=True) == (201, token)
     assert s16.send_with_urllib("POST", "https://example.com/refused", {}, b"{}", read_body=True) == (403, None)
-    assert [(request.get_method(), request.data) for request in asked] == [("POST", b"{}")] * 4
+    assert set(reads) == {"https://example.com/granted"}
+    assert [(request.get_method(), request.data) for request in asked] == [("POST", b"{}")] * 5
+
+
+class Upgrade:
+    """The socket of the opening's stand-in: it answers the upgrade with `reply` and keeps what the
+    script sent."""
+
+    def __init__(self, reply: bytes) -> None:
+        self.reply = io.BytesIO(reply)
+        self.sent = b""
+
+    def sendall(self, data: bytes) -> None:
+        self.sent += data
+
+    def recv(self, count: int) -> bytes:
+        return self.reply.read(count)
+
+    def close(self) -> None:
+        pass
+
+
+def _accept(key: str) -> str:
+    return base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        (
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n",
+            True,
+        ),
+        ("HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\n{{}}", False),
+        # A 101 whose header is cut short, or that does not complete the handshake, is no opening.
+        ("HTTP/1.1 101 Switching Protocols\r\n", None),
+        (
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n",
+            None,
+        ),
+        ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n", None),
+        (
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: wrong\r\n\r\n",
+            None,
+        ),
+        ("", None),
+    ],
+)
+def test_the_opening_reads_a_complete_handshake(
+    monkeypatch: pytest.MonkeyPatch, reply: str, expected: bool | None
+) -> None:
+    address, headers = s16.opening_request("session", region=REGION, credentials=Credentials("AKIDEXAMPLE", "secret"))
+    transport = Upgrade(reply.format(accept=_accept(headers["Sec-WebSocket-Key"])).encode())
+    tls = SimpleNamespace(wrap_socket=lambda *_, **__: nullcontext(transport))
+    monkeypatch.setattr(s16.socket, "create_connection", lambda *_, **__: transport)
+    monkeypatch.setattr(s16.ssl, "create_default_context", lambda: tls)
+
+    status = s16.open_with_urllib(address, headers, "a-token")
+
+    assert s16.opened(status) is expected
+    # The token is sent only on a channel that opened, and the answer is read no further than its
+    # header: a refusal's body stays unread.
+    request, frame = transport.sent.split(b"\r\n\r\n", 1)
+    assert request.startswith(b"GET /v1/data-channel/session?role=publish_subscribe HTTP/1.1\r\n")
+    assert bool(frame) is (expected is True)
+    if expected is False:
+        assert transport.reply.read() == b"{}"
 
 
 def test_the_drained_seat(take: Callable[..., Taken]) -> None:

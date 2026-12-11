@@ -79,13 +79,17 @@ and the token that registration answered, as the agent opens its end: a SigV4-si
 upgrade on the data-channel address of `aws/amazon-ssm-agent`, then the token in the first message
 on the opened channel (`agent/session/service/service.go` and the plugin's source, evidence E37).
 The row is read from the service's own answer to the upgrade: **101 Switching Protocols reads as
-opened** (true), **a status from 400 to 499 but a throttled one reads as refused** (false), and any
-other answer is neither and leaves the row out. It is tried only when that registration was granted,
-is kept apart from the registration's row, and decides nothing: it shows whether a condition on the
-opening could ever bind a host to its own sessions (section 13). The body of host 3's data-channel
-registration answer is the only body read, for its token; what `StartSession` answered beyond the
-session's ID is not read. The token is held in this process's memory only and is never printed,
-logged or recorded (section 10).
+opened** (true), and only when the answer completes the handshake of RFC 6455 (section 4.1): its
+header ends, `Upgrade` is `websocket`, `Connection` holds `Upgrade`, and `Sec-WebSocket-Accept`
+answers the key that was sent. **A status from 400 to 499 but a throttled one reads as refused**
+(false). Any other answer, a header cut short among them, is neither and leaves the row out. It is
+tried only when that registration was granted, is kept apart from the registration's row, and
+decides nothing: it shows whether a condition on the opening could ever bind a host to its own
+sessions (section 13). The body of host 3's data-channel registration answer is the only body
+read, for its token; no redirect is followed, since following one reads its body; only the header
+of the answer to the upgrade is read; what `StartSession` answered beyond the session's ID is not
+read. The token is held in this process's memory only and is never printed, logged or recorded
+(section 10).
 
 The sessions are ended, a call that failed being made again, `END_TRIES` times at most: no signal
 is taken between the start of a session and its record, nor while the sessions are ended, so an
@@ -124,6 +128,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import shlex
@@ -151,7 +156,9 @@ from hosts_record import Row, Spike
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+    from email.message import Message
     from pathlib import Path
+    from typing import IO
 
 NAME = "s16_isolation"
 ID = "S16"
@@ -292,6 +299,10 @@ THROTTLED = 429
 # The role the agent opens the data channel in, and the token it holds in the registration's answer.
 OPEN_ROLE = "publish_subscribe"
 TOKEN_VALUE = "TokenValue"
+# The GUID RFC 6455 joins to the key to answer a handshake, and the longest header of an answer to
+# the upgrade that is read before the answer is taken as none.
+WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+UPGRADE_HEADER_LIMIT = 16384
 # Seconds the service may take to answer one request.
 REQUEST_TIMEOUT = 30
 OWN, OTHER = "own", "other"
@@ -514,15 +525,31 @@ def tasks(ecs: Any, ec2: Any, network: str) -> list[str]:
 # The message service.
 
 
+class _Unredirected(urllib.request.HTTPRedirectHandler):
+    """Follows no redirect: the redirect's status raises as an `HTTPError`, its body unread."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: Message,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        return None
+
+
 def send_with_urllib(
     method: str, url: str, headers: Mapping[str, str], body: bytes, *, read_body: bool = False
 ) -> tuple[int, bytes | None]:
     """Sends one request and returns the status of the answer, and its body only when `read_body`
     is asked. The body of a channel that was granted holds a token, so it is read for host 3's
-    data-channel registration alone, never for any other answer."""
+    data-channel registration alone, never for any other answer. A redirect is not followed, since
+    urllib reads the body of the one it follows: its status is the answer."""
     request = urllib.request.Request(url, data=body, headers=dict(headers), method=method)
     try:
-        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as answer:
+        with urllib.request.build_opener(_Unredirected).open(request, timeout=REQUEST_TIMEOUT) as answer:
             return answer.status, (answer.read() if read_body else None)
     except urllib.error.HTTPError as refused:
         refused.close()
@@ -603,6 +630,43 @@ def _masked(payload: bytes) -> bytes:
     return header + mask + masked
 
 
+def _header_of(tls: socket.socket) -> bytes | None:
+    """The header of the answer to the upgrade, read a byte at a time so that no byte after it is
+    read, or None when the answer ended or grew past `UPGRADE_HEADER_LIMIT` before it ended."""
+    header = b""
+    while not header.endswith(b"\r\n\r\n"):
+        byte = tls.recv(1)
+        if not byte or len(header) >= UPGRADE_HEADER_LIMIT:
+            return None
+        header += byte
+    return header
+
+
+def _upgrade_status(header: bytes | None, sent: Mapping[str, str]) -> int:
+    """The status of the answer to the upgrade, 0 when it is none: a header cut short, or a 101
+    that does not complete the handshake of RFC 6455 (section 4.1) for the key in `sent`."""
+    if header is None:
+        return 0
+    status_line, *lines = header.decode("latin-1").split("\r\n")
+    parts = status_line.split(" ", 2)
+    if len(parts) < 2 or not parts[0].startswith("HTTP/") or not parts[1].isdigit():
+        return 0
+    status = int(parts[1])
+    if status != SWITCHING:
+        return status
+    fields = {name.strip().lower(): value.strip() for name, _, value in (line.partition(":") for line in lines if line)}
+    key = next((value for name, value in sent.items() if name.lower() == "sec-websocket-key"), None)
+    if key is None:
+        return 0
+    accept = base64.b64encode(hashlib.sha1((key + WEBSOCKET_GUID).encode()).digest()).decode()
+    complete = (
+        fields.get("upgrade", "").lower() == "websocket"
+        and "upgrade" in (token.strip().lower() for token in fields.get("connection", "").split(","))
+        and fields.get("sec-websocket-accept") == accept
+    )
+    return status if complete else 0
+
+
 def open_with_urllib(address: str, headers: Mapping[str, str], token: str) -> int:
     """Opens the agent's end of the data channel over a WebSocket, as the agent opens it, and
     returns the status the service answered the upgrade with: `SWITCHING` when it switched protocols
@@ -617,15 +681,13 @@ def open_with_urllib(address: str, headers: Mapping[str, str], token: str) -> in
     try:
         with ssl.create_default_context().wrap_socket(raw, server_hostname=host) as tls:
             tls.sendall(request.encode())
-            status_line = b""
-            while not status_line.endswith(b"\r\n"):
-                byte = tls.recv(1)
-                if not byte:
-                    break
-                status_line += byte
-            status = int(status_line.split(b" ", 2)[1]) if len(status_line.split(b" ", 2)) > 1 else 0
+            status = _upgrade_status(_header_of(tls), headers)
             if status == SWITCHING:
-                message = {"MessageSchemaVersion": MESSAGE_SCHEMA_VERSION, "RequestId": str(uuid.uuid4()), TOKEN_VALUE: token}
+                message = {
+                    "MessageSchemaVersion": MESSAGE_SCHEMA_VERSION,
+                    "RequestId": str(uuid.uuid4()),
+                    TOKEN_VALUE: token,
+                }
                 tls.sendall(_masked(json.dumps(message).encode()))
             return status
     finally:
