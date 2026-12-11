@@ -464,6 +464,32 @@ def test_an_instance_a_row_names_is_no_other_rows_to_take_or_to_leave_to_no_row(
         assert decision.instance_writes == (write(unplaced, earlier),) and decision.terminations == ()
 
 
+def test_an_incomplete_hosts_read_gives_no_row_an_instance_by_its_launch_id() -> None:
+    # The row that names the instance may be one the incomplete read did not return.
+    shared = instance("instance-shared", 1)
+    unplaced, ending = row(1, unseen_since=NOW - MINUTE), row(1, ENDING, unseen_since=NOW - MINUTE)
+    leaving = dataclasses.replace(shared, state=InstanceState.STOPPING)
+    partial = Reads(hosts_table=False)
+    # Not written, not terminated, ending nothing: a sighting still, its mark cleared and nothing taken back.
+    assert decide(world((unplaced,), (shared,), reads=partial)) == Decision(
+        row_marks_cleared=(mark(unplaced, None),), incomplete=True
+    )
+    assert decide(world((ending,), (shared,), reads=partial)) == Decision(
+        row_marks_cleared=(mark(ending, None),), incomplete=True
+    )
+    assert decide(world((unplaced,), (leaving,), reads=partial)).ends == ()
+    # With the read complete and no row naming it, the instance is the row's.
+    assert decide(world((unplaced,), (shared,))).instance_writes == (write(unplaced, shared),)
+    assert decide(world((ending,), (shared,))).terminations == (terminate("instance-shared", TerminationReason.ENDING),)
+
+
+def test_an_ending_row_asks_again_to_terminate_the_instance_it_names_that_ec2_does_not_list() -> None:
+    ending = row(1, ENDING, instance="instance-a")
+    asked = terminate("instance-a", TerminationReason.ENDING)
+    assert decide(world((ending,))) == Decision(terminations=(asked,), row_marks_set=(mark(ending, NOW),))
+    assert decide(world((ending,), reads=Reads(instances=False))) == Decision(terminations=(asked,), incomplete=True)
+
+
 def test_an_instance_of_a_rows_launch_that_another_row_names_is_a_sighting_of_it() -> None:
     shared = instance("instance-shared", 2)
     placed = dataclasses.replace(row(1, instance=shared.instance_id), seat=2)

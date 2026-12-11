@@ -31,9 +31,12 @@ no error.
 An `ending` row whose instance EC2 does not list is deleted only at a complete read more than
 `ending_row_hours` after its `ending_since`, the complete read before it not listing it either.
 
-**A row's instance** is the one it names. A row that names none has every listed instance that
-carries its launch ID and that no other row names: each of them can end it, and none is terminated
-for want of a row. The first launched of them is written to a `launching` row, and the others are
+**A row's instance** is the one it names, listed or not: an `ending` row asks again to terminate
+the one it names that EC2 does not list. A row that names none has every listed instance that
+carries its launch ID and that no other row names, which only a complete read of the hosts table
+shows: each of them can end it, and none is terminated for want of a row. With that read
+incomplete, they are a sighting of the row's launch and no more: none is written to it, ends it or
+is terminated by its end. The first launched of them is written to a `launching` row, and the others are
 named by no row once a run reads the row naming it: a write is conditional, and the hosts API may
 have placed another of them first. An instance any row names is never terminated for want of a row, whatever
 the order of the rows. An instance that carries a row's launch ID and that another row names is
@@ -51,7 +54,8 @@ complete read that finds the absence, and acted on at a later one. A sighting, f
 clears them, in the run that ends a row too; an incomplete read sets none and acts on none.
 
 **What rests on an absence**, and the read it needs complete: taking back a `launching` row, and
-deleting an `ending` row, for want of an instance (the instances); terminating for want of a row
+deleting an `ending` row, for want of an instance (the instances); terminating for want of a row,
+and taking as a row's an instance that carries its launch ID, for want of another row naming it
 (the hosts table); freeing a seat (the hosts table and the network interfaces); ending a `ready`
 host because its key's record is missing, ending a host for its generation, and deleting an
 `ending` row because its key's record is missing (the keys table).
@@ -331,9 +335,12 @@ def decide(inputs: Inputs) -> Decision:
     written = {row.instance_id for row in inputs.rows if row.instance_id is not None}
 
     def instances_of(row: HostRow) -> tuple[Instance, ...]:
-        """The row's listed instances: the one it names, or those that carry its launch ID."""
+        """The row's listed instances: the one it names, or those that carry its launch ID. Only a
+        complete read of the hosts table shows that no other row names one of the latter."""
         if row.instance_id is not None:
             return (listed[row.instance_id],) if row.instance_id in listed else ()
+        if not reads.hosts_table:
+            return ()
         return tuple(each for each in by_launch.get(row.launch_id, []) if each.instance_id not in written)
 
     def sighted(row: HostRow) -> tuple[Instance, ...]:
@@ -378,11 +385,8 @@ def decide(inputs: Inputs) -> Decision:
     # row terminates none of them. An end or a write of this run is conditional and may be refused,
     # so neither lets an instance go before a later run reads the row it made.
     held = {
-        each.instance_id
-        for row in inputs.rows
-        if row.state is not HostState.ENDING
-        for each in instances_of(row)
-    }
+        each.instance_id for row in inputs.rows if row.state is not HostState.ENDING for each in instances_of(row)
+    } | {row.instance_id for row in inputs.rows if row.state is not HostState.ENDING and row.instance_id is not None}
 
     for row in inputs.rows:
         instances = instances_of(row)
@@ -433,6 +437,9 @@ def decide(inputs: Inputs) -> Decision:
             for instance in instances:
                 if instance.state not in GONE and instance.instance_id not in held:
                     terminations.setdefault(instance.instance_id, TerminationReason.ENDING)
+            # The instance the row names, unlisted: EC2 not knowing it proves nothing, so it is asked again.
+            if row.instance_id is not None and row.instance_id not in listed and row.instance_id not in held:
+                terminations.setdefault(row.instance_id, TerminationReason.ENDING)
             if seen:
                 # A row that names no instance knows it has every one only from a complete read.
                 gone = all(each.state in GONE for each in seen) and (row.instance_id is not None or reads.instances)
