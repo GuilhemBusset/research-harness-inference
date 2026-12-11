@@ -33,7 +33,7 @@ from rhi_common.host_records import HostRow, HostState
 from rhi_common.hosts import first_free_name, is_launch_id
 from rhi_common.keys import generate_key
 from rhi_hosts import routes
-from rhi_hosts.api import LAUNCH_MEMBERS, host_body
+from rhi_hosts.api import LAUNCH_MEMBERS, change_request, host_body
 
 ENDPOINT = "https://example.com"
 # 2027-01-15 08:00 UTC; a host ends an hour after it.
@@ -120,7 +120,7 @@ class HostsApi:
         return self.now
 
     def launches(self) -> list[Sent]:
-        return [sent for sent in self.calls if sent.method == "POST"]
+        return [sent for sent in self.calls if (sent.method, sent.path) == ("POST", "/hosts")]
 
     def __call__(self, call: login.Call) -> tuple[int, Any]:
         assert call.url.startswith(ENDPOINT + "/")
@@ -135,6 +135,12 @@ class HostsApi:
             return self.launch(sent.body)
         if matched is not None and matched[0] is routes.READ and matched[1] is not None:
             return self.read(matched[1], sent.at)
+        if matched is not None and matched[0] is routes.LIST:
+            return 200, {"hosts": [self.read(name, sent.at)[1] for name in sorted(self.hosts)]}
+        if matched is not None and matched[0] in (routes.SET, routes.RM) and matched[1] in self.hosts:
+            request = change_request(matched[0].act, {"body": json.dumps(sent.body)})  # raises for a body it refuses
+            if request.launch_id == self.hosts[matched[1]][0]:
+                return self.read(matched[1], sent.at)
         return error(HostCause.NOT_FOUND)
 
     def launch(self, body: dict[str, Any]) -> tuple[int, Any]:
@@ -522,13 +528,23 @@ def test_the_client_holds_to_the_api(run) -> None:
     table = {(route.method, route.path) for route in routes.TABLE}
     assert host.LAUNCH_ROUTE == (routes.LAUNCH.method, routes.LAUNCH.path)
     assert host.READ_ROUTE == (routes.READ.method, routes.READ.path)
-    assert {host.LAUNCH_ROUTE, host.READ_ROUTE} <= table
+    assert host.LIST_ROUTE == (routes.LIST.method, routes.LIST.path)
+    assert host.SET_ROUTE == (routes.SET.method, routes.SET.path)
+    assert host.RM_ROUTE == (routes.RM.method, routes.RM.path)
+    assert {host.LAUNCH_ROUTE, host.READ_ROUTE, host.LIST_ROUTE, host.SET_ROUTE, host.RM_ROUTE} <= table
 
     api = HostsApi(ready_after=6)
     assert run(api, "--name", "web", "--for", "2h")[0] == 0
-    for sent in api.calls:
-        matched = routes.match(sent.method, sent.path)
-        assert matched is not None and matched[0] in (routes.LAUNCH, routes.READ)
+    # `ls`, `set` and `rm` on the host just launched, each body read by the API's own reader.
+    out, err = io.StringIO(), io.StringIO()
+    assert host.ls(transport=api, clock=api.clock, wall=lambda: NOW + api.now, out=out, err=err) == 0
+    assert host.set_end("web", 120, transport=api, clock=api.clock, out=out, err=err) == 0
+    assert host.set_end("web", None, transport=api, clock=api.clock, out=out, err=err) == 0
+    assert host.rm(["web"], transport=api, clock=api.clock, out=out, err=err) == 0
+    assert err.getvalue() == ""
+    matched = [routes.match(sent.method, sent.path) for sent in api.calls]
+    assert None not in matched
+    assert {each[0] for each in matched if each is not None} == set(routes.TABLE) - {routes.SELF}
     for sent in api.launches():
         assert set(sent.body) <= LAUNCH_MEMBERS
         assert is_launch_id(sent.body["launch_id"])
