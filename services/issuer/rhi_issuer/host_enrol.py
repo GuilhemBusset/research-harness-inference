@@ -12,7 +12,8 @@ row's key, the student's GitHub ID and the host's name, and the launch ID the ro
 3. and 4. **The command**, `rhi_issuer.host_command.run_host_command`, given the row of step 1 and
    the enrolment document's name. One cause of its fixed list is the attempt's outcome. Two lines
    that come at or after the key's expiry, the earliest of the row's latest end, the instance's
-   eighth hour and the course's end, came late: `no_result`, and nothing is written.
+   eighth hour and the course's end, came late: `no_result`, decided before the roster is read,
+   and nothing is written.
 5. **One transaction**, in this order: the roster entry read consistently just before is still
    there under the alias and the time of addition read; the student's revocation generation is
    still the row's (`generation_unchanged`); the key's record, a `StudentKey` of kind `host` with
@@ -28,14 +29,19 @@ seconds since the epoch, `AttemptClock.wall`, read again after each read that de
 that no step passes on a time taken before it waited; the command's wait is measured on the monotonic
 `now` and `sleep` of `rhi_issuer.host_command.Clock`, which is a different reading.
 
-**One outcome, one line.** An attempt ends with exactly one `Outcome`; any error, an AWS one
-included, ends it as `other`. It returns, for the durations of the metrics, the row's size and
+**One outcome, one line.** An attempt ends with exactly one `Outcome`; any error the steps do
+not handle, an AWS one included, ends it as `other`. It returns, for the durations of the metrics, the row's size and
 creation, the instance's launch time once step 2 has read it, and for `enrolled` the time of the
 transaction. It writes one structured log line (section 6.6): the alias, the host's name, the size,
 the instance's ID and private address, the time and the outcome, and an error's class when there
-was one: an error that ended the attempt as `other`, or the one Systems Manager raised to a send. While the attempt runs, the SDK's loggers and the command function's own lines are held
-below a warning, so that the line is the attempt's only one and no debug record of a read or of the
-transaction carries the key's hash or the host key. Nothing returned, raised or logged holds the
+was one: the error that ended the attempt as `other`, or else the first an AWS call of the attempt
+raised, EC2's read, a send or a read of Systems Manager (other than a read of an invocation not
+shown yet) or the transaction. An AWS service's error is named `ClientError`, whatever class its
+client made for it. While the attempt runs, the SDK's loggers are held below a warning, so that no
+debug record of a read or of the transaction carries the key's hash or the host key, and the
+command function's own lines are left out for the threads of the attempt: its own, and each that
+made a call of Systems Manager for it, even once the attempt has ended. A caller of the command
+function other than an attempt still gets them. Nothing returned, raised or logged holds the
 command's output, the key's hash, the SSH public host key or an AWS error's message.
 """
 
@@ -44,6 +50,7 @@ from __future__ import annotations
 import datetime
 import json
 import logging
+import threading
 import time
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
@@ -142,13 +149,34 @@ class _Progress:
         self.enrolled_at: int | None = None
         self.error: str | None = None
 
+    def failed(self, error: BaseException) -> None:
+        """Notes an error by its class, the first one only."""
+        if self.error is None:
+            self.error = _class_of(error)
+
 
 type RunCommand = Callable[[HostRow, Any, Any, Clock, str], Enrolled | EnrolCause]
 
 
+# Marks a thread that works for an attempt: the attempt's own while it runs, and each thread that
+# called Systems Manager for one, for as long as that thread lives.
+_FOR_AN_ATTEMPT = threading.local()
+
+
+class _OutsideAttempts(logging.Filter):
+    """Leaves out the command function's lines from a thread that works for an attempt."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not getattr(_FOR_AN_ATTEMPT, "marked", False)
+
+
+host_command.LOGGER.addFilter(_OutsideAttempts())
+
+
 class _Watched:
-    """The Systems Manager client as the command function is given it: an error a send raises is
-    noted by its class, for the attempt's line, and raised on. Everything else is the client's."""
+    """The Systems Manager client as the command function is given it: the thread of each call is
+    marked as working for the attempt, and an error a call raises is noted by its class, for the
+    attempt's line, and raised on. A read of an invocation not shown yet is not an error here."""
 
     def __init__(self, ssm: Any, progress: _Progress) -> None:
         self._ssm = ssm
@@ -156,32 +184,38 @@ class _Watched:
 
     def __getattr__(self, name: str) -> Any:
         value = getattr(self._ssm, name)
-        if name != "send_command":
+        if not callable(value):
             return value
 
-        def send_command(**kwargs: Any) -> Any:
+        def call(*args: Any, **kwargs: Any) -> Any:
+            _FOR_AN_ATTEMPT.marked = True
             try:
-                return value(**kwargs)
+                return value(*args, **kwargs)
             except Exception as error:
-                self._progress.error = type(error).__name__
+                if _code(error) not in host_command.NOT_THERE_YET:
+                    self._progress.failed(error)
                 raise
 
-        return send_command
+        return call
 
 
 @contextmanager
 def _one_line() -> Generator[None]:
-    """Holds the command function's own lines and the SDK's debug records below a warning while
-    the attempt runs. The SDK's are held by the command function's own counter, which a read it
-    left behind still holds."""
-    own = host_command.LOGGER
-    saved = own.level
-    own.setLevel(max(saved, logging.WARNING))
+    """Marks the attempt's thread, so that the command function's lines are left out, and holds
+    the SDK's debug records below a warning while the attempt runs. The SDK's are held by the
+    command function's own counter, which a read it left behind still holds."""
+    _FOR_AN_ATTEMPT.marked = True
     try:
         with host_command._quiet_sdk():  # the one counter of the SDK's levels, shared with the command's reads
             yield
     finally:
-        own.setLevel(saved)
+        _FOR_AN_ATTEMPT.marked = False
+
+
+def _class_of(error: BaseException) -> str:
+    """An error's class, and for an error of an AWS service the SDK's, `ClientError`: the class a
+    client makes for one of its service's errors is named after the error's code."""
+    return ClientError.__name__ if isinstance(error, ClientError) else type(error).__name__
 
 
 def _code(error: BaseException) -> str:
@@ -193,12 +227,13 @@ def _read_row(hosts: Any, request: HostRequest) -> HostRow | None:
     return None if item is None else HostRow.from_item(item)
 
 
-def _instance(ec2: Any, instance_id: str) -> Mapping[str, Any] | None:
+def _instance(ec2: Any, instance_id: str, progress: _Progress) -> Mapping[str, Any] | None:
     """The instance as EC2 lists it, or None when EC2 does not list it."""
     try:
         reply = ec2.describe_instances(InstanceIds=[instance_id])
     except ClientError as error:
         if _code(error).startswith(UNKNOWN_INSTANCE):
+            progress.failed(error)
             return None
         raise
     for reservation in reply.get("Reservations") or []:
@@ -294,7 +329,7 @@ def _steps(
         return Outcome.NOT_LAUNCHING
 
     # Step 2: the instance, by the row's ID, checked against the row's launch.
-    instance = _instance(ec2, row.instance_id)
+    instance = _instance(ec2, row.instance_id, progress)
     launched = None if instance is None else instance.get("LaunchTime")
     if isinstance(launched, datetime.datetime) and launched.tzinfo is not None:
         progress.launch_time = int(launched.timestamp())
@@ -307,6 +342,12 @@ def _steps(
     if isinstance(result, EnrolCause):
         return Outcome(result.value)
 
+    # Two lines that came when their key would already have expired came late (module docstring),
+    # whatever the roster holds.
+    expires_at = host_expiry(row.latest_end, int(launch_time), course_end)
+    if clock.wall() >= expires_at:
+        return Outcome.NO_RESULT
+
     # Step 5: one transaction, on the entry read now.
     item = roster.get_item(Key={ROSTER.partition_key.name: row.github_id}, ConsistentRead=True).get("Item")
     if item is None:
@@ -318,7 +359,7 @@ def _steps(
         alias=entry.alias,
         installation=None,
         issued_at=int(wall),
-        expires_at=host_expiry(row.latest_end, int(launch_time), course_end),
+        expires_at=expires_at,
         revoked_at=None,
         concurrency_limit=entry.concurrency_limit,
         kind=KeyKind.HOST,
@@ -327,7 +368,7 @@ def _steps(
     items = _transaction(row=row, entry=entry, enrolled=result, record=record, hosts=hosts, keys=keys, roster=roster)
     at = clock.wall()
     if at >= record.expires_at:
-        # Two lines that came when their key would already have expired came late (module docstring).
+        # The same, once the roster's read is over.
         return Outcome.NO_RESULT
     enrolled_at = int(at)
     try:
@@ -337,6 +378,7 @@ def _steps(
         cause = _cancelled_by(error)
         if cause is None:
             raise
+        progress.failed(error)
         return cause
     progress.enrolled_at = enrolled_at
     return Outcome.ENROLLED
@@ -380,7 +422,7 @@ def attempt_enrolment(
                 run_command=run_command,
             )
         except Exception as error:  # noqa: BLE001 - every attempt ends with one outcome; an error is named by its class
-            outcome, progress.error = Outcome.OTHER, type(error).__name__
+            outcome, progress.error = Outcome.OTHER, _class_of(error)
     row = progress.row
     line: dict[str, object] = {
         "event": "enrolment",

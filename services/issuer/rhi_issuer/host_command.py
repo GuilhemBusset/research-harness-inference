@@ -233,8 +233,8 @@ def _one_request(ssm: Any) -> None:
 
 def _within(call: Callable[[], Mapping[str, Any]], seconds: float) -> Mapping[str, Any] | None:
     """What a call answered within the seconds, or None when it had not answered by then or failed.
-    A call still running is left behind, quiet, and its answer and its error are never read or
-    logged; one whose worker had not started it by then never starts."""
+    A call still running is left behind, quiet, and its answer is never read; one whose worker had
+    not started it by then never starts."""
     answer: list[Mapping[str, Any]] = []
     gate = threading.Lock()
     state = {"started": False, "abandoned": False}
@@ -249,10 +249,7 @@ def _within(call: Callable[[], Mapping[str, Any]], seconds: float) -> Mapping[st
                 answer.append(call())
             except Exception as error:  # noqa: BLE001 - any read that fails is read again, as the spikes do
                 if _code(error) not in NOT_THERE_YET:
-                    # A read left behind says nothing: the attempt that started it may have ended.
-                    with gate:
-                        if not state["abandoned"]:
-                            LOGGER.info("enrolment read failed: %s", type(error).__name__)
+                    LOGGER.info("enrolment read failed: %s", type(error).__name__)
 
     reader = threading.Thread(target=run, name="enrolment-read", daemon=True)
     reader.start()

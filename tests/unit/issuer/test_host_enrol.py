@@ -286,3 +286,76 @@ def test_an_error_raised_to_a_send_is_named_by_its_class_in_the_line(
     fields = json.loads(line)
     assert (fields["outcome"], fields["error"]) == ("send_failed", "ClientError")
     assert "AccessDeniedException" not in line
+
+
+def test_a_late_result_is_rejected_before_the_roster_is_read(world: Any) -> None:
+    world.put_row(world.launching_row(latest_end=world.NOW + 1))
+    world.roster.delete_item(Key={"github_id": world.OTTER.github_id})
+    world.command.meanwhile = lambda: setattr(world.clock, "at", world.NOW + 2)
+    before = world.items()
+
+    assert world.attempt().outcome is Outcome.NO_RESULT
+    assert world.items() == before
+
+
+class _FailingReads:
+    """Systems Manager answering every read of an invocation with an error of the service."""
+
+    def get_command_invocation(self, **_: Any) -> Any:
+        raise ClientError({"Error": {"Code": "InternalServerError", "Message": "m"}}, "GetCommandInvocation")
+
+
+@pytest.mark.parametrize(
+    ("stage", "outcome"),
+    [
+        ("an instance EC2 does not know", Outcome.INSTANCE_REFUSED),
+        ("reads of the invocation that fail", Outcome.NO_RESULT),
+        ("a cancelled transaction", Outcome.GENERATION_MOVED),
+    ],
+)
+def test_an_aws_error_the_attempt_handled_is_named_by_its_class_in_the_line(
+    world: Any, caplog: pytest.LogCaptureFixture, stage: str, outcome: Outcome
+) -> None:
+    row = world.put_row(world.launching_row(enrolment_command="00000000-0000-4000-8000-000000000001"))
+    caplog.set_level(logging.INFO)
+    if stage == "an instance EC2 does not know":
+        world.ec2.error = ClientError({"Error": {"Code": "InvalidInstanceID.NotFound", "Message": "m"}}, "Describe")
+        attempt = world.attempt()
+    elif stage == "a cancelled transaction":
+        _generation_moved(world)
+        attempt = world.attempt()
+    else:
+        attempt = _attempt(world, row, _FailingReads())
+
+    assert attempt.outcome is outcome
+    [line] = _lines(caplog)
+    fields = json.loads(line)
+    assert (fields["outcome"], fields["error"]) == (outcome.value, "ClientError")
+    assert "InvalidInstanceID" not in line and "InternalServerError" not in line
+
+
+def test_the_command_function_called_alone_still_names_a_failed_read(
+    world: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The attempt leaves out the command function's lines for its own threads only."""
+    row = world.put_row(world.launching_row(enrolment_command="00000000-0000-4000-8000-000000000001"))
+    world.attempt()
+    release, readers = threading.Event(), []
+
+    class Late(_FailingReads):
+        def get_command_invocation(self, **kwargs: Any) -> Any:
+            readers.append(threading.current_thread())
+            release.wait(5)
+            return super().get_command_invocation(**kwargs)
+
+    monkeypatch.setattr(host_command, "WAIT_SECONDS", 0.2)
+    caplog.set_level(logging.INFO)
+    try:
+        result = host_command.run_host_command(row, world.hosts, Late(), world.clock, world.DOCUMENT)
+    finally:
+        release.set()
+        for reader in readers:
+            reader.join(5)
+
+    assert result is EnrolCause.NO_RESULT
+    assert any(line == "enrolment read failed: ClientError" for line in _lines(caplog))
