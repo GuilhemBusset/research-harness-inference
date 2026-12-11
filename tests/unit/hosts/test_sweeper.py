@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 from botocore.exceptions import ClientError
+from botocore.parsers import ResponseParserError
 
 from rhi_common.host_records import (
     CLASS_KEY,
@@ -66,7 +67,8 @@ def instance(instance_id: str, launch: str, launched: int, state: str = "running
 @dataclass
 class Ec2:
     """EC2's describe calls, in pages of `page`, failing on the page `fail` names as (operation,
-    page from 1); `terminate_instances`, recorded, failing for the instances in `refuse`."""
+    page from 1); `terminate_instances`, recorded, failing for the instances in `refuse`. With
+    `malformed`, a failure is an answer the SDK cannot parse rather than an error of the service."""
 
     world: Any
     instances: list[dict[str, Any]] = field(default_factory=list)
@@ -76,6 +78,10 @@ class Ec2:
     refuse: set[str] = field(default_factory=set)
     terminations: list[list[str]] = field(default_factory=list)
     groups_asked: list[list[str]] = field(default_factory=list)
+    malformed: bool = False
+
+    def _failure(self, operation: str) -> Exception:
+        return ResponseParserError(self.world.aws_text) if self.malformed else failure(self.world, operation)
 
     @property
     def terminated(self) -> list[str]:
@@ -84,7 +90,7 @@ class Ec2:
     def _pages(self, operation: str, items: list[Any], key: str, call: dict[str, Any]) -> dict[str, Any]:
         number = int(call.get("NextToken", "0"))
         if self.fail == (operation, number + 1):
-            raise failure(self.world, operation)
+            raise self._failure(operation)
         start = number * self.page
         answer: dict[str, Any] = {key: items[start : start + self.page]}
         if start + self.page < len(items):
@@ -103,7 +109,7 @@ class Ec2:
 
     def terminate_instances(self, InstanceIds: list[str]) -> dict[str, Any]:
         if set(InstanceIds) & self.refuse:
-            raise failure(self.world, "TerminateInstances")
+            raise self._failure("TerminateInstances")
         self.terminations.append(list(InstanceIds))
         return {"TerminatingInstances": []}
 
@@ -731,6 +737,66 @@ def test_a_termination_line_names_its_row(world: Any, caplog: pytest.LogCaptureF
         "reason": "ending",
     }
     assert (terminated[own]["alias"], terminated[own]["name"]) == (world.alias, "own")
+
+
+def test_a_partial_scan_names_no_host_for_a_termination(world: Any, caplog: pytest.LogCaptureFixture) -> None:
+    """An instance past eight hours whose row is on the page a scan did not return: another
+    student's row of the same launch, naming no instance, is not taken for its row."""
+    caplog.set_level(logging.INFO, logger="rhi_hosts.sweeper")
+    now = world.now
+    ec2 = Ec2(world)
+    scene = Scene(world, ec2)
+    shared = world.launch_id()
+    old = scene.instance(shared, now - 9 * 3600)
+    scene.row("other", HostState.LAUNCHING, created=now - 9 * 3600, launch=shared, github_id=77, alias="other-alias")
+    owner = scene.row("owner", HostState.READY, created=now - 9 * 3600, launch=shared, instance_id=old, keyed=True)
+
+    run = sweep(world, ec2, hosts=Hosts(world.hosts, hide=(owner.key(),), fail_scan=True))
+
+    assert run.inputs.reads.hosts_table is False
+    assert [(each.instance_id, each.reason) for each in run.decision.terminations] == [
+        (old, TerminationReason.EIGHT_HOURS)
+    ]
+    (line,) = [line for line in lines(caplog) if line.get("act") == "termination"]
+    assert line == {
+        "event": "sweeper_act",
+        "act": "termination",
+        "outcome": "applied",
+        "instance_id": old,
+        "at": now,
+        "reason": "eight_hours",
+    }
+
+
+def test_an_answer_the_sdk_cannot_parse(world: Any, caplog: pytest.LogCaptureFixture) -> None:
+    """A response the SDK cannot parse fails its act alone, or makes its read incomplete: the run
+    still tries every other act, returns, and logs its summary."""
+    caplog.set_level(logging.INFO, logger="rhi_hosts.sweeper")
+    now = world.now
+    ec2 = Ec2(world, page=1, malformed=True)
+    scene = Scene(world, ec2)
+    first, second = scene.instance(world.launch_id(), now - 600), scene.instance(world.launch_id(), now - 600)
+    ec2.refuse = {first}
+
+    run = sweep(world, ec2)
+    assert ec2.terminated == [second]
+    assert run.failed_acts == {"termination": 1}
+    assert run.completed
+    (failed,) = [line for line in lines(caplog) if line.get("outcome") == "failed"]
+    assert (failed["instance_id"], failed["error"]) == (first, "ResponseParserError")
+
+    caplog.clear()
+    ec2.fail = ("DescribeInstances", 2)
+    run = sweep(world, ec2, at=now + MINUTE)
+    assert run.inputs.reads.instances is False
+    assert run.inputs.reads.hosts_table is True
+    assert run.completed is False
+    assert run.comparison is not None
+    (summary,) = [line for line in lines(caplog) if line["event"] == "sweeper_run"]
+    assert summary["completed"] is False
+    assert summary["incomplete_reads"] == ["instances"]
+    assert summary["read_errors"] == {"instances": "ResponseParserError"}
+    assert all(world.aws_text not in record.getMessage() for record in caplog.records)
 
 
 # test_the_comparison

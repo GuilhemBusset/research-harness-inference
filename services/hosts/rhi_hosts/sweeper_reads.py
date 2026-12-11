@@ -26,7 +26,9 @@ after `KEY_READS` requests is left unknown (absent from `keys` or `generations`)
 read incomplete, as does an error. A draining seat with no group in the seats' variable is left
 unknown in `interfaces`.
 
-Nothing read is logged here, and an AWS error is kept as its class, by read in `errors`. The
+Any error a read raises, of the SDK or of a response it cannot parse, ends that read alone and
+makes it incomplete. Nothing read is logged here, and an error is kept as its class, by read in
+`errors`. The
 sweeper reads no Systems Manager and no roster.
 """
 
@@ -36,8 +38,6 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
-
-from botocore.exceptions import BotoCoreError, ClientError
 
 from rhi_common.host_records import (
     ClassRecord,
@@ -72,8 +72,6 @@ NETWORK_INTERFACES = "network_interfaces"
 KEYS_TABLE = "keys_table"
 
 _HASH = KEYS.partition_key.name
-# The SDK's errors, which end a read and make it incomplete.
-_AWS_ERRORS = (ClientError, BotoCoreError)
 
 
 @dataclass(frozen=True)
@@ -223,7 +221,7 @@ def read(ec2: Any, hosts: Any, keys: Any, seat_groups: Mapping[int, str]) -> Swe
         """Whether the read was complete: no AWS error, every key answered, and no unreadable item."""
         try:
             answered = call(*arguments)
-        except _AWS_ERRORS as error:
+        except Exception as error:  # noqa: BLE001 - any error ends the read alone: the SDK's, or a response it cannot parse
             errors[name] = type(error).__name__
             return False
         if isinstance(answered, str):

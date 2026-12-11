@@ -24,7 +24,8 @@ before its end, as a mark carries the state the run read.
 | A seat's mark set or cleared | `empty_since` | the state and the holder read |
 
 A write whose condition fails means another writer got there first: it is logged as such and is
-not an error of the run. Any other error of the SDK fails the act, by its kind in `failed_acts`.
+not an error of the run. Any other error, of the SDK or of a response it cannot parse, fails the
+act, by its kind in `failed_acts`, and is logged by its class.
 
 **A run completed** when every read was complete and every act was tried: the alarm on completed
 runs (section 7) then also catches a sweeper whose reads keep failing.
@@ -35,7 +36,7 @@ read of the hosts table only, and kept as its three numbers, which name no stude
 **What is logged** (section 6.6): one structured line per act; that of an end, an instance written,
 a termination and a row deleted holds the alias, the host's name, the size, the instance's ID and
 private address where the row has them, the time and the reason; a termination names a row only when
-exactly one row is the instance's. One line gives the run's summary,
+the reads show exactly one row is the instance's. One line gives the run's summary,
 none of it per student. No line holds a key's hash, the SSH public host key or text of AWS's: an
 AWS error appears as its class.
 
@@ -66,7 +67,7 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Any
 
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import ClientError
 
 from rhi_common.host_counts import compare
 from rhi_common.host_records import HostRow, HostState, SeatState, seat_key, student_key
@@ -91,8 +92,6 @@ from rhi_hosts.sweeper_reads import read
 LOGGER = logging.getLogger("rhi_hosts.sweeper")
 LOGGER.setLevel(logging.INFO)
 
-# The SDK's errors, which fail an act and leave it to the next run.
-_AWS_ERRORS = (ClientError, BotoCoreError)
 _CONDITION_FAILED = "ConditionalCheckFailedException"
 _CANCELLED = "TransactionCanceledException"
 
@@ -233,7 +232,7 @@ class _Run:
             else:
                 outcome = Outcome.FAILED
                 line["error"] = type(error).__name__
-        except BotoCoreError as error:
+        except Exception as error:  # noqa: BLE001 - any other error fails the act alone: a response the SDK cannot parse, or a stand-in's
             outcome = Outcome.FAILED
             line["error"] = type(error).__name__
         if outcome is Outcome.FAILED:
@@ -395,10 +394,13 @@ class _Run:
     def termination_fields(self, termination: Termination) -> dict[str, Any]:
         """The line of a terminated instance: its row's fields when exactly one row is the instance's,
         the one naming it or, with none naming it, the one naming no instance that carries its launch.
-        Rows that share a launch ID leave the host unnamed rather than name the wrong student's."""
+        Rows that share a launch ID, or a partial read of the hosts table with no row naming the
+        instance, leave the host unnamed rather than name the wrong student's."""
         rows = self.inputs.rows
         candidates = [row for row in rows if row.instance_id == termination.instance_id]
-        if not candidates:
+        # A row naming no instance is the instance's only when the read shows every row: the row
+        # that names it may be on a page a partial scan did not return.
+        if not candidates and self.inputs.reads.hosts_table:
             launches = {each.launch_id for each in self.inputs.instances if each.instance_id == termination.instance_id}
             candidates = [row for row in rows if row.instance_id is None and row.launch_id in launches]
         named = candidates[0] if len(candidates) == 1 else None
