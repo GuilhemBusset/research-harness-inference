@@ -125,6 +125,13 @@ def test_moved() -> None:
         moved(READY, NOW, SETTINGS, minutes=0)
 
 
+@pytest.mark.parametrize("minutes", [9, 481])
+def test_ended_host_refuses_a_move_before_its_bounds(minutes: int) -> None:
+    for row, now in ((READY, READY.ends_at), (ENDING, NOW)):
+        with _refused(HostCause.NOT_READY):
+            moved(row, now, SETTINGS, minutes=minutes)
+
+
 def test_removed() -> None:
     for row in (LAUNCHING, READY):
         change = removed(row, NOW)

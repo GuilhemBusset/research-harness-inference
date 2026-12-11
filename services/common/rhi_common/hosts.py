@@ -88,10 +88,15 @@ def first_free_name(names: Iterable[str]) -> str:
     return next(name for name in (f"h{n}" for n in itertools.count(1)) if name not in taken)
 
 
-def _length_seconds(minutes: object, settings: HostSettings) -> int:
-    """The length in seconds, or a refusal when it is not a whole number of minutes in the bounds."""
+def _whole_minutes(minutes: object) -> int:
+    """The length asked for, or `request_refused` when it is not a whole number above zero."""
     if not isinstance(minutes, int) or isinstance(minutes, bool) or minutes <= 0:
         raise HostRefusal(HostCause.REQUEST_REFUSED)
+    return minutes
+
+
+def _bounded_seconds(minutes: int, settings: HostSettings) -> int:
+    """The length in seconds, or `lifetime_limit` when it is under the minimum or over `LATEST_END`."""
     seconds = minutes * MINUTE_SECONDS
     if minutes < settings.lifetime_min_minutes or seconds > LATEST_END_SECONDS:
         raise HostRefusal(HostCause.LIFETIME_LIMIT)
@@ -102,7 +107,7 @@ def launch_ends(now: int, minutes: object, settings: HostSettings) -> tuple[int,
     """The end and the latest end of a host launched at `now` for `minutes`, or for
     `lifetime_default_minutes` when `minutes` is `None`."""
     asked = settings.lifetime_default_minutes if minutes is None else minutes
-    return now + _length_seconds(asked, settings), now + LATEST_END_SECONDS
+    return now + _bounded_seconds(_whole_minutes(asked), settings), now + LATEST_END_SECONDS
 
 
 def past_end(row: HostRow, now: int) -> bool:
@@ -123,13 +128,15 @@ def moved(
     latest: bool = False,
 ) -> Change:
     """The change that puts the host's end `minutes` after `now`, or at its latest end when
-    `latest` is asked (`--max`); exactly one of the two is given."""
+    `latest` is asked (`--max`); exactly one of the two is given. A malformed request is refused
+    first, then a host that is ending or whose end has passed, and only then a length out of the
+    bounds."""
     if (minutes is None) == (not latest):
         raise HostRefusal(HostCause.REQUEST_REFUSED)
-    seconds = None if latest else _length_seconds(minutes, settings)
+    asked = None if latest else _whole_minutes(minutes)
     if _done(row, now):
         raise HostRefusal(HostCause.NOT_READY)
-    new_end = row.latest_end if seconds is None else now + seconds
+    new_end = row.latest_end if asked is None else now + _bounded_seconds(asked, settings)
     if new_end > row.latest_end:
         raise HostRefusal(HostCause.LIFETIME_LIMIT)
     written = dataclasses.replace(row, ends_at=new_end, version=row.version + 1)
