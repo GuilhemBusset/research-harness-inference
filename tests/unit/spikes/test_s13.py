@@ -38,7 +38,8 @@ the run wrote, with the stand-in `ssh`.
 The stand-in plugin takes its session, as AWS's does, from the variable its first argument names,
 and removes it. Its channel then answers: SSH's first line for an opening, the channel's close
 message with no reason for a refusal. A world can set either answer, or neither, or a close with a
-reason, which is no refusal, apart from what the service would answer, and can have the host refuse the key of one `ssh` whatever its proxy gave
+reason, or a close with no reason after the host's bytes, neither of which is a refusal, apart
+from what the service would answer, and can have the host refuse the key of one `ssh` whatever its proxy gave
 (`World`'s `channel` and `drops`).
 
 The stand-in plugin writes first, as AWS's does, a line that names its session, and the stand-in
@@ -329,6 +330,9 @@ elif program == "session-manager-plugin":
         sys.stdout.write("SSH-2.0-a-stand-in\r\n")
     elif answer == "refused":
         sys.stdout.write("\n\nExiting session with sessionId: " + session["SessionId"] + ".\n\n")
+    elif answer == "host":
+        # The host's bytes before SSH's first line, which never comes, then the close with no reason.
+        sys.stdout.write("a host's line\r\n\n\nExiting session with sessionId: " + session["SessionId"] + ".\n\n")
     elif answer == "reason":
         # A reason's words, like an error's, may run over lines, one of which begins like SSH's.
         sys.stdout.write("\n\nSessionId: " + session["SessionId"] + " : the host's port\nSSH-side unreachable\n\n")
@@ -1002,7 +1006,7 @@ OPENINGS = {"opens_another_session": 0, "opens_an_ended_session": 1, "opens_a_se
 
 @pytest.mark.parametrize("name", list(OPENINGS))
 @pytest.mark.parametrize(
-    ("answer", "row"), [("opened", True), ("refused", False), ("reason", None), ("neither", None)]
+    ("answer", "row"), [("opened", True), ("refused", False), ("host", None), ("reason", None), ("neither", None)]
 )
 def test_an_opening_is_read_from_the_channel(
     tmp_path: Path,
@@ -1024,9 +1028,13 @@ def test_an_opening_is_read_from_the_channel(
     (last,) = [line for line in printed if line.startswith("connect: ")][at:]
     assert last.startswith("connect: key_refused" if answer == "opened" else "connect: not_connected")
     # The row is the channel's answer: true for an opening, false for a refusal, and none for a
-    # plugin that gave neither, a close with a reason among them, which leaves the case not tried.
+    # plugin that gave neither, a close with a reason among them, or a close after the host's
+    # bytes, which leaves the case not tried.
     assert values(tried.rows, name, "form") == ({} if row is None else {(FORM_OF[name],): row})
     assert (f"{name}: {s13_hand_off.NOT_TRIED}" in printed) is (row is None)
+    # `ssh` was given nothing before SSH's first line: not the plugin's words that end it, even
+    # those that begin like SSH's.
+    assert [line["early"] for line in world.log("ssh") if "early" in line][at:] == [0]
 
 
 def test_no_program_the_script_asks_is_given_a_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
