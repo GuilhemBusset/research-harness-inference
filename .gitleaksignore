@@ -1,0 +1,8 @@
+# Findings of gitleaks (CI, "Secret scan of the full history") that are not secrets, one
+# fingerprint per line: <commit>:<file>:<rule>:<line>. Each names one commit, so a new finding
+# still fails the scan.
+#
+# A test's planted sentinel, "planted-sentinel-7f3a", that the test asserts never comes back out;
+# the line was named SECRET, which the generic-api-key rule reads as a credential. Later
+# commits name it PLANTED.
+065819b384dd2997677b701436d1486a0ed61b66:tests/unit/issuer/test_host_command.py:generic-api-key:32
