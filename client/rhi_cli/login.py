@@ -262,8 +262,8 @@ def login(
     _configure_harnesses(address, key, transport, out)
 
 
-def _default_model(address: str, key: str, transport: Transport) -> str:
-    """The default pool's model name, read from the gateway with the key just issued."""
+def default_model(address: str, key: str, transport: Transport) -> str:
+    """The default pool's model name, read from the gateway with the key; `LoginError` when it names none."""
     status, models = transport(Call("GET", address + MODELS_PATH, headers={"Authorization": f"Bearer {key}"}))
     model = harness.default_model(models) if status == 200 else None
     if model is None:
@@ -275,7 +275,7 @@ def _configure_harnesses(address: str, key: str, transport: Transport, out: Text
     """Point each harness at the endpoint and print each file changed; one that fails does not stop the other."""
     steps = (
         lambda: harness.configure_claude_code(address),
-        lambda: harness.configure_codex(address, _default_model(address, key, transport)),
+        lambda: harness.configure_codex(address, default_model(address, key, transport)),
     )
     failures = []
     for step in steps:
