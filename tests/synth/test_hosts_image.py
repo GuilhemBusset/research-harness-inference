@@ -472,9 +472,15 @@ def test_the_execution_role_is_granted_the_start_in_the_build_s_subnet_and_group
         [f"{here}subnet/{text(configuration['SubnetId'])}", f"{here}security-group/{text(group)}"]
     )
     # AWS's published execution policy holds no action of Image Builder on a recipe, a component,
-    # an infrastructure configuration or an image, so neither policy of the role holds one.
-    actions = {action for statement in (*first, *grant) for action in as_list(statement["Action"])}
-    assert not [action for action in actions if action.startswith("imagebuilder:")]
+    # an infrastructure configuration or an image, so the image's grant holds none. The role's own
+    # policy holds one, the deletion of Image Builder's image of a replaced recipe, which the
+    # lifecycle execution of the deletion settings makes (`rhi.hosts.image_roles`).
+    def of_image_builder(statements: list[dict[str, Any]]) -> set[str]:
+        actions = {action for statement in statements for action in as_list(statement["Action"])}
+        return {action for action in actions if action.startswith("imagebuilder:")}
+
+    assert of_image_builder(first) == {"imagebuilder:DeleteImage"}
+    assert not of_image_builder(grant)
 
 
 def test_no_grant_names_a_resource_by_pattern_so_the_module_s_file_acknowledges_nothing(hosts: Built) -> None:
