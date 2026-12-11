@@ -818,6 +818,28 @@ def test_the_proxy_gives_ssh_only_what_follows_ssh_s_first_line(size: int) -> No
     assert given(b"") == b""
 
 
+@pytest.mark.parametrize(
+    ("host", "answer"),
+    [
+        (b"", s13_hand_off.Channel.REFUSED),
+        (b"Host is shutting down.\r\n", None),
+        (b"\r\n", None),
+        (b"\n", None),
+        (b"a host's bytes with no end of line", None),
+    ],
+)
+def test_a_close_after_the_host_s_bytes_is_no_refusal(host: bytes, answer: s13_hand_off.Channel | None) -> None:
+    # The channel's close with no reason is a refusal only when nothing came between the line that
+    # names the session and the close: bytes of the host there, SSH's first line never following,
+    # mean the channel opened before it closed, and the close then says neither.
+    named = SESSION["SessionId"].encode()
+    written = b"\nStarting session with SessionId: %s\n%s\n\nExiting session with sessionId: %s.\n\n" % (named, host, named)
+    told = s13_hand_off.Answer(None, SESSION["SessionId"])
+    parts = iter([written])
+    assert b"".join(s13_hand_off.relayed(lambda _most: next(parts, b""), told.heard)) == b""
+    assert told.given is answer
+
+
 def test_a_known_hosts_file_another_connection_reads_is_written_once_it_is_let_go(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
