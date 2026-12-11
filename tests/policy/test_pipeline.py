@@ -153,12 +153,15 @@ Rules hold those two, and every action:
   of the one Lambda function that the module `created_by` names `hosts_api` created, which that
   module created too; a role of any other module stays refused. Each statement it holds across
   the app that may name `ec2:RunInstances`, `ec2:CreateTags` or `iam:PassRole`, an action matched
-  as above, holds no `NotAction` and no `NotResource`. A launch statement names only these:
-  the hosts' template, `rhi-host`, by a reference to it; `instance/*`; `volume/*` and
-  `network-interface/*`; a subnet by the reference to, the import of or the read of the output of
-  a subnet of the app tagged `aws-cdk:subnet-name` `Private`; `security-group/*`; and `image/*`.
-  Each kind but the template requires `ec2:LaunchTemplate` equal to that template's ARN, by
-  `StringEquals`, `ArnEquals` or `ArnLike` on the ARN around a reference to it. The instances
+  as above, holds no `NotAction` and no `NotResource`, whether or not the role may launch. A launch
+  statement names only these: the hosts' template, `rhi-host`, by a reference to it; `instance/*`;
+  `volume/*` and `network-interface/*`; a subnet by the reference to, the import of or the read of
+  the output of a subnet of the app tagged `aws-cdk:subnet-name` `Private`, an export's name read
+  around its stack's name; `security-group/*`; and `image/*`. The template and a subnet are named
+  by an ARN in the deploying partition, region and account, each a pseudo parameter. Each kind but
+  the template requires `ec2:LaunchTemplate` equal to that template's ARN, by `StringEquals`,
+  `ArnEquals` or `ArnLike` on that ARN around a reference to it; across its statements the role
+  names one launch template and passes one role. The instances
   also require `ec2:InstanceType` equal to the four types of the configuration's hosts settings,
   `aws:RequestTag/rhi-host` and `aws:RequestTag/rhi-seat` present (`Null` false), and
   `aws:TagKeys` within those two (`ForAllValues:StringEquals`). The security groups also require
@@ -169,7 +172,8 @@ Rules hold those two, and every action:
   the role of the app tagged `rhi-instance-role` `hosts` alone, by a reference, under
   `iam:PassedToService` equal to `ec2.amazonaws.com`. Anything else is refused with
   `HOSTS_API_LAUNCHES_MORE`: `*`, another kind, a value the test cannot read, and a managed
-  policy no template holds but the one that only writes a function's logs. A statement that may
+  policy no template holds, AWS's own included, the one that only writes a function's logs too,
+  whose statements the test cannot read. A statement that may
   start a stopped instance, `ec2:StartInstances`, is refused as for any role. The rule reads what
   a role is granted, not that EC2 enforces a condition as written;
 - a spike job, a CodeBuild project whose build specification runs a script under `spikes/`
@@ -532,8 +536,14 @@ PRIVATE_SUBNET = {"Key": "aws-cdk:subnet-name", "Value": "Private"}
 EC2_SERVICE = "ec2.amazonaws.com"
 LAUNCHES, TAGS, PASSES = ("ec2:RunInstances",), ("ec2:CreateTags",), ("iam:PassRole",)
 REFERENCE_MARK = "\x03"
-# An ARN of EC2, each field written out or a pseudo parameter, as `(kind, name)`.
+# What stands for each pseudo parameter of an ARN's field, the deploying partition, region and
+# account, in a resource read for the admission, which no ARN holds.
+DEPLOYING = {"AWS::Partition": "\x04", "AWS::Region": "\x05", "AWS::AccountId": "\x06"}
+READ_MARKS = (FIELD, REFERENCE_MARK, *DEPLOYING.values())
+# An ARN of EC2, each field written out or a pseudo parameter, as `(kind, name)`; and the ARN of
+# a resource of EC2 that is exactly in the deploying partition, region and account.
 EC2_RESOURCE = re.compile(r"arn:[^:*?\x03]+:ec2:[^:*?\x03]*:[^:*?\x03]*:([a-z-]+)/(.*)", re.DOTALL)
+IN_THE_DEPLOYING = "arn:{}:ec2:{}:{}:".format(*DEPLOYING.values())
 ROLE_RESOURCE = re.compile(r"arn:[^:*?\x03]+:iam::[^:*?\x03]*:role/\x03")
 # The kinds a statement of the hosts API's launch may name, by pattern, and each kind's conditions
 # beyond the launch from the hosts' template, which every kind but the template itself requires.
@@ -1680,17 +1690,24 @@ def starts_only_for_a_build(templates: Templates, path: str, role: str) -> bool:
     return True
 
 
-def role_of_the_function(function: Mapping[str, Any]) -> str | None:
-    """The logical ID of the role a Lambda function names by its ARN: by `Fn::GetAtt`, or by an
-    `Fn::Sub` of that alone."""
-    role = function.get("Role")
-    if isinstance(role, dict) and isinstance(role.get("Fn::Sub"), str):
-        whole = re.fullmatch(r"\$\{([^}!.]+)\.Arn\}", role["Fn::Sub"])
-        return whole[1] if whole else None
-    attribute = role.get("Fn::GetAtt") if isinstance(role, dict) else None
-    parts = attribute.split(".", 1) if isinstance(attribute, str) else attribute
-    if isinstance(parts, list) and len(parts) == 2 and parts[1] == "Arn" and isinstance(parts[0], str):
-        return parts[0]
+def role_of_the_function(value: Any) -> str | None:
+    """The logical ID of the role whose ARN a Lambda function's `Role` is, read as the single-writer
+    test reads it: by `Fn::GetAtt`, or by an `Fn::Sub` of that alone, through a value the `Fn::Sub`
+    gives its own name included."""
+    if not isinstance(value, dict) or len(value) != 1:
+        return None
+    ((function, argument),) = value.items()
+    if function == "Fn::GetAtt":
+        parts = argument.split(".", 1) if isinstance(argument, str) else argument
+        if isinstance(parts, list) and len(parts) == 2 and parts[1] == "Arn" and isinstance(parts[0], str):
+            return parts[0]
+    if function == "Fn::Sub":
+        text, own = (argument + [{}])[:2] if isinstance(argument, list) else (argument, {})
+        whole = re.fullmatch(r"\$\{([^}!]+)\}", text) if isinstance(text, str) else None
+        if whole and isinstance(own, dict) and whole[1] in own:
+            return role_of_the_function(own[whole[1]])
+        if whole and whole[1].endswith(".Arn"):
+            return whole[1].removesuffix(".Arn")
     return None
 
 
@@ -1707,7 +1724,7 @@ def hosts_api_roles(templates: Templates, created_by: Mapping[tuple[str, str], s
     if len(functions) != 1:
         return set()
     ((path, _, properties),) = functions
-    role = role_of_the_function(properties)
+    role = role_of_the_function(properties.get("Role"))
     held = templates[path].get("Resources", {})
     if role is None or held.get(role, {}).get("Type") != "AWS::IAM::Role" or created_by.get((path, role)) != HOSTS_API:
         return set()
@@ -1724,6 +1741,43 @@ def stack_name(path: str) -> str | None:
     stage = folder.rsplit("/", 1)[-1].removeprefix("assembly-")
     found = re.fullmatch(re.escape(stage) + r"([A-Za-z0-9]+)[0-9A-F]{8}", stem)
     return f"{stage}-{found[1]}" if folder == f"assembly-{stage}" and found else None
+
+
+def export_name(value: Any, path: str) -> str | None:
+    """The name of an export, or of an import, written in the template at `path`, as text: written
+    out, or around the name of that template's stack (`AWS::StackName`) by `Ref`, `Fn::Sub` or
+    `Fn::Join`. None for anything else, which deployment chooses."""
+    if isinstance(value, str):
+        return None if DYNAMIC in value else value
+    stack = stack_name(path)
+    if stack is None or not isinstance(value, dict) or len(value) != 1:
+        return None
+    ((function, argument),) = value.items()
+    if function == "Ref" and argument == "AWS::StackName":
+        return stack
+    if function == "Fn::Sub" and isinstance(argument, str) and DYNAMIC not in argument:
+        pieces = re.split(r"\$\{([^}]*)\}", argument)
+        if all(name == "AWS::StackName" for name in pieces[1::2]) and not any("$" in p for p in pieces[::2]):
+            return stack.join(pieces[::2])
+    if function == "Fn::Join" and isinstance(argument, list) and len(argument) == 2:
+        separator, parts = argument[0], argument[1]
+        if isinstance(separator, str) and isinstance(parts, list):
+            read = [export_name(part, path) for part in parts]
+            return separator.join(part for part in read if part is not None) if None not in read else None
+    return None
+
+
+def exports_of_the_app(templates: Templates) -> dict[str, tuple[Any, str]]:
+    """The value each template exports under a name, as `export_name` reads it, with the path of
+    the template that exports it. A name that two exports give, or that cannot be read, is none."""
+    found: dict[str, list[tuple[Any, str]]] = {}
+    for path, template in templates.items():
+        for output in template.get("Outputs", {}).values():
+            export = output.get("Export") if isinstance(output, dict) else None
+            name = export_name(export.get("Name"), path) if isinstance(export, dict) else None
+            if name is not None:
+                found.setdefault(name, []).append((output.get("Value"), path))
+    return {name: given[0] for name, given in found.items() if len(given) == 1}
 
 
 def resource_of_the_app(
@@ -1743,20 +1797,23 @@ def resource_of_the_app(
         parts = argument.split(".", 1) if isinstance(argument, str) else argument
         if isinstance(parts, list) and len(parts) == 2 and all(isinstance(part, str) for part in parts):
             return (path, parts[0], parts[1]) if parts[0] in held else None
-    if function == "Fn::ImportValue" and isinstance(argument, str) and argument in (exports := exported(templates)):
-        exported_value, exporter = exports[argument]
-        return resource_of_the_app(exported_value, exporter, templates, depth + 1)
+    if function == "Fn::ImportValue":
+        name, exports = export_name(argument, path), exports_of_the_app(templates)
+        if name in exports:
+            exported_value, exporter = exports[name]
+            return resource_of_the_app(exported_value, exporter, templates, depth + 1)
     if (
         function == "Fn::GetStackOutput"
         and isinstance(argument, dict)
+        and isinstance(argument.get("StackName"), str)
+        and isinstance(argument.get("OutputName"), str)
         and "RoleArn" not in argument
         and argument.get("Region", {"Ref": "AWS::Region"}) == {"Ref": "AWS::Region"}
     ):
         outputs = [
-            (where, template["Outputs"][argument.get("OutputName")])
+            (where, template["Outputs"][argument["OutputName"]])
             for where, template in templates.items()
-            if stack_name(where) == argument.get("StackName")
-            and argument.get("OutputName") in template.get("Outputs", {})
+            if stack_name(where) == argument["StackName"] and argument["OutputName"] in template.get("Outputs", {})
         ]
         if len(outputs) == 1 and isinstance(outputs[0][1], dict):
             return resource_of_the_app(outputs[0][1].get("Value"), outputs[0][0], templates, depth + 1)
@@ -1767,12 +1824,13 @@ def read_for_the_hosts_api(
     value: Any, path: str, templates: Templates, found: list[tuple[str, str, str | None]]
 ) -> str | None:
     """A value of a statement or of a condition of the template at `path`, as text, for the admission
-    of the hosts API's role. A pseudo parameter of an ARN's field is `FIELD`; a resource of the app,
-    as `resource_of_the_app` reads one, is `REFERENCE_MARK`, and is added to `found`. None when the
-    value cannot be read: another function or pseudo parameter, a parameter of the template, an
-    import of what no template exports, a policy variable or a dynamic reference."""
+    of the hosts API's role. The deploying partition, region and account are their marks of
+    `DEPLOYING`; a resource of the app, as `resource_of_the_app` reads one, is `REFERENCE_MARK`, and
+    is added to `found`. None when the value cannot be read: another function or pseudo parameter, a
+    parameter of the template, an import of what no template exports, a policy variable or a dynamic
+    reference."""
     if isinstance(value, str):
-        unreadable = "$" in value or DYNAMIC in value or FIELD in value or REFERENCE_MARK in value
+        unreadable = "$" in value or DYNAMIC in value or any(mark in value for mark in READ_MARKS)
         return None if unreadable else value
     if not isinstance(value, dict) or len(value) != 1:
         return None
@@ -1781,7 +1839,7 @@ def read_for_the_hosts_api(
     def referred(reference: dict[str, Any]) -> str | None:
         name = reference.get("Ref")
         if isinstance(name, str) and name.startswith("AWS::"):
-            return FIELD if PSEUDO_FIELD.fullmatch("${" + name + "}") and name != "AWS::URLSuffix" else None
+            return DEPLOYING.get(name)
         resource = resource_of_the_app(reference, path, templates)
         if resource is None:
             return None
@@ -1799,7 +1857,7 @@ def read_for_the_hosts_api(
         if not isinstance(text, str) or not isinstance(own, dict):
             return None
         pieces = re.split(r"\$\{([^}]*)\}", text)
-        if any("$" in piece or DYNAMIC in piece or FIELD in piece or REFERENCE_MARK in piece for piece in pieces[::2]):
+        if any("$" in piece or DYNAMIC in piece or any(mark in piece for mark in READ_MARKS) for piece in pieces[::2]):
             return None
         read = pieces[0]
         for name, piece in zip(pieces[1::2], pieces[2::2], strict=True):
@@ -1820,50 +1878,54 @@ def read_for_the_hosts_api(
     return None
 
 
-def carries(properties: Mapping[str, Any], tag: Mapping[str, str]) -> bool:
-    tags = properties.get("Tags", [])
+def carries(properties: Any, tag: Mapping[str, str]) -> bool:
+    tags = properties.get("Tags", []) if isinstance(properties, dict) else None
     return isinstance(tags, list) and dict(tag) in tags
 
 
-def launched_kind(value: Any, path: str, templates: Templates) -> str | None:
+def launched_kind(value: Any, path: str, templates: Templates) -> tuple[str, tuple[str, str] | None] | None:
     """The kind of what a resource of a statement of the hosts API's launch names, one of
-    `LAUNCH_REQUIRES`: the hosts' template, by a reference to it, and no other; a private subnet of
-    the app, by a reference to it, an import or a read of an output; and the pattern of instances,
-    volumes, network interfaces, security groups and images. None for anything else."""
+    `LAUNCH_REQUIRES`, with the resource of the app it names, `(template path, logical ID)`: the
+    hosts' template, by a reference to it, and no other; a private subnet of the app, by a reference
+    to it, an import or a read of an output, each in the deploying partition, region and account;
+    and, with None, the pattern of instances, volumes, network interfaces, security groups and
+    images. None for anything else."""
     found: list[tuple[str, str, str | None]] = []
     text = read_for_the_hosts_api(value, path, templates, found)
     named = EC2_RESOURCE.fullmatch(text) if text is not None else None
-    if named is None:
+    if text is None or named is None:
         return None
     kind, name = named.groups()
     if name == "*":
-        return kind if kind in LAUNCHED_BY_PATTERN else None
-    if name != REFERENCE_MARK or len(found) != 1:
+        return (kind, None) if kind in LAUNCHED_BY_PATTERN and not found else None
+    if not text.startswith(IN_THE_DEPLOYING) or name != REFERENCE_MARK or len(found) != 1:
         return None
     ((where, logical_id, attribute),) = found
     resource = templates[where]["Resources"][logical_id]
     properties = resource.get("Properties", {})
     if kind == "launch-template" and resource.get("Type") == "AWS::EC2::LaunchTemplate":
-        hosts = properties.get("LaunchTemplateName") == HOSTS_TEMPLATE
-        return kind if hosts and attribute in (None, "LaunchTemplateId") else None
+        hosts = isinstance(properties, dict) and properties.get("LaunchTemplateName") == HOSTS_TEMPLATE
+        return (kind, (where, logical_id)) if hosts and attribute in (None, "LaunchTemplateId") else None
     if kind == "subnet" and resource.get("Type") == "AWS::EC2::Subnet":
-        return kind if carries(properties, PRIVATE_SUBNET) and attribute in (None, "SubnetId") else None
+        private = carries(properties, PRIVATE_SUBNET) and attribute in (None, "SubnetId")
+        return (kind, (where, logical_id)) if private else None
     return None
 
 
-def is_the_hosts_instance_role(value: Any, path: str, templates: Templates) -> bool:
-    """Whether a resource names the hosts' instance role and nothing else: a role of the app that
-    carries the tag `HOSTS_INSTANCE_ROLE`, by a reference to its ARN, or by an ARN around its name."""
+def the_hosts_instance_role(value: Any, path: str, templates: Templates) -> tuple[str, str] | None:
+    """The hosts' instance role, `(template path, logical ID)`, when a resource names it and nothing
+    else: a role of the app that carries the tag `HOSTS_INSTANCE_ROLE`, by a reference to its ARN, or
+    by an ARN around its name. None for anything else."""
     found: list[tuple[str, str, str | None]] = []
     text = read_for_the_hosts_api(value, path, templates, found)
     if text is None or len(found) != 1:
-        return False
+        return None
     ((where, logical_id, attribute),) = found
     by_arn = text == REFERENCE_MARK and attribute == "Arn"
     by_name = ROLE_RESOURCE.fullmatch(text) is not None and attribute is None
     role = templates[where]["Resources"][logical_id]
     tagged = carries(role.get("Properties", {}), HOSTS_INSTANCE_ROLE)
-    return (by_arn or by_name) and role.get("Type") == "AWS::IAM::Role" and tagged
+    return (where, logical_id) if (by_arn or by_name) and role.get("Type") == "AWS::IAM::Role" and tagged else None
 
 
 def required_conditions(statement: Mapping[str, Any]) -> dict[tuple[str, str], list[list[Any]]] | None:
@@ -1915,13 +1977,28 @@ def host_instance_types() -> frozenset[str]:
     return frozenset(config.load({"RHI_CONFIG": "example"}).hosts.instance_types())
 
 
+def are_the_hosts_types(values: list[Any]) -> bool:
+    """Whether values are the four instance types of the hosts, each written out once."""
+    literal = all(isinstance(value, str) for value in values)
+    return literal and len(values) == len(host_instance_types()) and set(values) == host_instance_types()
+
+
 def launch_conditions_hold(
-    conditions: Mapping[tuple[str, str], list[list[Any]]], wanted: set[str], path: str, templates: Templates
+    conditions: Mapping[tuple[str, str], list[list[Any]]],
+    wanted: set[str],
+    path: str,
+    templates: Templates,
+    seen: set[tuple[str, str, str]],
 ) -> bool:
-    """Whether the conditions of a statement of the hosts API's launch hold each of `wanted`."""
+    """Whether the conditions of a statement of the hosts API's launch hold each of `wanted`. The
+    template a condition names is added to `seen` as `("launch-template", template path, logical ID)`."""
 
     def from_the_template(value: Any) -> bool:
-        return launched_kind(value, path, templates) == "launch-template"
+        named = launched_kind(value, path, templates)
+        if named is None or named[0] != "launch-template" or named[1] is None:
+            return False
+        seen.add((named[0], *named[1]))
+        return True
 
     def within_the_two(value: Any) -> bool:
         return value in HOST_TAG_KEYS
@@ -1931,8 +2008,7 @@ def launch_conditions_hold(
             conditions, ("stringequals", "arnequals", "arnlike"), "ec2:LaunchTemplate", from_the_template
         ),
         "types": lambda: any(
-            len(values) == len(host_instance_types()) and set(values) == host_instance_types()
-            for values in conditions.get(("stringequals", "ec2:instancetype"), [])
+            are_the_hosts_types(values) for values in conditions.get(("stringequals", "ec2:instancetype"), [])
         ),
         "request tags": lambda: all(
             requires(conditions, ("null",), f"aws:RequestTag/{key}", is_false) for key in HOST_TAG_KEYS
@@ -1944,10 +2020,13 @@ def launch_conditions_hold(
     return all(checks[name]() for name in wanted)
 
 
-def holds_the_launch_conditions(statement: Mapping[str, Any], path: str, templates: Templates) -> bool:
+def holds_the_launch_conditions(
+    statement: Mapping[str, Any], path: str, templates: Templates, seen: set[tuple[str, str, str]]
+) -> bool:
     """Whether a statement of the hosts API's role, written in the template at `path`, holds the
     conditions of its launch for each of `ec2:RunInstances`, `ec2:CreateTags` and `iam:PassRole`
-    that it may name, as `may_name` reads an action."""
+    that it may name, as `may_name` reads an action. The launch templates and the roles it names are
+    added to `seen`, each as `(kind, template path, logical ID)`."""
     named = [actions for actions in (LAUNCHES, TAGS, PASSES) if may_name(statement, actions)]
     if not named:
         return True
@@ -1960,36 +2039,48 @@ def holds_the_launch_conditions(statement: Mapping[str, Any], path: str, templat
     for actions in named:
         if actions == LAUNCHES:
             kinds = [launched_kind(resource, path, templates) for resource in resources_named]
-            wanted = {condition for kind in kinds if kind is not None for condition in LAUNCH_REQUIRES[kind]}
-            if None in kinds or not launch_conditions_hold(conditions, wanted, path, templates):
+            if None in kinds:
+                return False
+            seen.update((kind, *of) for kind, of in filter(None, kinds) if kind == "launch-template" and of)
+            wanted = {condition for kind, _ in filter(None, kinds) for condition in LAUNCH_REQUIRES[kind]}
+            if not launch_conditions_hold(conditions, wanted, path, templates, seen):
                 return False
         elif actions == TAGS:
             in_a_launch = requires(
                 conditions, ("stringequals",), "ec2:CreateAction", lambda value: value == "RunInstances"
             )
-            instances = all(launched_kind(resource, path, templates) == "instance" for resource in resources_named)
-            if not (instances and in_a_launch and launch_conditions_hold(conditions, {"tag keys"}, path, templates)):
+            instances = all(
+                (launched_kind(resource, path, templates) or ("",))[0] == "instance" for resource in resources_named
+            )
+            if not (
+                instances and in_a_launch and launch_conditions_hold(conditions, {"tag keys"}, path, templates, seen)
+            ):
                 return False
         else:
             to_ec2 = requires(conditions, ("stringequals",), "iam:PassedToService", lambda value: value == EC2_SERVICE)
-            passed = all(is_the_hosts_instance_role(resource, path, templates) for resource in resources_named)
-            if not (to_ec2 and passed):
+            passed = [the_hosts_instance_role(resource, path, templates) for resource in resources_named]
+            if not to_ec2 or None in passed:
                 return False
+            seen.update(("role", *role) for role in filter(None, passed))
     return True
 
 
 def hosts_api_breaches(templates: Templates, path: str, role: str) -> list[str]:
-    """Why the rules refuse the hosts API's role, which may start an instance: a statement it holds
-    across the app that may start a stopped one, which only a launch is admitted for, and one that
-    does not hold the conditions of its launch. A managed policy no template holds is refused, as
-    the test cannot read it, but the one that only writes a function's logs."""
-    held = held_by(templates, path, role)
+    """Why the rules refuse the hosts API's role: a statement it holds across the app that may start
+    a stopped instance, which only a launch is admitted for; one that does not hold the conditions
+    of its launch; and more than one launch template or role named across its statements. Every
+    managed policy that no template of the app holds is refused, AWS's own included: the test
+    cannot read it."""
+    held = held_by(templates, path, role, known=None)
     if held is None:
         return [HOSTS_API_LAUNCHES_MORE]
     found = []
     if any(may_reach(statement, ("ec2:StartInstances",), INSTANCE_ARN) for statement, _ in held):
         found.append(STARTS_INSTANCES)
-    if not all(holds_the_launch_conditions(statement, where, templates) for statement, where in held):
+    seen: set[tuple[str, str, str]] = set()
+    holds = all(holds_the_launch_conditions(statement, where, templates, seen) for statement, where in held)
+    one_each = all(len({each for each in seen if each[0] == kind}) <= 1 for kind in ("launch-template", "role"))
+    if not (holds and one_each):
         found.append(HOSTS_API_LAUNCHES_MORE)
     return found
 
@@ -2040,11 +2131,11 @@ def promotion_breaches(
                 continue
             if writes_an_image_parameter(templates, path, role):
                 found.append((path, role, WRITES_IMAGES))
-            if not starts_an_instance(templates, path, role) or starts_only_for_a_build(templates, path, role):
-                continue
+            # The hosts API's role is read for its tags and the role it passes too, whether or not
+            # it may launch.
             if (path, role) in hosts_api:
                 found += [(path, role, reason) for reason in hosts_api_breaches(templates, path, role)]
-            else:
+            elif starts_an_instance(templates, path, role) and not starts_only_for_a_build(templates, path, role):
                 found.append((path, role, STARTS_INSTANCES))
     return found
 
@@ -4291,8 +4382,9 @@ def a_hosts_api() -> tuple[dict[str, dict[str, Any]], dict[tuple[str, str], str]
     }
     created_by = {(HOSTS, logical_id): "hosts_launch_template" for logical_id in hosts}
     created_by |= {(HOSTS, logical_id): HOSTS_API for logical_id in ("ApiRole", "ApiPolicy", "ApiFunction")}
-    # Each case changes its own copy: the statements share their conditions' values.
-    return copy.deepcopy({NETWORK: {"Resources": subnets, "Outputs": outputs}, HOSTS: {"Resources": hosts}}), created_by
+    # Each case changes its own copy, in which no two statements share a value, as in a template.
+    templates = {NETWORK: {"Resources": subnets, "Outputs": outputs}, HOSTS: {"Resources": hosts}}
+    return json.loads(json.dumps(templates)), created_by
 
 
 def the_statement(templates: dict[str, dict[str, Any]], sid: str) -> dict[str, Any]:
@@ -4375,6 +4467,48 @@ def a_start(templates: dict[str, dict[str, Any]], _created_by: dict[tuple[str, s
     )
 
 
+def only(sid: str) -> HostsChange:
+    """Leaves the hosts API's policy the statement `sid` alone."""
+
+    def change(templates: dict[str, dict[str, Any]], _created_by: dict[tuple[str, str], str]) -> None:
+        document = templates[HOSTS]["Resources"]["ApiPolicy"]["Properties"]["PolicyDocument"]
+        document["Statement"] = [the_statement(templates, sid)]
+
+    return change
+
+
+def in_two_regions(templates: dict[str, dict[str, Any]], _created_by: dict[tuple[str, str], str]) -> None:
+    block = the_statement(templates, "Instances")["Condition"]["ArnLike"]
+    text = block["ec2:LaunchTemplate"]["Fn::Sub"]
+    block["ec2:LaunchTemplate"] = [{"Fn::Sub": text.replace("${AWS::Region}", r)} for r in ("us-west-1", "us-west-2")]
+
+
+def a_second_hosts_role(templates: dict[str, dict[str, Any]], created_by: dict[tuple[str, str], str]) -> None:
+    resources = templates[HOSTS]["Resources"]
+    resources["BuildRole"]["Properties"]["Tags"] = [HOSTS_INSTANCE_ROLE]
+    naming("Role", {"Fn::GetAtt": ["BuildRole", "Arn"]})(templates, created_by)
+
+
+def role_by_its_own_value(templates: dict[str, dict[str, Any]], _created_by: dict[tuple[str, str], str]) -> None:
+    function = templates[HOSTS]["Resources"]["ApiFunction"]["Properties"]
+    function["Role"] = {"Fn::Sub": ["${BoundRole}", {"BoundRole": function["Role"]}]}
+
+
+def exported_around_its_stack(templates: dict[str, dict[str, Any]], _created_by: dict[tuple[str, str], str]) -> None:
+    templates[NETWORK]["Outputs"]["FirstPrivate"]["Export"]["Name"] = {"Fn::Sub": "${AWS::StackName}:FirstPrivate"}
+
+
+def a_type_by_a_parameter(templates: dict[str, dict[str, Any]], _created_by: dict[tuple[str, str], str]) -> None:
+    templates[HOSTS]["Parameters"] = {"InstanceType": {"Type": "String"}}
+    the_statement(templates, "Instances")["Condition"]["StringEquals"]["ec2:InstanceType"][0] = {"Ref": "InstanceType"}
+
+
+def an_output_by_a_parameter(templates: dict[str, dict[str, Any]], _created_by: dict[tuple[str, str], str]) -> None:
+    templates[HOSTS]["Parameters"] = {"OutputName": {"Type": "String"}}
+    subnet = the_statement(templates, "Others")["Resource"][-1]["Fn::Join"][1][-1]
+    subnet["Fn::GetStackOutput"]["OutputName"] = {"Ref": "OutputName"}
+
+
 TEMPLATE_CONDITION = ("ArnLike", "ec2:LaunchTemplate")
 LAUNCHES_MORE = {HOSTS_API_LAUNCHES_MORE}
 
@@ -4383,10 +4517,12 @@ LAUNCHES_MORE = {HOSTS_API_LAUNCHES_MORE}
     ("change", "expected"),
     [
         pytest.param(None, set(), id="the statements of section 8.4"),
+        pytest.param(role_by_its_own_value, set(), id="the function's role by a value its Fn::Sub names"),
+        pytest.param(exported_around_its_stack, set(), id="a private subnet exported around its stack's name"),
         pytest.param(
             managed("arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"),
-            set(),
-            id="and the managed policy that writes a function's logs",
+            LAUNCHES_MORE,
+            id="the managed policy that writes a function's logs, which the test cannot read",
         ),
         pytest.param(
             both(
@@ -4413,6 +4549,9 @@ LAUNCHES_MORE = {HOSTS_API_LAUNCHES_MORE}
             LAUNCHES_MORE,
             id="the template's condition widened to every template",
         ),
+        pytest.param(in_two_regions, LAUNCHES_MORE, id="the template's condition in two regions"),
+        pytest.param(a_type_by_a_parameter, LAUNCHES_MORE, id="an instance type by a parameter"),
+        pytest.param(an_output_by_a_parameter, LAUNCHES_MORE, id="a subnet's output by a parameter"),
         pytest.param(
             both(
                 conditioned("Instances", "StringEquals", "ec2:InstanceType"),
@@ -4476,8 +4615,12 @@ LAUNCHES_MORE = {HOSTS_API_LAUNCHES_MORE}
         ),
         pytest.param(naming("Tags", of_ec2("volume/*")), LAUNCHES_MORE, id="tagging volumes"),
         pytest.param(
-            naming("Role", {"Fn::GetAtt": ["BuildRole", "Arn"]}), LAUNCHES_MORE, id="a second role passed"
+            both(only("Tags"), conditioned("Tags", "StringEquals", "ec2:CreateAction")),
+            LAUNCHES_MORE,
+            id="tagging outside a launch, by a role that does not launch",
         ),
+        pytest.param(a_second_hosts_role, LAUNCHES_MORE, id="a second role of the hosts' tag passed"),
+        pytest.param(naming("Role", {"Fn::GetAtt": ["BuildRole", "Arn"]}), LAUNCHES_MORE, id="a second role passed"),
         pytest.param(
             conditioned("Role", "StringEquals", "iam:PassedToService"), LAUNCHES_MORE, id="a role passed to any service"
         ),
