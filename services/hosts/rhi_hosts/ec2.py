@@ -227,10 +227,13 @@ def _write_attempt(table: Any, row: HostRow, subnet: str) -> HostRow | None:
     return None
 
 
-def _write_instance(table: Any, row: HostRow, instance: _Instance) -> HostRow | None:
+def _write_instance(
+    table: Any, row: HostRow, instance: _Instance, on_placed: Callable[[HostRow], None] | None
+) -> HostRow | None:
     """Writes the instance to the row, with the version raised by one, on the conditions that the
-    row is that launch, `launching` and names no instance. When the write fails, or its outcome is
-    unknown, the row as it stands; `None` when it is gone."""
+    row is that launch, `launching` and names no instance; `on_placed` is given the row written
+    when that write lands. When the write fails, or its outcome is unknown, the row as it stands;
+    `None` when it is gone."""
     try:
         answer = table.update_item(
             Key=row.key(),
@@ -247,10 +250,12 @@ def _write_instance(table: Any, row: HostRow, instance: _Instance) -> HostRow | 
             },
             ReturnValues="ALL_NEW",
         )
-        return HostRow.from_item(answer["Attributes"])
     except (ClientError, BotoCoreError):
-        pass
-    return _stored(table, row)
+        return _stored(table, row)
+    placed = HostRow.from_item(answer["Attributes"])
+    if on_placed is not None:
+        on_placed(placed)
+    return placed
 
 
 def _taken_back(table: Any, row: HostRow) -> bool:
@@ -280,9 +285,12 @@ def launch(
     settings: HostSettings,
     clock: Callable[[], float] = time.monotonic,
     pause: Callable[[int], None] = _pause,
+    on_placed: Callable[[HostRow], None] | None = None,
 ) -> HostRow:
     """Asks EC2 for the launch's instance: the row with its instance, or a `HostRefusal` with
-    `capacity_unavailable` or `busy`.
+    `capacity_unavailable` or `busy`. `on_placed`, when given, is called with the row once, when
+    this call's write of the instance lands, and not when the row already named one or another
+    writer's write did.
 
     `ec2` is a client of the SDK for EC2, `table` the hosts table as the table resource of the
     SDK, `row` the launch's row as `rhi_hosts.launch.begin` returned it, `zones` the zones in the
@@ -305,7 +313,7 @@ def launch(
         )
         answer, instance = _ask(ec2, call)
         if answer is _Answer.INSTANCE and instance is not None:
-            placed = _write_instance(table, row, instance)
+            placed = _write_instance(table, row, instance, on_placed)
             if placed is None:
                 raise HostRefusal(HostCause.BUSY)
             return placed

@@ -1,0 +1,318 @@
+"""The hosts API (`rhi_hosts.api`): a student's key, a launch and a host read while it starts,
+against a hosts table and a keys table that moto creates and doubles of the EC2 and Lambda clients
+(tests/unit/hosts/conftest.py), with no AWS credentials and no network."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+from typing import Any
+
+import pytest
+
+from rhi_common.host_causes import HostCause
+from rhi_common.host_records import HostState, Launches
+from rhi_common.host_requests import HostAction, HostRequest, to_event
+from rhi_common.host_settings import HostSettings
+from rhi_common.students import KeyKind
+from rhi_hosts.api import LaunchOutcome
+
+HOST_FIELDS = {"name", "size", "state", "launch_id", "created_at", "ends_at", "latest_end", "private_address"}
+LOG_FIELDS = {"act", "alias", "name", "size", "instance_id", "private_address", "time"}
+# Retry-After seconds that are not the defaults, so that an answer shows they come from the settings.
+SETTINGS = HostSettings(retry_after_busy_seconds=7, retry_after_capacity_unavailable_seconds=61)
+
+
+def assert_cause(world: Any, answer: dict[str, Any], cause: HostCause, settings: HostSettings = SETTINGS) -> None:
+    """The answer is the cause, its status, its sentence and its Retry-After, and no other text."""
+    status, body = world.answered(answer)
+    assert (status, body) == (cause.status, {"error": {"code": cause.value, "message": cause.sentence}})
+    retry = {
+        HostCause.BUSY: settings.retry_after_busy_seconds,
+        HostCause.CAPACITY_UNAVAILABLE: settings.retry_after_capacity_unavailable_seconds,
+    }.get(cause)
+    assert answer["headers"].get("Retry-After") == (None if retry is None else str(retry))
+    assert world.aws_text not in json.dumps(answer)
+
+
+def launch(world: Any, api: Any, key: str, **body: Any) -> tuple[dict[str, Any], LaunchOutcome | None]:
+    body.setdefault("launch_id", world.launch_id())
+    return api.serve(world.event("POST", "/hosts", key, body))
+
+
+def test_a_malformed_key_reads_nothing(world: Any) -> None:
+    api = world.api(SETTINGS, hosts=world.refusing(), keys=world.refusing())
+    key = world.key()
+    wrong_checksum = key[:-1] + ("A" if key[-1] != "A" else "B")
+    header_sets = [
+        {},
+        {"Authorization": f"Bearer {key}", "authorization": f"Bearer {key}"},
+        {"authorization": f"Bearer {wrong_checksum}"},
+        {"authorization": f"Bearer {key[:-1]}"},
+        {"authorization": f"Bearer {key}x"},
+    ]
+    for headers in header_sets:
+        for method, path in (("POST", "/hosts"), ("GET", "/hosts/web"), ("GET", "/nowhere")):
+            answer = api.answer(world.event(method, path, body={"launch_id": world.launch_id()}, headers=headers))
+            assert_cause(world, answer, HostCause.INVALID_KEY)
+
+
+def test_a_host_key_opens_nothing_here(world: Any) -> None:
+    api = world.api(SETTINGS, hosts=world.refusing())
+    host_key = world.key(kind=KeyKind.HOST)
+    for method, path in (("POST", "/hosts"), ("GET", "/hosts/web"), ("GET", "/hosts"), ("POST", "/hosts/web/rm")):
+        answer = api.answer(world.event(method, path, host_key, {"launch_id": world.launch_id()}))
+        assert_cause(world, answer, HostCause.INVALID_KEY)
+    assert_cause(world, api.answer(world.event("GET", "/nowhere", world.key())), HostCause.NOT_FOUND)
+    # Outside the table too: the key is refused before the route is looked up.
+    assert_cause(world, api.answer(world.event("GET", "/hosts/web/connect", host_key)), HostCause.INVALID_KEY)
+    # Its own route it does open; it is not served yet.
+    assert_cause(world, api.answer(world.event("GET", "/hosts/self", host_key)), HostCause.NOT_FOUND)
+    # A student's key does not open the host's own route.
+    assert_cause(world, api.answer(world.event("GET", "/hosts/self", world.key())), HostCause.INVALID_KEY)
+
+    for refused in (world.key(revoked=True), world.key(expires_at=world.now)):
+        for method, path in (("POST", "/hosts"), ("GET", "/hosts/web")):
+            answer = api.answer(world.event(method, path, refused, {"launch_id": world.launch_id()}))
+            assert_cause(world, answer, HostCause.INVALID_KEY)
+
+
+def test_a_throttled_key_lookup_is_busy(world: Any) -> None:
+    api = world.api(SETTINGS, keys=world.throttling(world.keys, "get_item"))
+    assert_cause(world, api.answer(world.event("GET", "/hosts/web", world.key())), HostCause.BUSY)
+
+
+VALID_ID = "0123456789abcdef0123456789abcdef"
+REFUSED_BODIES = [
+    "[]",
+    "{",
+    "",
+    {"launch_id": "XYZ"},
+    {"name": "web"},
+    {"launch_id": VALID_ID.upper()},
+    {"launch_id": VALID_ID, "name": "Web"},
+    {"launch_id": VALID_ID, "name": "self"},
+    {"launch_id": VALID_ID, "name": None},
+    {"launch_id": VALID_ID, "size": "huge"},
+    {"launch_id": VALID_ID, "size": None},
+    {"launch_id": VALID_ID, "lifetime_minutes": "30"},
+    {"launch_id": VALID_ID, "lifetime_minutes": 1.5},
+    {"launch_id": VALID_ID, "lifetime_minutes": True},
+    {"launch_id": VALID_ID, "lifetime_minutes": 0},
+    {"launch_id": VALID_ID, "lifetime_minutes": -30},
+    {"launch_id": VALID_ID, "zone": "us-east-1a"},
+]
+
+
+def _refused(body: object) -> Any:
+    """A launch with that body, against a hosts table that fails on any call."""
+
+    def act(world: Any, api: Any, key: str) -> dict[str, Any]:
+        unread = dataclasses.replace(api, hosts=world.refusing())
+        answer, outcome = unread.serve(world.event("POST", "/hosts", key, body))
+        assert outcome == LaunchOutcome(None, HostCause.REQUEST_REFUSED)
+        return answer
+
+    return act
+
+
+def _name_taken(world: Any, api: Any, key: str) -> dict[str, Any]:
+    launch(world, api, key, name="web")
+    return launch(world, api, key, name="web")[0]
+
+
+def _host_limit(world: Any, api: Any, key: str) -> dict[str, Any]:
+    for _ in range(3):
+        launch(world, api, key)
+    return launch(world, api, key)[0]
+
+
+def _class_limit(world: Any, api: Any, key: str) -> dict[str, Any]:
+    world.open(vcpus=95)
+    return launch(world, api, key)[0]
+
+
+def _hosts_closed(world: Any, api: Any, key: str) -> dict[str, Any]:
+    world.open(Launches.CLOSED)
+    return launch(world, api, key)[0]
+
+
+def _capacity(world: Any, api: Any, key: str) -> dict[str, Any]:
+    world.ec2.refuse = "InsufficientInstanceCapacity"
+    return launch(world, api, key)[0]
+
+
+def _ec2_unknown(world: Any, api: Any, key: str) -> dict[str, Any]:
+    world.ec2.refuse = "InternalError"
+    return launch(world, api, key)[0]
+
+
+def _throttled_table(world: Any, api: Any, key: str) -> dict[str, Any]:
+    throttled = dataclasses.replace(api, hosts=world.throttling(world.hosts, "query"))
+    return launch(world, throttled, key)[0]
+
+
+@pytest.mark.parametrize(
+    ("cause", "act"),
+    [
+        *((HostCause.REQUEST_REFUSED, _refused(body)) for body in REFUSED_BODIES),
+        (HostCause.LIFETIME_LIMIT, lambda world, api, key: launch(world, api, key, lifetime_minutes=5)[0]),
+        (HostCause.LIFETIME_LIMIT, lambda world, api, key: launch(world, api, key, lifetime_minutes=481)[0]),
+        (HostCause.NAME_TAKEN, _name_taken),
+        (HostCause.HOST_LIMIT, _host_limit),
+        (HostCause.CLASS_LIMIT, _class_limit),
+        (HostCause.HOSTS_CLOSED, _hosts_closed),
+        (HostCause.CAPACITY_UNAVAILABLE, _capacity),
+        (HostCause.BUSY, _ec2_unknown),
+        (HostCause.BUSY, _throttled_table),
+    ],
+)
+def test_each_cause_of_a_launch(world: Any, cause: HostCause, act: Any) -> None:
+    api = world.api(SETTINGS)
+    assert_cause(world, act(world, api, world.key()), cause)
+
+
+def test_a_launch(world: Any) -> None:
+    api = world.api(SETTINGS)
+    key = world.key()
+    first_id = world.launch_id()
+
+    answer, outcome = launch(world, api, key, launch_id=first_id, name="web", lifetime_minutes=30)
+    status, host = world.answered(answer)
+    assert status == 200 and set(host) == HOST_FIELDS
+    assert (host["name"], host["size"], host["state"], host["launch_id"]) == ("web", "small", "launching", first_id)
+    assert (host["created_at"], host["ends_at"], host["latest_end"]) == (world.now, world.now + 1800, world.now + 28800)
+    assert outcome == LaunchOutcome("small", None)
+
+    transactions: list[object] = []
+    client = world.hosts.meta.client
+    real = client.transact_write_items
+    client.transact_write_items = lambda **call: transactions.append(call) or real(**call)
+    calls = len(world.ec2.calls)
+    repeat, outcome = launch(world, api, key, launch_id=first_id, name="web", lifetime_minutes=30)
+    assert world.answered(repeat) == (200, host)
+    assert (transactions, len(world.ec2.calls), outcome) == ([], calls, LaunchOutcome(None, None))
+
+    # A launch whose transaction landed and that EC2 refused: both facts reach the metrics.
+    world.ec2.refuse = "InsufficientInstanceCapacity"
+    answer, outcome = launch(world, api, key, size="medium")
+    assert outcome == LaunchOutcome("medium", HostCause.CAPACITY_UNAVAILABLE)
+    world.ec2.refuse = None
+
+    # A seventh launch of one student within a minute is busy, whatever the sizes allow.
+    settings = HostSettings(
+        max_per_student={"small": 3, "medium": 2, "large": 1, "xlarge": 1}, retry_after_busy_seconds=7
+    )
+    api = world.api(settings)
+    key = world.key(github_id=4343)
+    for size in ("small", "small", "small", "medium", "medium", "large"):
+        answer, _ = launch(world, api, key, size=size)
+        world.clock.at += 5
+        assert answer["statusCode"] == 200
+    answer, outcome = launch(world, api, key, size="xlarge")
+    assert_cause(world, answer, HostCause.BUSY, settings)
+    assert outcome == LaunchOutcome(None, HostCause.BUSY)
+    # A minute after the first, the student may launch again.
+    world.clock.at = world.now + 60
+    assert launch(world, api, key, size="xlarge")[0]["statusCode"] == 200
+
+
+def test_a_repeat_of_a_launch_being_ended_is_busy(world: Any) -> None:
+    api = world.api(SETTINGS)
+    key = world.key()
+    world.ec2.refuse = "InternalError"
+    first = world.launch_id()
+    launch(world, api, key, launch_id=first)
+    row = world.row("h1")
+    world.hosts.put_item(Item={**row.to_item(), "state": HostState.ENDING.value, "ending_since": world.now})
+    world.ec2.refuse = None
+    calls = len(world.ec2.calls)
+    assert_cause(world, launch(world, api, key, launch_id=first)[0], HostCause.BUSY)
+    assert len(world.ec2.calls) == calls
+
+
+def _invoked_at(world: Any) -> list[float]:
+    return [at for at, _ in world.functions.calls]
+
+
+def test_a_read_asks_for_one_attempt_in_five_seconds(world: Any) -> None:
+    api = world.api(SETTINGS)
+    key = world.key()
+    first = world.launch_id()
+    launched = world.answered(launch(world, api, key, launch_id=first, name="web")[0])[1]
+    version = world.row("web").version
+    for offset in (0, 3, 5):
+        world.clock.at = world.now + offset
+        assert world.answered(api.answer(world.event("GET", "/hosts/web", key))) == (200, launched)
+    assert _invoked_at(world) == [world.now, world.now + 5]
+    request = HostRequest(github_id=world.student, name="web", launch_id=first, action=HostAction.ENROL)
+    for _, call in world.functions.calls:
+        assert call["FunctionName"] == world.host_issuer and call["InvocationType"] == "Event"
+        assert json.loads(call["Payload"]) == to_event(request)
+    stored = world.row("web")
+    assert (stored.version, stored.enrolment_asked_at) == (version, world.now + 5)
+
+    # An invocation that fails, or a mark that cannot be written, leaves the answer as it is.
+    world.clock.at = world.now + 10
+    world.functions.fail = True
+    assert world.answered(api.answer(world.event("GET", "/hosts/web", key))) == (200, launched)
+    world.functions.fail = False
+    world.clock.at = world.now + 20
+    marking = dataclasses.replace(api, hosts=world.throttling(world.hosts, "update_item"))
+    assert world.answered(marking.answer(world.event("GET", "/hosts/web", key))) == (200, launched)
+    assert _invoked_at(world) == [world.now, world.now + 5]
+
+    # No attempt for a host with no instance, nor for one that is ready.
+    world.ec2.refuse = "InternalError"
+    launch(world, api, key, name="bare")
+    assert world.row("bare").instance_id is None
+    world.clock.at = world.now + 30
+    assert api.answer(world.event("GET", "/hosts/bare", key))["statusCode"] == 200
+    ready = dataclasses.replace(
+        world.row("web"), state=HostState.READY, key_hash="ab" * 32, ssh_host_key="ssh-ed25519 AAAA"
+    )
+    world.hosts.put_item(Item=ready.to_item())
+    status, host = world.answered(api.answer(world.event("GET", "/hosts/web", key)))
+    assert (status, host["state"]) == (200, "ready")
+    assert _invoked_at(world) == [world.now, world.now + 5]
+
+    # Another student's host, and a name that holds none, are not found.
+    assert_cause(world, api.answer(world.event("GET", "/hosts/web", world.key(github_id=4343))), HostCause.NOT_FOUND)
+    assert_cause(world, api.answer(world.event("GET", "/hosts/nothing", key)), HostCause.NOT_FOUND)
+
+
+def test_one_line_per_launch(world: Any, capsys: pytest.CaptureFixture[str]) -> None:
+    api = world.api(SETTINGS)
+    key = world.key()
+    first = world.launch_id()
+    launch(world, api, key, launch_id=first, name="web")
+    launch(world, api, key, size="medium")
+    launch(world, api, key, launch_id=first, name="web")  # a repeat writes no instance
+    world.open(Launches.CLOSED)
+    launch(world, api, key)  # a refusal
+    world.open()
+
+    # Another worker writes the instance first: this request's write does not land.
+    def meddle(call: dict[str, Any]) -> None:
+        row = world.row("late")
+        placed = dataclasses.replace(row, instance_id="i-0000ffff", private_address="10.0.9.9", zone="us-east-1a")
+        world.hosts.put_item(Item=placed.to_item())
+
+    world.ec2.meddle = meddle
+    assert launch(world, api, key, name="late")[0]["statusCode"] == 200
+
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [set(line) for line in lines] == [LOG_FIELDS, LOG_FIELDS]
+    rows = [world.row("web"), world.row("h1")]
+    assert lines == [
+        {
+            "act": "launch",
+            "alias": world.alias,
+            "name": row.name,
+            "size": row.size,
+            "instance_id": row.instance_id,
+            "private_address": row.private_address,
+            "time": world.now,
+        }
+        for row in rows
+    ]
