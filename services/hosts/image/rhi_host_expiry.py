@@ -1,4 +1,5 @@
-"""`rhi-host-expiry`: an agent host powers itself off eight hours and five minutes after its launch.
+"""`rhi-host-expiry`: an agent host warns before its end, and powers itself off eight hours and five
+minutes after its launch.
 
 The sweeper ends a host at eight hours. This is what ends it when the sweeper is broken
 (docs/design/agent-hosts.md, sections 4.3 and 5.1): the launch template sets the shutdown behaviour
@@ -13,8 +14,19 @@ finds the file of this instance takes its time and leaves the file as it is, and
 computes the time and replaces the file whole. A file that a build of the image left, or one that
 cannot be read as this program writes it, therefore never sets a host's time.
 
-The program then waits until that time by the instance's clock, runs `systemctl poweroff` once and
-exits; a time already past is reached at once. A start that cannot read the document says so in one
+While it waits for that time by the instance's clock, the program learns the host's end and warns
+of it (sections 4.3 and 5.6). Once the `rhi` CLI of the user `ubuntu` holds a key, which
+rhi-host-enrol stores, it asks the hosts API's `GET /hosts/self` for the end every five minutes,
+with that key as a bearer token, at the address of the CLI's configuration, and keeps the last end
+it learned: an error, or an answer it cannot read, leaves it. Ten minutes and two minutes before
+that end it runs `wall` once each, with fixed text; an end that moves gets its own two warnings, and
+when both are due at once only the two-minute one is written. What it does next is `next_act`, a
+pure function of the time and of what it knows.
+
+At the stored time it runs `systemctl poweroff` once and exits, whatever the API answered: no answer
+moves that time, and no ask delays it, since an ask gets no longer than what is left of it. A time
+already past is reached at once. No line it writes holds the key, the address or an answer: each
+is a fixed sentence, at most with a time. A start that cannot read the document says so in one
 fixed sentence on standard error, writes nothing, powers nothing off and exits 1. The unit
 rhi-host-expiry.service starts the program at every boot and again whenever it exits, so a start
 that failed is tried again, and so is a power-off that left the host running.
@@ -26,6 +38,7 @@ it. install.sh installs the file and the unit, and enables the unit without star
 from __future__ import annotations
 
 import contextlib
+import functools
 import http.client
 import json
 import os
@@ -33,10 +46,12 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from datetime import UTC, datetime, timedelta
+from enum import Enum
 from pathlib import Path
 
 # How long after its launch a host powers itself off: five minutes after the sweeper's eight hours.
@@ -60,6 +75,35 @@ _WELL_FORMED = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2
 
 # The longest sleep between two readings of the clock, so that a clock that is set is followed.
 STEP_SECONDS = 30.0
+
+# The CLI's files of the user `ubuntu`, where rhi-host-enrol stores the host's inference key and the
+# endpoint's address: `config_dir()`, `KEY_FILE` and `CONFIG_FILE` of client/rhi_cli/store.py for
+# that user's home, repeated here because this program imports nothing but the standard library.
+CLI_FOLDER = Path("/home/ubuntu/.config/rhi")
+KEY_FILE = "key"
+CONFIG_FILE = "config.json"
+
+# The hosts API's route that a host's key opens, which answers the host's end (section 5.3).
+SELF_PATH = "/hosts/self"
+ASK_EVERY = timedelta(minutes=5)
+
+
+class Act(Enum):
+    """What the program does next."""
+
+    ASK = "ask"
+    WARN_TEN = "warn-ten"
+    WARN_TWO = "warn-two"
+    POWEROFF = "poweroff"
+
+
+# How long before the end each warning is written.
+BEFORE = {Act.WARN_TEN: timedelta(minutes=10), Act.WARN_TWO: timedelta(minutes=2)}
+# What a warning says: the minutes left, and that nothing on the host is kept (section 5.6).
+WARNING = (
+    "This agent host ends in {minutes} minutes. Nothing on it is kept: its disk is deleted with it, "
+    "so push or copy elsewhere now what you want to keep."
+)
 
 
 class Refusal(ValueError):
@@ -149,10 +193,103 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
-def wait_until(end: datetime, now: Callable[[], datetime], sleep: Callable[[float], None]) -> None:
-    """Return once the clock has reached `end`. The clock is read again after each sleep."""
-    while (left := (end - now()).total_seconds()) > 0:
-        sleep(min(left, STEP_SECONDS))
+def next_act(
+    now: datetime,
+    end: datetime | None,
+    warned: Collection[tuple[datetime, Act]],
+    last_ask: datetime | None,
+    poweroff_at: datetime,
+) -> tuple[Act, datetime]:
+    """The next act and the time it is due, which is `now` or before when it is due already.
+
+    `end` is the host's end last learned, or None; `warned` holds the warnings written, each with
+    the end it was written for, so an end that moves has none written yet; `last_ask` is the time of
+    the last ask, or None before the first. The power-off is due at `poweroff_at` and comes first
+    once that time is reached, whatever else is due. An ask is due five minutes after the last one.
+    A warning is due ten or two minutes before the end, once for that end and never once it has
+    passed; the ten-minute one is not due once the two-minute one is, so when both are due at once
+    only the two-minute one is written.
+    """
+    if now >= poweroff_at:
+        return Act.POWEROFF, poweroff_at
+    due = [(poweroff_at, 0, Act.POWEROFF), (now if last_ask is None else last_ask + ASK_EVERY, 2, Act.ASK)]
+    if end is not None and now < end and (end, Act.WARN_TWO) not in warned:
+        two = end - BEFORE[Act.WARN_TWO]
+        due.append((two, 1, Act.WARN_TWO))
+        if now < two and (end, Act.WARN_TEN) not in warned:
+            due.append((end - BEFORE[Act.WARN_TEN], 1, Act.WARN_TEN))
+    at, _, act = min(due, key=lambda each: each[:2])
+    return act, at
+
+
+def _bounded[T](call: Callable[[], T | None], seconds: float) -> T | None:
+    """What `call` gives, or None when it has not given it within `seconds`; it is then left behind."""
+    given: list[T | None] = []
+    worker = threading.Thread(target=lambda: given.append(call()), daemon=True)
+    worker.start()
+    worker.join(seconds)
+    return given[0] if given else None
+
+
+def ask_end(folder: Path, seconds: float) -> datetime | None:
+    """The host's end, as the hosts API answers it to the host's key; None when the CLI holds no key
+    or no address, or when there is no answer that gives an end."""
+    try:
+        key = (folder / KEY_FILE).read_text(encoding="utf-8").strip()
+        config = json.loads((folder / CONFIG_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):  # ValueError: not UTF-8, or not JSON
+        return None
+    endpoint = config.get("endpoint") if isinstance(config, dict) else None
+    if not key or not isinstance(endpoint, str) or not endpoint:
+        return None
+    try:
+        asked = urllib.request.Request(endpoint + SELF_PATH, headers={"Authorization": f"Bearer {key}"})
+        with urllib.request.urlopen(asked, timeout=seconds) as answer:
+            ends_at = json.loads(answer.read()).get("ends_at")
+        if not isinstance(ends_at, int) or isinstance(ends_at, bool):
+            return None
+        return datetime.fromtimestamp(ends_at, UTC)
+    # ValueError: no such address, not JSON or no time; AttributeError: not an object
+    except (OSError, http.client.HTTPException, ValueError, AttributeError, RecursionError, OverflowError):
+        return None
+
+
+def warn(act: Act, seconds: float) -> None:
+    """Write the warning to every terminal of the host."""
+    message = WARNING.format(minutes=int(BEFORE[act].total_seconds()) // 60)
+    try:
+        subprocess.run(["wall"], input=message, text=True, check=False, timeout=seconds)
+    except (OSError, subprocess.SubprocessError):
+        print("rhi-host-expiry: wall cannot be run.", file=sys.stderr)
+
+
+def watch(poweroff_at: datetime, folder: Path, now: Callable[[], datetime], sleep: Callable[[float], None]) -> None:
+    """Ask for the host's end and warn of it until the clock reaches `poweroff_at`, then return.
+
+    `folder` is the CLI's folder of the user `ubuntu`. The clock is read again after each sleep, and
+    an ask or a warning lasts at most until `poweroff_at`.
+    """
+    end: datetime | None = None
+    warned: set[tuple[datetime, Act]] = set()
+    last_ask: datetime | None = None
+    while True:
+        moment = now()
+        act, at = next_act(moment, end, warned, last_ask, poweroff_at)
+        if at > moment:
+            sleep(min((at - moment).total_seconds(), STEP_SECONDS))
+            continue
+        if act is Act.POWEROFF:
+            return
+        seconds = min(ANSWER_SECONDS, (poweroff_at - moment).total_seconds())
+        if act is Act.ASK:
+            last_ask = moment
+            learned = _bounded(functools.partial(ask_end, folder, seconds), seconds)
+            if learned is not None and learned != end:
+                end = learned
+                print(f"rhi-host-expiry: the host ends at {end.strftime(_FORM)}.", file=sys.stderr)
+        elif end is not None:  # a warning is due only for an end that is known
+            warned.add((end, act))
+            warn(act, seconds)
 
 
 def poweroff() -> int:
@@ -172,10 +309,11 @@ def start(
     now: Callable[[], datetime] = _now,
     sleep: Callable[[float], None] = time.sleep,
 ) -> int:
-    """One start of the program: find the host's power-off time, wait for it, power the host off.
+    """One start of the program: find the host's power-off time, warn of the host's end until that
+    time, power the host off.
 
-    `root` is the folder the file's path is taken under, and `now` and `sleep` are the clock: a
-    host has the defaults. The result is the program's exit status.
+    `root` is the folder the paths of the file and of the CLI's folder are taken under, and `now`
+    and `sleep` are the clock: a host has the defaults. The result is the program's exit status.
     """
     state = root / STATE.relative_to("/")
     try:
@@ -194,7 +332,7 @@ def start(
         except OSError:
             # The host still powers off at this time; a reboot before it would compute the time again.
             print(f"rhi-host-expiry: {STATE} cannot be written.", file=sys.stderr)
-    wait_until(end, now, sleep)
+    watch(end, root / CLI_FOLDER.relative_to("/"), now, sleep)
     return poweroff()
 
 

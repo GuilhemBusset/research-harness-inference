@@ -1,11 +1,14 @@
-"""`rhi-host-expiry` (services/hosts/image/; docs/design/agent-hosts.md, sections 4.3 and 5.1): a
-host powers itself off eight hours and five minutes after its launch, and a reboot does not start
-the count again.
+"""`rhi-host-expiry` (services/hosts/image/; docs/design/agent-hosts.md, sections 4.3, 5.1 and 5.6):
+a host powers itself off eight hours and five minutes after its launch, and a reboot does not start
+the count again; before that, it asks the hosts API for its end and warns ten and two minutes
+before it.
 
 The program is loaded by its path, which is no package, and a start of it runs here as on a host,
 with the stand-ins of tests/unit/engine/test_boot.py: a loopback server that answers as the
 instance metadata does and refuses a read that carries no session token, a temporary root, and a
-`systemctl` on the PATH that records its calls. The clock is the test's, and so is the sleep.
+`systemctl` and a `wall` on the PATH that record their calls. A loopback stand-in of the hosts API
+refuses a call without the host's key as a bearer token. The clock is the test's, and so is the
+sleep.
 install.sh is not run: its step runs with an `install` and a `systemctl` that say what they were
 asked, and tests/container/test_hosts_image_install.py runs the script.
 """
@@ -24,6 +27,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import tomllib
 import urllib.error
 import urllib.request
@@ -34,6 +38,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
+from rhi_cli import store
 
 REPO = Path(__file__).resolve().parents[3]
 FOLDER = REPO / "services" / "hosts" / "image"
@@ -73,13 +79,18 @@ class Metadata(ThreadingHTTPServer):
         self.reads = 0
 
 
-class MetadataRequest(BaseHTTPRequestHandler):
+class Answering(BaseHTTPRequestHandler):
     def answer(self, status: int, body: str = "") -> None:
         self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body.encode())
 
+    def log_message(self, format: str, *args: object) -> None:
+        """Nothing: the server's log is not the test's output."""
+
+
+class MetadataRequest(Answering):
     def do_PUT(self) -> None:
         assert isinstance(self.server, Metadata)
         asked = self.path == "/latest/api/token" and self.headers.get("X-aws-ec2-metadata-token-ttl-seconds")
@@ -93,9 +104,6 @@ class MetadataRequest(BaseHTTPRequestHandler):
         self.server.reads += 1
         found = self.path == "/latest/dynamic/instance-identity/document" and self.server.document is not None
         self.answer(200, self.server.document or "") if found else self.answer(404)
-
-    def log_message(self, format: str, *args: object) -> None:
-        """Nothing: the server's log is not the test's output."""
 
 
 class Rebooted(Exception):
@@ -114,9 +122,10 @@ class Host:
     """A temporary root, the stand-ins, and the clock, which only a wait of the program moves."""
 
     def __init__(self, folder: Path, metadata: Metadata) -> None:
-        self.root, self.log = folder / "root", folder / "systemctl.log"
+        self.root, self.log, self.wall_log = folder / "root", folder / "systemctl.log", folder / "wall.log"
         self.file = self.root / expiry.STATE.relative_to("/")
         self.metadata, self.url = metadata, f"http://127.0.0.1:{metadata.server_address[1]}"
+        self.clock_file = folder / "clock"
         self.clock = LAUNCH
         # At each wait: the clock, and how many calls systemctl had recorded by then.
         self.waits: list[tuple[datetime, int]] = []
@@ -125,6 +134,23 @@ class Host:
         systemctl = folder / "bin" / "systemctl"
         systemctl.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >>{shlex.quote(str(self.log))}\n", encoding="utf-8")
         systemctl.chmod(0o755)
+        # A call of wall: the clock, the arguments and the message it read, on one line.
+        wall = folder / "bin" / "wall"
+        clock, log = shlex.quote(str(self.clock_file)), shlex.quote(str(self.wall_log))
+        wall.write_text(
+            f"#!/bin/sh\n{{ printf '%s|%s|' \"$(cat {clock})\" \"$*\"; tr '\\n' ' '; printf '\\n'; }} >>{log}\n",
+            encoding="utf-8",
+        )
+        wall.chmod(0o755)
+
+    @property
+    def clock(self) -> datetime:
+        return self._clock
+
+    @clock.setter
+    def clock(self, now: datetime) -> None:
+        self._clock = now
+        self.clock_file.write_text(now.strftime(FORM), encoding="utf-8")
 
     def boot(self, instance: str, launched: datetime, now: datetime) -> None:
         """A boot of `instance` at `now`: its identity document says it was launched at `launched`."""
@@ -140,6 +166,24 @@ class Host:
 
     def calls(self) -> list[str]:
         return self.log.read_text(encoding="utf-8").splitlines() if self.log.exists() else []
+
+    def walls(self) -> list[tuple[datetime, str, str]]:
+        """Each call of wall: the clock, its arguments and its message."""
+        lines = self.wall_log.read_text(encoding="utf-8").splitlines() if self.wall_log.exists() else []
+        return [(at(clock), args, message) for clock, args, message in (line.split("|", 2) for line in lines)]
+
+    def cli_folder(self, monkeypatch: pytest.MonkeyPatch) -> Path:
+        """The CLI's folder of the user ubuntu, as rhi_cli.store names it for that user's home."""
+        with monkeypatch.context() as patched:
+            patched.setenv("HOME", str(self.root / "home" / "ubuntu"))
+            patched.delenv("XDG_CONFIG_HOME", raising=False)
+            return store.config_dir()
+
+    def enrol(self, folder: Path, key: str, endpoint: str) -> None:
+        """What rhi-host-enrol leaves: the endpoint's address in the configuration, and the key."""
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / store.CONFIG_FILE).write_text(json.dumps({"endpoint": endpoint, "installation": None}), "utf-8")
+        (folder / store.KEY_FILE).write_text(key, encoding="utf-8")
 
     def held(self) -> dict[str, str]:
         return json.loads(self.file.read_text(encoding="utf-8"))
@@ -277,6 +321,177 @@ def test_a_file_that_is_not_the_programs_does_not_keep_the_host_running(host: Ho
     assert all(made == 0 for _, made in host.waits)
     if left is not None:
         assert host.held() == {"instance_id": FIRST, "poweroff_time": (LAUNCH + LIFE).strftime(FORM)}
+
+
+P = LAUNCH + LIFE  # the stored power-off time
+E = at("2026-03-01T13:00:00Z")  # an end learned from the API
+MINUTE = timedelta(minutes=1)
+A = expiry.Act
+
+
+def test_an_ask_is_due_five_minutes_after_the_last_and_at_once_before_the_first() -> None:
+    now = E - 30 * MINUTE
+    assert expiry.next_act(now, E, set(), now - 5 * MINUTE, P) == (A.ASK, now)
+    assert expiry.next_act(now, E, set(), now - 2 * MINUTE, P) == (A.ASK, now + 3 * MINUTE)
+    assert expiry.next_act(now, E, set(), None, P) == (A.ASK, now)
+
+
+def test_the_ten_minute_warning_is_due_ten_minutes_before_the_end() -> None:
+    now = E - 10 * MINUTE
+    assert expiry.next_act(now, E, set(), now - MINUTE, P) == (A.WARN_TEN, now)
+    assert expiry.next_act(now - 3 * MINUTE, E, set(), now - 4 * MINUTE, P) == (A.WARN_TEN, now)
+
+
+def test_the_two_minute_warning_is_due_two_minutes_before_the_end() -> None:
+    now = E - 2 * MINUTE
+    assert expiry.next_act(now, E, {(E, A.WARN_TEN)}, now - MINUTE, P) == (A.WARN_TWO, now)
+    # Once written, no warning is due again for that end.
+    written = {(E, A.WARN_TEN), (E, A.WARN_TWO)}
+    assert expiry.next_act(now, E, written, now - MINUTE, P) == (A.ASK, now + 4 * MINUTE)
+
+
+def test_when_both_warnings_are_due_at_once_only_the_two_minute_one_is() -> None:
+    now = E - MINUTE
+    assert expiry.next_act(now, E, set(), now - MINUTE, P) == (A.WARN_TWO, E - 2 * MINUTE)
+    assert expiry.next_act(now, E, {(E, A.WARN_TWO)}, now - MINUTE, P) == (A.ASK, now + 4 * MINUTE)
+
+
+def test_an_end_moved_later_after_the_ten_minute_warning_gets_its_own_warnings() -> None:
+    later = E + 30 * MINUTE
+    written = {(E, A.WARN_TEN)}
+    assert expiry.next_act(later - 10 * MINUTE, later, written, later - 11 * MINUTE, P) == (
+        A.WARN_TEN,
+        later - 10 * MINUTE,
+    )
+    written.add((later, A.WARN_TEN))
+    assert expiry.next_act(later - 2 * MINUTE, later, written, later - 3 * MINUTE, P) == (
+        A.WARN_TWO,
+        later - 2 * MINUTE,
+    )
+
+
+def test_no_warning_is_due_once_the_end_has_passed() -> None:
+    now = E + MINUTE
+    assert expiry.next_act(now, E, set(), now - MINUTE, P) == (A.ASK, now + 4 * MINUTE)
+    assert expiry.next_act(now, E, {(E, A.WARN_TEN)}, now - MINUTE, now + MINUTE) == (A.POWEROFF, now + MINUTE)
+
+
+def test_with_no_end_known_only_asks_and_the_power_off_are_due() -> None:
+    now = E
+    assert expiry.next_act(now, None, set(), now - MINUTE, P) == (A.ASK, now + 4 * MINUTE)
+    assert expiry.next_act(now, None, set(), now - MINUTE, now + MINUTE) == (A.POWEROFF, now + MINUTE)
+
+
+def test_the_power_off_comes_at_the_stored_time_whatever_the_end_and_whatever_else_is_due() -> None:
+    later = P + 8 * MINUTE  # its ten-minute warning was due two minutes ago, and the ask is overdue
+    assert expiry.next_act(P, later, set(), P - 6 * MINUTE, P) == (A.POWEROFF, P)
+    assert expiry.next_act(P + MINUTE, later, set(), P - 6 * MINUTE, P) == (A.POWEROFF, P)
+    assert expiry.next_act(P - MINUTE, P + 30 * MINUTE, set(), P - 2 * MINUTE, P) == (A.POWEROFF, P)
+
+
+class HostsApi(ThreadingHTTPServer):
+    """The hosts API's GET /hosts/self: it refuses a call without the key as a bearer token, and
+    otherwise answers what `answer` gives for the host's clock."""
+
+    def __init__(self, host: Host, key: str, answer: Callable[[datetime], tuple[int, str]]) -> None:
+        super().__init__(("127.0.0.1", 0), HostsApiRequest)
+        self.host, self.key, self.answer_at = host, key, answer
+        self.url = f"http://127.0.0.1:{self.server_address[1]}"
+        self.asks: list[datetime] = []
+        self.refused = 0
+
+
+class HostsApiRequest(Answering):
+    def do_GET(self) -> None:
+        assert isinstance(self.server, HostsApi)
+        if self.headers.get("Authorization") != f"Bearer {self.server.key}":
+            self.server.refused += 1
+            self.answer(401, '{"error": "unauthorized"}')
+        elif self.path != "/hosts/self":
+            self.answer(404)
+        else:
+            self.server.asks.append(self.server.host.clock)
+            self.answer(*self.server.answer_at(self.server.host.clock))
+
+
+def ends(end: datetime) -> tuple[int, str]:
+    return 200, json.dumps({"name": "web", "ends_at": int(end.timestamp()), "latest_end": int(P.timestamp())})
+
+
+def test_it_asks_for_its_end_and_warns(host: Host, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
+    monkeypatch.setenv("no_proxy", "*")  # loopback, whatever proxy is set
+    key = "rhi-" + secrets.token_urlsafe(32)
+    moved, later = at("2026-03-01T14:00:00Z"), P + 55 * MINUTE
+
+    def answer(clock: datetime) -> tuple[int, str]:
+        if clock == at("2026-03-01T13:32:00Z"):
+            return 500, '{"error": "internal"}'
+        if clock == at("2026-03-01T13:37:00Z"):
+            return 200, "not JSON"
+        if clock < at("2026-03-01T12:52:00Z"):
+            return ends(E)
+        return ends(moved) if clock < at("2026-03-01T14:02:00Z") else ends(later)
+
+    api = HostsApi(host, key, answer)
+    threading.Thread(target=api.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    try:
+        direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            direct.open(f"{api.url}/hosts/self", timeout=10)
+        assert refused.value.code == 401
+        api.refused = 0
+
+        # Booted at 09:02 with no key: enrolled at 09:10, so the first ask is the one of 09:12.
+        folder = host.cli_folder(monkeypatch)
+        enrolled = at("2026-03-01T09:10:00Z")
+
+        def sleep(seconds: float) -> None:
+            host.wait(seconds)
+            if host.clock >= enrolled and not folder.exists():
+                host.enrol(folder, key, api.url)
+
+        host.boot(FIRST, launched=LAUNCH, now=LAUNCH + 2 * MINUTE)
+        assert host.start(sleep) == 0
+    finally:
+        api.shutdown()
+        api.server_close()
+
+    first = at("2026-03-01T09:12:00Z")
+    assert api.asks == [first + 5 * MINUTE * n for n in range(95)]
+    assert api.asks[-1] < P <= api.asks[-1] + 5 * MINUTE
+    assert api.refused == 0
+    # The ten-minute warning of the first end; then the end moved, and the error answers left it.
+    walls = host.walls()
+    assert [clock for clock, _, _ in walls] == [E - 10 * MINUTE, moved - 10 * MINUTE, moved - 2 * MINUTE]
+    for (_, args, message), minutes in zip(walls, (10, 10, 2), strict=True):
+        assert args == ""
+        assert f" {minutes} minutes" in message
+        assert "Nothing on it is kept" in message
+    # One power-off, at the stored time, though the API's end was later.
+    assert host.calls() == ["poweroff"]
+    assert host.clock == P
+    assert all(made == 0 for _, made in host.waits)
+    assert host.held()["poweroff_time"] == P.strftime(FORM)
+    written = capsys.readouterr()
+    assert written.out == ""
+    assert written.err.splitlines() == [
+        f"rhi-host-expiry: the host ends at {end.strftime(FORM)}." for end in (E, moved, later)
+    ]
+    assert key not in written.err + host.wall_log.read_text(encoding="utf-8") + host.log.read_text(encoding="utf-8")
+
+
+def test_an_ask_left_unanswered_does_not_delay_the_power_off(host: Host, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("no_proxy", "*")
+    with socket.socket() as silent:  # takes the call and never answers
+        silent.bind(("127.0.0.1", 0))
+        silent.listen()
+        host.enrol(host.cli_folder(monkeypatch), "rhi-key", f"http://127.0.0.1:{silent.getsockname()[1]}")
+        host.boot(FIRST, launched=LAUNCH, now=P - timedelta(seconds=1))
+        started = time.monotonic()
+        assert host.start() == 0
+        assert time.monotonic() - started < expiry.ANSWER_SECONDS / 2
+    assert host.calls() == ["poweroff"]
+    assert host.clock == P
 
 
 def test_the_program_imports_only_the_standard_library() -> None:
