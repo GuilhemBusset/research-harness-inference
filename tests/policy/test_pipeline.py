@@ -1575,10 +1575,11 @@ def starts_an_instance(templates: Templates, path: str, role: str) -> bool:
 def named_in_a_start(value: Any, path: str, templates: Templates, groups: list[tuple[str, str]]) -> str | None:
     """A resource of a statement of the template at `path`, as a pattern `overlaps` reads, for the
     admission of an image's execution role. A pseudo parameter of an ARN's field is `FIELD`. A
-    reference to a security group of the app, or to its ID, in the template or through an import, is
-    `GROUP`, and the group is added to `groups` as `(template path, logical ID)`. Any other value
-    of a template, which deployment chooses, is `*`. None when the resource cannot be read: a
-    function other than these, an import of what no template of the app exports, or text that IAM
+    reference to a security group of the app, or to its ID, in the template, through an import or
+    through a read of another stack's output, is `GROUP`, and the group is added to `groups` as
+    `(template path, logical ID)`. Any other value of a template, which deployment chooses, is `*`.
+    None when the resource cannot be read: a function other than these, an import of what no
+    template of the app exports, a read of an output no stack of the app declares, or text that IAM
     or CloudFormation fills in, a policy variable or a dynamic reference."""
     if isinstance(value, str):
         return None if "$" in value or GROUP in value else value
@@ -1602,6 +1603,9 @@ def named_in_a_start(value: Any, path: str, templates: Templates, groups: list[t
     if function == "Fn::ImportValue" and isinstance(argument, str) and argument in (exports := exported(templates)):
         value, exporter = exports[argument]
         return named_in_a_start(value, exporter, templates, groups)
+    if function == "Fn::GetStackOutput" and (output := output_of_the_app(argument, templates)) is not None:
+        # A stack that consumes references weakly reads another's output as the import would.
+        return named_in_a_start(*output, templates, groups)
     if function == "Fn::Sub":
         # The text alone, or the text and the values it gives its own names.
         written_as = [argument, {}] if isinstance(argument, str) else argument
@@ -1803,21 +1807,31 @@ def resource_of_the_app(
         if name in exports:
             exported_value, exporter = exports[name]
             return resource_of_the_app(exported_value, exporter, templates, depth + 1)
-    if (
-        function == "Fn::GetStackOutput"
-        and isinstance(argument, dict)
+    if function == "Fn::GetStackOutput" and (output := output_of_the_app(argument, templates)) is not None:
+        return resource_of_the_app(*output, templates, depth + 1)
+    return None
+
+
+def output_of_the_app(argument: Any, templates: Templates) -> tuple[Any, str] | None:
+    """The value of the output that an `Fn::GetStackOutput` with this argument reads, of one stack
+    of the app in the deploying account and region, with the path of the template that declares
+    it. None for any other read: a stack or an output the argument does not write out, another
+    region's or another account's."""
+    if not (
+        isinstance(argument, dict)
         and isinstance(argument.get("StackName"), str)
         and isinstance(argument.get("OutputName"), str)
         and "RoleArn" not in argument
         and argument.get("Region", {"Ref": "AWS::Region"}) == {"Ref": "AWS::Region"}
     ):
-        outputs = [
-            (where, template["Outputs"][argument["OutputName"]])
-            for where, template in templates.items()
-            if stack_name(where) == argument["StackName"] and argument["OutputName"] in template.get("Outputs", {})
-        ]
-        if len(outputs) == 1 and isinstance(outputs[0][1], dict):
-            return resource_of_the_app(outputs[0][1].get("Value"), outputs[0][0], templates, depth + 1)
+        return None
+    outputs = [
+        (where, template["Outputs"][argument["OutputName"]])
+        for where, template in templates.items()
+        if stack_name(where) == argument["StackName"] and argument["OutputName"] in template.get("Outputs", {})
+    ]
+    if len(outputs) == 1 and isinstance(outputs[0][1], dict):
+        return outputs[0][1].get("Value"), outputs[0][0]
     return None
 
 
@@ -4075,6 +4089,12 @@ SEAT_ID = {"Fn::GetAtt": ["Seat", "GroupId"]}
 A_GROUP_BY_ITS_OWN_NAME = "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${Id}"
 
 
+def an_output(name: str, **more: Any) -> dict[str, Any]:
+    """A read of the output `name` of the second stack of `a_build`, as a stack that consumes
+    references weakly writes it."""
+    return {"Fn::GetStackOutput": {"StackName": "other", "OutputName": name} | more}
+
+
 @pytest.mark.parametrize(
     ("given", "admitted"),
     [
@@ -4088,6 +4108,16 @@ A_GROUP_BY_ITS_OWN_NAME = "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::Accou
             True,
             id="a group of another stack by an import, and a subnet",
         ),
+        pytest.param(
+            a_build(a_group_s_arn(an_output("Build")), of_ec2("subnet/${Chosen}")),
+            True,
+            id="a group of another stack by its output, and a subnet",
+        ),
+        pytest.param(a_build(a_group_s_arn(an_output("Seat"))), False, id="a seat's group by its stack's output"),
+        pytest.param(
+            a_build(a_group_s_arn(an_output("Build", Region="us-west-2"))), False, id="an output of another region"
+        ),
+        pytest.param(a_build(a_group_s_arn(an_output("Elsewhere"))), False, id="an output no stack declares"),
         pytest.param(
             a_build({"Fn::Sub": [A_GROUP_BY_ITS_OWN_NAME, {"Id": BUILD_ID}]}),
             True,
