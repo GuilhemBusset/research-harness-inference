@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import http.client
 import json
 import secrets
 import sys
@@ -66,7 +67,8 @@ class Call:
     """One HTTP call. GitHub's device endpoint takes a form; the issuer takes JSON.
 
     `headers` are sent with it: the gateway, and the issuer's `POST /auth/revoke`, are given the
-    key in one.
+    key in one. `timeout` is the longest the call may wait for its answer, in seconds, when that
+    is shorter than the transport's own.
     """
 
     method: str
@@ -74,6 +76,7 @@ class Call:
     fields: Mapping[str, str] | None = None
     form: bool = False
     headers: Mapping[str, str] | None = None
+    timeout: float | None = None
 
 
 # The status of the answer and its body as JSON, or None when the body is not JSON.
@@ -90,7 +93,11 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def http_transport(call: Call) -> tuple[int, Any]:
-    """The transport of a real command: the standard library's HTTP client."""
+    """The transport of a real command: the standard library's HTTP client.
+
+    A call that gets no whole answer (no connection, a timeout, a connection closed before or
+    during the answer) is a `LoginError`; an answer whose body is not JSON gives None.
+    """
     data = None
     headers = {"Accept": "application/json", "User-Agent": "rhi-cli", **(call.headers or {})}
     if call.fields is not None:
@@ -102,12 +109,17 @@ def http_transport(call: Call) -> tuple[int, Any]:
             headers["Content-Type"] = "application/json"
     request = urllib.request.Request(call.url, data=data, headers=headers, method=call.method)
     opener = urllib.request.build_opener(_NoRedirect)
+    timeout = TIMEOUT_SECONDS if call.timeout is None else min(call.timeout, TIMEOUT_SECONDS)
     try:
-        with opener.open(request, timeout=TIMEOUT_SECONDS) as response:
+        with opener.open(request, timeout=timeout) as response:
             status, raw = response.status, response.read()
     except urllib.error.HTTPError as error:
-        status, raw = error.code, error.read()
-    except (urllib.error.URLError, TimeoutError) as error:
+        status = error.code
+        try:
+            raw = error.read()
+        except (OSError, http.client.HTTPException):
+            raw = b""
+    except (OSError, http.client.HTTPException) as error:
         host = urllib.parse.urlsplit(call.url).hostname
         raise LoginError(f"{host} could not be reached: check the address and your connection.") from error
     try:

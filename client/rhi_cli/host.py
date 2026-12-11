@@ -7,26 +7,30 @@ stored endpoint and with the stored key as `Authorization: Bearer`, for each hos
    system's random source, and sends `POST /hosts` with it, the size, the name when there is one,
    and the length of `--for` in whole minutes when it is given. Hours and minutes are read here
    (`90m`, `2h`, `1h30m`); the bounds, the size's name and the host's name are the API's to refuse.
-2. After `busy`, an answer it cannot read, or a call that does not answer, it sends the same
-   request again, with the same launch ID, 10 seconds after that answer (`busy`'s `Retry-After`),
-   so a launch the API has recorded is repeated, not doubled (section 5.4). Any other refusal is
-   final for that host.
+2. After `busy`, an answer it cannot read (neither a whole host nor a whole error, its cause and
+   sentence), or a call that does not answer, it sends the same request again, with the same
+   launch ID, 10 seconds after that answer (`busy`'s `Retry-After`), so a launch the API has
+   recorded is repeated, not doubled (section 5.4). Any other refusal is final for that host.
 3. Once the launch is accepted it prints a line with the host's name and the time the launch took,
    then reads `GET /hosts/<name>` every 3 seconds, counted from one read to the next, until the
    host is `ready`, and prints a line with the time that took and the host's end in the machine's
-   time zone. A host that is ending, gone (`not_found`) or replaced by another launch has ended.
-4. Resending and waiting stop 10 minutes after the launch was first sent, `ready_timeout`: the
-   sweeper then ends the host, and nothing is left to clean up (section 5.3).
+   time zone. A host that is ending, gone (`not_found`), past its end or replaced by another launch
+   has ended.
+4. Resending and waiting stop 10 minutes after the launch was first sent, `ready_timeout`: no call
+   is sent from then on, none waits past it, and an answer that comes after it is not taken. The
+   sweeper then ends a host that is not ready, and nothing is left to clean up (section 5.3).
 
 `--count n` sends n requests, for `<name>-1` to `<name>-n` with `--name` and unnamed otherwise (the
 API gives each the first free name), each with its own launch ID, and reports each on its own
 line: ready, or its cause. It is not all or nothing, and the command exits 0 only when every host
 is ready. A refusal is printed as `rhi_cli.login.refusal` gives it, the cause and sentence of the
-API's body: the client keeps no sentence of the API's.
+API's body: the client keeps no sentence of the API's. A line names a host only by a name of a DNS
+label's shape, so a name the API refuses (or one that holds the key) is printed as its number.
 
 The client imports nothing of `services/`: the routes, fields and cause names below are its own
 copy, which a test holds to the hosts API. Every call goes through a `Transport`, and the waiting
-through `sleep` and `clock`, as in `rhi_cli.wait`: the tests give all three.
+through `sleep` and `clock`, as in `rhi_cli.wait`, with `wall` for the epoch a host's end is
+counted in: the tests give all four.
 """
 
 from __future__ import annotations
@@ -90,12 +94,12 @@ class Host:
     """A host as an answer gives it: its times in whole seconds since the epoch."""
 
     name: str
-    size: str | None
+    size: str
     state: str
     launch_id: str
-    created_at: int | None
+    created_at: int
     ends_at: int
-    latest_end: int | None
+    latest_end: int
     private_address: str | None
 
 
@@ -104,29 +108,35 @@ def _whole(value: Any) -> int | None:
 
 
 def _host(body: Any) -> Host | None:
-    """The host an answer's body gives, None when the body is no host."""
+    """The host an answer's body gives, None unless the body has every field of a host."""
     if not isinstance(body, dict):
         return None
     name, size, state, launch_id, created_at, ends_at, latest_end, address = (body.get(field) for field in HOST_FIELDS)
-    if not all(isinstance(value, str) for value in (name, state, launch_id)) or _whole(ends_at) is None:
+    words = (name, size, state, launch_id)
+    times = (_whole(created_at), _whole(ends_at), _whole(latest_end))
+    if not all(isinstance(word, str) for word in words) or None in times:
+        return None
+    if address is not None and not isinstance(address, str):
         return None
     return Host(
         name=str(name),
-        size=size if isinstance(size, str) else None,
+        size=str(size),
         state=str(state),
         launch_id=str(launch_id),
-        created_at=_whole(created_at),
+        created_at=int(created_at),
         ends_at=int(ends_at),
-        latest_end=_whole(latest_end),
-        private_address=address if isinstance(address, str) else None,
+        latest_end=int(latest_end),
+        private_address=address,
     )
 
 
 def _cause(body: Any) -> str | None:
-    """The cause an error's body names, None when it names none."""
+    """The cause an error's body names, None unless the body is a whole error, a cause and its sentence."""
     error = body.get("error") if isinstance(body, dict) else None
-    code = error.get("code") if isinstance(error, dict) else None
-    return code if isinstance(code, str) and code else None
+    if not isinstance(error, dict):
+        return None
+    code, message = error.get("code"), error.get("message")
+    return code if isinstance(code, str) and code and isinstance(message, str) and message else None
 
 
 def _when(epoch: int) -> str:
@@ -142,6 +152,18 @@ def _took(seconds: float) -> str:
     return f"{whole // 60}m{whole % 60:02d}s" if whole >= 60 else f"{whole}s"
 
 
+# The shape of a name the client prints: a DNS label, so one word on one line. A name of any other
+# shape (the API refuses it) is printed as the host's number instead, and so is one that holds the key.
+_PRINTABLE_NAME = re.compile(r"[a-z0-9-]{1,80}", re.ASCII)
+
+
+def _label(name: str | None, key: str, otherwise: str) -> str:
+    """How a line names a host: its name when that is printable, `otherwise` when it is not."""
+    if name is None or _PRINTABLE_NAME.fullmatch(name) is None or key in name:
+        return otherwise
+    return name
+
+
 class _Failed(Exception):
     """A host that is not ready, and why; the message never holds the key."""
 
@@ -154,65 +176,79 @@ class _Api:
     key: str
     transport: login.Transport
 
-    def call(self, route: tuple[str, str], name: str | None = None, fields: dict[str, Any] | None = None) -> Any:
+    def call(
+        self, route: tuple[str, str], left: float, name: str | None = None, fields: dict[str, Any] | None = None
+    ) -> Any:
+        """The answer to one call, which waits for it `left` seconds at most."""
         method, path = route
         if name is not None:
             path = path.replace("<name>", urllib.parse.quote(name, safe=""))
         headers = {"Authorization": f"Bearer {self.key}"}
-        return self.transport(login.Call(method, self.address + path, fields, headers=headers))
+        call = login.Call(method, self.address + path, fields, headers=headers, timeout=left)
+        return self.transport(call)
+
+
+MINUTES = READY_TIMEOUT_SECONDS // 60
 
 
 @dataclass(frozen=True)
 class _Waiting:
-    """One host's launch, on the command's sleep and clock."""
+    """One host's launch, on the command's sleep and clocks: `clock` measures, `wall` is the epoch's."""
 
     api: _Api
     sleep: Callable[[float], object]
     clock: Callable[[], float]
+    wall: Callable[[], float]
     out: TextIO
 
-    def launch(self, request: dict[str, Any]) -> tuple[Host, float, float]:
-        """The host the launch gives, when it was first sent and when it was accepted."""
-        first = self.clock()
-        deadline = first + READY_TIMEOUT_SECONDS
+    def _named(self, host: Host) -> str:
+        return _label(host.name, self.api.key, "the host")
+
+    def _until(self, at: float, deadline: float, failure: str) -> None:
+        """Sleep until `at`, or the deadline if it comes first; `_Failed` once the deadline is reached."""
+        self.sleep(max(0.0, min(at, deadline) - self.clock()))
+        if self.clock() >= deadline:
+            raise _Failed(failure)
+
+    def launch(self, request: dict[str, Any], first: float, deadline: float) -> Host:
+        """The host the launch gives; the request is sent again, unchanged, until the deadline."""
         while True:
             try:
-                status, body = self.api.call(LAUNCH_ROUTE, fields=request)
+                status, body = self.api.call(LAUNCH_ROUTE, deadline - self.clock(), fields=request)
             except login.LoginError as error:  # the call did not answer: the same request again
                 last = str(error)
             else:
                 host = _host(body) if status == 200 else None
                 if host is not None:
-                    return host, first, self.clock()
+                    if self.clock() >= deadline:
+                        raise _Failed(f"{self._named(host)} was accepted only after {MINUTES} minutes: stopped waiting")
+                    return host
                 cause = _cause(body)
                 if cause is not None and cause != BUSY:
                     raise _Failed(login.refusal(status, body))
                 last = login.refusal(status, body) if cause else f"an answer the client cannot read (HTTP {status})"
             # Ten seconds from the answer, `busy`'s Retry-After; none once the ten minutes are past.
-            again = self.clock() + RETRY_SECONDS
-            if again >= deadline:
-                raise _Failed(f"the launch was not accepted within {READY_TIMEOUT_SECONDS // 60} minutes: {last}")
-            self.sleep(max(0.0, again - self.clock()))
+            self._until(
+                self.clock() + RETRY_SECONDS, deadline, f"the launch was not accepted within {MINUTES} minutes: {last}"
+            )
 
-    def ready(self, host: Host, first: float, accepted: float) -> Host:
-        """The host once it is ready; `_Failed` when it ends first or the ten minutes pass."""
-        deadline = first + READY_TIMEOUT_SECONDS
-        ended = f"{host.name} ended before it was ready"
+    def ready(self, host: Host, accepted: float, deadline: float) -> Host:
+        """The host once it is ready; `_Failed` when it ends first or the deadline passes."""
         late = (
-            f"{host.name} is not ready {READY_TIMEOUT_SECONDS // 60} minutes after its launch: stopped waiting. "
+            f"{self._named(host)} is not ready {MINUTES} minutes after its launch: stopped waiting. "
             "The platform ends it; nothing is left to clean up."
         )
         asked = accepted
-        while host.state != READY:
-            if host.state == ENDING:
-                raise _Failed(ended)
+        while True:
+            if host.state == ENDING or host.ends_at <= self.wall():
+                raise _Failed(f"{self._named(host)} ended before it was ready")
+            if host.state == READY:
+                return host
             # Three seconds from one read to the next, whatever the answer took.
-            if asked + POLL_SECONDS >= deadline:
-                raise _Failed(late)
-            self.sleep(max(0.0, asked + POLL_SECONDS - self.clock()))
+            self._until(asked + POLL_SECONDS, deadline, late)
             asked = self.clock()
             try:
-                status, body = self.api.call(READ_ROUTE, name=host.name)
+                status, body = self.api.call(READ_ROUTE, deadline - asked, name=host.name)
             except login.LoginError:
                 continue
             if self.clock() >= deadline:  # the answer came after the ten minutes, whatever it says
@@ -220,39 +256,42 @@ class _Waiting:
             read = _host(body) if status == 200 else None
             if read is not None:
                 if read.launch_id != host.launch_id:
-                    raise _Failed(f"{ended}: another launch holds its name")
+                    raise _Failed(f"{self._named(host)} ended before it was ready: another launch holds its name")
                 host = read
                 continue
             cause = _cause(body)
             if cause == NOT_FOUND:
-                raise _Failed(f"{ended}: {login.refusal(status, body)}")
+                raise _Failed(f"{self._named(host)} ended before it was ready: {login.refusal(status, body)}")
             if cause is not None and cause != BUSY:
                 raise _Failed(login.refusal(status, body))
-        return host
 
     def up(self, request: dict[str, Any]) -> None:
-        host, first, accepted = self.launch(request)
-        print(f"{host.name}: launch accepted in {_took(accepted - first)}", file=self.out, flush=True)
-        if host.state != READY:
-            host = self.ready(host, first, accepted)
+        first = self.clock()
+        deadline = first + READY_TIMEOUT_SECONDS
+        host = self.launch(request, first, deadline)
+        accepted = self.clock()
+        print(f"{self._named(host)}: launch accepted in {_took(accepted - first)}", file=self.out, flush=True)
+        host = self.ready(host, accepted, deadline)
         took = _took(self.clock() - accepted)
-        print(f"{host.name}: ready in {took}, ends {_when(host.ends_at)}", file=self.out, flush=True)
+        print(f"{self._named(host)}: ready in {took}, ends {_when(host.ends_at)}", file=self.out, flush=True)
 
 
 def up(
     size: str = DEFAULT_SIZE,
     name: str | None = None,
     minutes: int | None = None,
-    count: int = 1,
+    count: int | None = None,
     *,
     transport: login.Transport = login.http_transport,
     sleep: Callable[[float], object] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
+    wall: Callable[[], float] = time.time,
     out: TextIO | None = None,
     err: TextIO | None = None,
 ) -> int:
-    """Launch `count` hosts, one after another, and wait until each is ready; the command's exit status.
+    """Launch hosts, one after another, and wait until each is ready; the command's exit status.
 
+    With no `count`, one host, named `name`; with a `count`, that many, named `<name>-1` onwards.
     0 when every host is ready; 1, with each host's cause on its own line of `err`, otherwise.
     """
     out, err = out or sys.stdout, err or sys.stderr
@@ -261,10 +300,10 @@ def up(
     except (login.LoginError, store.StoreError) as error:
         print(f"rhi host up: {error}", file=err)
         return 1
-    waiting = _Waiting(_Api(address, key, transport), sleep, clock, out)
+    waiting = _Waiting(_Api(address, key, transport), sleep, clock, wall, out)
     failed = 0
-    for number in range(1, count + 1):
-        named = name if count == 1 or name is None else f"{name}-{number}"
+    for number in range(1, (count or 1) + 1):
+        named = name if count is None or name is None else f"{name}-{number}"
         request: dict[str, Any] = {"launch_id": new_launch_id(), "size": size}
         if named is not None:
             request["name"] = named
@@ -274,7 +313,7 @@ def up(
             waiting.up(request)
         except _Failed as failure:
             failed += 1
-            label = named or ("host" if count == 1 else f"host {number}")
+            label = _label(named, key, "host" if count is None else f"host {number}")
             print(f"rhi host up: {label}: {failure}", file=err, flush=True)
     return 1 if failed else 0
 
@@ -301,6 +340,7 @@ def _run_up(arguments: argparse.Namespace) -> int:
         transport=login.http_transport,
         sleep=time.sleep,
         clock=time.monotonic,
+        wall=time.time,
     )
 
 
@@ -318,5 +358,5 @@ def register(commands: argparse._SubParsersAction) -> None:
         metavar="LENGTH",
         help="how long the host lasts, as 90m, 2h or 1h30m (one hour by default)",
     )
-    one.add_argument("--count", type=_count, default=1, help="how many hosts to launch (1 by default)")
+    one.add_argument("--count", type=_count, help="how many hosts to launch, named <name>-1 to <name>-n (1 by default)")
     one.set_defaults(run=_run_up)

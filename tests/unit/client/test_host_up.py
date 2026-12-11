@@ -8,13 +8,16 @@ the CLI's sleep moves it.
 
 from __future__ import annotations
 
+import io
 import itertools
 import json
 import re
 import secrets
 import time
+import urllib.request
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from http.client import IncompleteRead, RemoteDisconnected
 from pathlib import Path
 from typing import Any
 
@@ -79,15 +82,19 @@ class Sent:
     path: str
     body: dict[str, Any]
     at: float
+    timeout: float | None
 
 
 @dataclass
 class HostsApi:
     """The launch and the read of a host, to the stored key alone.
 
-    `script` answers the launches in turn: `accept`, `no_answer` (the call raises), `not_json`, or a
-    cause's name; once it is empty every launch is accepted. A host accepted at `t` is `ready` from
-    `t + ready_after` (never when None), and from `t + ends_after` it is `ending` or gone (`ends_as`).
+    `script` answers the launches in turn: `accept`, `no_answer` (the call raises), `not_json`,
+    `partial_host` (a host without its size and times), `no_sentence` (a cause without its
+    sentence), or a cause's name; once it is empty
+    every launch is accepted. A host accepted at `t` is `ready` from `t + ready_after` (never when
+    None), and from `t + ends_after` it is `ending`, gone, or still launching with its end moved to
+    the present (`ends_as`). Each sleep wakes `oversleep` seconds late.
     """
 
     script: list[str] = field(default_factory=list)
@@ -95,6 +102,7 @@ class HostsApi:
     ends_after: float | None = None
     ends_as: str = "gone"
     latency: float = 0
+    oversleep: float = 0
     now: float = 0
     key: str = field(default_factory=generate_key)
 
@@ -104,7 +112,7 @@ class HostsApi:
 
     def sleep(self, seconds: float) -> None:
         assert seconds >= 0
-        self.now += seconds
+        self.now += seconds + self.oversleep
 
     def clock(self) -> float:
         return self.now
@@ -114,7 +122,8 @@ class HostsApi:
 
     def __call__(self, call: login.Call) -> tuple[int, Any]:
         assert call.url.startswith(ENDPOINT + "/")
-        sent = Sent(call.method, call.url.removeprefix(ENDPOINT), dict(call.fields or {}), self.now)
+        path = call.url.removeprefix(ENDPOINT)
+        sent = Sent(call.method, path, dict(call.fields or {}), self.now, call.timeout)
         self.calls.append(sent)
         self.now += self.latency
         if (call.headers or {}).get("Authorization") != f"Bearer {self.key}":
@@ -132,6 +141,11 @@ class HostsApi:
             raise login.LoginError("example.com could not be reached: check the address and your connection.")
         if what == "not_json":
             return 502, None
+        if what == "partial_host":
+            whole = host_body(row("web", body["launch_id"], HostState.READY))
+            return 200, {member: whole[member] for member in ("name", "state", "launch_id", "ends_at")}
+        if what == "no_sentence":
+            return 429, {"error": {"code": HostCause.HOST_LIMIT.value}}
         if what != "accept":
             return error(HostCause(what))
         name = body.get("name") or first_free_name(self.hosts)
@@ -145,6 +159,8 @@ class HostsApi:
         if self.ends_after is not None and at - accepted >= self.ends_after:
             if self.ends_as == "gone":
                 return error(HostCause.NOT_FOUND)
+            if self.ends_as == "moved":
+                return 200, {**host_body(row(name, launch_id, HostState.LAUNCHING)), "ends_at": NOW + int(at)}
             return 200, host_body(row(name, launch_id, HostState.ENDING))
         ready = self.ready_after is not None and at - accepted >= self.ready_after
         return 200, host_body(row(name, launch_id, HostState.READY if ready else HostState.LAUNCHING))
@@ -199,6 +215,7 @@ def run(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
         monkeypatch.setattr(login, "http_transport", api)
         monkeypatch.setattr(time, "sleep", api.sleep)
         monkeypatch.setattr(time, "monotonic", api.clock)
+        monkeypatch.setattr(time, "time", lambda: NOW + api.now)
         code = main.main(["host", "up", *arguments])
         out, err = capsys.readouterr()
         assert api.key not in out + err
@@ -231,7 +248,7 @@ def test_a_launch_prints_the_accepted_and_ready_lines_each_with_its_time(run) ->
     assert reads[0].at == 2 + 3
 
 
-@pytest.mark.parametrize("ends_as", ["gone", "ending"])
+@pytest.mark.parametrize("ends_as", ["gone", "ending", "moved"])
 def test_a_host_that_ends_while_it_starts_stops_the_wait(run, ends_as: str) -> None:
     api = HostsApi(ready_after=None, ends_after=20, ends_as=ends_as)
     code, out, err = run(api)
@@ -252,6 +269,25 @@ def test_a_host_not_ready_after_ten_minutes_stops_the_wait(run) -> None:
     (line,) = err
     assert "slow is not ready 10 minutes after its launch" in line
     assert max(sent.at for sent in api.calls) < 600
+    assert api.now == 600  # it says so at the ten minutes, not before
+    assert all(sent.timeout is not None and sent.at + sent.timeout <= 600 for sent in api.calls)
+
+
+@pytest.mark.parametrize(
+    "api",
+    [
+        HostsApi(script=["busy"], oversleep=600),  # a late wakeup before a launch sent again
+        HostsApi(ready_after=None, oversleep=600),  # a late wakeup before a read
+        HostsApi(script=["busy"] * 27, ready_after=0, latency=12),  # a ready host accepted at 606 seconds
+    ],
+)
+def test_nothing_is_sent_or_taken_after_the_ten_minutes(run, api: HostsApi) -> None:
+    code, out, err = run(api, "--name", "web")
+    assert code == 1
+    assert not any("ready in" in line for line in out)
+    (line,) = err
+    assert "10 minutes" in line
+    assert all(sent.at < 600 and sent.timeout is not None and sent.at + sent.timeout <= 600 for sent in api.calls)
 
 
 def test_a_refusal_is_printed_as_its_cause_and_sentence(run) -> None:
@@ -281,6 +317,54 @@ def test_a_request_sent_again_carries_the_same_launch_id(run) -> None:
     assert all(sent.at < 600 for sent in launches) and launches[-1].at + 4 + 10 >= 600
 
 
+@pytest.mark.parametrize("dropped", ["before the answer", "during the answer"])
+def test_a_launch_the_connection_drops_is_sent_again(monkeypatch: pytest.MonkeyPatch, dropped: str) -> None:
+    api = HostsApi(ready_after=0)
+
+    class Answer(io.BytesIO):
+        def __init__(self, status: int, raw: bytes) -> None:
+            super().__init__(raw)
+            self.status = status
+
+    class Cut(Answer):
+        def read(self, *_: Any) -> bytes:
+            raise IncompleteRead(b"")
+
+    class Opener:
+        """The standard library's opener, in front of the stand-in: the first launch gets no whole answer."""
+
+        def open(self, request: urllib.request.Request, timeout: float) -> Answer:
+            assert timeout <= login.TIMEOUT_SECONDS
+            fields = json.loads(request.data) if isinstance(request.data, bytes) else None
+            headers = {"Authorization": str(request.get_header("Authorization"))}
+            call = login.Call(request.get_method(), request.full_url, fields, headers=headers, timeout=timeout)
+            if not api.calls:
+                api.calls.append(Sent(call.method, "/hosts", fields or {}, api.now, timeout))
+                if dropped == "before the answer":
+                    raise RemoteDisconnected("closed")
+                return Cut(200, b"")
+            status, body = api(call)
+            return Answer(status, json.dumps(body).encode())
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_: Opener())
+    monkeypatch.setattr(login, "signed_in", lambda: (ENDPOINT, api.key))
+    err = io.StringIO()
+    code = host.up(name="web", sleep=api.sleep, clock=api.clock, wall=lambda: NOW + api.now, out=io.StringIO(), err=err)
+    assert (code, err.getvalue()) == (0, "")
+    first, again = api.launches()
+    assert (first.body, first.at, again.at) == (again.body, 0, 10)
+
+
+def test_an_incomplete_answer_is_sent_again(run) -> None:
+    # A host without its size and times, then an error without its sentence: neither can be read.
+    api = HostsApi(script=["partial_host", "no_sentence"], ready_after=0)
+    code, out, err = run(api, "--name", "web")
+    assert (code, err) == (0, [])
+    assert [sent.at for sent in api.launches()] == [0, 10, 20]
+    assert len({json.dumps(sent.body) for sent in api.launches()}) == 1
+    assert any("ready in" in line for line in out)
+
+
 def test_count_is_not_all_or_nothing(run) -> None:
     api = HostsApi(script=["accept", "host_limit", "accept"], ready_after=6)
     code, out, err = run(api, "--name", "runner", "--count", "3")
@@ -291,6 +375,21 @@ def test_count_is_not_all_or_nothing(run) -> None:
     ready = [line for line in out if "ready in" in line]
     assert [line.split(":")[0] for line in ready] == ["runner-1", "runner-3"]
     assert err == [f"rhi host up: runner-2: host_limit: {HostCause.HOST_LIMIT.sentence}"]
+
+    api = HostsApi(ready_after=0)
+    assert run(api, "--name", "runner", "--count", "1")[0] == 0
+    assert [sent.body["name"] for sent in api.launches()] == ["runner-1"]
+
+
+def test_a_refused_name_is_reported_on_one_line_without_the_key(run) -> None:
+    refused = f"request_refused: {HostCause.REQUEST_REFUSED.sentence}"
+    api = HostsApi(script=["request_refused"])
+    code, _, err = run(api, "--name", api.key)  # the run asserts the key is in no line
+    assert (code, err) == (1, [f"rhi host up: host: {refused}"])
+
+    api = HostsApi(script=["request_refused"] * 2)
+    code, _, err = run(api, "--name", "runner\nextra", "--count", "2")
+    assert (code, err) == (1, [f"rhi host up: host 1: {refused}", f"rhi host up: host 2: {refused}"])
 
 
 def test_count_without_a_name_leaves_each_name_to_the_api(run) -> None:
