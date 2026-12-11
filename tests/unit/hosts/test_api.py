@@ -9,12 +9,14 @@ import json
 from typing import Any
 
 import pytest
+from botocore.exceptions import ClientError
 
 from rhi_common.host_causes import HostCause
 from rhi_common.host_records import HostState, Launches
 from rhi_common.host_requests import HostAction, HostRequest, to_event
 from rhi_common.host_settings import HostSettings
 from rhi_common.students import KeyKind
+from rhi_hosts import handler
 from rhi_hosts.api import LaunchOutcome
 
 HOST_FIELDS = {"name", "size", "state", "launch_id", "created_at", "ends_at", "latest_end", "private_address"}
@@ -75,6 +77,35 @@ def test_a_host_key_opens_nothing_here(world: Any) -> None:
         for method, path in (("POST", "/hosts"), ("GET", "/hosts/web")):
             answer = api.answer(world.event(method, path, refused, {"launch_id": world.launch_id()}))
             assert_cause(world, answer, HostCause.INVALID_KEY)
+
+
+def test_multi_value_headers_carry_exactly_one_key(world: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With multi-value headers on, the load balancer passes every value the client sent: one key is
+    read, two are refused before any read, and the answer's headers come back as lists."""
+
+    def multi_value(key: str, headers: dict[str, list[str]] | None = None) -> dict[str, Any]:
+        found = world.event("GET", "/hosts/web", key)
+        del found["headers"]
+        found["multiValueHeaders"] = headers or {"authorization": [f"Bearer {key}"]}
+        return found
+
+    key = world.key()
+    monkeypatch.setattr(handler, "from_environment", lambda: world.api(SETTINGS))
+    answer = handler.handler(multi_value(key), None)
+    assert "headers" not in answer
+    assert answer["multiValueHeaders"] == {"Content-Type": ["application/json"], "Cache-Control": ["no-store"]}
+    assert json.loads(answer["body"])["error"]["code"] == HostCause.NOT_FOUND.value
+
+    unread = world.api(SETTINGS, hosts=world.refusing(), keys=world.refusing())
+    monkeypatch.setattr(handler, "from_environment", lambda: unread)
+    bearer = f"Bearer {key}"
+    for headers in ({"authorization": [bearer, bearer]}, {"Authorization": [bearer], "authorization": [bearer]}):
+        answer = handler.handler(multi_value(key, headers), None)
+        assert answer["statusCode"] == HostCause.INVALID_KEY.status
+        assert json.loads(answer["body"]) == {
+            "error": {"code": HostCause.INVALID_KEY.value, "message": HostCause.INVALID_KEY.sentence}
+        }
+        assert answer["multiValueHeaders"]["Cache-Control"] == ["no-store"]
 
 
 def test_a_throttled_key_lookup_is_busy(world: Any) -> None:
@@ -229,6 +260,45 @@ def test_a_repeat_of_a_launch_being_ended_is_busy(world: Any) -> None:
     calls = len(world.ec2.calls)
     assert_cause(world, launch(world, api, key, launch_id=first)[0], HostCause.BUSY)
     assert len(world.ec2.calls) == calls
+
+
+def test_a_throttled_write_of_the_instance_is_busy(world: Any) -> None:
+    api = world.api(SETTINGS, hosts=world.throttling(world.hosts, "update_item"))
+    key, first = world.key(), world.launch_id()
+    answer, outcome = launch(world, api, key, launch_id=first, name="web")
+    assert_cause(world, answer, HostCause.BUSY)
+    assert outcome == LaunchOutcome("small", HostCause.BUSY)
+    # The launch stays charged with no instance named, and the same launch repeated names it.
+    row = world.row("web")
+    assert row is not None and row.instance_id is None
+    status, host = world.answered(launch(world, world.api(SETTINGS), key, launch_id=first, name="web")[0])
+    assert (status, host["launch_id"], "private_address" in host) == (200, first, True)
+
+
+@pytest.mark.parametrize("stage", ["write_instance", "write_next_attempt", "take_back"])
+def test_any_other_error_of_the_table_reaches_the_function(
+    world: Any, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    """An error of the hosts table that is neither throttled nor a failed condition is not caught,
+    so that the function's errors count it."""
+    api = world.api(SETTINGS)
+    if stage == "take_back":
+        world.ec2.refuse = "InstanceLimitExceeded"
+        client = world.hosts.meta.client
+        transact = client.transact_write_items
+
+        def refuse_deletes(**call: Any) -> Any:
+            if any("Delete" in item for item in call["TransactItems"]):
+                raise ClientError({"Error": {"Code": "AccessDeniedException"}}, "TransactWriteItems")
+            return transact(**call)
+
+        monkeypatch.setattr(client, "transact_write_items", refuse_deletes)
+    else:
+        world.ec2.refuse = "InsufficientInstanceCapacity" if stage == "write_next_attempt" else None
+        api = dataclasses.replace(api, hosts=world.raising(world.hosts, "AccessDeniedException", "update_item"))
+    with pytest.raises(ClientError) as raised:
+        launch(world, api, world.key())
+    assert raised.value.response["Error"]["Code"] == "AccessDeniedException"
 
 
 def _invoked_at(world: Any) -> list[float]:

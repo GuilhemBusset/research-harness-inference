@@ -17,9 +17,12 @@ a JSON object's key there. A variable that is absent or malformed raises, and th
 answers nothing: a misconfigured deployment fails loudly, and its errors raise the API's alarm.
 The sweeper reads the same seats and settings with `read_seats` and `read_settings`.
 
-The function is the target of a load balancer with multi-value headers off: `handler` takes its
-event (`httpMethod`, `path`, `headers`, `body`, `isBase64Encoded`) and returns its answer
-(`statusCode`, `headers`, `body`, `isBase64Encoded`).
+The function is the target of a load balancer: `handler` takes its event (`httpMethod`, `path`,
+`multiValueHeaders` or `headers`, `body`, `isBase64Encoded`) and returns its answer (`statusCode`,
+`multiValueHeaders` or `headers` as the event had them, `body`, `isBase64Encoded`). Its target
+group turns multi-value headers on (the hosts stack): only then does the event show a request
+that sent two `Authorization` headers, which is refused; with them off the load balancer passes
+the last one alone.
 """
 
 from __future__ import annotations

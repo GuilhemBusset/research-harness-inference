@@ -90,20 +90,28 @@ class Refusing:
         raise AssertionError(f"the table was called: {name}")
 
 
-class Throttling:
-    """A table whose named methods are throttled; every other call reaches the table."""
+class Raising:
+    """A table whose named methods raise an error of the SDK with that code; every other call
+    reaches the table."""
 
-    def __init__(self, table: Any, *methods: str) -> None:
-        self._table, self._methods = table, methods
+    def __init__(self, table: Any, code: str, *methods: str) -> None:
+        self._table, self._code, self._methods = table, code, methods
 
     def __getattr__(self, name: str) -> Any:
         if name in self._methods:
 
             def refuse(**_: Any) -> Any:
-                raise throttled()
+                raise ClientError({"Error": {"Code": self._code, "Message": AWS_TEXT}}, name)
 
             return refuse
         return getattr(self._table, name)
+
+
+class Throttling(Raising):
+    """A table whose named methods are throttled; every other call reaches the table."""
+
+    def __init__(self, table: Any, *methods: str) -> None:
+        super().__init__(table, "ProvisionedThroughputExceededException", *methods)
 
 
 @dataclass
@@ -195,6 +203,7 @@ class World:
     launch_id = staticmethod(launch_id)
     refusing = Refusing
     throttling = Throttling
+    raising = Raising
     lambda_double = LambdaDouble
 
     def api(self, settings: HostSettings | None = None, *, hosts: Any = None, keys: Any = None) -> HostsApi:

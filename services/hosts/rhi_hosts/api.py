@@ -4,7 +4,9 @@
 **Who is asking.** Every request is authenticated in this order, each step costing more than the
 one before it:
 
-1. exactly one `Authorization: Bearer` header;
+1. exactly one `Authorization: Bearer` header: with the load balancer's multi-value headers on,
+   which the hosts' target group needs, two values are refused (without them the load balancer
+   passes only the last one);
 2. a key of the right shape that carries its own checksum (`rhi_common.keys.is_valid_key`), so that
    junk is refused with no read of any table;
 3. a consistent read of the key's SHA-256 in the keys table: a key that is absent, revoked or past
@@ -33,7 +35,8 @@ that the row is that launch, still `launching` and holds no mark less than
 `enrolment_interval_seconds` old, without raising its version, and when that write lands asks the
 host issuer for one enrolment attempt, without waiting for it. Neither failing changes the answer.
 
-**The answers.** Every answer is JSON, with `Cache-Control: no-store`. A host is the object of
+**The answers.** Every answer is JSON, with `Cache-Control: no-store`, its headers in the event's
+form: `multiValueHeaders`, each a list of one value, for an event that carries them, else `headers`. A host is the object of
 `name`, `size`, `state`, `launch_id`, `created_at`, `ends_at`, `latest_end` and, once known,
 `private_address`: never its instance's ID, zone, seat or subnet, which a student could paste where
 the repository is public. An error is one cause of `rhi_common.host_causes`, rendered there, with
@@ -129,13 +132,40 @@ def host_body(row: HostRow) -> dict[str, object]:
     return body
 
 
-def _bearer_key(event: Mapping[str, Any]) -> str | None:
-    """The key of the event's one `Authorization: Bearer` header; `None` for none or more than one."""
+def _multi_value(event: Mapping[str, Any]) -> bool:
+    """Whether the load balancer sent the event with multi-value headers, and expects them back."""
+    return isinstance(event.get("multiValueHeaders"), Mapping)
+
+
+def _authorization(event: Mapping[str, Any]) -> list[object]:
+    """Every value of the event's `Authorization` headers, whatever case the client wrote the name in.
+
+    With multi-value headers, the load balancer passes each value the client sent; without them it
+    passes only the last of a repeated header, and a request that sent two looks like one."""
+    if _multi_value(event):
+        values: list[object] = []
+        for name, each in event["multiValueHeaders"].items():
+            if isinstance(name, str) and name.lower() == "authorization":
+                values.extend(each if isinstance(each, list) else [None])
+        return values
     headers = event.get("headers")
     if not isinstance(headers, Mapping):
-        return None
-    # The load balancer passes header names as the client wrote them; HTTP does not tell cases apart.
-    values = [value for name, value in headers.items() if isinstance(name, str) and name.lower() == "authorization"]
+        return []
+    return [value for name, value in headers.items() if isinstance(name, str) and name.lower() == "authorization"]
+
+
+def _framed(event: Mapping[str, Any], answer: Answer) -> Answer:
+    """The answer in the form of the event: its headers as lists when the event's are."""
+    if not _multi_value(event):
+        return answer
+    framed = {name: value for name, value in answer.items() if name != "headers"}
+    framed["multiValueHeaders"] = {name: [value] for name, value in answer["headers"].items()}
+    return framed
+
+
+def _bearer_key(event: Mapping[str, Any]) -> str | None:
+    """The key of the event's one `Authorization: Bearer` header; `None` for none or more than one."""
+    values = _authorization(event)
     if len(values) != 1 or not isinstance(values[0], str):
         return None
     scheme, _, key = values[0].partition(" ")
@@ -207,13 +237,15 @@ class HostsApi:
         return self.serve(event)[0]
 
     def serve(self, event: Mapping[str, Any]) -> tuple[Answer, LaunchOutcome | None]:
-        """The answer to one event, and the launch's outcome when the event is a launch."""
+        """The answer to one event, in the event's form of headers, and the launch's outcome when
+        the event is a launch."""
         try:
-            return self._serve(event)
+            answer, outcome = self._serve(event)
         except ClientError as error:
             if not is_throttled(error):
                 raise
-            return self.error(HostCause.BUSY), None
+            answer, outcome = self.error(HostCause.BUSY), None
+        return _framed(event, answer), outcome
 
     def error(self, cause: HostCause) -> Answer:
         """The answer of one cause, with the `Retry-After` seconds of the settings."""

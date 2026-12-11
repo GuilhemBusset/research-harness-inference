@@ -20,6 +20,11 @@ What EC2 answers decides the rest, by its error code:
 | `RequestLimitExceeded` | Repeats the identical call, after a pause that grows, until `throttled_retry_seconds` have passed since the first throttled answer; then takes the launch back: `busy` |
 | Anything else: another code, a timeout, a lost connection, an answer with no instance it can read | Leaves the row, the counts and the seat as they are: `busy` |
 
+A write to the table whose condition fails reads the row again, and one that times out or loses
+its connection leaves the outcome unknown, as above. Any other error of the table, a throttled call
+among them, is raised to the caller as the SDK gave it: the row, the counts and the seat stay as
+they are, and the caller tells a throttled call (`busy`) from an error its alarm must count.
+
 Only the codes of a definite refusal prove that nothing started: after any other answer a new zone
 would start a second instance, so the launch stays charged until the sweeper knows it, and the same
 launch repeated makes the same call. A take-back that gives nothing back, because the row changed
@@ -164,6 +169,10 @@ def _ask(ec2: Any, call: dict[str, Any]) -> tuple[_Answer, _Instance | None]:
     return (_Answer.UNKNOWN, None) if instance is None else (_Answer.INSTANCE, instance)
 
 
+def _condition_failed(error: ClientError) -> bool:
+    return error.response.get("Error", {}).get("Code") == _CONDITION_FAILED
+
+
 def _pick(*placeholders: str) -> dict[str, str]:
     return {placeholder: _NAMES[placeholder] for placeholder in placeholders}
 
@@ -173,7 +182,7 @@ def _stored(table: Any, row: HostRow) -> HostRow | None:
     or cannot be read."""
     try:
         item = table.get_item(Key=row.key(), ConsistentRead=True).get("Item")
-    except (ClientError, BotoCoreError):
+    except BotoCoreError:
         return None
     if item is None:
         return None
@@ -207,10 +216,9 @@ def _write_attempt(table: Any, row: HostRow, subnet: str) -> HostRow | None:
             )
             return HostRow.from_item(answer["Attributes"])
         except ClientError as error:
-            failed = error.response.get("Error", {}).get("Code") == _CONDITION_FAILED
+            if not _condition_failed(error):
+                raise
         except BotoCoreError:
-            failed = False
-        if not failed:
             # The write's outcome is unknown: the row records this attempt or the next, and the
             # same launch repeated makes the call it records.
             return None
@@ -250,7 +258,11 @@ def _write_instance(
             },
             ReturnValues="ALL_NEW",
         )
-    except (ClientError, BotoCoreError):
+    except ClientError as error:
+        if not _condition_failed(error):
+            raise
+        return _stored(table, row)
+    except BotoCoreError:
         return _stored(table, row)
     placed = HostRow.from_item(answer["Attributes"])
     if on_placed is not None:
@@ -262,7 +274,7 @@ def _taken_back(table: Any, row: HostRow) -> bool:
     """Whether the launch was taken back; a take-back whose outcome is unknown gave nothing back."""
     try:
         return take_back(table, row)
-    except (ClientError, BotoCoreError):
+    except BotoCoreError:
         return False
 
 
