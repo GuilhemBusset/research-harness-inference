@@ -169,6 +169,10 @@ class _Failed(Exception):
     """A host that is not ready, and why; the message never holds the key."""
 
 
+class _TooLate(Exception):
+    """A call not sent: the ten minutes had passed when it was about to go."""
+
+
 @dataclass(frozen=True)
 class _Api:
     """The stored endpoint, with the stored key on every call."""
@@ -176,17 +180,21 @@ class _Api:
     address: str
     key: str
     transport: login.Transport
+    clock: Callable[[], float]
 
     def call(
-        self, route: tuple[str, str], left: float, name: str | None = None, fields: dict[str, Any] | None = None
+        self, route: tuple[str, str], deadline: float, name: str | None = None, fields: dict[str, Any] | None = None
     ) -> Any:
-        """The answer to one call, which waits for the whole of it `left` seconds at most.
+        """The answer to one call, which is sent only before the deadline and waited for until it.
 
         A transport's timeout bounds each wait on the connection, not the answer: one that keeps
         arriving, slowly, would outlast it. So the call runs on its own thread, and an answer not
-        whole after `left` seconds is a call that did not answer (`login.LoginError`); its thread
-        is left to end with the transport's own timeout, or with the command.
+        whole at the deadline is a call that did not answer (`login.LoginError`); its thread is
+        left to end with the transport's own timeout, or with the command. The thread looks at the
+        clock again just before it sends: one that starts late, at the deadline or after it, sends
+        nothing (`_TooLate`).
         """
+        left = deadline - self.clock()
         method, path = route
         if name is not None:
             path = path.replace("<name>", urllib.parse.quote(name, safe=""))
@@ -196,6 +204,9 @@ class _Api:
         failure: list[BaseException] = []
 
         def calling() -> None:
+            if self.clock() >= deadline:
+                failure.append(_TooLate())
+                return
             try:
                 answer.append(self.transport(call))
             except BaseException as error:  # noqa: BLE001 - raised again on the command's thread
@@ -235,9 +246,14 @@ class _Waiting:
 
     def launch(self, request: dict[str, Any], first: float, deadline: float) -> Host:
         """The host the launch gives; the request is sent again, unchanged, until the deadline."""
+        last: str | None = None
         while True:
             try:
-                status, body = self.api.call(LAUNCH_ROUTE, deadline - self.clock(), fields=request)
+                status, body = self.api.call(LAUNCH_ROUTE, deadline, fields=request)
+            except _TooLate:
+                raise _Failed(
+                    f"the launch was not accepted within {MINUTES} minutes" + (f": {last}" if last else "")
+                ) from None
             except login.LoginError as error:  # the call did not answer: the same request again
                 last = str(error)
             else:
@@ -278,7 +294,9 @@ class _Waiting:
             self._until(asked + POLL_SECONDS, deadline, late)
             asked = self.clock()
             try:
-                status, body = self.api.call(READ_ROUTE, deadline - asked, name=host.name)
+                status, body = self.api.call(READ_ROUTE, deadline, name=host.name)
+            except _TooLate:
+                raise _Failed(late) from None
             except login.LoginError:
                 continue
             if self.clock() >= deadline:  # the answer came after the ten minutes, whatever it says
@@ -330,7 +348,7 @@ def up(
     except (login.LoginError, store.StoreError) as error:
         print(f"rhi host up: {error}", file=err)
         return 1
-    waiting = _Waiting(_Api(address, key, transport), sleep, clock, wall, out)
+    waiting = _Waiting(_Api(address, key, transport, clock), sleep, clock, wall, out)
     failed = 0
     for number in range(1, (count or 1) + 1):
         named = name if count is None or name is None else f"{name}-{number}"

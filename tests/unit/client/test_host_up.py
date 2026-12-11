@@ -362,6 +362,28 @@ def test_a_launch_the_connection_drops_is_sent_again(monkeypatch: pytest.MonkeyP
     assert (first.body, first.at, again.at) == (again.body, 0, 10)
 
 
+def test_a_call_whose_thread_starts_after_the_ten_minutes_is_not_sent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The sleep before a launch sent again ends at 599 seconds; the call's thread starts at 601."""
+    api = HostsApi(script=["busy"] * 2)
+
+    def sleep(seconds: float) -> None:
+        api.now = 599
+
+    start = threading.Thread.start
+
+    def late_start(thread: threading.Thread) -> None:
+        if api.now == 599:
+            api.now = 601
+        start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", late_start)
+    monkeypatch.setattr(login, "signed_in", lambda: (ENDPOINT, api.key))
+    err = io.StringIO()
+    assert host.up(name="web", transport=api, sleep=sleep, clock=api.clock, err=err) == 1
+    assert [sent.at for sent in api.calls] == [0]
+    assert f"not accepted within 10 minutes: busy: {HostCause.BUSY.sentence}" in err.getvalue()
+
+
 def test_an_answer_still_arriving_at_the_ten_minutes_stops_the_wait(monkeypatch: pytest.MonkeyPatch) -> None:
     """A read whose body keeps coming, a byte at a time, through the standard library's HTTP client."""
     api = HostsApi(ready_after=None)
@@ -465,11 +487,19 @@ def test_a_length_it_cannot_read_is_refused_before_any_call(run, written: str) -
     assert api.calls == []
 
 
-@pytest.mark.parametrize("option", ["--for", "--count"])
-def test_an_option_it_cannot_read_does_not_repeat_its_value(run, option: str) -> None:
+@pytest.mark.parametrize("words", [["--for", "{key}"], ["--count", "{key}"], ["{key}"], ["--bogus={key}"]])
+def test_a_word_it_cannot_read_is_refused_without_repeating_it(run, words: list[str]) -> None:
     api = HostsApi()
-    assert run(api, option, api.key)[0] == 2  # the run asserts the key is in no line
+    assert run(api, *(word.format(key=api.key) for word in words))[0] == 2  # the run asserts the key is in no line
     assert api.calls == []
+
+
+def test_an_act_it_does_not_know_is_refused_without_repeating_it(capsys: pytest.CaptureFixture[str]) -> None:
+    key = generate_key()
+    with pytest.raises(SystemExit) as refused:
+        main.main(["host", key])
+    assert refused.value.code == 2
+    assert key not in "".join(capsys.readouterr())
 
 
 def test_the_client_holds_to_the_api(run) -> None:

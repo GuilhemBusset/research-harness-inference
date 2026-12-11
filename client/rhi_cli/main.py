@@ -3,16 +3,32 @@
 from __future__ import annotations
 
 import argparse
+import re
 from collections.abc import Sequence
+from typing import NoReturn
 
 from rhi_cli import harness_switch, host, login, revoke, token, wait
 
 COMMANDS = [login, token, wait, revoke, harness_switch, host]
 
+# The parser's messages that go on to repeat a word as it was typed, up to that word.
+_REPEATS = re.compile(
+    r"(unrecognized arguments|ambiguous option|ignored explicit argument|invalid choice|unknown parser"
+    r"|invalid \S+ value)\b.*",
+    re.DOTALL,
+)
+
+
+class _Parser(argparse.ArgumentParser):
+    """A parser whose errors do not repeat what was typed: a word in the wrong place may be the key."""
+
+    def error(self, message: str) -> NoReturn:
+        super().error(_REPEATS.sub(r"\1 (what was typed is not repeated)", message))
+
 
 def parser() -> argparse.ArgumentParser:
     """The parser of the `rhi` command, with every subcommand of `COMMANDS` registered."""
-    parsed = argparse.ArgumentParser(prog="rhi", description="Use the course's inference endpoint.")
+    parsed = _Parser(prog="rhi", description="Use the course's inference endpoint.")
     commands = parsed.add_subparsers(title="commands", metavar="command")
     for command in COMMANDS:
         command.register(commands)
