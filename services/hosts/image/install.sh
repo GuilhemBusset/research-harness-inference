@@ -21,7 +21,10 @@
 #   the CLI's interpreter. The enrolment command runs it on a host; a build does not;
 # - rhi-host-expiry, the program rhi_host_expiry.py and its unit rhi-host-expiry.service, which
 #   powers a host off eight hours and five minutes after its launch. The unit is enabled, so that
-#   it starts at every boot of a host, and it is not started here.
+#   it starts at every boot of a host, and it is not started here;
+# - the login script rhi-host-login.sh, as /etc/profile.d/rhi-host-login.sh, which every login
+#   shell sources, and one line at the end of /etc/bash.bashrc that sources it in an interactive
+#   bash that is not a login shell. A second run of this script does not add the line again.
 #
 # The agent: Ubuntu's image carries it as a snap, which snapd replaces by itself whenever its
 # publisher releases another. The script removes that snap and installs AWS's package of the
@@ -262,6 +265,17 @@ systemctl enable rhi-host-expiry.service
 # --- sshd: the image's settings, read before Ubuntu's own and before cloud-init's.
 
 install --owner root --group root --mode 0644 "$here/sshd_config" /etc/ssh/sshd_config.d/00-rhi.conf
+
+# --- The login script: in /etc/profile.d/ for login shells, and from /etc/bash.bashrc for the others.
+
+# An interactive bash that is not a login shell, an editor's terminal over SSH among them, reads
+# /etc/bash.bashrc and not /etc/profile.d/. The line is added once, at the end, after the check by
+# which Ubuntu's file returns early in a shell that is not interactive.
+install --owner root --group root --mode 0644 "$here/rhi-host-login.sh" /etc/profile.d/rhi-host-login.sh
+login_line='if [ -r /etc/profile.d/rhi-host-login.sh ]; then . /etc/profile.d/rhi-host-login.sh; fi'
+if ! grep --quiet --line-regexp --fixed-strings -- "$login_line" /etc/bash.bashrc; then
+  printf '%s\n' "$login_line" >>/etc/bash.bashrc
+fi
 
 # --- The Systems Manager agent, at its pin.
 
