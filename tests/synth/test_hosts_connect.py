@@ -99,18 +99,15 @@ def test_the_role_holds_three_statements_of_two_actions_and_no_bare_wildcard(sta
     assert set(tomllib.loads(ACKNOWLEDGED.read_text(encoding="utf-8"))) == {"nag"}
 
 
-def test_a_session_starts_on_a_tagged_host_and_only_with_a_named_document(statements: list[dict[str, Any]]) -> None:
+def test_a_session_starts_on_a_tagged_host_with_either_ssh_document(statements: list[dict[str, Any]]) -> None:
     starts = {
         frozenset(text(r) for r in as_list(s["Resource"])): s.get("Condition")
         for s in statements
         if s["Action"] == START_SESSION
     }
     assert starts == {
-        frozenset({f"arn:${{AWS::Partition}}:ec2:{HERE}:instance/*"}): {
-            "Null": {"ssm:resourceTag/rhi-host": "false"},
-            # `Bool`, which an absent key does not meet: `BoolIfExists` would let it through.
-            "Bool": {"ssm:SessionDocumentAccessCheck": "true"},
-        },
+        # The tag's condition alone: none on the document check, under any operator.
+        frozenset({f"arn:${{AWS::Partition}}:ec2:{HERE}:instance/*"}): {"Null": {"ssm:resourceTag/rhi-host": "false"}},
         # AWS's document, whose ARN holds no account, and the stack's: no condition on a document.
         frozenset(
             {
@@ -119,6 +116,14 @@ def test_a_session_starts_on_a_tagged_host_and_only_with_a_named_document(statem
             }
         ): None,
     }
+
+
+def test_no_statement_checks_the_document_or_names_the_default_shell(statements: list[dict[str, Any]]) -> None:
+    for statement in statements:
+        keys = {key for operator in statement.get("Condition", {}).values() for key in operator}
+        assert "ssm:SessionDocumentAccessCheck" not in keys
+        assert "SSM-SessionManagerRunShell" not in json.dumps(statement.get("Condition", {}))
+        assert not any("SSM-SessionManagerRunShell" in text(r) for r in as_list(statement["Resource"]))
 
 
 def test_the_data_channel_opens_on_the_callers_own_sessions(statements: list[dict[str, Any]]) -> None:
