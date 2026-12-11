@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import base64
 import importlib.util
+import io
 import json
 import re
 import secrets
@@ -27,7 +28,7 @@ import keyring.backend
 import keyring.backends.fail
 import pytest
 
-from rhi_cli import harness, store
+from rhi_cli import harness, harness_switch, store
 from rhi_cli import main as cli
 from rhi_common.keys import generate_key, is_valid_key, key_hash
 
@@ -85,7 +86,7 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     folder = tmp_path / "home"
     folder.mkdir()
     monkeypatch.setenv("HOME", str(folder))
-    for name in ("XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"):
+    for name in ("XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR"):
         monkeypatch.delenv(name, raising=False)
     before = keyring.get_keyring()
     keyring.set_keyring(MemoryKeychain())
@@ -164,6 +165,9 @@ def test_a_first_run_makes_the_key_and_prints_its_hash_and_the_host_key(
     assert printed.out == f"{key_hash(key)}\n{host_key}\n"
     assert re.fullmatch(r"[0-9a-f]{64}", printed.out.splitlines()[0])
     assert key not in printed.out + printed.err
+    # The key file alone holds the key: no harness's file does.
+    holding = [name for name, (content, *_) in held(home).items() if content is not None and key.encode() in content]
+    assert holding == [".config/rhi/key"]
 
     # In the file, which its owner alone can read, and in no keychain.
     assert mode(folder / "key") == 0o600
@@ -219,7 +223,8 @@ def test_it_leaves_the_files_that_the_clis_own_writers_leave(
     assert key is not None
     assert left.pop(f".config/rhi/{enrol.LOCK_FILE}") == (b"", stat.S_IFREG | 0o600)
 
-    # What `rhi login` writes with the same address and key, on a machine with no keychain.
+    # What `rhi login` writes with the same address and key, on a machine with no keychain, then
+    # `rhi harness on` for OpenCode and Pi; and no Codex profile.
     other = tmp_path / "other"
     other.mkdir()
     monkeypatch.setenv("HOME", str(other))
@@ -227,6 +232,10 @@ def test_it_leaves_the_files_that_the_clis_own_writers_leave(
     harness.configure_claude_code(ADDRESS)
     store.save_config(store.Config(endpoint=ADDRESS))
     store.save_key(key.decode())
+    for name in ("opencode", "pi"):
+        harness_switch.switch("on", name, out=io.StringIO())
+    assert harness.opencode_config().exists()
+    assert harness.pi_models().exists()
     assert files(other) == left
 
 
@@ -483,6 +492,25 @@ def test_a_refused_run_prints_nothing_and_leaves_the_key_file_as_it_was(
     # The key file is as it was: not there, or the same file with what it held.
     assert (before is None) == (key_file is None)
     assert held(home).get(".config/rhi/key") == before
+
+
+@pytest.mark.parametrize("file", [harness.opencode_config, harness.pi_models], ids=["OpenCode", "Pi"])
+@pytest.mark.parametrize("broken", ["not JSON", "a folder"])
+def test_a_run_that_cannot_write_a_harnesss_entries_prints_nothing_and_makes_no_key(
+    file: Any, broken: str, home: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    path: Path = file()
+    path.parent.mkdir(parents=True)
+    if broken == "a folder":
+        path.mkdir()
+    else:
+        path.write_text("{", encoding="utf-8")
+
+    assert enrol.main([ADDRESS]) == 1
+    printed = capfd.readouterr()
+    assert printed.out == ""
+    assert ADDRESS not in printed.err
+    assert not (home / ".config" / "rhi" / "key").exists()
 
 
 def test_a_key_file_that_others_can_read_is_refused_and_left(home: Path, capfd: pytest.CaptureFixture[str]) -> None:

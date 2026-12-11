@@ -25,6 +25,7 @@ runtime and the network, so CI's job `container-tests` runs it and the local gat
 
 from __future__ import annotations
 
+import json
 import runpy
 import shlex
 import shutil
@@ -37,6 +38,7 @@ from uuid import uuid4
 import pytest
 
 import harnesses
+from rhi_cli import harness
 from rhi_common.keys import is_valid_key, key_hash
 
 REPO = Path(__file__).resolve().parents[2]
@@ -67,6 +69,11 @@ case "$*" in
   *) exit 64 ;;
 esac
 """
+
+ADDRESS = "https://example.com"
+# Where OpenCode's and Pi's entries are, in the home of the hosts' user.
+OPENCODE = "/home/ubuntu/.config/opencode/opencode.json"
+PI = "/home/ubuntu/.pi/agent/models.json"
 
 START_SECONDS = 300
 INSTALL_SECONDS = 900
@@ -138,7 +145,7 @@ def test_each_package_is_installed_at_its_pin(host: str) -> None:
         assert installed(host, package) == version, package
     # The rest, as each command prints it for the hosts' user.
     commands = {"uv": VERSIONS["uv"]["version"], "node": VERSIONS["node"]["version"]}
-    commands |= {harness.command: VERSIONS["harnesses"][harness.name] for harness in harnesses.HARNESSES}
+    commands |= {one.command: VERSIONS["harnesses"][one.name] for one in harnesses.HARNESSES}
     for command, version in commands.items():
         printed = run(host, command, "--version", user="ubuntu")
         assert printed.returncode == 0, f"{command}: {printed.stderr}"
@@ -199,7 +206,7 @@ def test_rhi_host_enrol_makes_the_hosts_key_and_prints_its_hash_and_the_host_key
     try:
         made = run(host, "ssh-keygen", "-A")
         assert made.returncode == 0, made.stderr
-        ended = run(host, "rhi-host-enrol", "https://example.com", user="ubuntu")
+        ended = run(host, "rhi-host-enrol", ADDRESS, user="ubuntu")
         assert ended.returncode == 0, ended.stderr
         lines = ended.stdout.splitlines()
         assert len(lines) == 2, ended.stdout
@@ -216,9 +223,21 @@ def test_rhi_host_enrol_makes_the_hosts_key_and_prints_its_hash_and_the_host_key
         public = run(host, "cat", "/etc/ssh/ssh_host_ed25519_key.pub").stdout.split()
         assert len(public) == 3, public
         assert lines[1] == " ".join(public[:2])
+
+        # OpenCode's and Pi's entries, the student guide's for that address, in the user's home.
+        for path, member, entry in (
+            (OPENCODE, harness.OPENCODE_PROVIDERS, harness.opencode_entry(ADDRESS)),
+            (PI, harness.PI_PROVIDERS, harness.pi_entry(ADDRESS)),
+        ):
+            owner = run(host, "stat", "--format=%U", path)
+            assert owner.stdout.strip() == "ubuntu", owner.stdout + owner.stderr
+            read = run(host, "cat", path, user="ubuntu")
+            assert read.returncode == 0, read.stderr
+            assert json.loads(read.stdout)[member][harness.NAME] == entry
     finally:
         # The image as install.sh left it: no host key, and none of the files the script wrote.
-        run(host, "sh", "-c", "rm -rf /etc/ssh/ssh_host_* /home/ubuntu/.config/rhi /home/ubuntu/.claude/settings.json")
+        written = f"/home/ubuntu/.config/rhi /home/ubuntu/.claude/settings.json {OPENCODE} {PI}"
+        run(host, "sh", "-c", f"rm -rf /etc/ssh/ssh_host_* {written}")
 
 
 def test_the_hosts_power_off_is_enabled_and_has_not_run(host: str) -> None:
