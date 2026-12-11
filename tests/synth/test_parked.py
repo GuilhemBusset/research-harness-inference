@@ -341,14 +341,14 @@ def test_parked_holds_only_what_may_stay(stages: dict[bool, Stage]) -> None:
 
 def test_a_function_left_serving_may_not_stay(stages: dict[bool, Stage]) -> None:
     """Only a kept custom resource's handler is allowed: a parked stage that kept the issuer's
-    function, or the scaler's, fails."""
+    function, the scaler's or the host issuer's, fails."""
     parked = stages[True]
     serving = [
         (stack, logical_id, resource)
         for stack, logical_id, resource in resources(stages[False])
         if resource["Type"] == "AWS::Lambda::Function" and logical_id.startswith(("Issuer", "Scaler"))
     ]
-    assert {stack for stack, _, _ in serving} == {"Rhi-Access", "Rhi-Pools"}
+    assert {stack for stack, _, _ in serving} == {"Rhi-Access", "Rhi-Pools", "Rhi-Hosts"}
     for stack, logical_id, resource in serving:
         template = parked.templates[stack]
         leftover = template | {"Resources": template.get("Resources", {}) | {logical_id: resource}}
