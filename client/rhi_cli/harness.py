@@ -74,32 +74,42 @@ table above (`auth.command` under `[model_providers.rhi]`) and with quotes aroun
 one out (`_take_out`) also reaches it in an inline table, which is written again without it, on
 one line. Writing one sets it where the profile has it, or adds it to its table's section, or
 beside the dotted keys that make its table; it does not open an inline table, and a profile that
-would need it is left as it is. A line counts as a header or as a setting only where a statement
-starts (`_continued`): a string or an array written over several lines is one setting, and what
-its lines look like is nothing to the editor.
+would need it is left as it is, by `rhi harness on` as by `rhi login`. A line counts as a header
+or as a setting only where a statement starts (`_continued`): a string or an array written over
+several lines is one setting, and what its lines look like is nothing to the editor.
 
-**Writing.** A file is written in place (`_write`), so that one a student keeps as a link, or
-with a mode of their own, stays so, and stays the same file. Before a byte of it is written over,
-what it holds is whole in a spare file beside it, with its mode: where that spare cannot be made,
-on a disk that takes no write for one, nothing is written and the file is as it was. A write that
-then stops part of the way gives the spare the file's name; one that ends removes the spare. Either
-way a file that could not be changed holds what it held, byte for byte. A new file is written whole
-under another name, and then takes its own.
+**Changing a file.** A file is read, edited and written by one command at a time (`_change`): the
+command holds a lock on it from before it reads it until what it wrote is on the disk, and another
+command waits for it, `WAIT` seconds at most. Where no lock can be had, nothing is written.
+
+A file is written in place, so that one a student keeps as a link, or with a mode or an access
+list of their own, stays so, and stays the same file. Before a byte of it is written over, what it
+holds is whole in a spare file beside it. The spare is its owner's alone, whatever the file's mode:
+it holds the keys of the student's other providers. It has a name no file had, and a name that is
+taken is left to the file that has it. Where the spare cannot be made, on a disk that takes no
+write for one, nothing is written and the file is as it was. A write that stops part of the way is
+undone: what the file held is written over it again, and if that stops too the spare takes the
+file's name, with the file's owner, access list and mode where they can be given, and its owner's
+alone where not. A write that ends removes the spare. Either way a file that could not be changed
+holds what it held, byte for byte. A file that did not exist is made for the command alone, and
+goes if it cannot be written.
 """
 
 from __future__ import annotations
 
 import contextlib
 import copy
-import io
+import errno
+import fcntl
 import itertools
 import json
 import os
 import re
-import secrets
 import stat
+import tempfile
+import time
 import tomllib
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -134,6 +144,15 @@ KEY_VARIABLE = "RHI_API_KEY"
 # The member of each file that holds its providers.
 OPENCODE_PROVIDERS = "provider"
 PI_PROVIDERS = "providers"
+
+# How long a command waits, in seconds, for another one to be done with a file.
+WAIT = 10.0
+# The attribute that holds a file's access list.
+ACCESS_LIST = "system.posix_acl_access"
+LEFT = "it is left as it is"
+
+# What a command makes of a file's text: the text to write, or None when the file is to stay as it is.
+type Edit = Callable[[str], str | None]
 
 
 class HarnessError(Exception):
@@ -192,74 +211,182 @@ def default_model(models: Any) -> str | None:
 def _read(path: Path) -> str:
     """The file's text; empty when there is no file."""
     try:
-        return path.read_text(encoding="utf-8")
+        return path.read_bytes().decode("utf-8")
     except FileNotFoundError:
         return ""
     except (OSError, UnicodeDecodeError) as error:
         raise HarnessError(f"{path} cannot be read: it is left as it is.") from error
 
 
-def _fill(file: io.FileIO, content: bytes) -> None:
-    """Write that content from the file's start, and make the file that long."""
-    file.seek(0)
-    rest = memoryview(content)
-    while rest:
-        rest = rest[file.write(rest) or 0 :]
-    file.truncate(len(content))
+def _fill(fd: int, content: bytes) -> None:
+    """Write that content from the file's start, make the file that long, and wait until the disk holds it."""
+    rest, at = memoryview(content), 0
+    while at < len(rest):
+        at += os.pwrite(fd, rest[at:], at)
+    os.ftruncate(fd, len(rest))
+    os.fsync(fd)
 
 
-def _spare(target: Path, content: bytes, mode: int | None) -> Path:
-    """A new file beside that one that holds that content, whole and on the disk, with that mode when one is given;
-    nothing is left of it when it cannot be made."""
-    spare = target.with_name(f".{target.name}.{secrets.token_hex(8)}")
+def _all(fd: int) -> bytes:
+    """What the file holds from where it is read, to its end."""
+    parts = []
+    while part := os.read(fd, 1 << 20):
+        parts.append(part)
+    return b"".join(parts)
+
+
+def _spare(target: Path, content: bytes) -> Path:
+    """A new file beside that one, its owner's alone, that holds that content, whole and on the disk.
+
+    Its name is one no file had: a name that is taken is left to its file. Nothing is left of the spare when
+    it cannot be made.
+    """
+    made, name = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
     try:
-        made = os.open(spare, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 if mode is None else 0o600)
-        with open(made, "wb", buffering=0) as file:
-            if mode is not None:
-                os.fchmod(file.fileno(), mode)
-            _fill(file, content)
-            os.fsync(file.fileno())
-    except OSError:
+        _fill(made, content)
+    except BaseException:
         with contextlib.suppress(OSError):
-            spare.unlink()
+            os.unlink(name)
         raise
-    return spare
+    finally:
+        os.close(made)
+    return Path(name)
 
 
-def _write(path: Path, text: str) -> None:
-    """Give the file that content, in place, or leave it holding what it held."""
-    target = Path(os.path.realpath(path))  # where a link puts the file
-    left = "it is left as it is"
+def _like(fd: int, spare: Path) -> None:
+    """Give the spare the file's owner, access list and mode, as far as each can be given.
+
+    A file with an access list shows in its mode what the list allows at most, not what its group may do: the
+    mode alone would open the spare wider. Where the list cannot be read or given, the spare stays its owner's.
+    """
+    status = os.fstat(fd)
+    with contextlib.suppress(OSError):
+        os.chown(spare, status.st_uid, status.st_gid)
     try:
-        content = text.encode("utf-8")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            held = os.open(target, os.O_RDWR)
-        except FileNotFoundError:
-            # A new file is whole under another name before it has its own.
-            new = _spare(target, content, None)
-            try:
-                os.replace(new, target)
-            except OSError:
-                new.unlink()
-                raise
+        access = os.getxattr(fd, ACCESS_LIST)
+    except OSError as error:
+        if error.errno not in (errno.ENODATA, errno.ENOTSUP):
             return
-        with open(held, "r+b", buffering=0) as file:
-            # What the file holds is whole in a spare beside it before a byte of it is written over.
-            spare = _spare(target, file.read(), stat.S_IMODE(os.fstat(file.fileno()).st_mode))
-            try:
-                _fill(file, content)
-            except OSError:
-                # Part of it may be written over: the spare takes its name.
-                try:
-                    os.replace(spare, target)
-                except OSError:
-                    left = f"what it held is in {spare}"
+        access = None  # the file has no list of its own
+    with contextlib.suppress(OSError):
+        if access is not None:
+            os.setxattr(spare, ACCESS_LIST, access)
+        os.chmod(spare, stat.S_IMODE(status.st_mode))
+
+
+def _put_back(fd: int, target: Path, held: bytes, spare: Path | None, new: bool) -> str:
+    """After a write that stopped: make the file hold what it held again, and say what is left of it."""
+    if new:
+        # The command made the file, and it held nothing.
+        with contextlib.suppress(OSError):
+            target.unlink()
+        return LEFT
+    if spare is None:
+        return LEFT  # no byte of it was written over
+    try:
+        _fill(fd, held)
+    except OSError:
+        try:
+            _like(fd, spare)
+            os.replace(spare, target)
+        except OSError:
+            return f"what it held is in {spare}"
+        return LEFT
+    with contextlib.suppress(OSError):
+        spare.unlink()
+    return LEFT
+
+
+def _lock(fd: int, until: float) -> None:
+    """Hold the file for this command alone, once any other that holds it is done; `BlockingIOError` after `until`."""
+    while True:
+        try:
+            return fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if time.monotonic() >= until:
                 raise
-            with contextlib.suppress(OSError):
-                spare.unlink()
-    except (OSError, UnicodeEncodeError) as error:
-        raise HarnessError(f"{path} cannot be written: {left}.") from error
+            time.sleep(0.02)
+
+
+def _open(path: Path, target: Path, edit: Edit) -> tuple[int, bool] | None:
+    """Open the file to read and write it, making it if there is none: the open file, and whether it was made.
+
+    None when the file is to stay as it is: there is none and none is to be written, or it cannot be opened to
+    be written, on a disk that is read-only or as a file of another user, and holds what it should.
+    """
+    unwritable = HarnessError(f"{path} cannot be written: {LEFT}.")
+    for _ in range(3):
+        try:
+            return os.open(target, os.O_RDWR), False
+        except FileNotFoundError:
+            if edit("") is None:
+                return None
+        except OSError as error:
+            if edit(_read(path)) is None:
+                return None
+            raise unwritable from error
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with contextlib.suppress(FileExistsError):  # another command made it first: it is opened as it is
+                return os.open(target, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o666), True
+        except OSError as error:
+            raise unwritable from error
+    raise unwritable
+
+
+def _change(path: Path, edit: Edit) -> Path | None:
+    """Give the file the text that `edit` makes of the text it holds, or leave it holding what it held.
+
+    One command at a time: the file is locked from before it is read until what is written is on the disk.
+    The path when the file was written, None when `edit` gave None and it was not.
+    """
+    target = Path(os.path.realpath(path))  # where a link puts the file
+    until = time.monotonic() + WAIT
+    while True:
+        opened = _open(path, target, edit)
+        if opened is None:
+            return None
+        fd, new = opened
+        try:
+            try:
+                _lock(fd, until)
+                try:
+                    named = os.path.samestat(os.fstat(fd), os.stat(target))
+                except FileNotFoundError:
+                    named = False
+                if not named and time.monotonic() < until:
+                    continue  # the name went to another file while this one was waited for
+                if not named or not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError(errno.EINVAL, "not a file that stays where it is")
+                held = _all(fd)
+                text = held.decode("utf-8")
+            except BlockingIOError as error:
+                raise HarnessError(f"{path} is held by another program: {LEFT}.") from error
+            except (OSError, UnicodeDecodeError) as error:
+                raise HarnessError(f"{path} cannot be read: {LEFT}.") from error
+            new = new and not held
+            spare = None
+            try:
+                edited = edit(text)
+                if edited is None:
+                    _put_back(fd, target, held, None, new)
+                    return None
+                content = edited.encode("utf-8")
+                if not new:
+                    # What the file holds is whole in a spare beside it before a byte of it is written over.
+                    spare = _spare(target, held)
+                _fill(fd, content)
+            except BaseException as error:
+                left = _put_back(fd, target, held, spare, new)
+                if isinstance(error, (OSError, UnicodeEncodeError)):
+                    raise HarnessError(f"{path} cannot be written: {left}.") from error
+                raise
+            if spare is not None:
+                with contextlib.suppress(OSError):
+                    spare.unlink()
+            return path
+        finally:
+            os.close(fd)
 
 
 def _dump(value: Any, margin: str = "") -> str:
@@ -280,41 +407,39 @@ def _held(path: Path, reader: str, settings: Any, member: str) -> dict[str, Any]
     return held
 
 
-def _settings(path: Path) -> Any:
-    """What Claude Code's settings file holds, an empty object when there is no file."""
-    text = _read(path)
-    try:
-        return json.loads(text) if text.strip() else {}
-    except (ValueError, RecursionError) as error:
-        raise HarnessError(f"{path} is not valid JSON: it is left as it is.") from error
+def _claude_code(owned: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]]) -> Path | None:
+    """Write Claude Code's settings as `owned` makes them of what they hold and of their `env`, unless they are so."""
+    path = claude_code_settings()
 
+    def edit(text: str) -> str | None:
+        try:
+            settings = json.loads(text) if text.strip() else {}
+        except (ValueError, RecursionError) as error:
+            raise HarnessError(f"{path} is not valid JSON: {LEFT}.") from error
+        wanted = owned(settings, _held(path, "Claude Code", settings, "env"))
+        return None if wanted == settings else _dump(wanted) + "\n"
 
-def _rewrite(path: Path, settings: Any, wanted: dict[str, Any]) -> Path | None:
-    """Write Claude Code's settings as `wanted`, unless that is what they hold; the path when it was written."""
-    if wanted == settings:
-        return None
-    _write(path, _dump(wanted) + "\n")
-    return path
+    return _change(path, edit)
 
 
 def configure_claude_code(endpoint: str) -> Path | None:
     """Point Claude Code at the endpoint, with `rhi token` as its key helper."""
-    path = claude_code_settings()
-    settings = _settings(path)
-    environment = _held(path, "Claude Code", settings, "env")
     owned = dict(zip(CLAUDE_CODE_ENV, (endpoint, str(AUTO_COMPACT_WINDOW)), strict=True))
-    return _rewrite(path, settings, {**settings, "apiKeyHelper": " ".join(HELPER), "env": {**environment, **owned}})
+    return _claude_code(
+        lambda settings, environment: {**settings, "apiKeyHelper": " ".join(HELPER), "env": {**environment, **owned}}
+    )
 
 
 def clear_claude_code() -> Path | None:
     """Take out of Claude Code's settings the three a login owns."""
-    path = claude_code_settings()
-    settings = _settings(path)
-    environment = _held(path, "Claude Code", settings, "env")
-    kept = {name: value for name, value in settings.items() if name != "apiKeyHelper"}
-    if "env" in kept:
-        kept["env"] = {name: value for name, value in environment.items() if name not in CLAUDE_CODE_ENV}
-    return _rewrite(path, settings, kept)
+
+    def without(settings: dict[str, Any], environment: dict[str, Any]) -> dict[str, Any]:
+        kept = {name: value for name, value in settings.items() if name != "apiKeyHelper"}
+        if "env" in kept:
+            kept["env"] = {name: value for name, value in environment.items() if name not in CLAUDE_CODE_ENV}
+        return kept
+
+    return _claude_code(without)
 
 
 class _Member(NamedTuple):
@@ -444,25 +569,27 @@ def _set_provider(path: Path, reader: str, member: str, entry: dict[str, Any] | 
 
     The text of every other provider and setting stays as it is, with its comments.
     """
-    text = _read(path)
-    try:
-        settings, start = _document(text) if text.strip() else ({}, 0)
-    except (ValueError, RecursionError) as error:
-        raise HarnessError(f"{path} is not valid JSON: it is left as it is.") from error
-    providers = _held(path, reader, settings, member)
-    if (entry is None and NAME not in providers) or (entry is not None and providers.get(NAME) == entry):
-        return None
-    others = {name: value for name, value in providers.items() if name != NAME}
-    wanted = {**settings, member: others if entry is None else {**others, NAME: entry}}
-    try:
-        edited = _with_provider(text, start, member, entry) if text.strip() else _dump(wanted) + "\n"
-        after = _document(edited)[0]
-    except (ValueError, RecursionError):
-        edited, after = text, None
-    if after != wanted:
-        raise HarnessError(f"{path} holds its providers in a form that rhi cannot change: it is left as it is.")
-    _write(path, edited)
-    return path
+
+    def edit(text: str) -> str | None:
+        try:
+            settings, start = _document(text) if text.strip() else ({}, 0)
+        except (ValueError, RecursionError) as error:
+            raise HarnessError(f"{path} is not valid JSON: {LEFT}.") from error
+        providers = _held(path, reader, settings, member)
+        if (entry is None and NAME not in providers) or (entry is not None and providers.get(NAME) == entry):
+            return None
+        others = {name: value for name, value in providers.items() if name != NAME}
+        wanted = {**settings, member: others if entry is None else {**others, NAME: entry}}
+        try:
+            edited = _with_provider(text, start, member, entry) if text.strip() else _dump(wanted) + "\n"
+            after = _document(edited)[0]
+        except (ValueError, RecursionError):
+            edited, after = text, None
+        if after != wanted:
+            raise HarnessError(f"{path} holds its providers in a form that rhi cannot change: {LEFT}.")
+        return edited
+
+    return _change(path, edit)
 
 
 def configure_opencode(endpoint: str) -> Path | None:
@@ -485,13 +612,12 @@ def clear_pi() -> Path | None:
     return _set_provider(pi_models(), "Pi", PI_PROVIDERS, None)
 
 
-def _profile(path: Path) -> tuple[str, dict[str, Any]]:
-    """Codex's profile: its text, empty when there is no file, and what it holds."""
-    text = _read(path)
+def _profile(path: Path, text: str) -> dict[str, Any]:
+    """What the text of Codex's profile holds."""
     try:
-        return text, tomllib.loads(text)
+        return tomllib.loads(text)
     except tomllib.TOMLDecodeError as error:
-        raise HarnessError(f"{path} is not valid TOML: it is left as it is.") from error
+        raise HarnessError(f"{path} is not valid TOML: {LEFT}.") from error
 
 
 def _stale(profile: Mapping[str, Any]) -> dict[Table, dict[str, Any]]:
@@ -509,62 +635,70 @@ def _unchangeable(path: Path, then: str) -> HarnessError:
 def configure_codex(endpoint: str, model: str) -> Path | None:
     """Give Codex the profile `rhi`: the endpoint as its provider, `rhi token` and the model, and no stream timeout."""
     path = codex_profile()
-    text, before = _profile(path)
     wanted: dict[Table, dict[str, Any]] = {
         TOP: {"model_provider": NAME, "model": model},
         PROVIDER: {"name": NAME, "base_url": endpoint + "/v1", "wire_api": "responses"},
         AUTH: {"command": HELPER[0], "args": list(HELPER[1:])},
     }
-    stale = _stale(before)
-    if _owned(before, wanted) == wanted and not stale:
-        return None
 
-    lines = text.removesuffix("\n").split("\n") if text else []
-    try:
-        for table, values in wanted.items():
-            held = _table(before, table)
-            _set(lines, table, {key: value for key, value in values.items() if key not in held or held[key] != value})
-        _take_out(lines, stale)
-        edited = "\n".join(lines) + "\n"
-        after = tomllib.loads(edited)
-    except tomllib.TOMLDecodeError:
-        edited, after = text, None
-    # What the login may change: its own settings, and the withdrawn ones it removes.
-    changed = {table: {**values, **stale.get(table, {})} for table, values in wanted.items()}
-    if (
-        after is None
-        or _owned(after, wanted) != wanted
-        or any(_owned(after, stale).values())
-        or _others(after, changed) != _others(before, changed)
-    ):
-        raise _unchangeable(path, ", then run the command again")
-    _write(path, edited)
-    return path
+    def edit(text: str) -> str | None:
+        before = _profile(path, text)
+        stale = _stale(before)
+        if _owned(before, wanted) == wanted and not stale:
+            return None
+
+        lines = text.removesuffix("\n").split("\n") if text else []
+        try:
+            for table, values in wanted.items():
+                held = _table(before, table)
+                _set(
+                    lines, table, {key: value for key, value in values.items() if key not in held or held[key] != value}
+                )
+            _take_out(lines, stale)
+            edited = "\n".join(lines) + "\n"
+            after = tomllib.loads(edited)
+        except tomllib.TOMLDecodeError:
+            edited, after = text, None
+        # What the login may change: its own settings, and the withdrawn ones it removes.
+        changed = {table: {**values, **stale.get(table, {})} for table, values in wanted.items()}
+        if (
+            after is None
+            or _owned(after, wanted) != wanted
+            or any(_owned(after, stale).values())
+            or _others(after, changed) != _others(before, changed)
+        ):
+            raise _unchangeable(path, ", then run the command again")
+        return edited
+
+    return _change(path, edit)
 
 
 def clear_codex() -> Path | None:
     """Take out of Codex's profile `rhi` the settings a login owns, and the tables that leaves with no line."""
     path = codex_profile()
-    text, before = _profile(path)
-    stale = _stale(before)
-    # What goes: every owned setting the profile holds, and the withdrawn ones at a login's value.
-    gone = {table: (*keys, *stale.get(table, {})) for table, keys in CODEX_OWNED.items()}
-    if not any(_owned(before, gone).values()):
-        return None
 
-    lines = text.removesuffix("\n").split("\n")
-    try:
-        _take_out(lines, gone)
-        while lines and not lines[-1].strip():
-            lines.pop()
-        edited = "".join(line + "\n" for line in lines)
-        after = tomllib.loads(edited)
-    except tomllib.TOMLDecodeError:
-        edited, after = text, None
-    if after is None or any(_owned(after, gone).values()) or _others(after, gone) != _others(before, gone):
-        raise _unchangeable(path, "")
-    _write(path, edited)
-    return path
+    def edit(text: str) -> str | None:
+        before = _profile(path, text)
+        stale = _stale(before)
+        # What goes: every owned setting the profile holds, and the withdrawn ones at a login's value.
+        gone = {table: (*keys, *stale.get(table, {})) for table, keys in CODEX_OWNED.items()}
+        if not any(_owned(before, gone).values()):
+            return None
+
+        lines = text.removesuffix("\n").split("\n")
+        try:
+            _take_out(lines, gone)
+            while lines and not lines[-1].strip():
+                lines.pop()
+            edited = "".join(line + "\n" for line in lines)
+            after = tomllib.loads(edited)
+        except tomllib.TOMLDecodeError:
+            edited, after = text, None
+        if after is None or any(_owned(after, gone).values()) or _others(after, gone) != _others(before, gone):
+            raise _unchangeable(path, "")
+        return edited
+
+    return _change(path, edit)
 
 
 def _table(document: Mapping[str, Any], table: Table) -> Mapping[str, Any]:
