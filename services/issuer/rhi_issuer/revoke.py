@@ -9,11 +9,14 @@ fails and a second one, with the same condition otherwise, revokes the key witho
 
 - `revoke_key` revokes the key it is given and no other. A key that is malformed is refused
   before any table is read; one that is unknown or already revoked fails the write's condition,
-  so nothing changes. All three are `Refusal.INVALID_KEY`, one fixed answer that does not say
-  which of them it was.
-- `revoke_all` revokes every key of a student, read with a consistent scan of the keys table, so
-  a key stored a moment before is not missed while the index by student catches up. Each is
-  revoked by that same write; a key revoked in the meantime keeps its own time.
+  so nothing changes. An agent host's key fails it too: its write's condition also asks that the
+  item is not of kind host, since a host ends by `rhi host rm`, not by a key that revokes itself
+  (agent-hosts design, section 6.3). All four are `Refusal.INVALID_KEY`, one fixed answer that
+  does not say which of them it was.
+- `revoke_all` revokes every key of a student, its hosts' keys too, read with a consistent scan
+  of the keys table, so a key stored a moment before is not missed while the index by student
+  catches up. Each is revoked by that same write, without the condition on the kind; a key
+  revoked in the meantime keeps its own time.
 
 This module logs nothing, and a key is never written: only its SHA-256 names its item.
 """
@@ -27,13 +30,17 @@ from botocore.exceptions import ClientError
 
 from rhi_common import retention
 from rhi_common.keys import is_valid_key, key_hash
+from rhi_common.students import KIND, KeyKind
 from rhi_common.tables import BY_STUDENT, EXPIRES_AT, KEYS
 from rhi_issuer.redeem import Refusal, Refused
 from rhi_issuer.rules import every_key
 
 
-def _mark_revoked(hashed: str, now: int, keys: Any, course_end: datetime.date) -> bool:
+def _mark_revoked(hashed: str, now: int, keys: Any, course_end: datetime.date, *, refuse_host: bool = False) -> bool:
     """Sets `revoked_at` on the key item under that SHA-256; `False` when there is no such unrevoked key.
+
+    With `refuse_host`, a host's key is no such key either: each write's condition asks that the
+    item has no kind or another than host, so a host's key is left as it is.
 
     The write also holds the item's expiry to the course end plus 90 days (`rhi_common.retention`),
     so that a key written again after the course end was moved earlier expires by the new date. A
@@ -44,18 +51,24 @@ def _mark_revoked(hashed: str, now: int, keys: Any, course_end: datetime.date) -
     # A key item names its student; a missing item, or the lock of a login, does not.
     condition = "attribute_exists(#student) AND attribute_not_exists(#revoked)"
     names = {"#student": KEYS.index(BY_STUDENT).partition_key.name, "#revoked": "revoked_at"}
+    values: dict[str, Any] = {":now": now}
+    if refuse_host:
+        # An item with no kind is a student's key.
+        condition += " AND (attribute_not_exists(#kind) OR #kind <> :host)"
+        names["#kind"] = KIND
+        values[":host"] = KeyKind.HOST.value
     later = {
         "UpdateExpression": "SET #revoked = :now, #expires = :expires",
         # An item with no expiry is given one: only an earlier expiry is left as it is.
         "ConditionExpression": f"{condition} AND (attribute_not_exists(#expires) OR #expires > :expires)",
         "ExpressionAttributeNames": {**names, "#expires": EXPIRES_AT},
-        "ExpressionAttributeValues": {":now": now, ":expires": retention.expires_at(course_end)},
+        "ExpressionAttributeValues": {**values, ":expires": retention.expires_at(course_end)},
     }
     earlier = {
         "UpdateExpression": "SET #revoked = :now",
         "ConditionExpression": condition,
         "ExpressionAttributeNames": names,
-        "ExpressionAttributeValues": {":now": now},
+        "ExpressionAttributeValues": values,
     }
     for update in (later, earlier):
         try:
@@ -69,7 +82,7 @@ def _mark_revoked(hashed: str, now: int, keys: Any, course_end: datetime.date) -
 
 
 def revoke_key(key: object, *, keys: Any, now: int, course_end: datetime.date) -> None:
-    """Revokes that key and no other; `Refused` with `Refusal.INVALID_KEY` when it is malformed, unknown or revoked.
+    """Revokes that key and no other; `Refused` with `Refusal.INVALID_KEY` when it is malformed, unknown, revoked or a host's.
 
     `keys` is the keys table, as the table resource of the AWS SDK, `now` the time of the
     revocation in whole seconds since the epoch, and `course_end` the course's end date, which
@@ -77,12 +90,12 @@ def revoke_key(key: object, *, keys: Any, now: int, course_end: datetime.date) -
     """
     if not isinstance(key, str) or not is_valid_key(key):
         raise Refused(Refusal.INVALID_KEY)
-    if not _mark_revoked(key_hash(key), now, keys, course_end):
+    if not _mark_revoked(key_hash(key), now, keys, course_end, refuse_host=True):
         raise Refused(Refusal.INVALID_KEY)
 
 
 def revoke_all(github_id: int, *, keys: Any, now: int, course_end: datetime.date) -> int:
-    """Revokes every key of the student that is not revoked yet; how many this call revoked."""
+    """Revokes every key of the student that is not revoked yet, its hosts' keys too; how many this call revoked."""
     return sum(
         _mark_revoked(record.key_hash, now, keys, course_end)
         for record in every_key(github_id, keys)
