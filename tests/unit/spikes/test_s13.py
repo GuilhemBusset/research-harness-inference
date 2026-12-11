@@ -35,6 +35,12 @@ shell, each word read as a Windows program reads its command line; and the proxy
 platform. The owner's answer about the editor is a stand-in that first connects through the stanza
 the run wrote, with the stand-in `ssh`.
 
+The stand-in plugin takes its session, as AWS's does, from the variable its first argument names,
+and removes it. Its channel then answers: SSH's first line for an opening, the channel's close
+message for a refusal. A world can set either answer, or neither, apart from what the service
+would answer, and can have the host refuse the key of one `ssh` whatever its proxy gave
+(`World`'s `channel` and `drops`).
+
 The stand-in plugin writes first, as AWS's does, a line that names its session, and the stand-in
 `ssh` shows in its debug log, as OpenSSH does, each line it is given before SSH's first: the log
 says how many bytes of them reached it (`early`).
@@ -227,6 +233,11 @@ def seen(**what):
         log.write(json.dumps({"by": program, **what}) + "\n")
 
 
+def lines_of():
+    with open(os.path.join(world["state"], "log")) as log:
+        return [json.loads(line) for line in log]
+
+
 def fail(said):
     sys.stderr.write(world["ssh_errors"] + said + "\r\n")
     sys.exit(255)
@@ -264,8 +275,7 @@ def opens(session):
         return False
     if world["lax"]:
         return True
-    with open(os.path.join(world["state"], "log")) as log:
-        lines = [json.loads(line) for line in log]
+    lines = lines_of()
     given = {name: digest(value) for name, value in session.items()}
     given["StreamUrl"] = digest(session["StreamUrl"].partition("&X-Amz-")[0])
     starters = [line["starter"] for line in lines if line["by"] == "start" and line.get("issued") == given]
@@ -286,9 +296,14 @@ if program == "ssh-keygen":
 elif program == "session-manager-plugin":
     # The known-hosts file as the plugin finds it when it starts, before it reads a byte of its input.
     known = read(os.environ["RHI_TEST_KNOWN_HOSTS"])
-    session = json.loads(arguments[0])
+    # As AWS's plugin does when its first argument names the variable: it takes the session from
+    # its environment, and removes it there.
+    given = os.environ.pop(arguments[0])
+    session = json.loads(given)
     query = parse_qs(session["StreamUrl"].partition("?")[2])
     seen(
+        first=arguments[0],
+        variable=digest(given),
         session={name: digest(value) for name, value in session.items()},
         # Of a signature, what is no secret: its moment, its life, and its scope after the access key.
         signature={name: query[name][0] for name in ("X-Amz-Date", "X-Amz-Expires") if name in query},
@@ -301,10 +316,21 @@ elif program == "session-manager-plugin":
         input=sys.stdin.buffer.read().decode(),
     )
     sys.stderr.write(world["plugin_errors"])
-    # As AWS's plugin does, it first names the session on its output, whatever comes of it.
+    # As AWS's plugin does, it first names the session on its output, whatever comes of it. Then
+    # the channel answers: SSH's first line when it opened, its close message when the service
+    # closed it, or, from a world that says so for the plugin started so many times before,
+    # neither, an error of the plugin's own.
     sys.stdout.write("\nStarting session with SessionId: " + session["SessionId"] + "\n")
-    if world["relays"] and opens(session):
+    before = sum(line["by"] == program for line in lines_of()) - 1
+    answer = world["channel"][before] if before < len(world["channel"]) else None
+    if answer is None:
+        answer = "opened" if world["relays"] and opens(session) else "refused"
+    if answer == "opened":
         sys.stdout.write("SSH-2.0-a-stand-in\r\n")
+    elif answer == "refused":
+        sys.stdout.write("\n\nExiting session with sessionId: " + session["SessionId"] + ".\n\n")
+    else:
+        sys.stdout.write("Cannot perform start session: a stand-in's error\n")
 else:
     options = dict(word.split("=", 1) for flag, word in zip(arguments, arguments[1:]) if flag == "-o")
     known_hosts = options["UserKnownHostsFile"]
@@ -321,7 +347,9 @@ else:
         known_hosts=digest(held.read()),
         modes=[oct(os.stat(name).st_mode & 0o777) for name in (".", known_hosts, shlex.split(line)[-1])],
         pid=os.getpid(),
+        environment={name: digest(value) for name, value in os.environ.items()},
     )
+    started_before = sum(line["by"] in ("ssh", "scp") and "arguments" in line for line in lines_of()) - 1
     offered = read(options["IdentityFile"] + ".pub").strip()
     # The proxy command is started in `ssh`'s environment and folder, with `ssh`'s first line
     # already on its input. `ssh` reads the known-hosts file once it has answered.
@@ -356,7 +384,9 @@ else:
     if world["checks"] and known != options["HostKeyAlias"] + " " + world["key"] + "\n":
         fail("@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\r\nHost key verification failed.")
     admitted = os.path.join(world["state"], "admitted")
-    if not os.path.exists(admitted) or digest(offered) not in read(admitted).split():
+    # A world may refuse the key of the `ssh` started so many times before, whatever its proxy gave.
+    refused = started_before in world["drops"]
+    if refused or not os.path.exists(admitted) or digest(offered) not in read(admitted).split():
         fail(options["User"] + "@rhi-host: Permission denied (publickey).")
     if program == "scp":
         # A copy to the host or from it: the host's home is a folder of the test's.
@@ -669,6 +699,11 @@ class World:
             "closed": [],
             "checks": True,
             "windows": windows,
+            # The channel's answer for the plugin started so many times before, `opened`,
+            # `refused` or `neither`, where the service's own is not wanted; and the `ssh` started
+            # so many times before whose key the host refuses.
+            "channel": [],
+            "drops": [],
         }
         monkeypatch.setenv(WORLD, json.dumps(behaviour | changes))
         self.account = Account()
@@ -750,17 +785,29 @@ def test_the_proxy_writes_the_host_key_first(tmp_path: Path, monkeypatch: pytest
 
 @pytest.mark.parametrize("size", [1, 3, 4096])
 def test_the_proxy_gives_ssh_only_what_follows_ssh_s_first_line(size: int) -> None:
+    heard: list[bytes] = []
+
     def given(written: bytes) -> bytes:
+        heard.clear()
         parts = iter([written[at : at + size] for at in range(0, len(written), size)])
-        return b"".join(s13_hand_off.relayed(lambda _most: next(parts, b"")))
+        return b"".join(s13_hand_off.relayed(lambda _most: next(parts, b""), heard.append))
 
     ssh = b"SSH-2.0-a-stand-in\r\n\x00\x00\nSSH-not-a-line-to-drop\n\xff"
     # The plugin's own lines, the one that names its session among them, and a line that only
     # begins like SSH's, come before; what follows SSH's first line is given whole, whatever it is.
     assert given(b"\nStarting session with SessionId: " + SESSION["SessionId"].encode() + b"\nSSH is next\n" + ssh) == ssh
     assert given(ssh) == ssh
-    # A plugin that never comes as far as SSH gives nothing.
-    assert given(b"\nStarting session with SessionId: a-session\nSS") == b""
+    # A plugin that never comes as far as SSH gives nothing. Each line it dropped is heard whole,
+    # in whatever parts it came, and only the channel's close message for the session it was
+    # given is a refusal.
+    named = SESSION["SessionId"].encode()
+    closed = b"\nStarting session with SessionId: %s\n\n\nExiting session with sessionId: %s.\n\n" % (named, named)
+    assert given(closed + b"SS") == b""
+    assert heard == [b"", b"Starting session with SessionId: " + named, b"", b"", heard[4], b""]
+    assert [s13_hand_off.closes(line, SESSION["SessionId"]) for line in heard] == [False] * 4 + [True, False]
+    assert s13_hand_off.closes(b"SessionId: " + named + b" : the channel's words\r", SESSION["SessionId"])
+    assert not s13_hand_off.closes(heard[4], a_session(1)["SessionId"])
+    assert not s13_hand_off.closes(b"Cannot perform start session: an error", SESSION["SessionId"])
     assert given(b"") == b""
 
 
@@ -911,6 +958,72 @@ def test_the_three_ways_to_start_a_session(tmp_path: Path, monkeypatch: pytest.M
     assert not world.log("ssh")
 
 
+def test_the_session_reaches_the_plugin_in_its_environment_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The script itself was started with a session in the variable: a session the proxy starts and
+    # one the script gives it are each the plugin's alone, and the inherited one reaches no one.
+    world = World(tmp_path, monkeypatch)
+    inherited, given = a_session(5), a_session(6)
+    monkeypatch.setenv(hosts_fixture.SESSION_VARIABLE, hosts_fixture.session_of(inherited))
+    assert world.connect().outcome is Outcome.RAN
+    world.connect(session=given)
+
+    # The plugin's command line is the variable's name, the region and `StartSession`, and the
+    # variable held the session, as the AWS CLI hands it.
+    plugins = world.log(hosts_fixture.PLUGIN)
+    assert [[plugin["first"], *plugin["rest"]] for plugin in plugins] == [
+        [hosts_fixture.SESSION_VARIABLE, REGION, "StartSession"]
+    ] * 2
+    assert [plugin["variable"] for plugin in plugins] == [
+        digest(hosts_fixture.session_of(SESSION)),
+        digest(hosts_fixture.session_of(given)),
+    ]
+
+    # No session's ID, address or token is on a command line a stand-in saw, the proxy command
+    # `ssh` was given among them, or in the environment of `ssh`, which the proxy is started with.
+    parts = [value for session in (SESSION, inherited, given) for value in session.values()]
+    whole = [hosts_fixture.session_of(session) for session in (SESSION, inherited, given)]
+    started = [line for line in world.log("ssh") if "arguments" in line]
+    assert len(started) == 2
+    command_lines = [line["arguments"] for line in started] + [[plugin["first"], *plugin["rest"]] for plugin in plugins]
+    assert not [word for words in command_lines for word in words if any(part in word for part in parts)]
+    for line in started:
+        assert hosts_fixture.SESSION_VARIABLE not in line["environment"]
+        assert not set(line["environment"].values()) & {digest(value) for value in parts + whole}
+
+
+# The case that gives the plugin a session, and how many connections of its own come before it.
+OPENINGS = {"opens_another_session": 0, "opens_an_ended_session": 1, "opens_a_session_it_did_not_start": 0}
+
+
+@pytest.mark.parametrize("name", list(OPENINGS))
+@pytest.mark.parametrize(("answer", "row"), [("opened", True), ("refused", False), ("neither", None)])
+def test_an_opening_is_read_from_the_channel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    name: str,
+    answer: str,
+    row: bool | None,
+) -> None:
+    # The plugin given the case's session answers as the world says, whatever the service would,
+    # and the host then refuses the key of that connection's `ssh`, whatever the channel answered.
+    at = OPENINGS[name]
+    world = World(tmp_path, monkeypatch, channel=[None] * at + [answer], drops=[at])
+    with cases_of(world) as tried:
+        tried.attempt(name, tried.cases()[name])
+    printed = capfd.readouterr().out.splitlines()
+
+    # `ssh` failed every time: its key refused after an opening, the connection closed otherwise.
+    (last,) = [line for line in printed if line.startswith("connect: ")][at:]
+    assert last.startswith("connect: key_refused" if answer == "opened" else "connect: not_connected")
+    # The row is the channel's answer: true for an opening, false for a refusal, and none for a
+    # plugin that gave neither, which leaves the case not tried.
+    assert values(tried.rows, name, "form") == ({} if row is None else {(FORM_OF[name],): row})
+    assert (f"{name}: {s13_hand_off.NOT_TRIED}" in printed) is (row is None)
+
+
 def test_the_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     world = World(tmp_path, monkeypatch, status=3)
     connection = world.connect(Form.SIGNED_ADDRESS)
@@ -1014,9 +1127,11 @@ def test_form_1_signs_with_the_credentials_that_started_the_session(
         return AWSResponse(request.url, 200, {}, Body(json.dumps(body).encode()))
 
     core.register("before-send", answer)
-    command, _ = s13_hand_off.hand(
+    command, environment = s13_hand_off.hand(
         handed(tmp_path, form="signed_address"), boto3.Session(botocore_session=core, region_name=REGION)
     )
+    # The plugin's command line names the variable the session is in, which only its environment holds.
+    assert command[1:] == [hosts_fixture.SESSION_VARIABLE, REGION, "StartSession"]
 
     # The set that signed `StartSession`, by the access key of the request, signed the address, though
     # a reading of the owner's credentials after the start gives the other.
@@ -1026,7 +1141,7 @@ def test_form_1_signs_with_the_credentials_that_started_the_session(
     (used,) = (each for each in (first, second) if each["access_key"] == key.group(1))
     assert token == used["token"]
     assert owner.get_frozen_credentials().access_key == second["access_key"] != used["access_key"]
-    address = json.loads(command[1])["StreamUrl"]
+    address = json.loads(environment[hosts_fixture.SESSION_VARIABLE])["StreamUrl"]
     moment = parse_qs(urlsplit(address).query)["X-Amz-Date"][0]
     assert address == signed_at(moment, monkeypatch, SdkCredentials(**used))
 
