@@ -19,8 +19,8 @@ before its end, as a mark carries the state the run read.
 | An instance written | its ID, private address and zone, the version raised, as the API's own write | the launch ID, `launching`, no instance named |
 | An enrolment or a revocation asked | one asynchronous invocation of the host issuer (`rhi_common.host_requests`) | none: never waited for |
 | A termination | one `TerminateInstances` call per instance, which can be repeated `[E41]` | none |
-| A row deleted with its counts | `rhi_hosts.launch.give_back`: one transaction, the row deleted, the student's count lowered by one, the class's vCPUs by the size's; the seat stays the student's | the launch ID, the state and the version read (and no instance, for `launching`); the count at least one, the vCPUs at least the size's |
-| A seat freed | one transaction: the seat `free` with no holder, mark or expiry, and the student's record deleted | the seat `draining`, its holder and its mark those read |
+| A row deleted with its counts | one transaction, the row deleted, the student's count lowered by one, the class's vCPUs by the size's; the seat stays the student's: the hosts API's `rhi_hosts.launch.take_back` for a `launching` row, `give_back` for an `ending` one | the launch ID, the state and the version read (and no instance, for `launching`); the count at least one, the vCPUs at least the size's |
+| A seat freed | one transaction: the seat `free` with no holder, mark or expiry, and the student's record deleted, unless the record read names another seat | the seat `draining`, its holder and its mark those read; the record still naming that seat, or absent |
 | A seat's mark set or cleared | `empty_since` | the state and the holder read |
 
 A write whose condition fails means another writer got there first: it is logged as such and is
@@ -34,7 +34,8 @@ read of the hosts table only, and kept as its three numbers, which name no stude
 
 **What is logged** (section 6.6): one structured line per act; that of an end, an instance written,
 a termination and a row deleted holds the alias, the host's name, the size, the instance's ID and
-private address where the row has them, the time and the reason. One line gives the run's summary,
+private address where the row has them, the time and the reason; a termination names a row only when
+exactly one row is the instance's. One line gives the run's summary,
 none of it per student. No line holds a key's hash, the SSH public host key or text of AWS's: an
 AWS error appears as its class.
 
@@ -84,7 +85,7 @@ from rhi_hosts.decide import (
     Termination,
     decide,
 )
-from rhi_hosts.launch import GiveBack, give_back
+from rhi_hosts.launch import give_back, take_back
 from rhi_hosts.sweeper_reads import read
 
 LOGGER = logging.getLogger("rhi_hosts.sweeper")
@@ -237,7 +238,6 @@ class _Run:
             line["error"] = type(error).__name__
         if outcome is Outcome.FAILED:
             self.failed[kind.value] += 1
-            line.setdefault("error", _CANCELLED)
         line["outcome"] = outcome.value
         _log(line)
 
@@ -323,36 +323,56 @@ class _Run:
         return Outcome.APPLIED
 
     def delete(self, deletion: Deletion) -> Outcome:
-        given = give_back(self.tables.hosts, self.row(deletion.github_id, deletion.name))
-        return {GiveBack.DONE: Outcome.APPLIED, GiveBack.LOST: Outcome.ANOTHER_WRITER}.get(given, Outcome.FAILED)
+        """A `launching` row taken back as the hosts API takes it back, an `ending` one deleted by the
+        same transaction on its state; a cancellation for another reason than a condition raises."""
+        row = self.row(deletion.github_id, deletion.name)
+        if row.state is HostState.LAUNCHING:
+            landed = take_back(self.tables.hosts, row, strict=True)
+        else:
+            landed = give_back(self.tables.hosts, row)
+        return Outcome.APPLIED if landed else Outcome.ANOTHER_WRITER
 
     def free(self, freed: SeatFreed) -> Outcome:
+        """The seat freed and its holder's record deleted, in one transaction. The record goes only
+        while it names that seat, or is absent: a record a new launch wrote for another seat, after
+        the old one expired, stays. A record read naming another seat is the student's new one, and
+        the seat is freed alone."""
         hosts = self.tables.hosts
-        hosts.meta.client.transact_write_items(
-            TransactItems=[
+        items: list[dict[str, Any]] = [
+            {
+                "Update": {
+                    "TableName": hosts.name,
+                    "Key": seat_key(freed.number),
+                    "UpdateExpression": "SET #state = :free REMOVE #holder, #empty, #expires",
+                    "ConditionExpression": "#state = :draining AND #holder = :holder AND #empty = :empty",
+                    "ExpressionAttributeNames": {
+                        "#state": "state",
+                        "#holder": "holder",
+                        "#empty": "empty_since",
+                        "#expires": "expires_at",
+                    },
+                    "ExpressionAttributeValues": {
+                        ":free": SeatState.FREE.value,
+                        ":draining": freed.state.value,
+                        ":holder": freed.holder,
+                        ":empty": freed.empty_since,
+                    },
+                }
+            },
+        ]
+        if freed.student is None or freed.student.seat == freed.number:
+            items.append(
                 {
-                    "Update": {
+                    "Delete": {
                         "TableName": hosts.name,
-                        "Key": seat_key(freed.number),
-                        "UpdateExpression": "SET #state = :free REMOVE #holder, #empty, #expires",
-                        "ConditionExpression": "#state = :draining AND #holder = :holder AND #empty = :empty",
-                        "ExpressionAttributeNames": {
-                            "#state": "state",
-                            "#holder": "holder",
-                            "#empty": "empty_since",
-                            "#expires": "expires_at",
-                        },
-                        "ExpressionAttributeValues": {
-                            ":free": SeatState.FREE.value,
-                            ":draining": freed.state.value,
-                            ":holder": freed.holder,
-                            ":empty": freed.empty_since,
-                        },
+                        "Key": student_key(freed.holder),
+                        "ConditionExpression": "attribute_not_exists(#seat) OR #seat = :seat",
+                        "ExpressionAttributeNames": {"#seat": "seat"},
+                        "ExpressionAttributeValues": {":seat": freed.number},
                     }
-                },
-                {"Delete": {"TableName": hosts.name, "Key": student_key(freed.holder)}},
-            ]
-        )
+                }
+            )
+        hosts.meta.client.transact_write_items(TransactItems=items)
         return Outcome.APPLIED
 
     def seat_mark(self, mark: SeatMark) -> Outcome:
@@ -373,13 +393,15 @@ class _Run:
         return Outcome.APPLIED
 
     def termination_fields(self, termination: Termination) -> dict[str, Any]:
-        """The row of a terminated instance, by the instance it names or, naming none, by its launch."""
-        named = next((row for row in self.inputs.rows if row.instance_id == termination.instance_id), None)
-        if named is None:
-            launch = next(
-                (each.launch_id for each in self.inputs.instances if each.instance_id == termination.instance_id), None
-            )
-            named = next((row for row in self.inputs.rows if row.instance_id is None and row.launch_id == launch), None)
+        """The line of a terminated instance: its row's fields when exactly one row is the instance's,
+        the one naming it or, with none naming it, the one naming no instance that carries its launch.
+        Rows that share a launch ID leave the host unnamed rather than name the wrong student's."""
+        rows = self.inputs.rows
+        candidates = [row for row in rows if row.instance_id == termination.instance_id]
+        if not candidates:
+            launches = {each.launch_id for each in self.inputs.instances if each.instance_id == termination.instance_id}
+            candidates = [row for row in rows if row.instance_id is None and row.launch_id in launches]
+        named = candidates[0] if len(candidates) == 1 else None
         return {**_host_fields(named), "instance_id": termination.instance_id, "reason": termination.reason.value}
 
     def apply(self, decision: Decision) -> None:

@@ -35,6 +35,7 @@ from rhi_common.tables import KEYS
 from rhi_hosts import sweeper
 from rhi_hosts.decide import Inputs, TerminationReason
 from rhi_hosts.handler import ConfigurationError
+from rhi_hosts.launch import begin
 from rhi_hosts.sweeper import Clients, Environment, SweeperRun, Tables, run_once
 
 GROUPS = {1: "sg-00000001", 2: "sg-00000002", 3: "sg-00000003", 4: "sg-00000004"}
@@ -188,14 +189,16 @@ class Scene:
         unseen_since: int | None = None,
         ending_since: int | None = None,
         seat: int = 1,
+        github_id: int | None = None,
+        alias: str | None = None,
     ) -> HostRow:
         world = self.world
         launch = launch or world.launch_id()
         hashed = key_hash(world.key(kind=KeyKind.HOST, launch=launch, revoked=revoked)) if keyed else None
         row = HostRow(
-            github_id=world.student,
+            github_id=world.student if github_id is None else github_id,
             name=name,
-            alias=world.alias,
+            alias=alias or world.alias,
             launch_id=launch,
             size="small",
             state=state,
@@ -506,7 +509,11 @@ def cancelled() -> None:
     raise ClientError({"Error": error, "CancellationReasons": reasons}, "TransactWriteItems")
 
 
-@pytest.mark.parametrize("case", ["applied", *MEDDLES, "a_call_fails", "a_transaction_cancelled"])
+# A deletion's transaction cancelled for another reason than a condition: the row it would delete.
+CANCELLED = {"take_back_cancelled": "taken", "deletion_ended_cancelled": "deleted"}
+
+
+@pytest.mark.parametrize("case", ["applied", *MEDDLES, "a_call_fails", *CANCELLED])
 def test_each_act(world: Any, caplog: pytest.LogCaptureFixture, case: str) -> None:
     """Each kind of act with its conditions; a condition another writer broke; a call that fails, and
     a transaction cancelled for another reason than a condition."""
@@ -519,8 +526,8 @@ def test_each_act(world: Any, caplog: pytest.LogCaptureFixture, case: str) -> No
         hosts = Hosts(world.hosts, target=target, meddle=meddle)
     if case == "a_call_fails":
         ec2.refuse = {acts.orphan}
-    if case == "a_transaction_cancelled":
-        hosts = Hosts(world.hosts, target=acts.rows["taken"].key(), meddle=cancelled)
+    if case in CANCELLED:
+        hosts = Hosts(world.hosts, target=acts.rows[CANCELLED[case]].key(), meddle=cancelled)
 
     run = sweep(world, ec2, hosts=hosts)
 
@@ -529,8 +536,8 @@ def test_each_act(world: Any, caplog: pytest.LogCaptureFixture, case: str) -> No
         expected[case] = False
     if case == "a_call_fails":
         expected["termination_no_row"] = False
-    if case == "a_transaction_cancelled":
-        expected["take_back"] = False
+    if case in CANCELLED:
+        expected[case.removesuffix("_cancelled")] = False
     assert effects(world, ec2, acts) == expected
     given_back = expected["take_back"] + expected["deletion_ended"]
     assert count(world, world.student) == acts.small - given_back
@@ -541,16 +548,19 @@ def test_each_act(world: Any, caplog: pytest.LogCaptureFixture, case: str) -> No
     assert all(len(call) == 1 for call in ec2.terminations)
     assert len(world.functions.calls) == 2
     assert run.completed is True
-    outcomes = [(line["act"], line["outcome"]) for line in lines(caplog) if line["event"] == "sweeper_act"]
+    acts_logged = [line for line in lines(caplog) if line["event"] == "sweeper_act"]
+    outcomes = [(line["act"], line["outcome"]) for line in acts_logged]
     if case in MEDDLES:
         assert (KINDS[case], "another_writer") in outcomes
         assert run.failed_acts == {}
     elif case == "a_call_fails":
         assert run.failed_acts == {"termination": 1}
         assert ("termination", "failed") in outcomes
-    elif case == "a_transaction_cancelled":
+    elif case in CANCELLED:
         assert run.failed_acts == {"deletion": 1}
-        assert ("deletion", "failed") in outcomes
+        (failed,) = [line for line in acts_logged if line["outcome"] == "failed"]
+        # The class of the error raised, never a code or text of AWS's.
+        assert (failed["act"], failed["name"], failed["error"]) == ("deletion", CANCELLED[case], "ClientError")
     else:
         assert run.failed_acts == {}
         assert {outcome for _, outcome in outcomes} == {"applied"}
@@ -612,7 +622,12 @@ def test_an_ending_row_to_its_end(world: Any) -> None:
 # test_a_launch_with_no_answer
 
 
-def test_a_launch_with_no_answer(world: Any) -> None:
+def test_a_launch_with_no_answer(world: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    taken: list[str] = []
+    take_back = sweeper.take_back
+    monkeypatch.setattr(
+        sweeper, "take_back", lambda table, row, **kw: taken.append(row.name) or take_back(table, row, **kw)
+    )
     now = world.now
     ec2 = Ec2(world)
     scene = Scene(world, ec2)
@@ -630,6 +645,8 @@ def test_a_launch_with_no_answer(world: Any) -> None:
 
     second = sweep(world, ec2, at=now + MINUTE)
     assert second.completed
+    # Taken back as the hosts API takes a launch back.
+    assert taken == ["host"]
     assert stored_row(world, "host") is None
     assert count(world, world.student) == 0
     assert vcpus(world) == 0
@@ -642,6 +659,78 @@ def test_a_launch_with_no_answer(world: Any) -> None:
         (late, TerminationReason.NO_ROW)
     ]
     assert ec2.terminations == [[late]]
+
+
+def test_a_freed_seat_keeps_a_new_record(world: Any) -> None:
+    """The record of a student is deleted with their old seat only while it names that seat: one a
+    new launch wrote for another seat, after the old record expired, stays with its count."""
+    now = world.now
+    ec2 = Ec2(world)
+    scene = Scene(world, ec2)
+    scene.seat(2, SeatState.DRAINING, world.student, empty_since=now - 3600)
+    scene.counts(world.student, 0, seat=2)
+
+    def relaunch() -> None:
+        # The old record expires, and a new launch takes seat 1, after the run read them.
+        world.hosts.delete_item(Key=student_key(world.student))
+        begin(
+            world.hosts,
+            github_id=world.student,
+            alias=world.alias,
+            launch_id=world.launch_id(),
+            name="new",
+            size="small",
+            minutes=None,
+            generation=0,
+            seats=(1, 2),
+            zones=world.zones,
+            settings=HostSettings(),
+            course_end=world.course_end,
+            now=now,
+        )
+
+    first = sweep(world, ec2, hosts=Hosts(world.hosts, target=seat_key(2), meddle=relaunch))
+    assert first.completed
+    assert first.failed_acts == {}
+    assert seat(world, 2).state is SeatState.DRAINING
+    assert count(world, world.student) == 1
+
+    # The next run reads the new record: the old seat is freed alone.
+    second = sweep(world, ec2, at=now + MINUTE)
+    assert second.completed
+    assert seat(world, 2).state is SeatState.FREE
+    record = world.hosts.get_item(Key=student_key(world.student), ConsistentRead=True)["Item"]
+    assert StudentRecord.from_item(record).seat == 1
+    assert count(world, world.student) == 1
+    assert stored_row(world, "new") is not None
+
+
+def test_a_termination_line_names_its_row(world: Any, caplog: pytest.LogCaptureFixture) -> None:
+    """A termination's line holds the host of the row that is the instance's, and none when rows of
+    two students share its launch ID."""
+    caplog.set_level(logging.INFO, logger="rhi_hosts.sweeper")
+    now = world.now
+    ec2 = Ec2(world)
+    scene = Scene(world, ec2)
+    shared = world.launch_id()
+    for github_id, name, alias in ((world.student, "first", "first-alias"), (77, "second", "second-alias")):
+        scene.row(name, HostState.ENDING, created=now - 700, launch=shared, github_id=github_id, alias=alias)
+    unshared = world.launch_id()
+    scene.row("own", HostState.ENDING, created=now - 700, launch=unshared)
+    ambiguous, own = scene.instance(shared, now - 650), scene.instance(unshared, now - 650)
+
+    sweep(world, ec2)
+
+    terminated = {line["instance_id"]: line for line in lines(caplog) if line.get("act") == "termination"}
+    assert terminated[ambiguous] == {
+        "event": "sweeper_act",
+        "act": "termination",
+        "outcome": "applied",
+        "instance_id": ambiguous,
+        "at": now,
+        "reason": "ending",
+    }
+    assert (terminated[own]["alias"], terminated[own]["name"]) == (world.alias, "own")
 
 
 # test_the_comparison

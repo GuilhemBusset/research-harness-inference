@@ -37,9 +37,9 @@ its transaction lands, and taking it back does not give that back; a launch past
 
 `take_back` is the way back of section 5.4: when EC2 refuses definitely, one transaction deletes the
 row and gives back the counts. The seat stays the student's, and `recent_launches` stays as it is.
-`give_back` is that transaction, for a `launching` row and for an `ending` one at its end, and says
-whether a condition failed or the transaction was cancelled for another reason: the sweeper makes
-both deletions with it.
+`give_back` is that transaction, for a `launching` row and for an `ending` one at its end: it says
+whether a condition failed, and raises a cancellation for another reason. The sweeper takes a
+`launching` row back with `take_back` and deletes an `ending` one at its end with `give_back`.
 
 The table is the table resource of the AWS SDK; its client takes the items' values as the resource
 does. Every refusal is a `rhi_common.hosts.HostRefusal`, which carries one cause of
@@ -53,7 +53,6 @@ import secrets
 import time
 from collections import Counter
 from dataclasses import dataclass
-from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from botocore.exceptions import ClientError
@@ -505,26 +504,16 @@ def begin(
     raise HostRefusal(HostCause.BUSY)
 
 
-class GiveBack(StrEnum):
-    """What one transaction that deletes a row and gives back its counts came to."""
-
-    # The row is deleted and its counts given back.
-    DONE = "done"
-    # A condition failed: another writer got there first, and nothing was given back.
-    LOST = "lost"
-    # Cancelled for another reason, or by conflicts `ATTEMPTS` times: nothing was given back.
-    FAILED = "failed"
-
-
-def give_back(table: Any, row: HostRow) -> GiveBack:
+def give_back(table: Any, row: HostRow) -> bool:
     """One transaction that deletes the row and gives back the student's count of its size and the
-    class's vCPUs, leaving the seat and `recent_launches`.
+    class's vCPUs, leaving the seat and `recent_launches`. Whether it landed: `False` when a
+    condition failed, another writer having got there first.
 
     The row is deleted only while it is that launch, in the state read and at the version read; a
     `launching` row also only while it names no instance. The count is lowered only while it is at
     least one, and the vCPUs only while they are at least the size's. A cancellation that reports
-    only conflicts is tried again, `ATTEMPTS` transactions in all; an error that is no cancellation
-    raises.
+    only conflicts is tried again, `ATTEMPTS` transactions in all; any other error, or the last
+    cancellation by conflicts, raises as the SDK raised it.
     """
     vcpus = size_vcpus(row.size)
     condition = "#launch = :launch AND #state = :state AND #version = :version"
@@ -574,21 +563,25 @@ def give_back(table: Any, row: HostRow) -> GiveBack:
             table.meta.client.transact_write_items(TransactItems=items)
         except ClientError as error:
             codes = _cancellation(error)
-            if codes is None:
+            if codes is not None and _CONDITION_FAILED in codes:
+                return False
+            if codes is None or attempt == ATTEMPTS - 1 or not all(code in _CONFLICT_REASONS for code in codes):
                 raise
-            if _CONDITION_FAILED in codes:
-                return GiveBack.LOST
-            if not all(code in _CONFLICT_REASONS for code in codes):
-                return GiveBack.FAILED
             continue
-        return GiveBack.DONE
-    return GiveBack.FAILED
+        return True
+    raise AssertionError("unreachable: the last attempt returns or raises")
 
 
-def take_back(table: Any, row: HostRow) -> bool:
-    """Takes a launch back when EC2 refused it definitely: `give_back` on the row as a `launching`
-    one, with no instance. Whether the launch was taken back: a condition that fails, or another
-    cancellation, gives nothing back."""
+def take_back(table: Any, row: HostRow, *, strict: bool = False) -> bool:
+    """Takes a launch back: `give_back` on the row as a `launching` one, with no instance. Whether
+    the launch was taken back: a condition that fails gives nothing back, and so does another
+    cancellation, which raises instead with `strict`, for a caller that tells the two apart (the
+    sweeper). An error that is no cancellation raises."""
     if row.state is not HostState.LAUNCHING:
         return False
-    return give_back(table, row) is GiveBack.DONE
+    try:
+        return give_back(table, row)
+    except ClientError as error:
+        if strict or _cancellation(error) is None:
+            raise
+        return False
