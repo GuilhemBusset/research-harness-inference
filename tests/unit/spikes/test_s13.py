@@ -614,12 +614,6 @@ class Account:
         return {"ec2": self.ec2, "ec2-instance-connect": Pushes(), "iam": self.iam, "sts": self.sts}[service]
 
 
-# What a world may have the stand-in channel answer with, in place of the service's own: a data
-# message (then a close, which comes too late to count), the upgrade refused, a close before any
-# data, nothing within the bound, a 101 whose accept value is wrong, and a frame that is masked.
-ANSWERS = ("data", "refused", "closed", "silent", "wrong_accept", "masked")
-
-
 def frame(opcode: int, payload: bytes = b"") -> bytes:
     """One short frame as the service sends it: whole, and not masked."""
     return bytes([0x80 | opcode, len(payload)]) + payload
@@ -639,11 +633,15 @@ class StandInChannel:
         seen("dial", host=host, port=port)
         self.answer: str | None = world["channel"][before] if before < len(world["channel"]) else None
         self.host, self.port, self.timeouts = host, port, [seconds]
-        self.sent, self.out, self.head, self.frames = b"", b"", None, 0
+        self.sent, self.out, self.later, self.head, self.frames, self.blocking = b"", b"", b"", None, 0, True
         self.headers: dict[str, str] = {}
 
     def settimeout(self, seconds: float) -> None:
         self.timeouts.append(seconds)
+        self.blocking = True
+
+    def setblocking(self, blocking: bool) -> None:
+        self.blocking = blocking
 
     def sendall(self, data: bytes) -> None:
         self.sent += data
@@ -653,8 +651,9 @@ class StandInChannel:
             head, _, self.sent = self.sent.partition(b"\r\n\r\n")
             self.head, *fields = head.decode().split("\r\n")
             self.headers = {name.lower(): value.strip() for name, _, value in (line.partition(":") for line in fields)}
-            if self.answer == "refused":
-                self.out = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
+            if self.answer in ("refused", "bad_status"):
+                status = "40 Invalid" if self.answer == "bad_status" else "403 Forbidden"
+                self.out = f"HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n".encode()
                 return
             accept = s13_hand_off.WEBSOCKET_GUID if self.answer == "wrong_accept" else ""
             key = self.headers["sec-websocket-key"] + s13_hand_off.WEBSOCKET_GUID
@@ -664,6 +663,9 @@ class StandInChannel:
             if self.answer == "early":
                 # A data message before the request to open, and nothing after it.
                 self.out += frame(s13_hand_off.BINARY, b"x")
+            elif self.answer == "queued":
+                # The same, already arrived, but given by a read of its own after the answer's.
+                self.later = frame(s13_hand_off.BINARY, b"x")
             return
         # A client's frame: its header, its mask, its masked payload, all of it in one `sendall`.
         first, masked, second = self.sent[0], bool(self.sent[1] & 0x80), self.sent[1] & 0x7F
@@ -698,6 +700,16 @@ class StandInChannel:
             self.out += bytes([0x80 | s13_hand_off.BINARY, 126])
         elif self.answer == "cut_close":
             self.out += bytes([0x80 | s13_hand_off.CLOSE, 2])
+        elif self.answer == "long_data":
+            # A whole binary frame of more than a mebibyte.
+            payload = bytes(2**20 + 1)
+            self.out += bytes([0x80 | s13_hand_off.BINARY, 127]) + len(payload).to_bytes(8) + payload
+        elif self.answer == "reserved":
+            # A binary frame with a reserved bit, though no extension was agreed.
+            self.out += bytes([0xC0 | s13_hand_off.BINARY, 1]) + b"x"
+        elif self.answer == "bad_close":
+            # A close whose body is one byte of a status code.
+            self.out += frame(s13_hand_off.CLOSE, b"x")
         elif opened:
             # The agent's handshake request is binary; the close after it is too late to matter.
             self.out += frame(s13_hand_off.PING) + frame(s13_hand_off.BINARY, b"handshake") + frame(s13_hand_off.CLOSE)
@@ -706,7 +718,9 @@ class StandInChannel:
 
     def recv(self, most: int) -> bytes:
         if not self.out:
-            raise TimeoutError
+            self.out, self.later = self.later, b""
+        if not self.out:
+            raise TimeoutError if self.blocking else BlockingIOError
         given, self.out = self.out[:most], self.out[most:]
         return given
 
@@ -810,7 +824,7 @@ class World:
             "closed": [],
             "checks": True,
             "windows": windows,
-            # The stand-in channel's answer to the client's opening so many times before (`ANSWERS`),
+            # The stand-in channel's answer to the client's opening so many times before (`READINGS`),
             # or None for the service's own.
             "channel": [],
         }
@@ -1095,7 +1109,8 @@ def test_the_session_reaches_the_plugin_in_its_environment_alone(
 # The three cases that ask whether a session's data channel opens, and how many plugins the case
 # starts before the reading: the first connection of `opens_an_ended_session`, whose session ends.
 OPENINGS = {"opens_another_session": 0, "opens_an_ended_session": 1, "opens_a_session_it_did_not_start": 0}
-# What each answer of the stand-in channel makes of the row: true, false, or none.
+# What each answer of the stand-in channel (`StandInChannel`), in place of the service's own, makes
+# of the row: true, false, or none.
 READINGS = {
     "data": True,
     "refused": False,
@@ -1107,6 +1122,11 @@ READINGS = {
     "masked": None,
     "cut_data": None,
     "cut_close": None,
+    "queued": None,
+    "long_data": True,
+    "reserved": None,
+    "bad_close": None,
+    "bad_status": None,
 }
 
 
@@ -1138,7 +1158,7 @@ def test_an_opening_is_read_from_the_channel(
     (dialled,) = world.log("dial")
     assert (dialled["host"], dialled["port"]) == ("ssmmessages.example.com", 443)
     (closed,) = world.log("channel_closed")
-    asked = answer not in ("refused", "wrong_accept", "incomplete_upgrade", "early")
+    asked = answer not in ("refused", "wrong_accept", "incomplete_upgrade", "early", "queued", "bad_status")
     assert (closed["frames"], closed["unsent"]) == (int(asked), 0)
     if asked:
         (request,) = world.log("channel")
@@ -1208,6 +1228,36 @@ def test_a_blocked_write_on_the_channel_waits_only_what_is_left_of_the_bound(mon
     assert now[0] <= bound
 
 
+def test_every_address_dialled_shares_the_channel_s_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A name with two addresses that never answer: both are tried within one `CHANNEL_SECONDS`,
+    # not one each, and the channel gives no answer.
+    now, bound = [0.0], s13_hand_off.CHANNEL_SECONDS
+    tried: list[str] = []
+
+    class Unanswered:
+        def __init__(self, *_args: object) -> None:
+            self.timeout = float(bound)
+
+        def settimeout(self, seconds: float) -> None:
+            self.timeout = seconds
+
+        def connect(self, address: tuple[str, int]) -> None:
+            tried.append(address[0])
+            now[0] += self.timeout
+            raise TimeoutError
+
+        def close(self) -> None:
+            pass
+
+    candidates = [(0, 0, 0, "", (address, 443)) for address in ("192.0.2.1", "192.0.2.2")]
+    monkeypatch.setattr(s13_hand_off.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(s13_hand_off.socket, "getaddrinfo", lambda *_args, **_kwargs: candidates)
+    monkeypatch.setattr(s13_hand_off.socket, "socket", Unanswered)
+    address, token = SESSION["StreamUrl"], SESSION["TokenValue"]
+    assert s13_hand_off.open_channel(address, token, region=REGION, version="1", clock=lambda: now[0]) is None
+    assert tried and now[0] <= bound
+
+
 def test_the_channel_logs_no_traffic_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Whatever `SSLKEYLOGFILE` the script was started with, no key that reads the channel's
     # traffic, and the token in it, is written.
@@ -1215,7 +1265,13 @@ def test_the_channel_logs_no_traffic_key(tmp_path: Path, monkeypatch: pytest.Mon
     keys: list[object] = []
 
     class Connection:
+        def __init__(self, *_args: object) -> None:
+            pass
+
         def settimeout(self, _seconds: float) -> None:
+            pass
+
+        def connect(self, _address: object) -> None:
             pass
 
         def close(self) -> None:
@@ -1225,7 +1281,10 @@ def test_the_channel_logs_no_traffic_key(tmp_path: Path, monkeypatch: pytest.Mon
         keys.append(context.keylog_filename)
         raise OSError
 
-    monkeypatch.setattr(s13_hand_off.socket, "create_connection", lambda *_args, **_kwargs: Connection())
+    monkeypatch.setattr(
+        s13_hand_off.socket, "getaddrinfo", lambda *_args, **_kwargs: [(0, 0, 0, "", ("192.0.2.1", 443))]
+    )
+    monkeypatch.setattr(s13_hand_off.socket, "socket", Connection)
     monkeypatch.setattr(ssl.SSLContext, "wrap_socket", handshake)
     address, token = SESSION["StreamUrl"], SESSION["TokenValue"]
     assert s13_hand_off.open_channel(address, token, region=REGION, version="1") is None

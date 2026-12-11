@@ -126,10 +126,12 @@ address that carries a query signature is opened as it is. Then:
 - a refusal is the upgrade refused, an HTTP status other than 101, or a close frame from the
   service before any data message;
 - anything else within `CHANNEL_SECONDS` seconds, a timeout, a network error, a 101 that is no
-  complete WebSocket upgrade (RFC 6455, section 4.1), anything the service wrote before the
-  request, a frame cut short or a frame the client cannot read, is no answer: the case is not
-  tried, and has no row. A frame answers only once all of it has arrived, and the bound covers the
-  whole attempt, the dial, the TLS handshake, each write and each read.
+  complete WebSocket upgrade (RFC 6455, section 4.1), an answer that is no HTTP status line or an
+  interim one, anything the service wrote before the request, whether or not it came with the
+  upgrade's answer, a frame cut short or a frame that breaks RFC 6455, section 5 (a close body
+  included), is no answer: the case is not tried, and has no row. A frame answers only once all of
+  it has arrived, whatever its length, and the bound covers the whole attempt, the name's
+  resolution, every address dialled, the TLS handshake, each write and each read.
 
 The client sends nothing else on the channel: it never answers the handshake, so the session
 carries no data, and it closes the connection as soon as it has its answer. It keeps the token in
@@ -421,10 +423,11 @@ SWITCHING = 101
 WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 HTTP_END = b"\r\n\r\n"
 HEAD_BYTES = 1 << 14
-# The opcodes of RFC 6455, section 5.2, and the most bytes the client reads past of a frame that
-# answers nothing.
+# The opcodes of RFC 6455, section 5.2, the most bytes of a control frame's payload (section 5.5)
+# and the close codes no peer may send (section 7.4.1).
 CONTINUATION, TEXT, BINARY, CLOSE, PING, PONG = 0x0, 0x1, 0x2, 0x8, 0x9, 0xA
-FRAME_BYTES = 1 << 20
+CONTROL_BYTES = 125
+UNSENT_CLOSES = frozenset({1004, 1005, 1006, 1015})
 # The schema version of the plugin's `OpenDataChannelInput` at the pinned release (E37).
 OPENING_SCHEMA = "1.0"
 # How often a rename over a file, or the removal of one, is tried while Windows refuses it because
@@ -898,15 +901,55 @@ class Unread(Exception):
     """What the service wrote on the channel that the client cannot read: no answer."""
 
 
+def resolved(host: str, port: int, seconds: float) -> list[Any]:
+    """The addresses of `host` on `port`, as the system resolves them within `seconds`: the
+    resolver takes no timeout of its own, so it runs on a thread the client stops waiting for."""
+    found: list[list[Any]] = []
+
+    def resolve() -> None:
+        with contextlib.suppress(OSError):
+            found.append(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
+
+    worker = threading.Thread(target=resolve, daemon=True)
+    worker.start()
+    worker.join(seconds)
+    if not found:
+        raise TimeoutError
+    return found[0]
+
+
 def dial(host: str, port: int, seconds: float) -> Any:
     """A TLS connection to `host` on `port`, its certificate checked for that name, within
-    `seconds`: the socket the client reads the channel on. Its TLS context writes no traffic key
-    anywhere, whatever `SSLKEYLOGFILE` the script was started with: those keys would read the
-    session's token off a capture of the channel (section 10)."""
+    `seconds`: the socket the client reads the channel on. The name's resolution, each address
+    tried in turn and the TLS handshake all share those seconds, whatever number of addresses the
+    name has. Its TLS context writes no traffic key anywhere, whatever `SSLKEYLOGFILE` the script
+    was started with: those keys would read the session's token off a capture of the channel
+    (section 10)."""
     deadline = time.monotonic() + seconds
-    connection = socket.create_connection((host, port), timeout=seconds)
+
+    def left() -> float:
+        rest = deadline - time.monotonic()
+        if rest <= 0:
+            raise TimeoutError
+        return rest
+
+    failure: OSError = TimeoutError()
+    connection: Any = None
+    for family, kind, protocol, _, address in resolved(host, port, left()):
+        connection = socket.socket(family, kind, protocol)
+        try:
+            connection.settimeout(left())
+            connection.connect(address)
+            break
+        except OSError as error:
+            connection.close()
+            connection, failure = None, error
+            if isinstance(error, TimeoutError) and deadline <= time.monotonic():
+                break
+    if connection is None:
+        raise failure
     try:
-        connection.settimeout(max(deadline - time.monotonic(), 0.001))
+        connection.settimeout(left())
         context = ssl.create_default_context()
         context.keylog_filename = None  # ty: ignore[invalid-assignment] - None turns key logging off; the stub reads str only
         return context.wrap_socket(connection, server_hostname=host)
@@ -987,6 +1030,27 @@ class Reader:
         taken, self.held = self.held[:size], self.held[size:]
         return taken
 
+    def skip(self, size: int) -> None:
+        """Read past `size` bytes, keeping none of them: a frame's payload of any length."""
+        while size:
+            if not self.held:
+                self._more()
+            taken = min(size, len(self.held))
+            self.held, size = self.held[taken:], size - taken
+
+    def waiting(self) -> bool:
+        """Whether the service has already written anything the client has not asked for: what
+        `held` keeps, or what a read that does not wait finds on the connection, decrypted or not
+        yet, or its end. A TLS record that holds no data, such as a session ticket, is none."""
+        if self.held:
+            return True
+        self.connection.setblocking(False)
+        try:
+            self.connection.recv(RELAY_BYTES)
+        except (ssl.SSLWantReadError, BlockingIOError):
+            return False
+        return True
+
     def head(self) -> bytes:
         """The answer to the upgrade, up to its empty line, of at most `HEAD_BYTES`."""
         while HTTP_END not in self.held:
@@ -1003,9 +1067,14 @@ def upgraded(head: bytes, key: str) -> bool:
     refused; `Unread` for a 101 the client cannot check, or an answer that is no HTTP."""
     status, *fields = head.decode("latin-1").split("\r\n")
     words = status.split(" ", 2)
-    if len(words) < 2 or not words[0].startswith("HTTP/") or not words[1].isdigit():
+    # A status line is the version and a status of three digits (RFC 9110, section 15); an interim
+    # answer, 1xx, other than the switch refuses nothing.
+    if len(words) < 2 or not re.fullmatch(r"HTTP/\d\.\d", words[0]) or not re.fullmatch(r"[1-5]\d\d", words[1]):
         raise Unread
-    if int(words[1]) != SWITCHING:
+    code = int(words[1])
+    if code != SWITCHING:
+        if code < 200:
+            raise Unread
         return False
     headers = {name.strip().lower(): value.strip() for name, _, value in (line.partition(":") for line in fields)}
     expected = base64.b64encode(hashlib.sha1((key + WEBSOCKET_GUID).encode()).digest()).decode()
@@ -1023,25 +1092,52 @@ def first_answer(reader: Reader) -> bool:
     """Read the service's frames until one answers: a data message, a binary frame, is an opening;
     a close frame before it, a refusal. A ping, a pong or a text message answers nothing and is
     read past, unanswered. A frame answers only once all of it has arrived: one cut short within
-    the bound is no answer. A frame the client cannot read is `Unread`."""
+    the bound is no answer, whatever its length. A frame the client cannot read, one that breaks
+    RFC 6455, section 5, is `Unread`: masked, with a reserved bit and no extension agreed, of an
+    unknown opcode, a control frame that is cut in fragments or longer than 125 bytes, a fragment
+    out of order, or a close whose body is no status code of section 7.4 and UTF-8 reason."""
+    fragmented = False
     while True:
         first, second = reader.exactly(2)
-        opcode, size = first & 0x0F, second & 0x7F
-        if second & 0x80:
-            raise Unread  # a server's frame is never masked (RFC 6455, section 5.1)
+        final, opcode, size = bool(first & 0x80), first & 0x0F, second & 0x7F
+        if second & 0x80 or first & 0x70:
+            raise Unread  # a server's frame is never masked (section 5.1), and no extension was agreed
         if opcode not in (CONTINUATION, TEXT, BINARY, CLOSE, PING, PONG):
             raise Unread
         if size == 126:
             (size,) = struct.unpack("!H", reader.exactly(2))
         elif size == 127:
             (size,) = struct.unpack("!Q", reader.exactly(8))
-        if size > FRAME_BYTES:
+            if size >> 63:
+                raise Unread
+        if opcode >= CLOSE:
+            if not final or size > CONTROL_BYTES:
+                raise Unread
+            body = reader.exactly(size)
+            if opcode == CLOSE:
+                return closed(body)
+            continue
+        if (opcode == CONTINUATION) != fragmented:
             raise Unread
-        reader.exactly(size)
+        reader.skip(size)
         if opcode == BINARY:
             return True
-        if opcode == CLOSE:
-            return False
+        fragmented = not final
+
+
+def closed(body: bytes) -> bool:
+    """A close frame's `body` read as a refusal: false, the channel did not open. `Unread` for a
+    body that is no status code a peer may send with a UTF-8 reason (RFC 6455, sections 5.5.1 and
+    7.4)."""
+    if not body:
+        return False
+    if len(body) < 2:
+        raise Unread
+    (code,) = struct.unpack("!H", body[:2])
+    if code < 1000 or code >= 5000 or code in UNSENT_CLOSES:
+        raise Unread
+    body[2:].decode()  # a reason that is no UTF-8 raises UnicodeError, no answer
+    return False
 
 
 def open_channel(
@@ -1084,9 +1180,10 @@ def open_channel(
         reader.send(upgrade.encode() + b"\r\n")
         if not upgraded(reader.head(), key):
             return False
-        if reader.held:
-            # The service wrote on the channel before it was asked anything: what follows the
-            # request could not be told from it, so the channel gives no answer.
+        if reader.waiting():
+            # The service wrote on the channel before it was asked anything, whether or not it
+            # came in the same read as the upgrade's answer: what follows the request could not be
+            # told from it, so the channel gives no answer.
             raise Unread
         reader.send(masked_frame(TEXT, opening_request(token, version)))
         return first_answer(reader)
