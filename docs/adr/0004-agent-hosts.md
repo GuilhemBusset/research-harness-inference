@@ -86,6 +86,11 @@ The agent hosts design is accepted as the basis of the subsystem.
    SSH, is not on offer: choosing it opens a new design round. The date that the AWS Health notice
    on the signed data channel gives is recorded with this decision. The owner reads it in the
    account's Health dashboard (section 8.6, step 3); no source read for the design gives it.
+
+   > Superseded on 2026-12-11: decision 14 is settled as the hand-off of one session, with the
+   > connect role as its fallback. Section 6.2 of the hosts design states the form, and section 12
+   > what S13 must show.
+
 6. **The system design is amended** in the eleven places that section 8.7 lists. The sections
    named first in each are the system design's.
    1. Sections 0, 5.6 and 6.2, and decision 13. "Nothing runs outside a session", "no student's
@@ -154,6 +159,11 @@ The agent hosts design is accepted as the basis of the subsystem.
 - No issue of phase H1 that depends on access is written before S13 has passed (section 12). If
   form 1 fails and form 2 passes, decision 14 is the owner's. If neither passes, access gets a new
   design round first.
+
+  > Superseded on 2026-12-11: decision 14 is settled (section 6.2 of the hosts design). Access
+  > issues of phase H1 still wait for S13 to pass, under the rows of section 12; if it fails,
+  > access gets a new design round first.
+
 - The amendments of point 6 are made in the system design's text by a separate issue. Until it
   lands, they are written here and in section 8.7 of the hosts design, and the system design
   reads as it did.
