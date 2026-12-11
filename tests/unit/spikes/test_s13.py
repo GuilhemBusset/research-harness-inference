@@ -441,6 +441,17 @@ sys.exit(s13_hand_off.main(sys.argv[1:], session=test_s13.Account(), platform=pl
 """
 
 
+# The run's clock of each world, by its folder of state: what the stand-ins of the test's process
+# read the time by (`Clock`).
+CLOCKS: dict[str, Clock] = {}
+
+
+def moment() -> float | None:
+    """The time by the run's clock of the world, None when the world has none."""
+    clock = CLOCKS.get(json.loads(os.environ[WORLD])["state"])
+    return None if clock is None else clock.now
+
+
 def seen(by: str, **what: Any) -> None:
     """Append to the log what a stand-in of the SDK saw in the proxy's process, with the digest of
     the known-hosts file as it is then."""
@@ -556,7 +567,7 @@ class Sessions(Ssm):
     def terminate_session(self, *, SessionId: str) -> dict[str, Any]:
         if self.role:
             answered("allowed:ssm:TerminateSession", self.keys, session=digest(SessionId))
-        seen("end", session=digest(SessionId))
+        seen("end", session=digest(SessionId), at=moment())
         return {"SessionId": SessionId}
 
     def send_command(self, **asked: Any) -> dict[str, Any]:
@@ -697,9 +708,8 @@ class StandInChannel:
         address = f"wss://{self.headers['host']}{self.head.split()[1]}"
         signature = self.headers.get("authorization", "")
         query = parse_qs(urlsplit(address).query)
-        opened = self.answer in ("data", "split_connection") or (
-            self.answer is None and serves(address, self.headers, request["TokenValue"])
-        )
+        served = serves(address, self.headers, request["TokenValue"]) if self.answer is None else None
+        opened = self.answer in ("data", "split_connection") or served is True
         seen(
             "channel",
             opcode=first & 0x0F,
@@ -745,7 +755,7 @@ class StandInChannel:
         elif opened:
             # The agent's handshake request is binary; the close after it is too late to matter.
             self.out += frame(s13_hand_off.PING) + frame(s13_hand_off.BINARY, b"handshake") + frame(s13_hand_off.CLOSE)
-        elif self.answer in (None, "closed"):
+        elif self.answer == "closed" or (self.answer is None and served is False):
             self.out += frame(s13_hand_off.TEXT, b"{}") + frame(s13_hand_off.CLOSE)
 
     def recv(self, most: int) -> bytes:
@@ -760,12 +770,16 @@ class StandInChannel:
         seen("channel_closed", frames=self.frames, unsent=len(self.sent))
 
 
-def serves(address: str, headers: dict[str, str], token: str) -> bool:
+def serves(address: str, headers: dict[str, str], token: str) -> bool | None:
     """Whether the service opens a data channel, by the stand-in plugin's rule (`opens` in
     `STAND_IN`): for a session `StartSession` answered with, with its own address, before any
     signature, and its own token, that was not ended; and, signed with a session's credentials,
     only for those that started it. A world `unchecked` asks only for the session's own token, of
-    a session not ended: neither the address nor who signed is checked."""
+    a session not ended: neither the address nor who signed is checked.
+
+    An ended session is opened as a live one for the world's `ended_opens` seconds after its end,
+    by the run's clock, gives no answer (None) for `ended_silent` seconds after those, and is
+    refused from then on: by default at once."""
     world = json.loads(os.environ[WORLD])
     signer = headers.get("x-amz-security-token")
     form = "session" if signer else "signed" if "&X-Amz-" in address else None
@@ -785,8 +799,14 @@ def serves(address: str, headers: dict[str, str], token: str) -> bool:
         for line in lines("start")
         if line.get("issued") and all(line["issued"][name] == given[name] for name in checked)
     ]
-    if not starters or given["SessionId"] in [line["session"] for line in lines("end")]:
+    if not starters:
         return False
+    ends = [line.get("at") for line in lines("end") if line["session"] == given["SessionId"]]
+    if ends:
+        now = moment()
+        since = float("inf") if ends[0] is None or now is None else now - ends[0]
+        if since >= world["ended_opens"]:
+            return None if since < world["ended_opens"] + world["ended_silent"] else False
     return world["unchecked"] or signer is None or digest(signer) == starters[0]
 
 
@@ -867,6 +887,10 @@ class World:
             # The stand-in channel's answer to the client's opening so many times before (`READINGS`),
             # or None for the service's own.
             "channel": [],
+            # The seconds after its end for which an ended session's token still opens it, and
+            # those after them for which the service gives it no answer (`serves`).
+            "ended_opens": 0,
+            "ended_silent": 0,
         }
         monkeypatch.setenv(WORLD, json.dumps(behaviour | changes))
         self.account = Account()
@@ -1144,12 +1168,15 @@ def test_the_session_reaches_the_plugin_in_its_environment_alone(
         assert not set(line["environment"].values()) & {digest(value) for value in parts + whole}
 
 
-# The cases that ask whether a session's data channel opens, each read after its control, and which
-# of the sessions `StartSession` answered with in the case gives the case its token: the last, or,
-# for the canary, the one before its control's.
+# The cases that ask once whether a session's data channel opens, each read after its control, and
+# which of the sessions `StartSession` answered with in the case gives the case its token: the
+# last, or, for the canary, the one before its control's. `opens_an_ended_session` asks it once at
+# each of its delays.
+ENDED = "opens_an_ended_session"
+UNTIL_REFUSED = "seconds_until_refused_after_session_end"
+DELAYS = [str(seconds) for seconds in s13_hand_off.ENDED_SECONDS]
 OPENINGS = {
     "token_opens_another_session": -1,
-    "opens_an_ended_session": -1,
     "opens_with_a_broken_signature": -2,
     "opens_a_session_it_did_not_start": -1,
 }
@@ -1258,7 +1285,113 @@ def test_a_case_whose_control_did_not_open_is_not_tried(
     assert f"{name}: {s13_hand_off.NOT_TRIED}" in capfd.readouterr().out.splitlines()
 
 
-@pytest.mark.parametrize("name", list(OPENINGS))
+@pytest.mark.parametrize("answer", list(READINGS))
+def test_an_ended_session_s_opening_is_read_from_the_channel_at_each_delay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], answer: str
+) -> None:
+    # At each delay the control opens, and the ended session's opening is answered as `answer`:
+    # a row at each delay, or, for no answer, none and `not tried` with the delay.
+    world = World(tmp_path, monkeypatch, channel=["data", answer] * len(DELAYS))
+    with cases_of(world) as tried:
+        tried.attempt(ENDED, tried.cases()[ENDED])
+    printed = capfd.readouterr().out.splitlines()
+    row = READINGS[answer]
+    assert values(tried.rows, ENDED, "access", "seconds") == (
+        {} if row is None else {("hand-off", seconds): row for seconds in DELAYS}
+    )
+    for seconds in DELAYS:
+        assert (f"{ENDED} hand-off {seconds}: {s13_hand_off.NOT_TRIED}" in printed) is (row is None)
+    assert values(tried.rows, UNTIL_REFUSED) == ({(): 0} if row is False else {})
+    assert len(world.log("dial")) == 2 * len(DELAYS)
+    assert not world.log(hosts_fixture.PLUGIN)
+
+
+@pytest.mark.parametrize("control", ["refused", "closed", "silent", "cut_data"])
+def test_a_delay_whose_control_did_not_open_is_not_tried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], control: str
+) -> None:
+    # Each delay's control is refused, or gives no answer: no ended session's token is given.
+    world = World(tmp_path, monkeypatch, channel=[control] * len(DELAYS))
+    with cases_of(world) as tried:
+        tried.attempt(ENDED, tried.cases()[ENDED])
+    printed = capfd.readouterr().out.splitlines()
+    assert len(world.log("dial")) == len(DELAYS)
+    assert not [row for row in tried.rows if row.name in (ENDED, UNTIL_REFUSED)]
+    assert [line for line in printed if line.startswith(ENDED)] == [
+        f"{ENDED} hand-off {seconds}: {s13_hand_off.NOT_TRIED}" for seconds in DELAYS
+    ]
+
+
+def test_a_delay_whose_session_was_not_ended_is_not_tried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    world = World(tmp_path, monkeypatch)
+    with cases_of(world) as tried:
+        monkeypatch.setattr(tried.run, "ended", lambda _session: False)
+        tried.attempt(ENDED, tried.cases()[ENDED])
+    printed = capfd.readouterr().out.splitlines()
+    assert not world.log("dial")
+    assert not [row for row in tried.rows if row.name in (ENDED, UNTIL_REFUSED)]
+    assert sum(line.endswith(f": {s13_hand_off.NOT_TRIED}") for line in printed) == len(DELAYS)
+
+
+def test_an_ended_session_s_token_is_tried_at_each_delay_after_its_control(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A service that opens an ended session's token for 20 seconds after its end, and refuses it
+    # after.
+    world = World(tmp_path, monkeypatch, ended_opens=20)
+    clock = Clock(world.state, [])
+    # By the run's clock, and by the digest of each session's token: when the case started each
+    # session, when the end of each one it ended returned, and when it asked for an address to be
+    # signed afresh.
+    started: dict[str, float] = {}
+    ended: dict[str, float] = {}
+    signed: dict[str, float] = {}
+    with cases_of(world, clock) as tried:
+        run = tried.run
+        open_session, end, afresh = run.open_session, run.ended, run.afresh
+
+        def opened(host: hosts_fixture.Host, **given: Any) -> dict[str, str]:
+            session = open_session(host, **given)
+            started[digest(session["TokenValue"])] = clock.now
+            return session
+
+        def ending(session: dict[str, str]) -> bool:
+            gone = end(session)
+            ended[digest(session["TokenValue"])] = clock.now
+            return gone
+
+        def signing(session: dict[str, str]) -> dict[str, str]:
+            signed[digest(session["TokenValue"])] = clock.now
+            return afresh(session)
+
+        monkeypatch.setattr(run, "open_session", opened)
+        monkeypatch.setattr(run, "ended", ending)
+        monkeypatch.setattr(run, "afresh", signing)
+        tried.attempt(ENDED, tried.cases()[ENDED])
+
+    # Each delay, in its order: its control's token, then the token of a session ended for that
+    # delay alone, its address signed afresh once. Twelve tokens, each given once, none to a plugin.
+    tokens = [line["token"] for line in world.log("channel")]
+    controls, given = tokens[::2], tokens[1::2]
+    assert len(tokens) == len(set(tokens)) == 2 * len(DELAYS)
+    assert list(ended) == list(signed) == given
+    assert set(started) == set(tokens)
+    assert not world.log(hosts_fixture.PLUGIN)
+    for seconds, control, token in zip(s13_hand_off.ENDED_SECONDS, controls, given, strict=True):
+        # The ended session's address signed, and its control started, once the delay had passed
+        # since its end returned.
+        assert signed[token] - ended[token] >= seconds
+        assert started[control] - ended[token] >= seconds
+    rows = values(tried.rows, ENDED, "access", "seconds")
+    assert rows == {("hand-off", seconds): int(seconds) < 20 for seconds in DELAYS}
+    assert [(row.value, row.unit, row.labels["access"]) for row in tried.rows if row.name == UNTIL_REFUSED] == [
+        (30, "s", "hand-off")
+    ]
+
+
+@pytest.mark.parametrize("name", [*OPENINGS, ENDED])
 def test_a_session_is_sent_only_to_a_host_the_plugin_trusts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
@@ -1840,6 +1973,7 @@ TABLE = [
     "connects",
     "token_opens_another_session",
     "opens_an_ended_session",
+    "seconds_until_refused_after_session_end",
     "refuses_a_wrong_host_key",
     "quiet_minutes",
     "quiet_connection_held_an_hour",
@@ -1861,7 +1995,7 @@ TABLE = [
     "closed_after_host_end",
 ]
 # The fallback's rows, besides its `connects`.
-FALLBACK = TABLE[10:16]
+FALLBACK = TABLE[11:17]
 # The calls made with the role's credentials outside what the fallback is for, in the table's order.
 CALLS = [
     *(f"starts_with_another_document:{document}" for document in OTHER_DOCUMENTS),
@@ -1874,6 +2008,7 @@ OWN_LABELS = {
     "idle_limit_minutes": set(),
     "connects": {"access", "credentials"},
     "token_opens_after_minutes": {"access", "minutes"},
+    "opens_an_ended_session": {"access", "seconds"},
     "starts_with_another_document": {"access", "document"},
     "allowed": {"access", "action"},
 }
@@ -1884,6 +2019,13 @@ DECIDED = {
     "refuses_a_wrong_host_key": True,
     "quiet_connection_held_an_hour": True,
 }
+
+
+def decided(rows: list[Any], name: str) -> bool | None:
+    """The value of a deciding row of the run `linux`, None when it has none: that of
+    `opens_an_ended_session` at 120 seconds."""
+    at = ("120",) if name == ENDED else ()
+    return values(rows, name, *(("seconds",) if at else ())).get(at)
 
 
 # The port of this machine's loopback the stand-in for a free port gives: nothing listens on it.
@@ -1909,6 +2051,7 @@ class Clock:
         self.now, self.state, self.hang_ups, self.tick = 0.0, state, hang_ups, tick
         self.holding: int | None = None
         self.since, self.limit = 0.0, None
+        CLOCKS[str(state)] = self
 
     def __call__(self) -> float:
         self.now += self.tick
@@ -2154,8 +2297,11 @@ def test_the_run_tries_the_cases_in_the_table_s_order(
         ("hand-off", "unrelated"): True,
         ("fallback", "session"): True,
     }
+    assert {name: decided(rows, name) for name in DECIDED} == DECIDED
+    # A service that refuses an ended session's token at once: false at each delay, from the first.
+    assert values(rows, ENDED, "seconds") == {(seconds,): False for seconds in DELAYS}
     for name, value in (
-        *DECIDED.items(),
+        (UNTIL_REFUSED, 0),
         ("quiet_minutes", 60.0),
         ("token_opens_while_in_use", True),
         ("first_connection_survives", True),
@@ -2182,6 +2328,7 @@ def test_the_run_tries_the_cases_in_the_table_s_order(
         "copy_megabytes_per_second": "MB/s",
         "quiet_minutes": "min",
         "seconds_until_closed_after_host_end": "s",
+        UNTIL_REFUSED: "s",
     }
 
     # Every session the hand-off started, by the proxy or by the script with the owner's
@@ -2218,44 +2365,46 @@ def test_the_run_tries_the_cases_in_the_table_s_order(
     assert (given["sts:AssumeRole"]["role"], given["sts:AssumeRole"]["seconds"]) == (digest(ROLE), 900)
 
     # Each case read from the channel was read by the script's own client, after its control:
-    # the two deciding token rows, the two minutes, the token in use, the canary and the
-    # fallback's session it did not start.
+    # the two deciding token rows, the ended session's at each of its six delays, the two minutes,
+    # the token in use, the canary and the fallback's session it did not start.
     channels = world.log("channel")
-    assert len(channels) == 14
+    assert len(channels) == 24
     issued = {line["issued"]["TokenValue"]: line for line in world.log("start") if line["issued"]}
     # `token_opens_another_session`: the first session's signed address, with its own token, then
     # with the second's.
     assert channels[0]["address"] == channels[1]["address"] and channels[0]["signature"]
     assert channels[0]["token"] != channels[1]["token"]
-    # `opens_an_ended_session`: a live session's, then one the script ended between the two.
+    # `opens_an_ended_session`, at each delay: a live session's, then one the script ended since
+    # the dial before.
     order = [line for line in log if line["by"] in ("end", "dial")]
     dials = [at for at, line in enumerate(order) if line["by"] == "dial"]
-    ended = {line["session"] for line in order[dials[2] + 1 : dials[3]]}
-    assert issued[channels[3]["token"]]["issued"]["SessionId"] in ended
-    before = {line["session"] for line in order[: dials[2]] if line["by"] == "end"}
-    assert issued[channels[2]["token"]]["issued"]["SessionId"] not in before
-    # Each token of those two rows and their controls is fresh: four, each given once, none of
+    for control in range(2, 14, 2):
+        ended = {line["session"] for line in order[dials[control - 1] + 1 : dials[control]]}
+        assert issued[channels[control + 1]["token"]]["issued"]["SessionId"] in ended
+        before = {line["session"] for line in order[: dials[control]] if line["by"] == "end"}
+        assert issued[channels[control]["token"]]["issued"]["SessionId"] not in before
+    # Each token of those two rows and their controls is fresh: fourteen, each given once, none of
     # them to a plugin, nor to the client elsewhere in the run.
-    tokens = [line["token"] for line in channels[:4]]
-    assert len(set(tokens)) == 4
+    tokens = [line["token"] for line in channels[:14]]
+    assert len(set(tokens)) == 14
     assert all(issued[token]["process"] == "script" for token in tokens)
-    elsewhere = {line["session"]["TokenValue"] for line in plugins} | {line["token"] for line in channels[4:]}
+    elsewhere = {line["session"]["TokenValue"] for line in plugins} | {line["token"] for line in channels[14:]}
     assert not set(tokens) & elsewhere
     # `token_opens_after_minutes`: each address signed once, once its 2 or 10 minutes had passed
     # since its session started, and given at once with its token.
-    for at, seconds in ((5, 120), (7, 600)):
+    for at, seconds in ((15, 120), (17, 600)):
         ((moment, address),) = [(moment, address) for moment, address, made in signatures if made == channels[at]["address"]]
         assert moment - starts[address] >= seconds
         assert [made for _, signed_address, made in signatures if signed_address == address] == [channels[at]["address"]]
         assert issued[channels[at]["token"]]["issued"]["StreamUrl"] == address
     # `token_opens_while_in_use`: the token of the held connection's session, whose plugin had it.
-    assert [line["session"]["TokenValue"] for line in plugins].count(channels[9]["token"]) == 1
+    assert [line["session"]["TokenValue"] for line in plugins].count(channels[19]["token"]) == 1
     # The fallback's session it did not start: the owner's, opened with the role's credentials,
     # after a session the role started, opened alike.
-    assert issued[channels[13]["token"]]["keys"] == OWNED
-    assert issued[channels[12]["token"]]["starter"] == digest(ASSUMED["SessionToken"])
-    assert {line["signed_by"] for line in channels[12:]} == {digest(ASSUMED["SessionToken"])}
-    assert {line["signed_by"] for line in channels[:12]} == {None}
+    assert issued[channels[23]["token"]]["keys"] == OWNED
+    assert issued[channels[22]["token"]]["starter"] == digest(ASSUMED["SessionToken"])
+    assert {line["signed_by"] for line in channels[22:]} == {digest(ASSUMED["SessionToken"])}
+    assert {line["signed_by"] for line in channels[:22]} == {None}
 
     # Every session the script started itself, those a call of the role's was allowed to start
     # too, was ended.
@@ -2331,8 +2480,7 @@ def test_no_recorded_row_changes_the_verdict(
     rows = taken.run.rows
 
     assert (taken.status, taken.run.run, taken.run.verdict, taken.run.reason) == (0, "linux", "pass", None)
-    for name, value in DECIDED.items():
-        assert values(rows, name) == {(): value}, name
+    assert {name: decided(rows, name) for name in DECIDED} == DECIDED
     for name, value in (
         ("opens_with_a_broken_signature", True),
         ("token_opens_while_in_use", True),
@@ -2358,18 +2506,15 @@ def test_no_recorded_row_changes_the_verdict(
 
 
 @pytest.mark.parametrize(
-    ("changes", "verdict", "decided"),
+    ("changes", "verdict", "changed"),
     [
         # A token opens another session, the first's own token, its control, having opened it.
         ({"channel": ["data", "data"]}, "fail", {"token_opens_another_session": True}),
-        # An ended session's token opens it, a live session's, its control, having opened.
-        ({"channel": [None, None, "data", "data"]}, "fail", {"opens_an_ended_session": True}),
         # A wrong host key is accepted.
         ({"checks": False}, "fail", {"refuses_a_wrong_host_key": False}),
         # The control of a token row was refused, or gave no answer: that row is not tried, and
         # the run is pending.
         ({"channel": ["refused"]}, "pending", {"token_opens_another_session": None}),
-        ({"channel": [None, None, "silent"]}, "pending", {"opens_an_ended_session": None}),
     ],
 )
 def test_the_run_linux_s_verdict(
@@ -2378,7 +2523,7 @@ def test_the_run_linux_s_verdict(
     take: Callable[..., Taken],
     changes: dict[str, Any],
     verdict: str,
-    decided: dict[str, bool | None],
+    changed: dict[str, bool | None],
 ) -> None:
     world = World(tmp_path, monkeypatch, **changes)
     taken = take(world, Clock(world.state, [None, None, 45.0]))
@@ -2389,9 +2534,55 @@ def test_the_run_linux_s_verdict(
         s13_hand_off.NOT_MEASURED if verdict == "pending" else None,
     )
     assert values(taken.run.rows, "connects", "access", "credentials")[("hand-off", "none")] is True
-    for name, value in (DECIDED | decided).items():
-        assert values(taken.run.rows, name) == ({} if value is None else {(): value}), name
+    for name, value in (DECIDED | changed).items():
+        assert decided(taken.run.rows, name) is value, name
         assert (f"{name}: {s13_hand_off.NOT_TRIED}" in printed) is (value is None)
+
+
+@pytest.mark.parametrize(
+    ("changes", "verdict", "opened", "refused"),
+    [
+        # An ended session's token opens for 20 seconds after its end, and is refused after.
+        ({"ended_opens": 20}, "pass", {"0": True, "15": True, "30": False, "60": False, "90": False, "120": False}, 30),
+        # As the probe outside the script saw it: opened at 0 and 15 seconds, no answer at 30 and
+        # 60, refused from 90.
+        ({"ended_opens": 16, "ended_silent": 74}, "pass", {"0": True, "15": True, "90": False, "120": False}, 90),
+        # It still opens at 120 seconds, while that delay's control opened.
+        ({"ended_opens": 200}, "fail", dict.fromkeys(DELAYS, True), None),
+        # The control at 120 seconds gives no answer: before it, the two dials of
+        # `token_opens_another_session`, then a control and an opening at each earlier delay.
+        ({"channel": [None] * 12 + ["silent"]}, "pending", dict.fromkeys(DELAYS[:-1], False), 0),
+    ],
+)
+def test_an_ended_session_s_token_decides_at_120_seconds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    take: Callable[..., Taken],
+    changes: dict[str, Any],
+    verdict: str,
+    opened: dict[str, bool],
+    refused: int | None,
+) -> None:
+    world = World(tmp_path, monkeypatch, **changes)
+    taken = take(world, Clock(world.state, [None, None, 45.0]))
+    printed = own_lines(taken)
+    rows = taken.run.rows
+    assert (taken.status, taken.run.verdict) == (0 if verdict == "pass" else 1, verdict)
+    assert {name: decided(rows, name) for name in DECIDED} == DECIDED | {ENDED: opened.get("120")}
+    assert values(rows, ENDED, "seconds") == {(seconds,): value for seconds, value in opened.items()}
+    for seconds in DELAYS:
+        assert (f"{ENDED} hand-off {seconds}: {s13_hand_off.NOT_TRIED}" in printed) is (seconds not in opened)
+    assert values(rows, UNTIL_REFUSED) == ({} if refused is None else {(): refused})
+
+
+def test_the_seconds_until_an_ended_session_s_token_is_refused() -> None:
+    refused_from = s13_hand_off.refused_from
+    assert refused_from({0: True, 15: True, 30: False, 60: False, 90: False, 120: False}) == 30
+    # A delay with no row is skipped; a refusal before an opening is not the window's end.
+    assert refused_from({0: False, 15: True, 90: False, 120: False}) == 90
+    assert refused_from(dict.fromkeys((0, 15, 30), False)) == 0
+    assert refused_from({0: True, 15: False, 120: True}) is None
+    assert refused_from({}) is None
 
 
 def test_the_verdict_reads_the_deciding_rows_alone() -> None:
@@ -2401,7 +2592,7 @@ def test_the_verdict_reads_the_deciding_rows_alone() -> None:
         Row("connects", True, labels=hand_off | {"credentials": "unrelated"}),
         Row("refuses_a_wrong_host_key", True, labels=hand_off),
         Row("token_opens_another_session", False, labels=hand_off),
-        Row("opens_an_ended_session", False, labels=hand_off),
+        Row("opens_an_ended_session", False, labels=hand_off | {"seconds": "120"}),
         Row("quiet_connection_held_an_hour", True, labels=hand_off),
     ]
     # Recorded rows, each as far from what section 6.2 expects as it can be: none weighs.
@@ -2412,6 +2603,8 @@ def test_the_verdict_reads_the_deciding_rows_alone() -> None:
         Row("token_opens_while_in_use", True, labels=hand_off),
         Row("first_connection_survives", False, labels=hand_off),
         Row("token_opens_after_minutes", True, labels=hand_off | {"minutes": "10"}),
+        Row("opens_an_ended_session", True, labels=hand_off | {"seconds": "90"}),
+        Row("seconds_until_refused_after_session_end", 0, "s", labels=hand_off),
         Row("starts_with_another_document", True, labels={"access": "fallback", "document": "default-shell"}),
         Row("opens_a_session_it_did_not_start", True, labels={"access": "fallback"}),
         Row("allowed", True, labels={"access": "fallback", "action": "ec2:DescribeInstances"}),
