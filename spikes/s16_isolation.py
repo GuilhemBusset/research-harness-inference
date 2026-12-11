@@ -762,7 +762,10 @@ def _upgrade_status(header: bytes | None, sent: Mapping[str, str]) -> int:
         # fails the handshake, and the channel is not opened (RFC 6455, section 11.3.3).
         all(names.count(name) <= 1 for name in HANDSHAKE_HEADERS)
         and fields.get("upgrade", "").lower() == "websocket"
-        and "upgrade" in (token.strip().lower() for token in connection.split(","))
+        # Each element of the list is a token with optional whitespace, spaces and tabs only, around
+        # it (RFC 9110, sections 5.6.1 and 5.6.3): any other byte, a no-break space among them, is
+        # no part of the Upgrade token.
+        and "upgrade" in (token.strip(" \t").lower() for token in connection.split(",") if token.isascii())
         and fields.get("sec-websocket-accept") == accept
         # The client offered no subprotocol and no extension, so a selected one is unsolicited: the
         # handshake fails and the channel is not opened (RFC 6455, section 4.1).

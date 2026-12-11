@@ -1217,6 +1217,18 @@ HANDSHAKES: list[tuple[Callable[[str], bytes], bool | None]] = [
         None,
     ),
     (lambda _: b"", None),
+    # A Connection option whose only whitespace around Upgrade is not a space or a tab (a no-break
+    # space) holds no Upgrade token (RFC 9110, section 5.6.3): the answer is no handshake.
+    *(
+        (
+            lambda key, after=after: (
+                _handshake(key).replace(b"Connection: Upgrade\r\n", b"Connection: Upgrade" + after + b"\r\n")
+                + ACK_FRAME
+            ),
+            None,
+        )
+        for after in (b"\xa0", b"\x85")
+    ),
     # A status line or a field line out of the syntax of RFC 9112 (sections 4 and 5.1) is no
     # handshake, whatever follows it: an HTTP version that is not a digit, a dot and a digit, a
     # status that is not three digits, or whitespace before a field's colon.
