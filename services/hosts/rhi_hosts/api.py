@@ -1,5 +1,5 @@
-"""The hosts API: a student's key, a launch, and a host read while it starts (agent hosts, sections
-5.1, 5.3, 6.3 and 6.6).
+"""The hosts API: a student's key, a launch, a host read while it starts, the list, a moved end, an
+end now, and a host's own end (agent hosts, sections 4.3, 5.1, 5.3, 5.6, 6.3 and 6.6).
 
 **Who is asking.** Every request is authenticated in this order, each step costing more than the
 one before it:
@@ -15,10 +15,10 @@ one before it:
    is refused before the route is looked up, and so before any read of the hosts table.
 
 Each refusal is `invalid_key`, which never says which step failed. A request the route table
-(`rhi_hosts.routes`) does not hold is then `not_found`.
+(`rhi_hosts.routes`) does not hold is then `not_found`, and so is a student's key on
+`GET /hosts/self`: a student has no host named `self`.
 
-**What is served.** The launch and the read; list, set, rm and the host's own end answer
-`not_found` until they are built.
+**What is served.** The launch, the read, the list, `set`, `rm` and the host's own end.
 
 A launch takes a JSON object of `launch_id` and, optionally, `name`, `size` (`small` when absent)
 and `lifetime_minutes`, a whole number above zero; any other body is `request_refused` before any
@@ -44,6 +44,24 @@ host issuer for one enrolment attempt, without waiting for it. Neither failing c
 an error of the service, or a timeout or a lost connection; an error the SDK raises before it sends
 anything is not caught.
 
+The list answers `{"hosts": [...]}`: every row of the student, read with one consistent query of
+the student's partition, sorted by name, each in the form of a read; an empty list for none. The
+host's own end answers a host's key with `name`, `ends_at` and `latest_end` of the row of the key's
+student whose launch ID is the key's, read the same way, or `not_found` when no row has it.
+
+`set` takes a JSON object of `launch_id` and either `lifetime_minutes`, a whole number above zero,
+or `max` true; `rm` an object of `launch_id` alone. Any other body is `request_refused` before any
+read. The row of that name is read consistently; none, or one of another launch ID, is `not_found`,
+so that a command meant for a host that has gone cannot end a new host of that name. The rule
+(`rhi_common.hosts.moved` or `removed`) is applied: its refusal is the answer, an `rm` of a host
+that is ending or whose end has passed writes nothing and answers the host as it stands, and a
+change is written, its end and its version, on the conditions the rule names. A write whose
+condition failed, because another writer changed the row in between, reads the row again and
+applies the rule again, at most `CHANGE_ATTEMPTS` times, then `busy`. Neither terminates anything:
+after a write that landed, the API asks the sweeper for a run, asynchronously, with an event it does
+not read; an invocation that fails changes nothing in the answer, since the sweeper runs every
+minute anyway.
+
 **The answers.** Every answer is JSON, with `Cache-Control: no-store`, its headers in the event's
 form: `multiValueHeaders`, each a list of one value, for an event that carries them, else `headers`. A host is the object of
 `name`, `size`, `state`, `launch_id`, `created_at`, `ends_at`, `latest_end` and, once known,
@@ -57,7 +75,9 @@ any other error is not caught, so that the function's errors count it.
 request with (its write landed, or its outcome was unknown and the row read again names it) writes
 one JSON line to the function's log; two requests of one launch racing under the same client token
 may both write it, so that a placement is logged at least once: `act`, `alias`, `name`, `size`, `instance_id`, `private_address` and `time`, and no
-other field: no key, no hash, no launch ID, no GitHub ID, no text from AWS.
+other field: no key, no hash, no launch ID, no GitHub ID, no text from AWS. A `set` or an `rm`
+that wrote writes one line of the same form, its `act` `set` or `rm`, `instance_id` and
+`private_address` only when the row names them.
 """
 
 from __future__ import annotations
@@ -77,10 +97,10 @@ from botocore.exceptions import ClientError, HTTPClientError
 from botocore.exceptions import ConnectionError as SdkConnectionError
 
 from rhi_common.host_causes import HostCause, render
-from rhi_common.host_records import HostRow, HostState, host_row_key
+from rhi_common.host_records import PARTITION, STUDENT_PREFIX, HostRow, HostState, ItemKind, host_row_key, item_kind
 from rhi_common.host_requests import HostAction, HostRequest, to_event
 from rhi_common.host_settings import SIZE_NAMES, HostSettings
-from rhi_common.hosts import HostRefusal, is_launch_id, is_name
+from rhi_common.hosts import Change, HostRefusal, is_launch_id, is_name, moved, removed
 from rhi_common.keys import is_valid_key, key_hash
 from rhi_common.records import RecordError
 from rhi_common.students import KeyKind, StudentKey, generation_key, generation_of
@@ -93,6 +113,9 @@ type Answer = dict[str, Any]
 # The members of a launch's body; `launch_id` is the only one it must have.
 LAUNCH_MEMBERS = frozenset({"launch_id", "name", "size", "lifetime_minutes"})
 DEFAULT_SIZE = "small"
+# How many times a `set` or an `rm` reads the row and applies its rule when its write's condition
+# fails because the row changed in between, before it answers `busy`.
+CHANGE_ATTEMPTS = 5
 
 # The error codes of the AWS SDK that say a call was throttled: DynamoDB's and Lambda's.
 THROTTLED = frozenset(
@@ -302,6 +325,32 @@ def launch_request(event: Mapping[str, Any]) -> LaunchRequest:
 
 
 @dataclass(frozen=True)
+class ChangeRequest:
+    """The body of a `set` or an `rm`: the launch ID and, for a `set`, a length or the latest end."""
+
+    launch_id: str
+    minutes: int | None = None
+    latest: bool = False
+
+
+def change_request(act: Act, event: Mapping[str, Any]) -> ChangeRequest:
+    """The change the body of a `set` or an `rm` asks; `request_refused` for any other body."""
+    request = _body(event)
+    if not isinstance(request, dict) or not is_launch_id(request.get("launch_id")):
+        raise HostRefusal(HostCause.REQUEST_REFUSED)
+    launch_id = str(request["launch_id"])
+    members = set(request)
+    if act is Act.RM and members == {"launch_id"}:
+        return ChangeRequest(launch_id)
+    if act is Act.SET and members == {"launch_id", "max"} and request["max"] is True:
+        return ChangeRequest(launch_id, latest=True)
+    minutes = request.get("lifetime_minutes")
+    if act is Act.SET and members == {"launch_id", "lifetime_minutes"} and type(minutes) is int and minutes > 0:
+        return ChangeRequest(launch_id, minutes=minutes)
+    raise HostRefusal(HostCause.REQUEST_REFUSED)
+
+
+@dataclass(frozen=True)
 class HostsApi:
     """The hosts API, with what its environment gives it.
 
@@ -370,12 +419,19 @@ class HostsApi:
         if found is None:
             return self.error(HostCause.NOT_FOUND), None
         route, name = found
-        if student.kind is not KeyKind.HOST and route.host_key_opens:
-            return self.error(HostCause.INVALID_KEY), None
+        if route.act is Act.SELF:
+            # A student has no host named `self`.
+            if student.kind is not KeyKind.HOST:
+                return self.error(HostCause.NOT_FOUND), None
+            return self._self(student), None
         if route.act is Act.LAUNCH:
             return self._launch(student, event)
+        if route.act is Act.LIST:
+            return self._list(student), None
         if route.act is Act.READ and name is not None:
             return self._read(student, name), None
+        if route.act in (Act.SET, Act.RM) and name is not None:
+            return self._change(student, route.act, name, event), None
         return self.error(HostCause.NOT_FOUND), None
 
     def _student(self, event: Mapping[str, Any]) -> StudentKey | None:
@@ -503,3 +559,107 @@ class HostsApi:
             )
         except (ClientError, *TRANSPORT):
             return
+
+    def _rows(self, github_id: int) -> list[HostRow]:
+        """Every row of the student, read with one consistent query of the student's partition."""
+        rows: list[HostRow] = []
+        query: dict[str, Any] = {
+            "KeyConditionExpression": "#partition = :partition",
+            "ExpressionAttributeNames": {"#partition": PARTITION},
+            "ExpressionAttributeValues": {":partition": f"{STUDENT_PREFIX}{github_id}"},
+            "ConsistentRead": True,
+        }
+        while True:
+            page = self.hosts.query(**query)
+            rows.extend(
+                HostRow.from_item(item) for item in page.get("Items", []) if item_kind(item) is ItemKind.HOST_ROW
+            )
+            if "LastEvaluatedKey" not in page:
+                return rows
+            query["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+    def _list(self, student: StudentKey) -> Answer:
+        rows = sorted(self._rows(student.github_id), key=lambda row: row.name)
+        return _answer(200, {"hosts": [host_body(row) for row in rows]})
+
+    def _self(self, student: StudentKey) -> Answer:
+        """The host's own end: the row of the key's student whose launch ID is the key's."""
+        for row in self._rows(student.github_id):
+            if student.launch_id is not None and row.launch_id == student.launch_id:
+                return _answer(200, {"name": row.name, "ends_at": row.ends_at, "latest_end": row.latest_end})
+        return self.error(HostCause.NOT_FOUND)
+
+    def _change(self, student: StudentKey, act: Act, name: str, event: Mapping[str, Any]) -> Answer:
+        """A `set` or an `rm`: the row read, the rule applied, and the change written on the
+        conditions it names; a write whose condition failed reads the row again, at most
+        `CHANGE_ATTEMPTS` times, then `busy`."""
+        try:
+            request = change_request(act, event)
+            for _ in range(CHANGE_ATTEMPTS):
+                item = self.hosts.get_item(Key=host_row_key(student.github_id, name), ConsistentRead=True).get("Item")
+                row = None if item is None else HostRow.from_item(item)
+                if row is None or row.launch_id != request.launch_id:
+                    raise HostRefusal(HostCause.NOT_FOUND)
+                now = int(self.clock())
+                if act is Act.SET:
+                    change = moved(row, now, self.settings, minutes=request.minutes, latest=request.latest)
+                else:
+                    change = removed(row, now)
+                if change is None:
+                    # Ending, or its end has passed: nothing to write, the host as it stands.
+                    return _answer(200, host_body(row))
+                if self._write(change):
+                    self._log_change(act, change.row)
+                    self._ask_sweeper()
+                    return _answer(200, host_body(change.row))
+            raise HostRefusal(HostCause.BUSY)
+        except HostRefusal as refusal:
+            return self.error(refusal.cause)
+
+    def _write(self, change: Change) -> bool:
+        """Writes the change's end on the conditions it names; `False` when one failed."""
+        condition = "#launch = :launch AND #state = :state AND #version = :version"
+        values: dict[str, object] = {
+            ":end": change.row.ends_at,
+            ":next": change.row.version,
+            ":launch": change.launch_id,
+            ":state": change.state.value,
+            ":version": change.version,
+        }
+        names = {"#end": "ends_at", "#version": "version", "#launch": "launch_id", "#state": "state"}
+        if change.ends_after is not None:
+            condition += " AND #end > :after"
+            values[":after"] = change.ends_after
+        if change.new_end_not_after is not None:
+            condition += " AND #latest >= :end"
+            names["#latest"] = "latest_end"
+        try:
+            self.hosts.update_item(
+                Key=change.row.key(),
+                UpdateExpression="SET #end = :end, #version = :next",
+                ConditionExpression=condition,
+                ExpressionAttributeNames=names,
+                ExpressionAttributeValues=values,
+            )
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise
+        return True
+
+    def _ask_sweeper(self) -> None:
+        """Asks the sweeper for a run, without waiting for it; an invocation that fails is left for
+        its next scheduled run."""
+        try:
+            self.functions.invoke(FunctionName=self.sweeper_function, InvocationType="Event", Payload=b"{}")
+        except (ClientError, *TRANSPORT):
+            return
+
+    def _log_change(self, act: Act, row: HostRow) -> None:
+        line: dict[str, object] = {"act": act.value, "alias": row.alias, "name": row.name, "size": row.size}
+        if row.instance_id is not None:
+            line["instance_id"] = row.instance_id
+        if row.private_address is not None:
+            line["private_address"] = row.private_address
+        line["time"] = int(self.clock())
+        self.log(json.dumps(line))

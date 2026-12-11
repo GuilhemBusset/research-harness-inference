@@ -229,8 +229,10 @@ class World:
         kind: KeyKind = KeyKind.STUDENT,
         revoked: bool = False,
         expires_at: int = NOW + 86_400,
+        launch: str | None = None,
     ) -> str:
-        """A key stored in the keys table: a student's, or a host's with a launch ID."""
+        """A key stored in the keys table: a student's, or a host's with a launch ID (`launch`, or
+        a new one)."""
         key = generate_key()
         stored = StudentKey(
             key_hash=key_hash(key),
@@ -242,7 +244,7 @@ class World:
             revoked_at=NOW - 10 if revoked else None,
             concurrency_limit=3,
             kind=kind,
-            launch_id=launch_id() if kind is KeyKind.HOST else None,
+            launch_id=(launch or launch_id()) if kind is KeyKind.HOST else None,
         )
         self.keys.put_item(Item=stored.to_item())
         return key
