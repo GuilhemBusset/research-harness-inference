@@ -2,18 +2,25 @@
 # reason. The file's tables hold only what cdk-nag and the wildcard check read, so the inventory
 # is written here as comments.
 #
-# The connect role of spike S13, trusted by the deploying account and no other
-# (tests/policy/test_trust.py), under the IAM path /rhi/hosts-connect/, with a maximum session
-# duration of one hour and no AWS managed policy. In its one policy, three statements:
-# - ssm:StartSession on instance/* of the deploying account and region, under two conditions: the
+# The connect role, the fallback of the agent hosts design's section 6.2: built in the fixture,
+# measured by spike S13 and given to no student unless a decision of its own takes it. It is
+# trusted by the deploying account and no other (tests/policy/test_trust.py), under the IAM path
+# /rhi/hosts-connect/, with a maximum session duration of one hour and no AWS managed policy. In
+# its one policy, three statements:
+# - ssm:StartSession on instance/* of the deploying account and region, under one condition: the
 #   instance carries the tag rhi-host, whatever its value (Null on ssm:resourceTag/rhi-host is
-#   false), and ssm:SessionDocumentAccessCheck is true, under Bool, which a request that carries
-#   no such key does not meet, so that a session that names no document, and so the default shell,
-#   is refused (evidence E37).
+#   false). No condition on ssm:SessionDocumentAccessCheck is written, as AWS's current SSH page
+#   writes none: under Bool every session of S13's run linux was refused, which suggests that the
+#   request carries no such key, and BoolIfExists, which holds wherever the key is absent, would
+#   add nothing. A session that names no document stays refused while no policy in effect names
+#   SSM-SessionManagerRunShell, which neither the role nor S13's session policy names (evidence
+#   E37).
 # - ssm:StartSession on two documents, each by its ARN, and no other: AWS's AWS-StartSSHSession of
 #   the deploying region, whose ARN holds no account, and the stack's rhi-host-ssh, whose port is
 #   fixed. IAM reads a condition on each resource a call names, and a document carries no host's
-#   tag, so the instances and the documents are two statements.
+#   tag, so the instances and the documents are two statements. The fixture's role keeps AWS's
+#   document so that S13 can compare the two; the fallback as phase H1 would build it names the
+#   stack's document alone.
 # - ssmmessages:OpenDataChannel on session/* of the deploying account and region, under the
 #   condition AWS's sample policies give for a caller's own sessions: the session's tag
 #   aws:ssmmessages:session-id equals ${aws:userid}, the caller's user ID (evidence E37).
@@ -26,5 +33,5 @@
 # and are refused everything else, is seen only in an account: spike S13 records it.
 
 [nag]
-"AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ec2:<AWS::Region>:<AWS::AccountId>:instance/*]" = "A host's instance ID is chosen by EC2 when a student launches it, so the statement names the instances of the deploying account and region by pattern, and holds only for an instance that carries the tag rhi-host and only for a session that names a document the role may use."
+"AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ec2:<AWS::Region>:<AWS::AccountId>:instance/*]" = "A host's instance ID is chosen by EC2 when a student launches it, so the statement names the instances of the deploying account and region by pattern, and holds only for an instance that carries the tag rhi-host."
 "AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ssm:<AWS::Region>:<AWS::AccountId>:session/*]" = "A session's ID is chosen by Session Manager when the session starts, so the statement names the sessions of the deploying account and region by pattern, and holds only for a session the caller itself started, by the tag AWS's sample policies give."
