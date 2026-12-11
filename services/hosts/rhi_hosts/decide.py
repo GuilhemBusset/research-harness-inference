@@ -35,7 +35,8 @@ An `ending` row whose instance EC2 does not list is deleted only at a complete r
 carries its launch ID and that no other row names: each of them can end it, and none is terminated
 for want of a row. Only when the first launched of them is written to a `launching` row are the
 others named by no row. An instance any row names is never terminated for want of a row, whatever
-the order of the rows.
+the order of the rows. An instance that carries a row's launch ID and that another row names is
+not that row's to act on, and still a sighting of its launch: the row's instance is not absent.
 
 **One end, one reason.** Only a `launching` or `ready` row is ended, with the first reason of
 `EndReason`'s order, and gets no other rule of a row in that run. The rules of an instance hold
@@ -331,6 +332,12 @@ def decide(inputs: Inputs) -> Decision:
             return (listed[row.instance_id],) if row.instance_id in listed else ()
         return tuple(each for each in by_launch.get(row.launch_id, []) if each.instance_id not in written)
 
+    def sighted(row: HostRow) -> tuple[Instance, ...]:
+        """What a complete read lists of the row's launch: its instance, or any that carries its launch ID."""
+        if row.instance_id is not None:
+            return instances_of(row)
+        return tuple(by_launch.get(row.launch_id, []))
+
     ends: list[End] = []
     writes: list[InstanceWrite] = []
     enrolments: list[HostRequest] = []
@@ -346,9 +353,10 @@ def decide(inputs: Inputs) -> Decision:
 
     for row in inputs.rows:
         instances = instances_of(row)
+        seen = sighted(row)
         claimed = {instance.instance_id for instance in instances}
         # A sighting clears the row's mark, whatever else the run does to the row.
-        if row.unseen_since is not None and instances:
+        if row.unseen_since is not None and seen:
             marks_cleared.append(_mark(row, None))
         # The four reasons to end, for a row not already ending; an ended row gets no other rule.
         if row.state is not HostState.ENDING:
@@ -379,7 +387,7 @@ def decide(inputs: Inputs) -> Decision:
                             first.zone,
                         )
                     )
-            elif reads.instances:
+            elif reads.instances and not seen:
                 if row.unseen_since is None:
                     marks_set.append(_mark(row, now))
                 elif now > row.unseen_since:
@@ -391,11 +399,9 @@ def decide(inputs: Inputs) -> Decision:
             for instance in instances:
                 if instance.state not in GONE:
                     terminations.setdefault(instance.instance_id, TerminationReason.ENDING)
-            if instances:
+            if seen:
                 # A row that names no instance knows it has every one only from a complete read.
-                gone = all(each.state in GONE for each in instances) and (
-                    row.instance_id is not None or reads.instances
-                )
+                gone = all(each.state in GONE for each in seen) and (row.instance_id is not None or reads.instances)
             else:
                 # An absence counts as the end only after `ending_row_hours`, in two complete reads.
                 ending_since = row.ending_since if row.ending_since is not None else now

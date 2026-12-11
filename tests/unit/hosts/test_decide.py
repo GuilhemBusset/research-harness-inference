@@ -454,6 +454,19 @@ def test_an_instance_a_row_names_is_no_other_rows_to_take_or_to_leave_to_no_row(
         assert decision.instance_writes == (write(unplaced, earlier),) and decision.terminations == ()
 
 
+def test_an_instance_of_a_rows_launch_that_another_row_names_is_a_sighting_of_it() -> None:
+    shared = instance("instance-shared", 2)
+    placed = dataclasses.replace(row(1, instance=shared.instance_id), seat=2)
+    long_ending = row(2, ENDING, ending_since=NOW - 2 * HOUR - 1, unseen_since=NOW - MINUTE, seat=3)
+    unseen = row(2, created_at=NOW - 5 * MINUTE, unseen_since=NOW - MINUTE, seat=3)
+    for absent in (long_ending, unseen):
+        # Not the row's to act on, and the row's launch not absent: its mark cleared, nothing deleted.
+        decision = decide(world((placed, absent), (shared,)))
+        assert decision == Decision(
+            enrolments=(request(placed, HostAction.ENROL),), row_marks_cleared=(mark(absent, None),)
+        )
+
+
 def _carry(inputs: Inputs, decision: Decision) -> Inputs:
     """The next run's inputs: the marks the decision wrote, on the rows and the seats."""
     marks = {(m.github_id, m.name): m.unseen_since for m in (*decision.row_marks_set, *decision.row_marks_cleared)}
