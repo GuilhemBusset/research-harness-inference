@@ -25,7 +25,8 @@ A cancelled transaction reads again, with consistent reads, and applies the same
 now finds: the cause of the rule now broken is the refusal, a second first launch of the student
 goes on as a later launch with the seat the first one took, and a seat that another student took
 gives way to the next free one. A cancellation that no rule explains is tried again, `ATTEMPTS`
-times in all, and then refused with `busy`.
+transactions in all; the rules are applied to one more read after the last, and a launch that still
+passes them is refused with `busy`.
 
 Choices of the issue that the design does not make: the seat taken is the lowest-numbered of the
 deployment's seats with no item or a free one; a launch counts towards the launches a minute once
@@ -145,12 +146,20 @@ def first_zone(rows: Sequence[HostRow], github_id: int, zones: Sequence[str]) ->
 
 
 def _student(table: Any, github_id: int) -> _Student:
-    """The student's rows and record, read with one consistent query of the student's partition."""
+    """The student's rows and record, read with one consistent query of the student's partition.
+
+    A query is not isolated from a transaction that commits while it reads: each item is the latest
+    committed when it is read. The query runs backwards, so that the record (`student`, after every
+    `host#` row) is read before the rows. A launch committed before the record was read then has its
+    row in the read too, so a repeat is always seen; and a launch that committed after it changed
+    the record, so the transaction's conditions on the record cancel it and the rules read again.
+    """
     query: dict[str, Any] = {
         "KeyConditionExpression": "#p = :p",
         "ExpressionAttributeNames": {"#p": PARTITION},
         "ExpressionAttributeValues": {":p": student_key(github_id)[PARTITION]},
         "ConsistentRead": True,
+        "ScanIndexForward": False,
     }
     rows: list[HostRow] = []
     record: StudentRecord | None = None
@@ -236,7 +245,11 @@ def _plan(
     chosen = name if name is not None else first_free_name(row.name for row in rows)
     ends_at, latest_end = launch_ends(now, minutes, settings)
     recent = record.recent_launches if record is not None else ()
-    if not launch_allowed(recent, now, settings):
+    # The launches a minute are counted at the latest of `now` and the launches already charged: a
+    # request whose `now` is older than a launch that landed while it was on its way neither leaves
+    # that launch out of the count nor drops its time from the record.
+    clock = max((now, *recent))
+    if not launch_allowed(recent, clock, settings):
         raise HostRefusal(HostCause.BUSY)
     maximum = settings.max_per_student[size]
     count = record.count(size) if record is not None else 0
@@ -332,7 +345,7 @@ def _plan(
                     "ExpressionAttributeValues": {
                         ":zero": 0,
                         ":one": 1,
-                        ":recent": list(recent_launches_after(record.recent_launches, now)),
+                        ":recent": list(recent_launches_after(record.recent_launches, clock)),
                         ":expires": expires,
                         ":seat": seat,
                         ":read": list(record.recent_launches),
@@ -430,7 +443,9 @@ def begin(
     if not is_launch_id(launch_id):
         raise HostRefusal(HostCause.REQUEST_REFUSED)
     expires = retention.expires_at(course_end)
-    for attempt in range(ATTEMPTS):
+    # One read more than there are transactions: after the last cancellation, the rules are applied
+    # once more, so that a rule a write in between broke is still the refusal's cause.
+    for attempt in range(ATTEMPTS + 1):
         if attempt:
             _pause(attempt)
         student = _student(table, github_id)
@@ -455,6 +470,8 @@ def begin(
             expires=expires,
             now=now,
         )
+        if attempt == ATTEMPTS:
+            break
         try:
             table.meta.client.transact_write_items(TransactItems=plan.items)
         except ClientError as error:

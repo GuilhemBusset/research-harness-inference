@@ -141,6 +141,8 @@ class Meddling:
         self.name = table.name
         self.meta = SimpleNamespace(client=self)
         self.cancelled = 0
+        # Each cancelled transaction's items whose condition failed, by their place in it.
+        self.failed: list[list[int]] = []
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.table, name)
@@ -152,7 +154,10 @@ class Meddling:
         try:
             return self.table.meta.client.transact_write_items(**request)
         except ClientError as error:
-            self.cancelled += error.response["Error"]["Code"] == "TransactionCanceledException"
+            if error.response["Error"]["Code"] == "TransactionCanceledException":
+                self.cancelled += 1
+                reasons = [reason.get("Code") for reason in error.response.get("CancellationReasons") or []]
+                self.failed.append([place for place, code in enumerate(reasons) if code == "ConditionalCheckFailed"])
             raise
 
 
@@ -245,10 +250,18 @@ def _first_medium(table: Any) -> object:
     launch(table, size="medium")
 
 
+def _row_named_web(table: Any) -> None:
+    """Another launch's row under the name `web`, and nothing else: only the row's condition fails."""
+    table.put_item(Item=dataclasses.replace(_row(None), name="web", launch_id="1" * 32).to_item())
+
+
+# The place of each item in the transaction: the row, the student record, the class record, the seat.
+ROW, STUDENT_RECORD, CLASS_RECORD, SEAT = range(4)
+
 IN_BETWEEN: dict[str, tuple[Callable[[Any], object] | None, Callable[[Any], object], dict[str, Any], HostCause]] = {
     "row: another launch takes the name": (
         None,
-        lambda t: launch(t, name="web"),
+        _row_named_web,
         {"name": "web"},
         HostCause.NAME_TAKEN,
     ),
@@ -296,6 +309,9 @@ def test_each_condition_holds_against_a_write_in_between(
         launch(meddling, **asked)
 
     assert meddling.cancelled == 1
+    # The item whose condition the write breaks, and it alone, cancels the transaction.
+    held_by = {HostCause.NAME_TAKEN: ROW, HostCause.HOST_LIMIT: STUDENT_RECORD, HostCause.BUSY: SEAT}
+    assert meddling.failed == [[held_by.get(cause, CLASS_RECORD)]]
     assert refused.value.cause is cause
 
 
@@ -327,6 +343,72 @@ def test_two_first_launches_at_once(table: Any) -> None:
     assert held_seats(table) == [record(table).seat]
 
 
+def test_a_repeat_is_seen_when_a_launch_commits_during_the_read(table: Any) -> None:
+    set_class(table)
+    launch(table, name="existing")
+    launch_id = secrets.token_hex(16)
+    landed: list[Begun] = []
+
+    class Interleaved:
+        """The hosts table, whose first query of the student lets the same launch land just before
+        the query reads its last item: every item but that one is as it was before the launch."""
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(table, name)
+
+        def query(self, **query: Any) -> dict[str, Any]:
+            before = table.query(**query)
+            if landed or query["ExpressionAttributeValues"][":p"] != student_key(STUDENT)[PARTITION]:
+                return before
+            landed.append(launch(table, launch_id=launch_id, name="web"))
+            after = table.query(**query)
+            return {**after, "Items": [*before["Items"][:-1], after["Items"][-1]]}
+
+    repeated = launch(Interleaved(), launch_id=launch_id, name="worker")
+
+    assert repeated == Begun(landed[0].row, repeat=True)
+    assert record(table).count("small") == 2
+    assert record(table).recent_launches == (NOW, NOW)
+    assert vcpus_in_use(table) == 4
+
+
+def test_an_older_request_counts_a_launch_that_landed_after_it(table: Any) -> None:
+    set_class(table)
+    for at in range(NOW - 5, NOW):
+        assert take_back(table, launch(table, now=at).row)
+    # Five launches in the last minute: a sixth lands at NOW + 1 while a request of NOW is on its way.
+    meddling = Meddling(table, lambda t: launch(t, name="newer", now=NOW + 1))
+
+    with pytest.raises(HostRefusal) as refused:
+        launch(meddling, name="older", now=NOW)
+
+    assert refused.value.cause is HostCause.BUSY
+    assert record(table).recent_launches == (*range(NOW - 5, NOW), NOW + 1)
+    assert record(table).count("small") == 1
+    assert vcpus_in_use(table) == 2
+
+
+def test_a_rule_broken_before_the_last_transaction_is_its_cause(table: Any) -> None:
+    set_class(table)
+    sent: list[object] = []
+
+    def conflicts_then_closes(**request: Any) -> object:
+        sent.append(request)
+        if len(sent) < ATTEMPTS:
+            raise cancellation("TransactionConflict")
+        update(table, dict(CLASS_KEY), "launches", Launches.CLOSED.value)
+        return table.meta.client.transact_write_items(**request)
+
+    double = SimpleNamespace(name=table.name, query=table.query, get_item=table.get_item)
+    double.meta = SimpleNamespace(client=SimpleNamespace(transact_write_items=conflicts_then_closes))
+
+    with pytest.raises(HostRefusal) as refused:
+        launch(double)
+
+    assert refused.value.cause is HostCause.HOSTS_CLOSED
+    assert len(sent) == ATTEMPTS
+
+
 def test_a_cancellation_no_rule_explains_ends_busy(table: Any) -> None:
     set_class(table)
     before = items(table)
@@ -351,11 +433,12 @@ def test_the_row_written(table: Any) -> None:
     set_class(table)
     expires = retention.expires_at(COURSE_END)
 
-    begun = launch(table, minutes=30, generation=3)
+    launch_id = secrets.token_hex(16)
+    begun = launch(table, launch_id=launch_id, minutes=30, generation=3)
 
     stored = HostRow.from_item(table.get_item(Key=begun.row.key(), ConsistentRead=True)["Item"])
     assert stored == begun.row
-    assert stored.name == "h1"
+    assert (stored.github_id, stored.name, stored.launch_id) == (STUDENT, "h1", launch_id)
     assert (stored.state, stored.version, stored.created_at) == (HostState.LAUNCHING, 1, NOW)
     assert (stored.ends_at, stored.latest_end) == (NOW + 30 * 60, NOW + LATEST_END_SECONDS)
     assert (stored.alias, stored.seat, stored.size) == ("alias-242", 1, "small")
