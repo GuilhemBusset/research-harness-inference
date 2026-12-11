@@ -18,6 +18,7 @@ from rhi_common.host_settings import HostSettings
 from rhi_common.students import KeyKind
 from rhi_hosts import handler
 from rhi_hosts.api import LaunchOutcome
+from rhi_hosts.launch import ATTEMPTS
 
 HOST_FIELDS = {"name", "size", "state", "launch_id", "created_at", "ends_at", "latest_end", "private_address"}
 LOG_FIELDS = {"act", "alias", "name", "size", "instance_id", "private_address", "time"}
@@ -325,16 +326,19 @@ def _cancelled(*reasons: str) -> ClientError:
     )
 
 
-def _cancel_once(world: Any, monkeypatch: pytest.MonkeyPatch, error: ClientError, *, deleting: bool) -> list[int]:
-    """Cancels the first transaction that deletes (a take-back) or does not (a launch) with `error`;
-    every other reaches the table. The count of transactions sent."""
+def _cancel(
+    world: Any, monkeypatch: pytest.MonkeyPatch, error: ClientError, *, deleting: bool, times: int
+) -> list[int]:
+    """Cancels the first `times` transactions that delete (a take-back) or do not (a launch) with
+    `error`; every other reaches the table. The count of transactions sent."""
     client = world.hosts.meta.client
     transact = client.transact_write_items
-    sent = [0]
+    sent, cancelled = [0], [0]
 
     def cancel(**call: Any) -> Any:
         sent[0] += 1
-        if any("Delete" in item for item in call["TransactItems"]) == deleting and sent[0] == 1 + deleting:
+        if any("Delete" in item for item in call["TransactItems"]) == deleting and cancelled[0] < times:
+            cancelled[0] += 1
             raise error
         return transact(**call)
 
@@ -347,28 +351,38 @@ def test_a_transaction_dynamodb_refuses_reaches_the_function(
     world: Any, monkeypatch: pytest.MonkeyPatch, stage: str
 ) -> None:
     """A transaction cancelled because DynamoDB refused an item, not for a condition, a conflict or a
-    throttle, is neither read again nor taken for a refusal: it is not caught."""
+    throttle: once the launch's steps give up on it (`begin` after its attempts, a take-back at
+    once), it is not caught."""
     if stage == "take_back":
         world.ec2.refuse = "InstanceLimitExceeded"
     failure = _cancelled("None", "ValidationError", "None")
-    sent = _cancel_once(world, monkeypatch, failure, deleting=stage == "take_back")
+    sent = _cancel(world, monkeypatch, failure, deleting=stage == "take_back", times=ATTEMPTS)
     with pytest.raises(ClientError) as raised:
         launch(world, world.api(SETTINGS), world.key(), name="web")
     assert raised.value is failure
-    assert sent[0] == (2 if stage == "take_back" else 1)
+    assert sent[0] == (2 if stage == "take_back" else ATTEMPTS)
 
 
 @pytest.mark.parametrize("reason", ["ThrottlingError", "ProvisionedThroughputExceeded"])
-@pytest.mark.parametrize("stage", ["launch", "take_back"])
-def test_a_throttled_transaction_is_busy(world: Any, monkeypatch: pytest.MonkeyPatch, stage: str, reason: str) -> None:
-    """A transaction cancelled because an item was throttled answers `busy`, and is not tried again."""
-    if stage == "take_back":
-        world.ec2.refuse = "InstanceLimitExceeded"
-    sent = _cancel_once(world, monkeypatch, _cancelled("None", reason), deleting=stage == "take_back")
-    answer, outcome = launch(world, world.api(SETTINGS), world.key(), name="web")
+def test_a_throttled_transaction_is_busy(world: Any, monkeypatch: pytest.MonkeyPatch, reason: str) -> None:
+    """A launch's transaction throttled once is tried again by `begin` and lands; throttled at every
+    attempt, and a take-back throttled, the launch is `busy`."""
+    api = world.api(SETTINGS)
+    sent = _cancel(world, monkeypatch, _cancelled("None", reason), deleting=False, times=1)
+    answer, outcome = launch(world, api, world.key(), name="once")
+    assert (answer["statusCode"], outcome, sent[0]) == (200, LaunchOutcome("small", None), 2)
+
+    sent = _cancel(world, monkeypatch, _cancelled("None", reason), deleting=False, times=ATTEMPTS)
+    answer, outcome = launch(world, api, world.key(), name="always")
     assert_cause(world, answer, HostCause.BUSY)
-    assert outcome == LaunchOutcome("small" if stage == "take_back" else None, HostCause.BUSY)
-    assert sent[0] == (2 if stage == "take_back" else 1)
+    assert (outcome, sent[0]) == (LaunchOutcome(None, HostCause.BUSY), ATTEMPTS)
+
+    world.ec2.refuse = "InstanceLimitExceeded"
+    sent = _cancel(world, monkeypatch, _cancelled("None", reason), deleting=True, times=1)
+    answer, outcome = launch(world, api, world.key(), name="back")
+    assert_cause(world, answer, HostCause.BUSY)
+    assert (outcome, sent[0]) == (LaunchOutcome("small", HostCause.BUSY), 2)
+    assert world.row("back") is not None
 
 
 def _invoked_at(world: Any) -> list[float]:

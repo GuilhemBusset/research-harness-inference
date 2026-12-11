@@ -25,7 +25,14 @@ and `lifetime_minutes`, a whole number above zero; any other body is `request_re
 read of the hosts table. It reads the student's revocation generation, begins the launch
 (`rhi_hosts.launch.begin`), asks EC2 for its instance (`rhi_hosts.ec2.launch`) and answers the host,
 `launching`, or the cause either step gives. A repeat answers the same host, and makes the same
-call to EC2 only while the row has no instance. `serve` gives, beside the answer, the launch's
+call to EC2 only while the row has no instance.
+
+The two steps are used as their own contracts give them: `begin` tries again a transaction that no
+rule explains, and the launcher reads past an error of the table to decide the launch, a placement
+whose write failed answering the row as it stands. The API watches their calls to the table: when a
+launch did not place its instance, an error they read past that is no failed condition and no
+conflict is answered here, `busy` when it was throttled and otherwise raised, so that the
+function's errors count it. `serve` gives, beside the answer, the launch's
 outcome for the metrics: the size of a launch whose transaction landed, the cause of its refusal,
 or both when EC2 refused a launch whose transaction landed.
 
@@ -46,8 +53,10 @@ the `Retry-After` seconds of the `HostSettings`. A throttled call to a table or 
 `busy`, a transaction among them that DynamoDB cancelled because one of its items was throttled;
 any other error is not caught, so that the function's errors count it.
 
-**The log.** A launch whose request wrote the instance to its row writes one JSON line to the
-function's log: `act`, `alias`, `name`, `size`, `instance_id`, `private_address` and `time`, and no
+**The log.** A launch request whose row had no instance and now names the one EC2 answered this
+request with (its write landed, or its outcome was unknown and the row read again names it) writes
+one JSON line to the function's log; two requests of one launch racing under the same client token
+may both write it, so that a placement is logged at least once: `act`, `alias`, `name`, `size`, `instance_id`, `private_address` and `time`, and no
 other field: no key, no hash, no launch ID, no GitHub ID, no text from AWS.
 """
 
@@ -61,9 +70,11 @@ import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any
 
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, HTTPClientError
+from botocore.exceptions import ConnectionError as SdkConnectionError
 
 from rhi_common.host_causes import HostCause, render
 from rhi_common.host_records import HostRow, HostState, host_row_key
@@ -74,7 +85,6 @@ from rhi_common.keys import is_valid_key, key_hash
 from rhi_common.records import RecordError
 from rhi_common.students import KeyKind, StudentKey, generation_key, generation_of
 from rhi_hosts import ec2 as ec2_launch
-from rhi_hosts.ec2 import TRANSPORT
 from rhi_hosts.launch import begin
 from rhi_hosts.routes import SELF, Act, match
 
@@ -97,6 +107,8 @@ THROTTLED = frozenset(
 # not at fault beside it.
 THROTTLED_ITEM = frozenset({"ThrottlingError", "ProvisionedThroughputExceeded"})
 _INNOCENT_ITEM = frozenset({"None", "TransactionConflict", "ConditionalCheckFailed"})
+# The errors of the SDK that leave a call's outcome unknown: a timeout, a lost connection.
+TRANSPORT = (HTTPClientError, SdkConnectionError)
 
 
 @dataclass(frozen=True)
@@ -124,6 +136,69 @@ def is_throttled(error: BaseException) -> bool:
     return any(reason in THROTTLED_ITEM for reason in reasons) and all(
         reason in THROTTLED_ITEM | _INNOCENT_ITEM for reason in reasons
     )
+
+
+def _a_rule(error: Exception) -> bool:
+    """Whether an error is one a launch's steps read past to apply their rules: a failed condition,
+    or a transaction cancelled by failed conditions and conflicts alone."""
+    if not isinstance(error, ClientError):
+        return False
+    code = error.response.get("Error", {}).get("Code")
+    if code == "ConditionalCheckFailedException":
+        return True
+    reasons = [reason.get("Code", "None") for reason in error.response.get("CancellationReasons") or []]
+    return code == "TransactionCanceledException" and all(reason in _INNOCENT_ITEM for reason in reasons)
+
+
+class _Watched:
+    """A client or a table of the AWS SDK as a launch's steps see it, keeping each answer and each
+    error of a call. The steps (`rhi_hosts.launch`, `rhi_hosts.ec2`) read past an error to decide
+    the launch, as their own contracts say; the API, which answers a throttled call `busy` and lets
+    any other error reach the function, then decides with what they read past."""
+
+    def __init__(self, target: Any, errors: list[Exception] | None = None) -> None:
+        self._target = target
+        self.errors: list[Exception] = [] if errors is None else errors
+        self.answers: list[object] = []
+
+    def __getattr__(self, name: str) -> Any:
+        value = getattr(self._target, name)
+        if name == "meta" and hasattr(value, "client"):
+            return SimpleNamespace(client=_Watched(value.client, self.errors))
+        if not callable(value):
+            return value
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            try:
+                answer = value(*args, **kwargs)
+            except Exception as error:
+                self.errors.append(error)
+                raise
+            self.answers.append(answer)
+            return answer
+
+        return call
+
+    def raise_unexplained(self) -> None:
+        """For a launch that did not place its instance: raises the first error its steps read past
+        that is no rule's and no throttle, or `busy` for a throttled one; else returns."""
+        faults = [error for error in self.errors if not _a_rule(error)]
+        for error in faults:
+            if not is_throttled(error):
+                raise error
+        if faults:
+            raise HostRefusal(HostCause.BUSY)
+
+
+def _instances(answers: Sequence[object]) -> set[str]:
+    """The IDs of the instances EC2 answered this request with."""
+    return {
+        instance["InstanceId"]
+        for answer in answers
+        if isinstance(answer, dict)
+        for instance in answer.get("Instances") or []
+        if isinstance(instance, dict) and isinstance(instance.get("InstanceId"), str)
+    }
 
 
 def _answer(status: int, body: Mapping[str, object]) -> Answer:
@@ -321,40 +396,54 @@ class HostsApi:
 
     def _launch(self, student: StudentKey, event: Mapping[str, Any]) -> tuple[Answer, LaunchOutcome]:
         landed: str | None = None
+        hosts, ec2 = _Watched(self.hosts), _Watched(self.ec2)
         try:
             request = launch_request(event)
             item = self.keys.get_item(Key=generation_key(student.github_id), ConsistentRead=True).get("Item")
-            begun = begin(
-                self.hosts,
-                github_id=student.github_id,
-                alias=student.alias,
-                launch_id=request.launch_id,
-                name=request.name,
-                size=request.size,
-                minutes=request.minutes,
-                generation=generation_of(item),
-                seats=sorted(self.seats),
-                zones=self.zones,
-                settings=self.settings,
-                course_end=self.course_end,
-                now=int(self.clock()),
-            )
+            try:
+                begun = begin(
+                    hosts,
+                    github_id=student.github_id,
+                    alias=student.alias,
+                    launch_id=request.launch_id,
+                    name=request.name,
+                    size=request.size,
+                    minutes=request.minutes,
+                    generation=generation_of(item),
+                    seats=sorted(self.seats),
+                    zones=self.zones,
+                    settings=self.settings,
+                    course_end=self.course_end,
+                    now=int(self.clock()),
+                )
+            except HostRefusal:
+                hosts.raise_unexplained()
+                raise
             if not begun.repeat:
                 landed = begun.row.size
             security_group = self.seats.get(begun.row.seat)
             if security_group is None and begun.row.instance_id is None:
                 # A seat that the deployment no longer has: no call may start an instance in it.
                 raise HostRefusal(HostCause.BUSY)
-            row = ec2_launch.launch(
-                self.ec2,
-                self.hosts,
-                begun.row,
-                zones=self.zones,
-                launch_template_id=self.launch_template_id,
-                security_group=security_group or "",
-                settings=self.settings,
-                on_placed=self._log_launch,
-            )
+            try:
+                row = ec2_launch.launch(
+                    ec2,
+                    hosts,
+                    begun.row,
+                    zones=self.zones,
+                    launch_template_id=self.launch_template_id,
+                    security_group=security_group or "",
+                    settings=self.settings,
+                )
+            except HostRefusal:
+                hosts.raise_unexplained()
+                raise
+            if row.instance_id is None:
+                # The launcher gave the row as it stands after a write of its instance that failed:
+                # an error it read past, and not a failed condition, is answered here.
+                hosts.raise_unexplained()
+            elif begun.row.instance_id is None and row.instance_id in _instances(ec2.answers):
+                self._log_launch(row)
         except HostRefusal as refusal:
             return self.error(refusal.cause), LaunchOutcome(landed, refusal.cause)
         except ClientError as error:

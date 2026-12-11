@@ -451,6 +451,27 @@ def test_a_cancellation_no_rule_explains_ends_busy(table: Any) -> None:
     assert items(table) == before
 
 
+def test_a_throttled_cancellation_is_tried_again(table: Any) -> None:
+    """A cancellation for a reason that is no launch rule's, a throttled item, is read again and
+    tried again; the caller sees only the launch that lands."""
+    set_class(table)
+    sent: list[object] = []
+
+    def throttled_once(**request: Any) -> object:
+        sent.append(request)
+        if len(sent) == 1:
+            raise cancellation("None", "ThrottlingError")
+        return table.meta.client.transact_write_items(**request)
+
+    double = SimpleNamespace(name=table.name, query=table.query, get_item=table.get_item)
+    double.meta = SimpleNamespace(client=SimpleNamespace(transact_write_items=throttled_once))
+
+    begun = launch(double)
+
+    assert not begun.repeat and len(sent) == 2
+    assert HostRow.from_item(table.get_item(Key=begun.row.key())["Item"]) == begun.row
+
+
 def test_the_row_written(table: Any) -> None:
     set_class(table)
     expires = retention.expires_at(COURSE_END)

@@ -28,10 +28,7 @@ now finds: the cause of the rule now broken is the refusal, a second first launc
 goes on as a later launch with the seat the first one took, and a seat that another student took
 gives way to the next free one. A cancellation that no rule explains is tried again, `ATTEMPTS`
 transactions in all; the rules are applied to one more read after the last, and a launch that still
-passes them is refused with `busy`. Only a cancellation whose items each failed a condition, met a
-conflicting write or were not at fault is read again: one with another reason, a throttled item or
-a request DynamoDB refused, is raised as the SDK gave it, so that the caller answers a throttled one
-`busy` and an error its alarm must count reaches it.
+passes them is refused with `busy`.
 
 Choices of the issue that the design does not make: the seat taken is the lowest-numbered of the
 deployment's seats with no item or a free one; a launch counts towards the launches a minute once
@@ -40,8 +37,6 @@ its transaction lands, and taking it back does not give that back; a launch past
 
 `take_back` is the way back of section 5.4: when EC2 refuses definitely, one transaction deletes the
 row and gives back the counts. The seat stays the student's, and `recent_launches` stays as it is.
-A take-back cancelled by a failed condition gives nothing back, one cancelled by a conflict is tried
-again, and one cancelled for any other reason is raised as the SDK gave it, as a launch's is.
 
 The table is the table resource of the AWS SDK; its client takes the items' values as the resource
 does. Every refusal is a `rhi_common.hosts.HostRefusal`, which carries one cause of
@@ -100,9 +95,6 @@ ATTEMPTS = 5
 _CANCELLED = "TransactionCanceledException"
 # What a cancelled take-back may report for an item and still be tried again: no condition failed.
 _CONFLICT_REASONS = frozenset({"None", "TransactionConflict"})
-# What a cancelled transaction may report for an item and still be read again: a condition failed,
-# a write in between conflicted, or the item was not at fault. Any other reason is raised.
-_RULE_REASONS = _CONFLICT_REASONS | {"ConditionalCheckFailed"}
 _NAMES = {
     "#p": PARTITION,
     "#hosts": "hosts",
@@ -499,8 +491,7 @@ def begin(
         try:
             table.meta.client.transact_write_items(TransactItems=plan.items)
         except ClientError as error:
-            codes = _cancellation(error)
-            if codes is None or not all(code in _RULE_REASONS for code in codes):
+            if _cancellation(error) is None:
                 raise
             # Read again: the rule the new read breaks is the cause, or the launch is tried again.
             continue
@@ -513,8 +504,7 @@ def take_back(table: Any, row: HostRow) -> bool:
     gives back the student's count and the class's vCPUs, leaving the seat and `recent_launches`.
 
     The row is deleted only while it is that launch, `launching`, at the version read and with no
-    instance. Whether the launch was taken back: a condition that fails gives nothing back. A
-    cancellation for a reason that is no condition and no conflict is raised.
+    instance. Whether the launch was taken back: a condition that fails gives nothing back.
     """
     vcpus = size_vcpus(row.size)
     names = _pick("#launch", "#state", "#version", "#instance")
@@ -562,7 +552,7 @@ def take_back(table: Any, row: HostRow) -> bool:
             table.meta.client.transact_write_items(TransactItems=items)
         except ClientError as error:
             codes = _cancellation(error)
-            if codes is None or not all(code in _RULE_REASONS for code in codes):
+            if codes is None:
                 raise
             if not all(code in _CONFLICT_REASONS for code in codes):
                 return False
