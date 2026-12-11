@@ -281,21 +281,41 @@ def settings_violations(value: Any, configured: HostSettings) -> list[str]:
     return found
 
 
+def branches(value: Any) -> list[Any]:
+    """What a template's `Fn::If` may give at deployment: both branches of each, or the value itself."""
+    condition = value.get("Fn::If") if isinstance(value, dict) and len(value) == 1 else None
+    if isinstance(condition, list) and len(condition) == 3:
+        return branches(condition[1]) + branches(condition[2])
+    return [value]
+
+
+def variable_maps(properties: Any) -> list[Any]:
+    """Each map of environment variables a function may get, whichever branch its conditions take."""
+    maps = []
+    for chosen in branches(properties):
+        for environment in branches(chosen.get("Environment") if isinstance(chosen, dict) else None):
+            maps += branches(environment.get("Variables") if isinstance(environment, dict) else None)
+    return maps
+
+
 def hosts_violations(
     templates: Mapping[str, Mapping[str, Any]], created_by: Mapping[tuple[str, str], str], configured: HostSettings
 ) -> list[tuple[str, str, str]]:
     """Every function that holds the hosts' settings out of their ceilings or unlike the
-    configuration's, and the hosts API's function without them, as `(template path, logical ID, what)`."""
+    configuration's, and the hosts API's function without them, as `(template path, logical ID, what)`.
+    A condition's every branch is held, since any of them may be the one deployed."""
     found = []
     for path, template in templates.items():
         for logical_id, resource in template.get("Resources", {}).items():
             if resource.get("Type") != FUNCTION:
                 continue
-            variables = (resource.get("Properties", {}).get("Environment") or {}).get("Variables")
-            if isinstance(variables, dict) and HOSTS_SETTINGS in variables:
-                found += [(path, logical_id, what) for what in settings_violations(variables[HOSTS_SETTINGS], configured)]
-            elif created_by.get((path, logical_id)) == HOSTS_API:
-                found.append((path, logical_id, NO_HOSTS_SETTINGS))
+            reasons = []
+            for variables in variable_maps(resource.get("Properties")):
+                if isinstance(variables, dict) and HOSTS_SETTINGS in variables:
+                    reasons += settings_violations(variables[HOSTS_SETTINGS], configured)
+                elif created_by.get((path, logical_id)) == HOSTS_API:
+                    reasons.append(NO_HOSTS_SETTINGS)
+            found += [(path, logical_id, what) for what in dict.fromkeys(reasons)]
     return found
 
 
@@ -310,7 +330,10 @@ def parser_violations(parse: Callable[[object], object]) -> list[tuple[str, str]
         found.append(("the ceilings", REFUSES_THE_CEILINGS))
     above = [("max_vcpus", at_the_ceilings | {"max_vcpus": MAX_VCPUS_CEILING + 1})]
     above += [
-        (f"max_per_student {size}", at_the_ceilings | {"max_per_student": MAX_PER_STUDENT_CEILINGS | {size: ceiling + 1}})
+        (
+            f"max_per_student {size}",
+            at_the_ceilings | {"max_per_student": MAX_PER_STUDENT_CEILINGS | {size: ceiling + 1}},
+        )
         for size, ceiling in MAX_PER_STUDENT_CEILINGS.items()
     ]
     for what, table in above:
@@ -382,6 +405,30 @@ def test_detects_a_hosts_setting_over_its_ceiling(
     for passing in ((HOSTS_API, written()), ("hosts_other", written()), ("hosts_other", None)):
         assert hosts_violations(*function(*passing, table), configured_hosts) == []
     assert [what for _, _, what in hosts_violations(*function(module, value, table), configured_hosts)] == expected
+
+
+def test_detects_a_hosts_setting_in_either_branch_of_a_condition(configured_hosts: HostSettings) -> None:
+    table = settings_table(configured_hosts)
+
+    def conditional(module: str, first: Any, second: Any, *, level: str = "Variables") -> list[str]:
+        """What is refused in a function whose variables, or environment, a condition chooses."""
+        maps = [{HOSTS_SETTINGS: text(table)} if text else {"OTHER": "value"} for text in (first, second)]
+        if level == "Environment":
+            environment = {"Fn::If": ["Chosen", *({"Variables": variables} for variables in maps)]}
+        else:
+            environment = {"Variables": {"Fn::If": ["Chosen", *maps]}}
+        resource = {"Type": FUNCTION, "Properties": {"Environment": environment}}
+        templates = {BUILT: {"Resources": {"Function": resource}}}
+        return [what for _, _, what in hosts_violations(templates, {(BUILT, "Function"): module}, configured_hosts)]
+
+    assert conditional(HOSTS_API, written(), written()) == []
+    assert conditional("hosts_other", written(), None) == []
+    assert conditional("hosts_other", written(max_vcpus=64), written(max_vcpus=80)) == [NOT_CONFIGURED]
+    assert conditional("hosts_other", written(), written(max_vcpus=97), level="Environment") == [
+        UNREADABLE,
+        OVER_CEILING,
+    ]
+    assert conditional(HOSTS_API, written(), None) == [NO_HOSTS_SETTINGS]
 
 
 def test_the_settings_parser_holds_the_ceilings() -> None:
