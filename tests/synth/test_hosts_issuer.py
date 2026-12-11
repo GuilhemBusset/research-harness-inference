@@ -12,7 +12,9 @@ from __future__ import annotations
 import copy
 import dataclasses
 import fnmatch
+import functools
 import json
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -204,36 +206,130 @@ def test_the_role_holds_section_8_4_s_row_and_nothing_else(unparked: Stage) -> N
 # The identity policies a template can hold: a resource that is a policy, and one that embeds its own.
 POLICIES = ("AWS::IAM::Policy", "AWS::IAM::ManagedPolicy", "AWS::IAM::RolePolicy", "AWS::IAM::UserPolicy", "AWS::IAM::GroupPolicy")
 EMBEDDING = ("AWS::IAM::Role", "AWS::IAM::User", "AWS::IAM::Group")
-# The function's name as a resource pattern meets it: its physical name is the deployment's, so only
-# a wildcard matches it.
-UNKNOWN_NAME = "\0function"
+
+
+@dataclasses.dataclass(frozen=True)
+class Unknown:
+    """A field the template does not fix: a pseudo parameter, or the function's name, which
+    CloudFormation gives it, or the qualifier of a version or an alias. Text without a colon."""
+
+    name: str
+
+
+@dataclasses.dataclass(frozen=True)
+class Other:
+    """A value of another resource of the template, which is not the function's name or ARN."""
+
+    name: str
+
+
+STAR, ONE, UNREADABLE = "\0*", "\0?", "\0unreadable"
+FIELDS = {pseudo: Unknown(pseudo) for pseudo in ("AWS::Partition", "AWS::Region", "AWS::AccountId")}
+NAME, QUALIFIER = Unknown("name"), Unknown("qualifier")
+POLICY_VARIABLE = re.compile(r"\$\{([^}]*)\}")
+
+
+def written(text: str) -> list[Any]:
+    """The tokens of a pattern of IAM written as text: `*`, `?`, a policy variable, which the request
+    fills in, and characters."""
+    tokens: list[Any] = []
+    for index, piece in enumerate(POLICY_VARIABLE.split(text)):
+        if index % 2:
+            tokens += list(piece) if piece in ("*", "?", "$") else [UNREADABLE]
+        else:
+            tokens += [{"*": STAR, "?": ONE}.get(c, c) for c in piece]
+    return tokens
+
+
+def function_arn() -> list[Any]:
+    parts = ["arn:", FIELDS["AWS::Partition"], ":lambda:", FIELDS["AWS::Region"], ":", FIELDS["AWS::AccountId"]]
+    return [t for p in [*parts, ":function:", NAME] for t in (list(p) if isinstance(p, str) else [p])]
+
+
+def resource_tokens(value: Any, template: dict[str, Any], function: str) -> list[Any]:
+    """A resource of a statement as the tokens of its pattern: the function's name and ARN as their
+    fields, a value of a resource that names the function, a parameter or any form this cannot read
+    as `UNREADABLE`, and a value of any other resource as itself."""
+    resources = template["Resources"]
+
+    def referred(name: str, attribute: str | None) -> list[Any]:
+        if attribute is None and name in FIELDS:
+            return [FIELDS[name]]
+        if name == function:
+            return {None: [NAME], "Arn": function_arn()}.get(attribute, [UNREADABLE])
+        if name in resources and json.dumps(function) not in json.dumps(resources[name]):
+            return [Other(f"{name}.{attribute}")]
+        return [UNREADABLE]
+
+    def read(value: Any, own: dict[str, Any]) -> list[Any]:
+        if isinstance(value, str):
+            return written(value)
+        if not isinstance(value, dict) or len(value) != 1:
+            return [UNREADABLE]
+        ((intrinsic, argument),) = value.items()
+        if intrinsic == "Ref" and isinstance(argument, str):
+            return referred(argument, None)
+        if intrinsic == "Fn::GetAtt":
+            name, attribute = argument if isinstance(argument, list) else str(argument).split(".", 1)
+            return referred(name, attribute)
+        if intrinsic == "Fn::Join" and isinstance(argument, list) and isinstance(argument[0], str) and isinstance(argument[1], list):
+            tokens: list[Any] = []
+            for index, part in enumerate(argument[1]):
+                tokens += (written(argument[0]) if index else []) + read(part, own)
+            return tokens
+        if intrinsic == "Fn::Sub":
+            text, names = (argument, {}) if isinstance(argument, str) else argument
+            tokens = []
+            for index, piece in enumerate(POLICY_VARIABLE.split(text)):
+                if not index % 2:
+                    tokens += written(piece)
+                elif piece.startswith("!"):
+                    tokens += written("${" + piece[1:] + "}")
+                elif piece in names:
+                    tokens += read(names[piece], {})
+                else:
+                    tokens += referred(piece.partition(".")[0], piece.partition(".")[2] or None)
+            return tokens
+        return [UNREADABLE]
+
+    return read(value, {})
+
+
+def fits(pattern: list[Any], target: list[Any], *, possibly: bool) -> bool:
+    """Whether `pattern` matches `target`, one of the function's ARNs, as IAM matches a resource,
+    case and all: for some value of its unknown fields when `possibly`, which an allowance asks, and
+    for every value of them otherwise, which an exclusion asks. A form this cannot read matches any
+    text when `possibly`, and none otherwise."""
+
+    @functools.cache
+    def go(i: int, j: int, inside: bool) -> bool:
+        # `inside`: the pattern has spelled the start of the unknown field `target[j]`, which may end here.
+        if inside and go(i, j + 1, False):
+            return True
+        if i == len(pattern):
+            return j == len(target) and not inside
+        token = pattern[i]
+        if token == STAR or (token == UNREADABLE and possibly):
+            return go(i + 1, j, inside) or (j < len(target) and go(i, j + 1, False))
+        if j == len(target):
+            return False
+        field = target[j]
+        if isinstance(field, Unknown):
+            if token == field and not inside:
+                return go(i + 1, j + 1, False)
+            spelled = token == ONE or isinstance(token, Unknown) or (isinstance(token, str) and len(token) == 1 and token != ":")
+            return possibly and spelled and go(i + 1, j, True)
+        return not inside and token in (ONE, field) and go(i + 1, j + 1, False)
+
+    return go(0, 0, False)
 
 
 def invocation_grants(template: dict[str, Any], function: str) -> list[dict[str, Any]]:
     """Each statement of an identity policy of `template` that allows invoking the function of the
     logical ID `function`: an action `lambda:InvokeFunction` matches, as IAM matches a wildcard, case
-    aside, or every action but some; and a resource that names the function, by a reference to it or
-    by a pattern its ARN, or a version's, matches, case and all. A form of a resource this cannot
-    read counts as naming it."""
-    arn = "arn:" + HERE.format(service="lambda") + ":function:" + UNKNOWN_NAME
-    targets = (arn, arn + ":\0qualifier")
-
-    def text(value: Any) -> str:
-        if isinstance(value, str):
-            return value
-        if isinstance(value, dict) and len(value) == 1:
-            ((intrinsic, argument),) = value.items()
-            if intrinsic == "Ref":
-                return PSEUDO.get(argument, UNKNOWN_NAME if argument == function else f"<{argument}>")
-            if intrinsic == "Fn::GetAtt":
-                name, attribute = argument if isinstance(argument, list) else argument.split(".", 1)
-                return arn if (name, attribute) == (function, "Arn") else f"<{name}.{attribute}>"
-            if intrinsic == "Fn::Join":
-                return argument[0].join(text(part) for part in argument[1])
-        return "*"
-
-    def matches(patterns: Any) -> bool:
-        return any(fnmatch.fnmatchcase(t, text(p)) for p in as_list(patterns) for t in targets)
+    aside, or every action but some; and its resource may be the function's ARN or a qualified ARN
+    of it, which an allowance names or an exclusion leaves out."""
+    targets = [function_arn(), [*function_arn(), ":", QUALIFIER]]
 
     def invokes(statement: dict[str, Any]) -> bool:
         if "NotAction" in statement:
@@ -241,8 +337,10 @@ def invocation_grants(template: dict[str, Any], function: str) -> list[dict[str,
         else:
             action = any(fnmatch.fnmatch(INVOKE, str(a).lower()) for a in as_list(statement.get("Action", [])))
         if "NotResource" in statement:
-            return action and not matches(statement["NotResource"])
-        return action and matches(statement.get("Resource", []))
+            excluded = [resource_tokens(r, template, function) for r in as_list(statement["NotResource"])]
+            return action and any(not any(fits(e, t, possibly=False) for e in excluded) for t in targets)
+        allowed = [resource_tokens(r, template, function) for r in as_list(statement.get("Resource", []))]
+        return action and any(fits(a, t, possibly=True) for a in allowed for t in targets)
 
     documents = []
     for resource in template["Resources"].values():
@@ -252,7 +350,6 @@ def invocation_grants(template: dict[str, Any], function: str) -> list[dict[str,
         if resource["Type"] in EMBEDDING:
             documents.extend(p["PolicyDocument"] for p in properties.get("Policies", []))
     return [s for d in documents for s in as_list(d["Statement"]) if s["Effect"] == "Allow" and invokes(s)]
-
 
 
 def test_no_route_and_no_permission_names_the_function(unparked: Stage) -> None:
@@ -279,27 +376,40 @@ def test_a_grant_counts_when_it_allows_invoking_the_function_in_any_policy(unpar
     statements = resources[unparked.logical_id(unparked.stage.hosts.issuer.role.node.find_child("DefaultPolicy"))][
         "Properties"
     ]["PolicyDocument"]["Statement"]
-    # A denial, and an allowance of another function only, by its reference, name or pattern.
+    # A denial, an allowance of another function only, by its reference or of another kind of
+    # resource of another service, and an exclusion of the function and its versions both.
     resources["Other"] = copy.deepcopy(resources[function])
-    lambdas = "arn:${AWS::Partition}:lambda:*:*:function:"
+    arn = {"Fn::GetAtt": [function, "Arn"]}
+    invoke = {"Effect": "Allow", "Action": "lambda:InvokeFunction"}
     statements += [
         {"Effect": "Deny", "Action": "lambda:InvokeFunction", "Resource": "*"},
-        {"Effect": "Allow", "Action": "lambda:InvokeFunction", "Resource": {"Fn::GetAtt": ["Other", "Arn"]}},
-        {
-            "Effect": "Allow",
-            "Action": "lambda:InvokeFunction",
-            "Resource": {"Fn::Join": ["", ["arn:", {"Ref": "AWS::Partition"}, ":lambda:*:*:function:other*"]]},
-        },
-        {"Effect": "Allow", "Action": "lambda:InvokeFunction", "NotResource": "*"},
+        invoke | {"Resource": {"Fn::GetAtt": ["Other", "Arn"]}},
+        invoke | {"Resource": {"Fn::Sub": "${Other.Arn}"}},
+        invoke | {"Resource": {"Fn::Sub": "${Other.Arn}:*"}},
+        invoke | {"Resource": {"Fn::Join": ["", ["arn:", {"Ref": "AWS::Partition"}, ":sqs:*:*:*"]]}},
+        invoke | {"NotResource": "*"},
+        invoke | {"NotResource": [arn, {"Fn::Join": ["", [arn, ":*"]]}]},
+        invoke | {"NotResource": {"Fn::Sub": ["arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:*", {}]}},
     ]
     assert invocation_grants(hosts, function) == []
-    # An allowance that reaches the function, from a policy of any kind.
+    # An allowance that reaches the function or a version of it, from a policy of any kind: by
+    # reference, by a pattern in any partition, by a name written as text, which may be the one
+    # CloudFormation gives it, or by an exclusion of something else.
     allowed = [
         {"Effect": "Allow", "Action": "Lambda:Invoke*", "Resource": "*"},
-        {"Effect": "Allow", "Action": "lambda:InvokeFunction", "Resource": {"Fn::GetAtt": [function, "Arn"]}},
-        {"Effect": "Allow", "NotAction": "s3:*", "Resource": {"Fn::Join": ["", [{"Fn::GetAtt": [function, "Arn"]}, ":*"]]}},
-        {"Effect": "Allow", "Action": "lambda:InvokeFunction", "NotResource": {"Fn::GetAtt": ["Other", "Arn"]}},
-        {"Effect": "Allow", "Action": "lambda:InvokeFunction", "Resource": {"Fn::Sub": lambdas + "*"}},
+        invoke | {"Resource": arn},
+        invoke | {"Resource": {"Fn::Join": ["", [arn, ":$LATEST"]]}},
+        invoke | {"Resource": {"Fn::Sub": ["${Function}:7", {"Function": arn}]}},
+        {"Effect": "Allow", "NotAction": "s3:*", "Resource": {"Fn::Join": ["", [arn, ":*"]]}},
+        invoke | {"Resource": "arn:aws:lambda:*:*:function:*"},
+        invoke | {"Resource": {"Fn::Sub": "arn:${AWS::Partition}:lambda:*:*:function:*"}},
+        invoke | {"Resource": "arn:aws:lambda:eu-west-1:123456789012:function:Rhi-Hosts-Issuer?*"},
+        invoke | {"Resource": "arn:aws:lambda:*:*:function:${aws:PrincipalTag/target}"},
+        invoke | {"Resource": {"Fn::ImportValue": "Elsewhere"}},
+        invoke | {"NotResource": {"Fn::GetAtt": ["Other", "Arn"]}},
+        invoke | {"NotResource": {"Fn::Sub": "${Other.Arn}"}},
+        invoke | {"NotResource": {"Fn::Join": ["", [arn, ":*"]]}},
+        invoke | {"NotResource": {"Fn::ImportValue": "Elsewhere"}},
     ]
     resources["RolePolicy"] = {
         "Type": "AWS::IAM::RolePolicy",
