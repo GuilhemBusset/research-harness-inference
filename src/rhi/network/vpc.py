@@ -14,11 +14,17 @@ zone moved or removed would replace subnets. `private_subnets` gives the private
 positions: a pool's group spans the subnets of its own zones only (section 5.4), where a load
 balancer or a service selects the subnets by their type and spans every zone.
 
-**Parked** (the configuration's `parked`, sections 5.6 and 11.2), the VPC has no NAT gateway: no
-instance or task runs, and nothing reaches out. The CDK refuses a subnet with egress where there is
-no NAT gateway, so the private subnets become isolated ones, under the same group name, `PRIVATE`:
-a subnet, its route table and its association are named after their group and their zone, so they
-keep their logical IDs, and the S3 endpoint, which selects them by that name, keeps its own.
+Everything in the private subnets leaves through the NAT gateway's Elastic IP, the agent hosts
+included, which reach the endpoint by its public name (agent hosts, section 6.5). `nat_address` is
+that address as a reference to the Elastic IP, which CloudFormation resolves at deployment: the
+web ACL limits it on its own (`rhi.network.waf`), and nothing else holds it.
+
+**Parked** (the configuration's `parked`, sections 5.6 and 11.2), the VPC has no NAT gateway, so
+no Elastic IP and no `nat_address`: no instance or task runs, and nothing reaches out. The CDK
+refuses a subnet with egress where there is no NAT gateway, so the private subnets become isolated
+ones, under the same group name, `PRIVATE`: a subnet, its route table and its association are
+named after their group and their zone, so they keep their logical IDs, and the S3 endpoint, which
+selects them by that name, keeps its own.
 """
 
 from __future__ import annotations
@@ -43,8 +49,9 @@ PRIVATE = "Private"
 class Network(Construct):
     """A VPC over the zones given, three or more, in their order, as `vpc`: a public and a private
     subnet in each, one NAT gateway, in the first zone's public subnet, and a gateway endpoint for
-    S3 on the private subnets' route tables, as `s3_endpoint`. `parked`, no NAT gateway, and the
-    private subnets are isolated, under the same names."""
+    S3 on the private subnets' route tables, as `s3_endpoint`. `nat_address` is the address of the
+    NAT gateway's Elastic IP, as a reference to it. `parked`, no NAT gateway, `nat_address` is
+    None, and the private subnets are isolated, under the same names."""
 
     def __init__(
         self, scope: Construct, construct_id: str, *, availability_zones: Sequence[str], parked: bool = False
@@ -80,6 +87,19 @@ class Network(Construct):
             service=ec2.GatewayVpcEndpointAwsService.S3,
             subnets=[ec2.SubnetSelection(subnet_group_name=PRIVATE)],
         )
+        self.nat_address: str | None = None if parked else _nat_address(self.vpc)
+
+
+def _nat_address(vpc: ec2.Vpc) -> str:
+    # The CDK gives each NAT gateway an Elastic IP, as the child `EIP` of the gateway's subnet, and
+    # the gateway names its allocation. There is one NAT gateway, so one such Elastic IP.
+    (eip,) = [
+        child
+        for subnet in vpc.public_subnets
+        for child in subnet.node.children
+        if isinstance(child, ec2.CfnEIP)
+    ]
+    return eip.attr_public_ip
 
 
 def private_subnets(vpc: ec2.Vpc, positions: Sequence[int]) -> list[ec2.ISubnet]:

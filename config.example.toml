@@ -44,9 +44,10 @@ course_end = 2099-12-31
 https_listener = true
 
 # The web ACL's rate limits, in requests per 5 minutes per source address: every request (generous,
-# since a campus shares one address), the issuer's under /auth/ and Grafana's under /grafana/. Each
+# since a campus shares one address), the issuer's under /auth/, Grafana's under /grafana/, and the
+# NAT gateway's address, which every agent host leaves through and the first limit leaves out. Each
 # entry is optional; the values below are the defaults.
-rate_limits = { per_address = 2000, issuer = 100, grafana = 300 }
+rate_limits = { per_address = 2000, issuer = 100, grafana = 300, nat_address = 6000 }
 
 # The instance types a pool may list, a hard cap (system design, section 11.3). Left out, it is the
 # types the pools below list.

@@ -225,7 +225,7 @@ def test_a_written_configuration_reads_back_as_the_same_object(tmp_path: Path) -
         time_zone="Europe/Paris",
         course_end=datetime.date(2031, 2, 3),
         https_listener=False,
-        rate_limits=config.RateLimits(per_address=5000, issuer=20, grafana=150),
+        rate_limits=config.RateLimits(per_address=5000, issuer=20, grafana=150, nat_address=7000),
     )
     stand_in = StandIn()
     for written in (EXAMPLE, other):  # the second writing goes over the first
