@@ -1,10 +1,11 @@
 """The host issuer's function entry (agent hosts, sections 5.1 and 6.3).
 
 The hosts API and the sweeper invoke it with a request (`rhi_common.host_requests`): an event of
-the action `enrol` makes one enrolment attempt (`rhi_issuer.host_enrol`). The revocation of a
-host's key is not built yet, so the action `revoke` is answered `request_refused`, and so is an
-event that is not a request, before any read. The answer is `{"outcome", "size", "created_at",
-"launch_time", "enrolled_at"}`, a value unknown being `null`.
+the action `enrol` makes one enrolment attempt (`rhi_issuer.host_enrol`), whose answer is
+`{"outcome", "size", "created_at", "launch_time", "enrolled_at"}`, a value unknown being `null`;
+an event of the action `revoke` makes one revocation of the host's key (`rhi_issuer.host_revoke`),
+whose answer is `{"outcome"}`. Each writes its own log line. An event that is not a request is
+answered `request_refused`, before any read.
 
 What the function reads from its environment, once per event and before anything else, as
 `rhi_issuer.handler` does:
@@ -30,6 +31,7 @@ import boto3
 
 from rhi_common.host_requests import HostAction, RequestError, from_event
 from rhi_issuer.host_enrol import LOGGER, Attempt, AttemptClock, Outcome, SystemAttemptClock, attempt_enrolment
+from rhi_issuer.host_revoke import revoke_host_key
 
 HOSTS_TABLE_VARIABLE = "RHI_HOSTS_TABLE"
 KEYS_TABLE_VARIABLE = "RHI_KEYS_TABLE"
@@ -63,14 +65,18 @@ class HostIssuer:
     clock: AttemptClock = field(default_factory=SystemAttemptClock)
 
     def answer(self, event: object) -> dict[str, object]:
-        """The answer to one event: one attempt for a request to enrol, `request_refused` otherwise."""
+        """The answer to one event: one attempt for a request to enrol, one revocation for a request
+        to revoke, `request_refused` otherwise."""
         try:
             request = from_event(event)
         except RequestError:
-            request = None
-        if request is None or request.action is not HostAction.ENROL:
             LOGGER.info(json.dumps({"event": "request", "outcome": Outcome.REQUEST_REFUSED.value}, sort_keys=True))
             return _answer(Attempt(outcome=Outcome.REQUEST_REFUSED))
+        if request.action is HostAction.REVOKE:
+            outcome = revoke_host_key(
+                request, hosts=self.hosts, keys=self.keys, clock=self.clock, course_end=self.course_end
+            )
+            return {"outcome": outcome.value}
         attempt = attempt_enrolment(
             request,
             hosts=self.hosts,
@@ -120,5 +126,5 @@ def from_environment() -> HostIssuer:
 
 
 def handler(event: object, context: object) -> dict[str, object]:
-    """The function's entry point: one event, at most one attempt, one answer."""
+    """The function's entry point: one event, at most one attempt or one revocation, one answer."""
     return from_environment().answer(event)

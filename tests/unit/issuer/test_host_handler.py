@@ -1,5 +1,5 @@
-"""The host issuer's entry: its environment, the requests it refuses, the attempt it makes, and its
-one log line, which holds nothing of the command's output, the key's hash, the host key or an AWS
+"""The host issuer's entry: its environment, the requests it refuses, the attempt and the revocation
+it makes, and an attempt's one log line, which holds nothing of the command's output, the key's hash, the host key or an AWS
 error's message."""
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from botocore.exceptions import ClientError
 from rhi_common.host_requests import HostAction, HostRequest, to_event
 from rhi_issuer import host_handler
 from rhi_issuer.host_enrol import Attempt, Outcome
+from rhi_issuer.host_revoke import RevokeOutcome
 
 LAUNCH = "0123456789abcdef0123456789abcdef"
 ENROL = to_event(HostRequest(github_id=4242, name="h1", launch_id=LAUNCH, action=HostAction.ENROL))
@@ -38,9 +39,10 @@ class Recorder:
 
 
 @pytest.fixture
-def entry(monkeypatch: pytest.MonkeyPatch) -> tuple[list[str], list[HostRequest]]:
+def entry(monkeypatch: pytest.MonkeyPatch) -> tuple[list[str], list[HostRequest], list[HostRequest]]:
     calls: list[str] = []
     attempts: list[HostRequest] = []
+    revocations: list[HostRequest] = []
     for name in ("_dynamodb", "_ec2", "_ssm"):
         monkeypatch.setattr(host_handler, name, lambda name=name: calls.append(name) or Recorder(calls))
 
@@ -48,14 +50,21 @@ def entry(monkeypatch: pytest.MonkeyPatch) -> tuple[list[str], list[HostRequest]
         attempts.append(request)
         return Attempt(outcome=Outcome.ENROLLED, size="small", created_at=1, launch_time=2, enrolled_at=3)
 
+    def revoke(request: HostRequest, **_: Any) -> RevokeOutcome:
+        revocations.append(request)
+        return RevokeOutcome.REVOKED
+
     monkeypatch.setattr(host_handler, "attempt_enrolment", attempt)
+    monkeypatch.setattr(host_handler, "revoke_host_key", revoke)
     for variable in host_handler.VARIABLES:
         monkeypatch.setenv(variable, "2027-06-30" if variable == host_handler.COURSE_END_VARIABLE else "name")
-    return calls, attempts
+    return calls, attempts, revocations
 
 
-def test_the_entry(entry: tuple[list[str], list[HostRequest]], monkeypatch: pytest.MonkeyPatch) -> None:
-    calls, attempts = entry
+def test_the_entry(
+    entry: tuple[list[str], list[HostRequest], list[HostRequest]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls, attempts, revocations = entry
     for variable in host_handler.VARIABLES:
         with monkeypatch.context() as absent:
             absent.delenv(variable)
@@ -64,14 +73,21 @@ def test_the_entry(entry: tuple[list[str], list[HostRequest]], monkeypatch: pyte
     assert calls == []
     assert attempts == []
 
-    for event in ({**ENROL, "action": "ready"}, {**ENROL, "extra": 1}, "enrol", {}, REVOKE):
+    for event in ({**ENROL, "action": "ready"}, {**ENROL, "extra": 1}, "enrol", {}, {**REVOKE, "extra": 1}):
         assert host_handler.handler(event, None)["outcome"] == "request_refused"
     # Making the clients is no read: nothing was called on a table or a client.
     assert set(calls) <= {"_dynamodb", "_ec2", "_ssm", "Table"}
+    assert (attempts, revocations) == ([], [])
+
+    answer = host_handler.handler(REVOKE, None)
+    assert revocations == [HostRequest(github_id=4242, name="h1", launch_id=LAUNCH, action=HostAction.REVOKE)]
     assert attempts == []
+    assert answer == {"outcome": "revoked"}
+    assert json.loads(json.dumps(answer)) == answer
 
     answer = host_handler.handler(ENROL, None)
     assert attempts == [HostRequest(github_id=4242, name="h1", launch_id=LAUNCH, action=HostAction.ENROL)]
+    assert len(revocations) == 1
     assert answer == {"outcome": "enrolled", "size": "small", "created_at": 1, "launch_time": 2, "enrolled_at": 3}
     assert json.loads(json.dumps(answer)) == answer
 
