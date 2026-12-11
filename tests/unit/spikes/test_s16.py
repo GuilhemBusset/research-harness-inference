@@ -1129,10 +1129,12 @@ def _accept(key: str) -> str:
     return base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
 
 
-# A WebSocket close frame (opcode 0x8) that carries the policy-violation code 1008, and a bodyless
-# text frame (opcode 0x1), as a server sends them, unmasked (RFC 6455, sections 5.5.1 and 5.6).
+# A WebSocket close frame (opcode 0x8) that carries the policy-violation code 1008, and a text frame
+# (opcode 0x1) that carries a message, as a server sends them, unmasked (RFC 6455, sections 5.5.1
+# and 5.6).
 CLOSE_FRAME = bytes([0x88, 0x02]) + (1008).to_bytes(2, "big")
-ACK_FRAME = bytes([0x81, 0x00])
+ACK_FRAME = bytes([0x81, 0x03]) + b"ack"
+EMPTY_FRAME = bytes([0x81, 0x00])
 
 
 def _unmask(frame: bytes) -> bytes:
@@ -1200,6 +1202,16 @@ HANDSHAKES: list[tuple[Callable[[str], bytes], bool | None]] = [
         lambda key: (
             f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
             f"Sec-WebSocket-Accept: invalid\r\nSec-WebSocket-Accept: {_accept(key)}\r\n\r\n"
+        ).encode()
+        + ACK_FRAME,
+        None,
+    ),
+    # A line that begins with whitespace is never read as a field (RFC 9112, sections 2.2 and 5.2):
+    # it cannot supply the Upgrade token the Connection field lacks, and the answer is no handshake.
+    (
+        lambda key: (
+            f"HTTP/1.1 101 Switching Protocols\r\n Connection: Upgrade\r\nConnection: keep-alive\r\n"
+            f"Upgrade: websocket\r\nSec-WebSocket-Accept: {_accept(key)}\r\n\r\n"
         ).encode()
         + ACK_FRAME,
         None,
@@ -1283,6 +1295,12 @@ ANSWERS: list[tuple[bytes, bool | None]] = [
     (bytes([0x01, 3]) + b"ack", None),  # a fragment, never a whole message
     (bytes([0x08, 2]) + (1008).to_bytes(2, "big"), None),  # a close frame with its final bit unset
     (b"", None),
+    # An empty text or binary frame carries no message and acknowledges nothing: the frame after it
+    # is the answer, so a refusal that follows one is read as a refusal, never as an opening.
+    (EMPTY_FRAME + CLOSE_FRAME, False),
+    (bytes([0x82, 0]) + ACK_FRAME, True),
+    (EMPTY_FRAME, None),
+    (EMPTY_FRAME * (s16.OPENING_EMPTY_FRAMES + 1) + ACK_FRAME, None),
 ]
 
 

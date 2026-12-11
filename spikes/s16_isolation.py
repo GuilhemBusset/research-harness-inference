@@ -81,12 +81,15 @@ open the channel.** When it completed the handshake of RFC 6455 (section 4.1) �
 `Upgrade` is `websocket`, `Connection` holds `Upgrade` (its lines read together, as a list field
 split over several lines is one), `Sec-WebSocket-Accept` answers the key sent, no other handshake
 header is sent more than once (RFC 6455, section 11.3.3; a repeated `Sec-WebSocket-Accept`,
-conflicting or not, fails the handshake), and no subprotocol or extension the client never offered
-is selected — the agent's complete `OpenDataChannel`
+conflicting or not, fails the handshake), no subprotocol or extension the client never offered
+is selected, and no line of the header begins with whitespace (RFC 9112, sections 2.2 and 5.2: such
+a line is never read as a field, and the answer is no handshake) — the agent's complete `OpenDataChannel`
 input is sent as the first message on it: the token the registration answered, the same `ClientId`
 the registration carried, and host 3's instance as the `ClientInstanceId`. **The row is read from
-the service's own answer to that message, not from the upgrade:** a whole text or binary frame,
-the service's acknowledgement, **reads as opened** (true) — unless that frame is an `AgentMessage`
+the service's own answer to that message, not from the upgrade:** a whole text or binary frame
+that carries a payload, the service's acknowledgement, **reads as opened** (true) — an empty one
+carries no message and acknowledges nothing, so it is passed over and the frame after it read, up to
+`OPENING_EMPTY_FRAMES` of them — unless that frame is an `AgentMessage`
 of type `channel_closed`, the service terminating the session rather than acknowledging the opening
 (`aws/amazon-ssm-agent`, `datachannel.go`), which **reads as refused**; a whole close frame with no
 code or a code an endpoint may send (RFC 6455, section 7.4), the service's refusal of the message,
@@ -324,6 +327,9 @@ CLOSE_MOST = 4999
 CLOSE_CODES = ((1000, 1003), (1007, 1014), (3000, 4999))
 # The longest frame the service's answer to the first message is read to the end of.
 OPENING_FRAME_LIMIT = 1 << 20
+# The most empty text or binary frames passed over before the frame that answers the first message:
+# an empty frame carries no message, so it is neither an acknowledgement nor a refusal.
+OPENING_EMPTY_FRAMES = 8
 # The code stood in for a close frame that carried none, so that a bodyless close still reads as one.
 CLOSE_NO_CODE = 1005
 # The role the agent opens the data channel in, and the fields of its registration and its opening.
@@ -714,6 +720,12 @@ def _upgrade_status(header: bytes | None, sent: Mapping[str, str]) -> int:
     if header is None:
         return 0
     status_line, *lines = header.decode("latin-1").split("\r\n")
+    if any(line[:1] in (" ", "\t") for line in lines):
+        # A line that begins with whitespace is no field of its own: between the status line and the
+        # first field it must be rejected or ignored (RFC 9112, section 2.2), and elsewhere it is an
+        # obsolete fold of the field above it (section 5.2). Neither is read as a field: the answer
+        # is no handshake, and no opening is read from it.
+        return 0
     parts = status_line.split(" ", 2)
     if len(parts) < 2 or not parts[0].startswith("HTTP/") or not parts[1].isdigit():
         return 0
@@ -763,16 +775,29 @@ def _close_code(payload: bytes) -> int:
 
 def _opening_answer(tls: socket.socket) -> int:
     """The service's answer to the first message on the opened transport: `SWITCHING` when it
-    acknowledged it with a whole text or binary frame, `CLOSED_NOTICE` when that frame is instead an
-    `AgentMessage` of type `channel_closed` (the service terminating the session, not acknowledging
-    the opening), the code of a whole close frame when it refused the message with one, 0 for
-    anything else, which leaves the row out: no frame, a frame cut short of its declared payload, a
-    frame whose final bit is unset (a fragment, never a whole message, and a protocol error on a
-    control frame), a masked frame or one with a reserved bit set (no extension was negotiated), a
-    payload length not in its minimal encoding, a control frame longer than 125 bytes, a text frame
-    whose payload is not UTF-8, or a close frame that no endpoint may send (RFC 6455, sections 5.1,
-    5.2, 5.4, 5.5 and 8.1). The payload is read only to know that the frame is whole and well formed,
-    and to tell a closure notice from an acknowledgement; it is never written, printed or logged."""
+    acknowledged it with a whole text or binary frame that carries a payload, `CLOSED_NOTICE` when
+    that frame is instead an `AgentMessage` of type `channel_closed` (the service terminating the
+    session, not acknowledging the opening), the code of a whole close frame when it refused the
+    message with one, 0 for anything else, which leaves the row out: no frame, a frame cut short of
+    its declared payload, a frame whose final bit is unset (a fragment, never a whole message, and a
+    protocol error on a control frame), a masked frame or one with a reserved bit set (no extension
+    was negotiated), a payload length not in its minimal encoding, a control frame longer than 125
+    bytes, a text frame whose payload is not UTF-8, or a close frame that no endpoint may send (RFC
+    6455, sections 5.1, 5.2, 5.4, 5.5 and 8.1). A text or binary frame with an empty payload carries
+    no message, so it acknowledges nothing: it is passed over and the frame after it is read, up to
+    `OPENING_EMPTY_FRAMES` of them, past which the answer is none. The payload is read only to know
+    that the frame is whole and well formed, and to tell a closure notice from an acknowledgement; it
+    is never written, printed or logged."""
+    for _ in range(OPENING_EMPTY_FRAMES + 1):
+        answer = _frame_answer(tls)
+        if answer is not None:
+            return answer
+    return 0
+
+
+def _frame_answer(tls: socket.socket) -> int | None:
+    """What the next frame answers, as `_opening_answer` reads it, or None for a whole, well-formed
+    text or binary frame whose payload is empty, which answers nothing."""
     head = _recv_exactly(tls, 2)
     if head is None or not head[0] & 0x80 or head[0] & 0x70 or head[1] & 0x80:
         return 0
@@ -799,6 +824,8 @@ def _opening_answer(tls: socket.socket) -> int:
             payload.decode("utf-8")
         except UnicodeDecodeError:
             return 0
+    if not payload:
+        return None
     if _is_channel_closed(payload):
         return CLOSED_NOTICE
     return SWITCHING
