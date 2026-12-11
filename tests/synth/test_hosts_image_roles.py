@@ -280,17 +280,28 @@ HOSTS_IMAGES = "arn:${AWS::Partition}:imagebuilder:${AWS::Region}:${AWS::Account
 
 
 def given(hosts: dict[str, Any], role: str) -> list[dict[str, Any]]:
-    """The statements the template gives a role: its inline policies, and every policy it attaches
-    to the role."""
+    """The statements the template gives a role: its inline policies, the managed policies its own
+    properties name, and every policy that names the role. A managed policy the template does not
+    hold cannot be read, so it is refused."""
     named = json.dumps(role)
-    inline = [policy["PolicyDocument"] for policy in of_type(hosts, ROLE)[role].get("Policies", [])]
+    properties = of_type(hosts, ROLE)[role]
+    inline = [policy["PolicyDocument"] for policy in properties.get("Policies", [])]
+    managed = of_type(hosts, "AWS::IAM::ManagedPolicy")
+    arns = as_list(properties.get("ManagedPolicyArns", []))
+    assert all(in_template(arn, managed) for arn in arns), (role, arns)
+    of_the_role = [managed[arn["Ref"]]["PolicyDocument"] for arn in arns]
     attached = [
         policy["PolicyDocument"]
         for kind, naming in ATTACHED.items()
         for policy in of_type(hosts, kind).values()
         if named in json.dumps(policy.get(naming))
     ]
-    return [statement for document in inline + attached for statement in as_list(document["Statement"])]
+    return [statement for document in inline + of_the_role + attached for statement in as_list(document["Statement"])]
+
+
+def in_template(arn: Any, managed: dict[str, dict[str, Any]]) -> bool:
+    """Whether a role's managed policy ARN is a reference to a managed policy of the template."""
+    return isinstance(arn, dict) and arn.keys() == {"Ref"} and arn["Ref"] in managed
 
 
 def deletes_an_image(statement: dict[str, Any]) -> bool:
@@ -325,7 +336,16 @@ def test_image_builder_s_image_is_deleted_for_the_hosts_recipes_alone(
 
 
 @pytest.mark.parametrize(
-    "widening", ["every image", "a condition", "a deny", "beside another action", "another action", "another role"]
+    "widening",
+    [
+        "every image",
+        "a condition",
+        "a deny",
+        "beside another action",
+        "another action",
+        "another role",
+        "another role by its managed policies",
+    ],
 )
 def test_a_wider_deletion_of_image_builder_s_image_is_refused(
     hosts: dict[str, Any], execution_role: str, build_role: str, widening: str
@@ -349,6 +369,12 @@ def test_a_wider_deletion_of_image_builder_s_image_is_refused(
     properties = {"Roles": [{"Ref": grantee}], "PolicyDocument": {"Statement": [one_more]}}
     if widening in ("another action", "another role"):
         widened["Resources"]["OneMoreGrant"] = {"Type": POLICY, "Properties": properties}
+    if widening == "another role by its managed policies":
+        # A managed policy that names no role, which the build role names among its own.
+        managed = {"PolicyDocument": {"Statement": [one_more]}}
+        widened["Resources"]["OneMoreGrant"] = {"Type": "AWS::IAM::ManagedPolicy", "Properties": managed}
+        role = widened["Resources"][build_role]["Properties"]
+        role.setdefault("ManagedPolicyArns", []).append({"Ref": "OneMoreGrant"})
     with pytest.raises(AssertionError):
         test_image_builder_s_image_is_deleted_for_the_hosts_recipes_alone(widened, execution_role)
 
