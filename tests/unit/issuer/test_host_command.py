@@ -29,7 +29,15 @@ import hosts_fixture
 from rhi_common.host_records import HostRow, HostState
 from rhi_common.host_settings import SIZE_NAMES
 from rhi_common.tables import HOSTS_PARTITION_KEY, HOSTS_SORT_KEY
-from rhi_issuer.host_command import POLL_SECONDS, WAIT_SECONDS, EnrolCause, Enrolled, run_host_command
+from rhi_issuer import host_command
+from rhi_issuer.host_command import (
+    POLL_SECONDS,
+    WAIT_SECONDS,
+    EnrolCause,
+    Enrolled,
+    SystemClock,
+    run_host_command,
+)
 
 NOW = 1_800_000_000
 INSTANCE = "i-1234567890abcdef0"
@@ -199,6 +207,42 @@ def test_a_read_that_does_not_answer_is_not_waited_for_past_the_wait(table: Any)
     finally:
         release.set()
     assert time.monotonic() - began < POLL_SECONDS + 1
+
+
+def test_a_read_whose_worker_starts_after_the_wait_never_reaches_run_command(
+    table: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row = put_row(table, command="cmd-0")
+    ssm = RunCommand({"cmd-0": [IN_PROGRESS]})
+    release = threading.Event()
+    workers: list[threading.Thread] = []
+    start = threading.Thread.start
+
+    def late_start(worker: threading.Thread) -> None:
+        run = worker.run
+
+        def late_run() -> None:
+            if release.wait(30):
+                run()
+
+        worker.run = late_run
+        workers.append(worker)
+        start(worker)
+
+    # A real clock over a short wait: the worker is held until the attempt has given up on it.
+    monkeypatch.setattr(host_command, "WAIT_SECONDS", 0.3)
+    monkeypatch.setattr(host_command, "POLL_SECONDS", 0.1)
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", late_start)
+        result = run_host_command(row, table, ssm, SystemClock(), DOCUMENT)
+    release.set()
+    for worker in workers:
+        worker.join(5)
+
+    assert result is EnrolCause.NO_RESULT
+    assert workers
+    assert not any(worker.is_alive() for worker in workers)
+    assert ssm.read == []
 
 
 @pytest.mark.parametrize("end", [ended("Success", "Success", 0, VALID), ended("Failed", "Failed", 1)])

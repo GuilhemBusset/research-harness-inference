@@ -233,10 +233,17 @@ def _one_request(ssm: Any) -> None:
 
 def _within(call: Callable[[], Mapping[str, Any]], seconds: float) -> Mapping[str, Any] | None:
     """What a call answered within the seconds, or None when it had not answered by then or failed.
-    A call still running is left behind, quiet, and its answer is never read."""
+    A call still running is left behind, quiet, and its answer is never read; one whose worker had
+    not started it by then never starts."""
     answer: list[Mapping[str, Any]] = []
+    gate = threading.Lock()
+    state = {"started": False, "abandoned": False}
 
     def run() -> None:
+        with gate:
+            if state["abandoned"]:
+                return
+            state["started"] = True
         with _quiet_sdk():
             try:
                 answer.append(call())
@@ -247,7 +254,9 @@ def _within(call: Callable[[], Mapping[str, Any]], seconds: float) -> Mapping[st
     reader = threading.Thread(target=run, name="enrolment-read", daemon=True)
     reader.start()
     reader.join(max(seconds, 0.0))
-    if reader.is_alive():
+    with gate:
+        state["abandoned"] = reader.is_alive()
+    if state["abandoned"]:
         LOGGER.info("enrolment read late")
         return None
     return answer[0] if answer else None
