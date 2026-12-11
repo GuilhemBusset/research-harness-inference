@@ -5,7 +5,7 @@
 # new image.
 #
 # The image's test unpacks the archive the build used and runs this script as root from there,
-# with no arguments. It prints one line for each check, the check's name and `passed` or `failed`,
+# with no argument. It prints one line for each check, the check's name and `passed` or `failed`,
 # and nothing else: nothing a command printed and nothing read from the instance reaches the
 # build's log (section 10 of that design). Every check runs, so one run names every failure. It
 # exits 0 when every check passed, and 1 otherwise.
