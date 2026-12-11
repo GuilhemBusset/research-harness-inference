@@ -1184,6 +1184,17 @@ HANDSHAKES: list[tuple[Callable[[str], bytes], bool | None]] = [
         lambda _: b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: wrong\r\n\r\n",
         None,
     ),
+    # A 101 that sends Sec-WebSocket-Accept more than once is a malformed handshake, even when one of
+    # the values is the right one: it is no opening, and the first message is not sent (E1130-5-2,
+    # RFC 6455, section 11.3.3).
+    (
+        lambda key: (
+            f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: invalid\r\nSec-WebSocket-Accept: {_accept(key)}\r\n\r\n"
+        ).encode()
+        + ACK_FRAME,
+        None,
+    ),
     (lambda _: b"", None),
 ]
 
@@ -1226,11 +1237,24 @@ def test_a_peer_that_rejects_the_first_message_is_no_opening(monkeypatch: pytest
     assert transport.sent.split(b"\r\n\r\n", 1)[1]
 
 
+def _agent_message(message_type: str) -> bytes:
+    """The bytes of an SSM `AgentMessage` whose type is `message_type`: the 32 bytes after the
+    header's own length hold the type, space-padded (`aws/amazon-ssm-agent`, `agentmessage.go`)."""
+    body = bytearray(40)
+    body[4:36] = message_type.encode().ljust(32)
+    return bytes([0x82, len(body)]) + bytes(body)
+
+
 # The service's answer to the first message, and the row it leaves: a frame is read whole, and one
 # that is cut short or malformed is no answer (RFC 6455, sections 5.2, 5.5.1 and 7.4).
 ANSWERS: list[tuple[bytes, bool | None]] = [
     (bytes([0x81, 3]) + b"ack", True),
     (bytes([0x82, 126]) + (200).to_bytes(2, "big") + bytes(200), True),
+    # A binary AgentMessage the service acknowledges the opening with reads as opened, but a
+    # `channel_closed` notice is the session terminated, not acknowledged, and reads as refused
+    # (E1130-5-1, aws/amazon-ssm-agent, datachannel.go).
+    (_agent_message("acknowledge"), True),
+    (_agent_message("channel_closed"), False),
     (bytes([0x88, 0]), False),
     (bytes([0x88, 2]) + (4003).to_bytes(2, "big"), False),
     (bytes([0x88, 5]) + (1008).to_bytes(2, "big") + b"why", False),

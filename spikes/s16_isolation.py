@@ -79,18 +79,22 @@ as the agent opens its end (`aws/amazon-ssm-agent`, `DataChannel.Open`). First a
 WebSocket upgrade on the data-channel address; the upgrade **establishes the transport, it does not
 open the channel.** When it completed the handshake of RFC 6455 (section 4.1) — its header ends,
 `Upgrade` is `websocket`, `Connection` holds `Upgrade`, `Sec-WebSocket-Accept` answers the key sent,
-and no subprotocol or extension the client never offered is selected — the agent's complete `OpenDataChannel`
+no handshake header is sent more than once (RFC 6455, section 11.3.3; a repeated `Sec-WebSocket-Accept`,
+conflicting or not, fails the handshake), and no subprotocol or extension the client never offered
+is selected — the agent's complete `OpenDataChannel`
 input is sent as the first message on it: the token the registration answered, the same `ClientId`
 the registration carried, and host 3's instance as the `ClientInstanceId`. **The row is read from
 the service's own answer to that message, not from the upgrade:** a whole text or binary frame,
-the service's acknowledgement, **reads as opened** (true); a whole close frame with no code or a
-code an endpoint may send (RFC 6455, section 7.4), the service's refusal of the message, **reads as
-refused** (false), and so does a status from 400 to 499 but a throttled one that refuses the upgrade
-outright. Any other answer — a header cut short, an upgrade that did not complete the handshake, no
-frame after the message, a frame cut short of its declared payload, a fragment (a frame whose final
-bit is unset), a masked frame or one with a reserved bit set, a length not in its minimal encoding,
-a text frame that is not UTF-8, a close frame that no endpoint may send — is neither and leaves the
-row out. It
+the service's acknowledgement, **reads as opened** (true) — unless that frame is an `AgentMessage`
+of type `channel_closed`, the service terminating the session rather than acknowledging the opening
+(`aws/amazon-ssm-agent`, `datachannel.go`), which **reads as refused**; a whole close frame with no
+code or a code an endpoint may send (RFC 6455, section 7.4), the service's refusal of the message,
+**reads as refused** (false), and so does a status from 400 to 499 but a throttled one that refuses
+the upgrade outright. Any other answer — a header cut short, an upgrade that did not complete the
+handshake, no frame after the message, a frame cut short of its declared payload, a fragment (a
+frame whose final bit is unset), a masked frame or one with a reserved bit set, a length not in its
+minimal encoding, a text frame that is not UTF-8, a close frame that no endpoint may send — is
+neither and leaves the row out. It
 is tried only when that registration was granted, and when its body held a token: a body cut short
 still leaves the registration granted, with no opening tried. It is kept apart from the
 registration's row, and decides
@@ -98,8 +102,8 @@ nothing: it shows whether a condition on the opening could ever bind a host to i
 (section 13). The service answers `CreateDataChannel` with XML, so host 3's data-channel
 registration answer is parsed for its `TokenValue`; it is the only answer body read; no redirect is
 followed, since following one reads its body; of the answer to the upgrade only its header is read;
-the frame that answers the first message is read to its end only to know it whole, and nothing of
-it is kept but a close frame's code;
+the frame that answers the first message is read to its end only to know it whole and to tell a
+`channel_closed` notice from an acknowledgement, and nothing of it is kept but a close frame's code;
 what `StartSession` answered beyond the session's ID is not read. The token is held in this
 process's memory only and is never printed, logged or recorded (section 10).
 
@@ -329,10 +333,24 @@ CLIENT_INSTANCE_ID = "ClientInstanceId"
 # The WebSocket opcodes the opening reads: a text or a binary frame is the service's acknowledgement,
 # a close frame is its refusal (RFC 6455, section 5.6 and 5.5.1).
 OPCODE_TEXT, OPCODE_BINARY, OPCODE_CLOSE = 0x1, 0x2, 0x8
+# The agent frames every message on an open data channel as an `AgentMessage`: a header whose first
+# four bytes are its own length, then a 32-byte space-padded message type (`aws/amazon-ssm-agent`,
+# `agent/session/contracts/agentmessage.go`). A `channel_closed` type is the service telling the
+# agent the session is terminated, not its acknowledgement of the opening, so it reads as a refusal,
+# never as an opening (`agent/session/datachannel/datachannel.go`). The type is read only to tell a
+# closure notice from an acknowledgement; nothing of the message is kept.
+AGENT_MESSAGE_TYPE = slice(4, 36)
+CHANNEL_CLOSED = "channel_closed"
+# The status `_opening_answer` returns for a `channel_closed` notice, which `opened` reads as a
+# refusal: it is no WebSocket close code, so it cannot collide with one.
+CLOSED_NOTICE = -1
 # The GUID RFC 6455 joins to the key to answer a handshake, and the longest header of an answer to
 # the upgrade that is read before the answer is taken as none.
 WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 UPGRADE_HEADER_LIMIT = 16384
+# The handshake headers a server must send at most once in a 101: one sent more than once is a
+# malformed handshake (RFC 6455, section 11.3.3), and the opening is not completed on it.
+HANDSHAKE_HEADERS = ("upgrade", "connection", "sec-websocket-accept", "sec-websocket-protocol", "sec-websocket-extensions")
 # Seconds the service may take to answer one request.
 REQUEST_TIMEOUT = 30
 OWN, OTHER = "own", "other"
@@ -620,11 +638,11 @@ def granted(status: int) -> bool | None:
 def opened(status: int) -> bool | None:
     """Whether the service's answer to the opening opened the channel: true when it acknowledged the
     first message (`SWITCHING`, which `open_with_urllib` returns only for that), false for a refusal
-    (a status from 400 to 499 but a throttled one, or a close frame's code), None for an answer that
-    is neither, which leaves the row out."""
+    (a status from 400 to 499 but a throttled one, a close frame's code, or a `channel_closed`
+    notice), None for an answer that is neither, which leaves the row out."""
     if status == SWITCHING:
         return True
-    if CLOSE_LEAST <= status <= CLOSE_MOST or (400 <= status < 500 and status != THROTTLED):
+    if status == CLOSED_NOTICE or CLOSE_LEAST <= status <= CLOSE_MOST or (400 <= status < 500 and status != THROTTLED):
         return False
     return None
 
@@ -699,13 +717,17 @@ def _upgrade_status(header: bytes | None, sent: Mapping[str, str]) -> int:
     status = int(parts[1])
     if status != SWITCHING:
         return status
+    names = [line.partition(":")[0].strip().lower() for line in lines if line and ":" in line]
     fields = {name.strip().lower(): value.strip() for name, _, value in (line.partition(":") for line in lines if line)}
     key = next((value for name, value in sent.items() if name.lower() == "sec-websocket-key"), None)
     if key is None:
         return 0
     accept = base64.b64encode(hashlib.sha1((key + WEBSOCKET_GUID).encode()).digest()).decode()
     complete = (
-        fields.get("upgrade", "").lower() == "websocket"
+        # A handshake header the server must send at most once: a duplicate (conflicting or not)
+        # fails the handshake, and the channel is not opened (RFC 6455, section 11.3.3).
+        all(names.count(name) <= 1 for name in HANDSHAKE_HEADERS)
+        and fields.get("upgrade", "").lower() == "websocket"
         and "upgrade" in (token.strip().lower() for token in fields.get("connection", "").split(","))
         and fields.get("sec-websocket-accept") == accept
         # The client offered no subprotocol and no extension, so a selected one is unsolicited: the
@@ -736,15 +758,16 @@ def _close_code(payload: bytes) -> int:
 
 def _opening_answer(tls: socket.socket) -> int:
     """The service's answer to the first message on the opened transport: `SWITCHING` when it
-    acknowledged it with a whole text or binary frame, the code of a whole close frame when it
-    refused the message with one, 0 for anything else, which leaves the row out: no frame, a frame
-    cut short of its declared payload, a frame whose final bit is unset (a fragment, never a whole
-    message, and a protocol error on a control frame), a masked frame or one with a reserved bit set
-    (no extension was negotiated), a payload length not in its minimal encoding, a control frame
-    longer than 125 bytes, a text frame whose payload is not UTF-8, or a close frame that no
-    endpoint may send (RFC 6455, sections 5.1, 5.2, 5.4, 5.5 and 8.1). The payload is read only to
-    know that the frame is whole and well formed, and kept only for a close frame's code: it is
-    never written, printed or logged."""
+    acknowledged it with a whole text or binary frame, `CLOSED_NOTICE` when that frame is instead an
+    `AgentMessage` of type `channel_closed` (the service terminating the session, not acknowledging
+    the opening), the code of a whole close frame when it refused the message with one, 0 for
+    anything else, which leaves the row out: no frame, a frame cut short of its declared payload, a
+    frame whose final bit is unset (a fragment, never a whole message, and a protocol error on a
+    control frame), a masked frame or one with a reserved bit set (no extension was negotiated), a
+    payload length not in its minimal encoding, a control frame longer than 125 bytes, a text frame
+    whose payload is not UTF-8, or a close frame that no endpoint may send (RFC 6455, sections 5.1,
+    5.2, 5.4, 5.5 and 8.1). The payload is read only to know that the frame is whole and well formed,
+    and to tell a closure notice from an acknowledgement; it is never written, printed or logged."""
     head = _recv_exactly(tls, 2)
     if head is None or not head[0] & 0x80 or head[0] & 0x70 or head[1] & 0x80:
         return 0
@@ -771,7 +794,19 @@ def _opening_answer(tls: socket.socket) -> int:
             payload.decode("utf-8")
         except UnicodeDecodeError:
             return 0
+    if _is_channel_closed(payload):
+        return CLOSED_NOTICE
     return SWITCHING
+
+
+def _is_channel_closed(payload: bytes) -> bool:
+    """Whether a data frame's payload is an `AgentMessage` of type `channel_closed`: the message type
+    is the 32 bytes after the header's own length, space-padded (`aws/amazon-ssm-agent`,
+    `agent/session/contracts/agentmessage.go`). The type is read only to tell a closure notice from
+    an acknowledgement; nothing of the message is kept."""
+    if len(payload) < AGENT_MESSAGE_TYPE.stop:
+        return False
+    return payload[AGENT_MESSAGE_TYPE].rstrip(b"\x00 ") == CHANNEL_CLOSED.encode()
 
 
 def _recv_exactly(tls: socket.socket, count: int) -> bytes | None:
