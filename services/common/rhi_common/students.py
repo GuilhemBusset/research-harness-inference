@@ -9,6 +9,7 @@ reads and writes it. The tables and their keys are in `rhi_common.tables`.
 | Table | Item | Attributes |
 | --- | --- | --- |
 | keys | `StudentKey` | `key_hash`, `github_id`, `alias`, `installation`, `issued_at`, `expires_at`, `revoked_at`, `concurrency_limit`, `kind`, `launch_id` |
+| keys | `RevocationGeneration` | `key_hash` (`generation#` and the GitHub ID), `generation`, `expires_at` |
 | roster | `RosterEntry` | `github_id`, `alias`, `concurrency_limit`, `added_at`, `expires_at` |
 | usage | `UsageDay` | `github_id`, `day`, `alias`, `leases`, `expires_at`, `affinity_cookies`, `rebalance_applied` |
 
@@ -42,6 +43,17 @@ so an item with no kind reads as a student's key and no stored item changes. The
 attributes and the value `host` are written here and in no other module: `KIND` and `LAUNCH_ID`
 name the attributes, `KeyKind.HOST` is the value.
 
+**The revocation generation** (agent-hosts design, section 6.3): a count kept per student in the
+keys table, which revoking everything raises before it revokes a key (`rhi_issuer.revoke`). A
+launch records the generation it read, the enrolment's transaction checks with
+`generation_unchanged` that it has not moved, and the sweeper ends a host whose generation is not
+the student's current one. It is one item per student under `generation_key`, `generation#` and the
+GitHub ID, as the issuer's lock is under `lock#`, and like the lock it carries no `github_id`: neither
+the index by student nor a scan for a student's keys sees it. Its key holds the GitHub ID, so it is
+personal data and expires at the course end plus 90 days, set at each raise. A student who never
+revoked everything has no item, and an absent item is generation 0 (`generation_of`). The erase
+deletes it last (section 6.6).
+
 **The owner's own entries** are on the roster under GitHub IDs no GitHub account has, which GitHub
 numbers upward from 1 and is far below 10^18: the canary of the pipeline's verification
 (`CANARY_GITHUB_ID`, `rhi_admin.canary`) and the spikes' students, from `SPIKE_GITHUB_ID_BASE` on
@@ -57,9 +69,10 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from enum import StrEnum
-from typing import Self
+from typing import Any, Self
 
 from rhi_common.records import RecordError, _optional_time, _text, _whole
+from rhi_common.tables import EXPIRES_AT, KEYS
 
 type Item = dict[str, str | int | dict[str, str] | dict[str, int] | dict[str, dict[str, int]]]
 
@@ -71,6 +84,11 @@ SPIKE_GITHUB_ID_BASE = 10**18
 # The attributes of a key item that tell a host's key from a student's.
 KIND = "kind"
 LAUNCH_ID = "launch_id"
+
+
+# The prefix of the partition key of a student's revocation generation, and its count's attribute.
+GENERATION_PREFIX = "generation#"
+GENERATION = "generation"
 
 
 class KeyKind(StrEnum):
@@ -205,6 +223,62 @@ def _kind(item: Mapping[str, object]) -> KeyKind:
         return KeyKind(_text(item, KIND))
     except ValueError:
         raise RecordError(f"`{KIND}` is not a kind of key") from None
+
+
+def generation_key(github_id: int) -> dict[str, str]:
+    """The key, in the keys table, of the item that holds the student's revocation generation."""
+    return {KEYS.partition_key.name: f"{GENERATION_PREFIX}{github_id}"}
+
+
+def generation_of(item: Mapping[str, object] | None) -> int:
+    """The revocation generation an item holds, as `get_item` gives it: 0 for an absent item."""
+    if not item:
+        return 0
+    return _whole(item, GENERATION)
+
+
+def generation_unchanged(github_id: int, generation: int) -> dict[str, Any]:
+    """One `ConditionCheck` of a transaction, less its `TableName`: the student's generation is still `generation`.
+
+    It holds for an absent item while `generation` is 0, and for no absent item otherwise.
+    """
+    if isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
+        raise ValueError("a revocation generation is a whole number, zero or more")
+    condition = "#generation = :generation"
+    if generation == 0:
+        condition = f"attribute_not_exists(#generation) OR {condition}"
+    return {
+        "Key": generation_key(github_id),
+        "ConditionExpression": condition,
+        "ExpressionAttributeNames": {"#generation": GENERATION},
+        "ExpressionAttributeValues": {":generation": generation},
+    }
+
+
+@dataclass(frozen=True)
+class RevocationGeneration:
+    """How many times the student's keys were all revoked: one item of the keys table, which names no student by `github_id`.
+
+    `expires_at` is the course end plus 90 days, as each raise sets it (`rhi_issuer.revoke.raise_generation`).
+    """
+
+    github_id: int
+    generation: int
+    expires_at: int
+
+    def to_item(self) -> Item:
+        return {**generation_key(self.github_id), GENERATION: self.generation, EXPIRES_AT: self.expires_at}
+
+    @classmethod
+    def from_item(cls, item: Mapping[str, object]) -> Self:
+        key = _text(item, KEYS.partition_key.name)
+        try:
+            if not key.startswith(GENERATION_PREFIX):
+                raise ValueError
+            github_id = int(key.removeprefix(GENERATION_PREFIX))
+        except ValueError:
+            raise RecordError("the item is not a revocation generation") from None
+        return cls(github_id=github_id, generation=_whole(item, GENERATION), expires_at=_whole(item, EXPIRES_AT))
 
 
 @dataclass(frozen=True)

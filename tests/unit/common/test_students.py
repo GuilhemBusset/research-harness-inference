@@ -12,7 +12,17 @@ import pytest
 from rhi_common import students
 from rhi_common.keys import generate_key, key_hash
 from rhi_common.records import RecordError
-from rhi_common.students import KIND, LAUNCH_ID, KeyKind, Lease, RosterEntry, StudentKey, UsageDay, utc_day
+from rhi_common.students import (
+    KIND,
+    LAUNCH_ID,
+    KeyKind,
+    Lease,
+    RevocationGeneration,
+    RosterEntry,
+    StudentKey,
+    UsageDay,
+    utc_day,
+)
 
 NOW = 1_800_000_000
 COURSE_END = NOW + 90 * 86400
@@ -57,7 +67,8 @@ USAGE = UsageDay(
     affinity_cookies={"coursework": "opaque-cookie", "upgrade": "another-opaque-cookie"},
     rebalance_applied={"coursework": 7},
 )
-FULL = [KEY, ROSTER, USAGE]
+GENERATION = RevocationGeneration(github_id=4242, generation=3, expires_at=COURSE_END + 90 * 86400)
+FULL = [KEY, ROSTER, USAGE, GENERATION]
 # Together with FULL, a sample of every attribute: a student's key and a host's key have each their own.
 SAMPLES = [*FULL, HOST_KEY]
 
@@ -87,6 +98,8 @@ LISTED: dict[type, set[str]] = {
         "affinity_cookies",
         "rebalance_applied",
     },
+    # No `github_id`: the GitHub ID is in the key alone.
+    RevocationGeneration: {"key_hash", "generation", "expires_at"},
 }
 LEASE = {"expires"}
 # What items an earlier release wrote can still hold, and no item is written with any more.
@@ -128,7 +141,7 @@ def unlisted(item: Mapping[str, object], listed: set[str]) -> set[str]:
         UsageDay(github_id=7, day="2027-01-16", alias="heron", expires_at=COURSE_END),
     ],
 )
-def test_each_item_survives_a_round_trip(record: StudentKey | RosterEntry | UsageDay) -> None:
+def test_each_item_survives_a_round_trip(record: StudentKey | RosterEntry | UsageDay | RevocationGeneration) -> None:
     item = record.to_item()
     assert type(record).from_item(item) == record
     assert type(record).from_item(as_read(item)) == record
