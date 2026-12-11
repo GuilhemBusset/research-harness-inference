@@ -310,12 +310,13 @@ def launch(
                 raise HostRefusal(HostCause.BUSY)
             return placed
         if answer is _Answer.THROTTLED:
-            now = clock()
-            first_throttled = now if first_throttled is None else first_throttled
-            if now - first_throttled < settings.throttled_retry_seconds:
+            first_throttled = clock() if first_throttled is None else first_throttled
+            if clock() - first_throttled < settings.throttled_retry_seconds:
                 repeats += 1
                 pause(repeats)
-                continue
+                # No call starts once the interval has passed, however long the pause took.
+                if clock() - first_throttled < settings.throttled_retry_seconds:
+                    continue
             _taken_back(table, row)
             raise HostRefusal(HostCause.BUSY)
         if answer is _Answer.UNKNOWN:

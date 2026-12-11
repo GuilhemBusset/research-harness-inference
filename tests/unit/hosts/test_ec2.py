@@ -72,10 +72,10 @@ CALLS: list[Call] = []
 
 
 class Clock:
-    """The test's clock, which only a pause moves on, one second at a time."""
+    """The test's clock, which only a pause moves on, `step` seconds at a time."""
 
-    def __init__(self) -> None:
-        self.now = 0.0
+    def __init__(self, step: float = 1.0) -> None:
+        self.now, self.step = 0.0, step
         self.pauses: list[int] = []
 
     def __call__(self) -> float:
@@ -83,7 +83,7 @@ class Clock:
 
     def pause(self, repeat: int) -> None:
         self.pauses.append(repeat)
-        self.now += 1.0
+        self.now += self.step
 
 
 class Recorder:
@@ -302,16 +302,23 @@ def test_throttled_for_twenty_seconds(table: Any) -> None:
     result, double = run(table, other, [refused("RequestLimitExceeded")] * 21, clock=clock)
 
     assert result is HostCause.BUSY
-    # Repeated identically, one token, until 20 seconds after the first throttled answer and not before.
+    # Repeated identically, one token, until 20 seconds after the first throttled answer and not after.
     assert all(call.parameters == double.calls[0].parameters for call in double.calls)
     assert double.calls[0].parameters["ClientToken"] == f"{other.launch_id}-1"
-    assert [call.at for call in double.calls] == [float(second) for second in range(21)]
+    assert [call.at for call in double.calls] == [float(second) for second in range(20)]
     assert clock.pauses == list(range(1, 21))
     assert stored(table, other) is None
     record = StudentRecord.from_item(table.get_item(Key=student_key(other.github_id), ConsistentRead=True)["Item"])
     assert record.count("small") == 0
     # The first launch's host keeps its vCPUs; the throttled one gave its own back.
     assert table.get_item(Key=dict(CLASS_KEY), ConsistentRead=True)["Item"]["vcpus_in_use"] == 2
+
+    # A pause that ends past the deadline starts no further call, whatever EC2 would answer.
+    late = begun(table, STUDENT + 4)
+    result, double = run(table, late, [refused("RequestLimitExceeded")] * 27 + [answered()], clock=Clock(0.75))
+    assert result is HostCause.BUSY
+    assert len(double.calls) == 27 and max(call.at for call in double.calls) < 20
+    assert stored(table, late) is None
 
 
 @pytest.mark.parametrize(
