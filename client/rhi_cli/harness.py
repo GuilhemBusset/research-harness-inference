@@ -282,11 +282,17 @@ def _like(fd: int, spare: Path) -> None:
     A file with an access list shows in its mode what the list allows at most, not what its group may do: the
     mode alone would open the spare wider. That holds for the spare's own list too, the one a folder gives each
     file made in it: where the file has none, the spare's goes before the mode is given. Where a list cannot be
-    read, given or taken away, the spare stays its owner's.
+    read, given or taken away, the spare stays its owner's. So it does where it cannot be given the file's owner
+    and group: the file's mode would then open it to a group, or a user, that the file was not open to.
     """
     status = os.fstat(fd)
-    with contextlib.suppress(OSError):
+    try:
         os.chown(spare, status.st_uid, status.st_gid)
+        given = os.stat(spare)
+    except OSError:
+        return
+    if (given.st_uid, given.st_gid) != (status.st_uid, status.st_gid):
+        return
     try:
         access = os.getxattr(fd, ACCESS_LIST)
     except OSError as error:

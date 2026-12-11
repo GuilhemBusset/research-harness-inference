@@ -490,6 +490,45 @@ def test_a_file_put_back_from_its_copy_opens_to_no_reader_that_its_folder_s_list
     assert [*path.parent.iterdir()] == [path]
 
 
+def test_a_file_put_back_from_a_copy_that_cannot_have_its_owner_and_group_is_its_owner_s_alone(
+    student: Path, gateway: Gateway, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The file is another user's and group's, open to that group: when no write reaches it and its copy, which
+    cannot be given that owner and group, takes its name, the copy opens to no group and no other user."""
+    path = student / FILES["pi"]
+    path.write_text(json.dumps({"providers": {"rhi": {"baseUrl": ENDPOINT + "/v1"}, "theirs": OTHER}}))
+    path.chmod(0o640)
+    before, file = path.read_bytes(), path.stat()
+    theirs = (file.st_uid + 1, file.st_gid + 1)
+
+    def reported(fd: int) -> os.stat_result:
+        result = fstat(fd)
+        if os.path.samestat(result, file):
+            return os.stat_result((*result[:4], *theirs, *result[6:]))
+        return result
+
+    def refused_owner(name: Any, uid: int, gid: int) -> None:
+        if (uid, gid) == theirs:
+            raise PermissionError(errno.EPERM, "only the owner can be given")
+        chown(name, uid, gid)
+
+    def faulty_write(fd: int, data: Any, offset: int) -> int:
+        if os.path.samestat(fstat(fd), file):
+            raise OSError(errno.EIO, "no write reaches this file")
+        return write(fd, data, offset)
+
+    fstat, chown, write = os.fstat, os.chown, os.pwrite
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fstat", reported)
+        patch.setattr(os, "chown", refused_owner)
+        patch.setattr(os, "pwrite", faulty_write)
+        assert str(path) in refused(run(capsys, "off", "pi"))
+
+    assert path.read_bytes() == before
+    assert stat.S_IMODE(path.stat().st_mode) & 0o077 == 0
+    assert [*path.parent.iterdir()] == [path]
+
+
 def saved_meanwhile(path: Path, patch: pytest.MonkeyPatch, *, fails: bool) -> bytes:
     """Another program saves the file during the command's first write to it, as an editor does: a new file takes
     the name. With `fails`, no write then reaches the file the command holds. What that program saved: the
