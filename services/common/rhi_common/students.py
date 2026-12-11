@@ -157,6 +157,8 @@ class StudentKey:
             raise RecordError("`key_hash` is not a SHA-256 in lower-case hexadecimal")
         if not isinstance(self.kind, KeyKind):
             raise RecordError(f"`{KIND}` is not a kind of key")
+        if self.launch_id is not None and (not isinstance(self.launch_id, str) or not self.launch_id):
+            raise RecordError(f"`{LAUNCH_ID}` is not a non-empty string")
         if (self.kind is KeyKind.HOST) != (self.launch_id is not None):
             raise RecordError(f"`{LAUNCH_ID}` is on a host's key, and on no other")
 
@@ -174,7 +176,7 @@ class StudentKey:
         if self.revoked_at is not None:
             item["revoked_at"] = self.revoked_at
         # A student's key is written as before there were hosts, with neither attribute.
-        if self.kind is KeyKind.HOST and self.launch_id is not None:
+        if self.kind is KeyKind.HOST and self.launch_id:
             item[KIND] = self.kind.value
             item[LAUNCH_ID] = self.launch_id
         return item
@@ -196,8 +198,8 @@ class StudentKey:
 
 
 def _kind(item: Mapping[str, object]) -> KeyKind:
-    """A key item's kind: a student's when it has none."""
-    if item.get(KIND) is None:
+    """A key item's kind: a student's when the item has no such attribute; a null one is refused."""
+    if KIND not in item:
         return KeyKind.STUDENT
     try:
         return KeyKind(_text(item, KIND))
