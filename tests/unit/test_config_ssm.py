@@ -222,11 +222,11 @@ def test_the_retired_nightly_stop_parameter_loads_only_as_a_time_of_day() -> Non
     assert not any("nightly_stop" in name for name in written.parameters)
 
 
-# The hosts' settings with every entry away from its default, and within the rules.
+# The hosts' settings with every entry away from its default, and within the rules and the ceilings.
 HOSTS_EVERY_ENTRY_CHANGED = HostSettings(
     family="m7i",
-    max_per_student={"small": 4, "medium": 3, "large": 2, "xlarge": 1},
-    max_vcpus=128,
+    max_per_student={"small": 2, "medium": 1, "large": 0, "xlarge": 1},
+    max_vcpus=64,
     seats=40,
     lifetime_default_minutes=90,
     lifetime_min_minutes=15,

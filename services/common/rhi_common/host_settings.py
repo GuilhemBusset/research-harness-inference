@@ -29,9 +29,17 @@ hour after the mark (section 11.3).
 - any other number that is not a whole number above zero;
 - a minimum lifetime above the default lifetime, or a default lifetime past `LATEST_END`;
 - a cap of vCPUs below the vCPUs of the largest size a student may launch, that is, whose maximum
-  is above zero.
+  is above zero;
+- a cap of vCPUs above `MAX_VCPUS_CEILING`, or a maximum per student above its size's ceiling in
+  `MAX_PER_STUDENT_CEILINGS`.
 
 A refusal is a `HostSettingsError` that names the entry, never a value: build logs show it.
+
+**The ceilings.** The cap and the maximums per student are each held under a ceiling (section 5.5):
+section 17's defaults, and 1 for `xlarge`, whose default is 0. Refusing a value above one here fails
+the pipeline's synthesis of such a configuration and the hosts API's reading of its environment.
+`tests/policy/test_fleet_cap.py` writes the same ceilings and holds this parser to them, so raising
+one changes this module and that protected test together, in one reviewed change.
 
 **Adding an entry.** The deployed configuration may lack the key or any entry of it, so an entry
 added later has a default, like every other.
@@ -42,6 +50,7 @@ from __future__ import annotations
 import dataclasses
 import datetime
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from rhi_common.host_causes import HostCause
@@ -71,6 +80,11 @@ _SIZES_BY_NAME: dict[str, Size] = {size.name: size for size in SIZES}
 
 # The families the configuration may choose: the default first, then the lever of section 13.
 FAMILIES: tuple[str, ...] = ("m7i-flex", "m7i")
+
+# The ceilings of the class cap and of each size's maximum per student (section 5.5), which
+# tests/policy/test_fleet_cap.py writes again.
+MAX_VCPUS_CEILING = 96
+MAX_PER_STUDENT_CEILINGS: Mapping[str, int] = MappingProxyType({"small": 3, "medium": 2, "large": 1, "xlarge": 1})
 
 # The latest end of a host, after its launch, and the age of the oldest instance that raises an alarm.
 LATEST_END = datetime.timedelta(hours=8)
@@ -177,6 +191,8 @@ def _max_per_student(value: object) -> dict[str, int]:
         maximum = maximums[size]
         if type(maximum) is not int or maximum < 0:
             raise HostSettingsError(entry, f"must give size {size!r} a whole number, zero or more")
+        if maximum > MAX_PER_STUDENT_CEILINGS[size]:
+            raise HostSettingsError(entry, f"must give size {size!r} a maximum at most its ceiling")
     return {size: maximums[size] for size in SIZE_NAMES}
 
 
@@ -200,6 +216,8 @@ def parse_host_settings(table: Mapping[str, object] | object) -> HostSettings:
         raise HostSettingsError("lifetime_default_minutes", "must end a host by the eight-hour mark after its launch")
     if settings.lifetime_min_minutes > settings.lifetime_default_minutes:
         raise HostSettingsError("lifetime_min_minutes", "must be at most the default lifetime")
+    if settings.max_vcpus > MAX_VCPUS_CEILING:
+        raise HostSettingsError("max_vcpus", "must be at most its ceiling")
     allowed = [size_vcpus(size) for size, maximum in settings.max_per_student.items() if maximum > 0]
     if allowed and settings.max_vcpus < max(allowed):
         raise HostSettingsError("max_vcpus", "must be at least the vCPUs of the largest size a student may launch")
