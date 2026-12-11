@@ -1217,6 +1217,26 @@ HANDSHAKES: list[tuple[Callable[[str], bytes], bool | None]] = [
         None,
     ),
     (lambda _: b"", None),
+    # A status line or a field line out of the syntax of RFC 9112 (sections 4 and 5.1) is no
+    # handshake, whatever follows it: an HTTP version that is not a digit, a dot and a digit, a
+    # status that is not three digits, or whitespace before a field's colon.
+    *(
+        (
+            lambda key, status_line=status_line, accept_name=accept_name: (
+                f"{status_line}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"{accept_name}: {_accept(key)}\r\n\r\n"
+            ).encode()
+            + ACK_FRAME,
+            None,
+        )
+        for status_line, accept_name in [
+            ("HTTP/invalid 101 Switching Protocols", "Sec-WebSocket-Accept"),
+            ("HTTP/1.1 0101 Switching Protocols", "Sec-WebSocket-Accept"),
+            ("HTTP/1.0 101 Switching Protocols", "Sec-WebSocket-Accept"),
+            ("HTTP/1.1 101 Switching Protocols", "Sec-WebSocket-Accept "),
+            ("HTTP/1.1 101 Switching Protocols", "Sec WebSocket Accept"),
+        ]
+    ),
 ]
 
 

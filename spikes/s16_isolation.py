@@ -82,8 +82,11 @@ open the channel.** When it completed the handshake of RFC 6455 (section 4.1) �
 split over several lines is one), `Sec-WebSocket-Accept` answers the key sent, no other handshake
 header is sent more than once (RFC 6455, section 11.3.3; a repeated `Sec-WebSocket-Accept`,
 conflicting or not, fails the handshake), no subprotocol or extension the client never offered
-is selected, and no line of the header begins with whitespace (RFC 9112, sections 2.2 and 5.2: such
-a line is never read as a field, and the answer is no handshake) — the agent's complete `OpenDataChannel`
+is selected, the status line is `HTTP/1.1`, a space and the three digits `101`, and every line of
+the header keeps the syntax of RFC 9112 (sections 2.2, 4, 5.1 and 5.2: an HTTP version of a digit, a
+dot and a digit, a status of three digits, a field name that is a token with no whitespace before
+its colon, and no line that begins with whitespace; an answer with a line out of that syntax is no
+handshake, and no answer at all) — the agent's complete `OpenDataChannel`
 input is sent as the first message on it: the token the registration answered, the same `ClientId`
 the registration carried, and host 3's instance as the `ClientInstanceId`. **The row is read from
 the service's own answer to that message, not from the upgrade:** a whole text or binary frame
@@ -152,6 +155,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import shlex
 import signal
 import socket
@@ -360,6 +364,12 @@ UPGRADE_HEADER_LIMIT = 16384
 # `Connection` is a list field that may be split over several lines (RFC 9110, section 5.3), so it
 # is not among them: its lines are read together.
 HANDSHAKE_HEADERS = ("upgrade", "sec-websocket-accept", "sec-websocket-protocol", "sec-websocket-extensions")
+# The syntax of the answer's header (RFC 9112, sections 4 and 5.1): a status line is an HTTP
+# version of one digit, a dot and one digit, a space, a status of three digits, and a reason phrase
+# after a space; a field line is a token, a colon with no whitespace before it, and a value of
+# visible characters, spaces and tabs. An answer with a line of neither syntax is no answer.
+STATUS_LINE = re.compile(r"HTTP/([0-9])\.([0-9]) ([0-9]{3})(?: [\t -~\x80-\xff]*)?")
+FIELD_LINE = re.compile(r"([!#$%&'*+\-.^_`|~0-9A-Za-z]+):[ \t]*([\t -~\x80-\xff]*?)[ \t]*")
 # Seconds the service may take to answer one request.
 REQUEST_TIMEOUT = 30
 OWN, OTHER = "own", "other"
@@ -716,26 +726,33 @@ def _header_of(tls: socket.socket) -> bytes | None:
 
 def _upgrade_status(header: bytes | None, sent: Mapping[str, str]) -> int:
     """The status of the answer to the upgrade, 0 when it is none: a header cut short, or a 101
-    that does not complete the handshake of RFC 6455 (section 4.1) for the key in `sent`."""
+    that does not complete the handshake of RFC 6455 (section 4.1) for the key in `sent`. A status
+    line or a field line out of the syntax of RFC 9112 (sections 4 and 5.1) makes the answer none:
+    an HTTP version that is not a digit, a dot and a digit, a status that is not three digits, a
+    line with no colon, whitespace before the colon, or a line that begins with whitespace."""
     if header is None:
         return 0
-    status_line, *lines = header.decode("latin-1").split("\r\n")
-    if any(line[:1] in (" ", "\t") for line in lines):
-        # A line that begins with whitespace is no field of its own: between the status line and the
-        # first field it must be rejected or ignored (RFC 9112, section 2.2), and elsewhere it is an
-        # obsolete fold of the field above it (section 5.2). Neither is read as a field: the answer
-        # is no handshake, and no opening is read from it.
+    status_line, *lines = header[: -len(b"\r\n\r\n")].decode("latin-1").split("\r\n")
+    line_of_status = STATUS_LINE.fullmatch(status_line)
+    # A line that begins with whitespace is no field of its own: between the status line and the
+    # first field it must be rejected or ignored (RFC 9112, section 2.2), and elsewhere it is an
+    # obsolete fold of the field above it (section 5.2). Neither is read as a field, and FIELD_LINE,
+    # whose name is a token, matches neither: the answer is no handshake.
+    field_lines = [FIELD_LINE.fullmatch(line) for line in lines]
+    if line_of_status is None or any(match is None for match in field_lines):
         return 0
-    parts = status_line.split(" ", 2)
-    if len(parts) < 2 or not parts[0].startswith("HTTP/") or not parts[1].isdigit():
-        return 0
-    status = int(parts[1])
+    status = int(line_of_status.group(3))
     if status != SWITCHING:
         return status
-    names = [line.partition(":")[0].strip().lower() for line in lines if line and ":" in line]
-    fields = {name.strip().lower(): value.strip() for name, _, value in (line.partition(":") for line in lines if line)}
+    if line_of_status.group(1, 2) != ("1", "1"):
+        # The upgrade to a WebSocket is HTTP/1.1's (RFC 6455, section 4.1): a 101 in any other
+        # version completes no handshake.
+        return 0
+    pairs = [(match.group(1).lower(), match.group(2)) for match in field_lines if match is not None]
+    names = [name for name, _ in pairs]
+    fields = dict(pairs)
     # Every `Connection` line, combined as one list (RFC 9110, section 5.3).
-    connection = ",".join(value for name, _, value in (line.partition(":") for line in lines if line) if name.strip().lower() == "connection")
+    connection = ",".join(value for name, value in pairs if name == "connection")
     key = next((value for name, value in sent.items() if name.lower() == "sec-websocket-key"), None)
     if key is None:
         return 0
