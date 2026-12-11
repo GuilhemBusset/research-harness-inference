@@ -1,12 +1,14 @@
-"""The five tables (system design, sections 2 and 8.5): each in its stack, with the keys, the
+"""The six tables (system design, sections 2 and 8.5; agent hosts design, section 5.1): each in its stack, with the keys, the
 indexes and the expiry attribute of the shared schema `rhi_common.tables`, which the services read
 too, billed on demand. Their protections are the stateful-resource invariant's
 (`tests/policy/test_stateful_resources.py`).
 
 No deployment writes an item of the pool-state table (section 11.3): a pool without a mode record is
 in its configured mode, and what the admin set there, a disabled pool or a cleared mark, only the
-admin changes. What a deployment runs is a custom resource, so `pool_state_writes` looks for one
-that writes an item of the table: by an SDK call that its properties name with the table, or through
+admin changes. Nor of the hosts table (agent hosts design, section 5.1): an absent class record
+reads as `closed` and an absent seat as free, so launches stay closed until the admin opens them.
+What a deployment runs is a custom resource, so `item_writes` looks for one that writes an item of
+a table, given with its stack: by an SDK call that its properties name with the table, or through
 what serves it, a function or a state machine whose role may write an item of the table (by its
 inline policies, a policy resource of any kind that names the role, or a managed policy it attaches,
 AWS's included), by a reference to the table or by an ARN pattern that its name matches, or may run
@@ -29,8 +31,18 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from rhi_admin.main import POOLS_STACK_NAME
-from rhi_common.tables import HEARTBEATS, KEYS, POOL_STATE, ROSTER, TABLES, USAGE, AttributeType, KeyAttribute, Table
+from rhi_common.tables import (
+    HEARTBEATS,
+    HOSTS,
+    KEYS,
+    POOL_STATE,
+    ROSTER,
+    TABLES,
+    USAGE,
+    AttributeType,
+    KeyAttribute,
+    Table,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -38,12 +50,33 @@ if TYPE_CHECKING:
     import aws_cdk as cdk
 
 # The stack of the stage, by its attribute, that holds each table: a table that moves is replaced.
-STACK_OF = {KEYS: "access", ROSTER: "access", USAGE: "access", POOL_STATE: "pools", HEARTBEATS: "pools"}
+STACK_OF = {
+    KEYS: "access",
+    ROSTER: "access",
+    USAGE: "access",
+    POOL_STATE: "pools",
+    HEARTBEATS: "pools",
+    HOSTS: "hosts",
+}
 
 Resource = dict[str, Any]
 Templates = dict[str, dict[str, Any]]
 # A resource of the cloud assembly: the path of its template, and its logical ID in it.
 Node = tuple[str, str]
+
+
+@dataclasses.dataclass(frozen=True)
+class Target:
+    """A table in the cloud assembly: the path of its template, its logical ID, and its stack's name."""
+
+    path: str
+    logical_id: str
+    stack_name: str
+
+    @property
+    def node(self) -> Node:
+        return self.path, self.logical_id
+
 
 # The IAM actions that write an item, and the SDK calls that do, as a custom resource names them.
 ITEM_WRITE_ACTIONS = (
@@ -299,11 +332,12 @@ def pattern(value: Any) -> str:
     return UNKNOWN
 
 
-def pool_state_writes(templates: Templates, table: Node) -> list[str]:
+def item_writes(templates: Templates, target: Target) -> list[str]:
     """What, in the templates, writes an item of the table when it is deployed."""
     assembly = Assembly(templates)
+    table = target.node
     # The table's ARN, as CloudFormation names it: the stack's name, its logical ID and a suffix.
-    arn = f"arn:aws:dynamodb:us-east-1:123456789012:table/{POOLS_STACK_NAME}-{table[1]}-EXAMPLE"
+    arn = f"arn:aws:dynamodb:us-east-1:123456789012:table/{target.stack_name}-{target.logical_id}-EXAMPLE"
     runners = {node: r for node, r in assembly.resources() if r["Type"] in RUNNERS}
     writers = {node for node, r in runners.items() if assembly.allows(node, r, ITEM_WRITE_ACTIONS, {table}, (arn,))}
     stand_ins = {node: r for node, r in assembly.resources() if r["Type"] in STAND_INS}
@@ -343,16 +377,32 @@ def pool_state_writes(templates: Templates, table: Node) -> list[str]:
     return found
 
 
+def target(app: cdk.App, cloud_assembly: Path, table: Table) -> Target:
+    """The table in the assembly, in the stack `STACK_OF` names."""
+    stack = getattr(app.node.find_child("Rhi"), STACK_OF[table])
+    construct = stack.tables.by_name[table.name]
+    logical_id = stack.resolve(stack.get_logical_id(construct.node.default_child))
+    return Target(template_path(app, cloud_assembly, stack), logical_id, stack.stack_name)
+
+
 @pytest.fixture(scope="module")
-def pool_state(app: cdk.App, cloud_assembly: Path) -> Node:
+def pool_state(app: cdk.App, cloud_assembly: Path) -> Target:
     """The pool-state table in the assembly."""
-    stack = app.node.find_child("Rhi").pools  # ty: ignore[missing-attribute]
-    construct = stack.tables.by_name[POOL_STATE.name]
-    return template_path(app, cloud_assembly, stack), stack.resolve(stack.get_logical_id(construct.node.default_child))
+    return target(app, cloud_assembly, POOL_STATE)
 
 
-def test_no_deployment_writes_pool_state(templates: Templates, pool_state: Node) -> None:
-    assert pool_state_writes(templates, pool_state) == []
+# The tables no deployment writes an item of.
+UNWRITTEN = [POOL_STATE, HOSTS]
+
+
+@pytest.fixture(scope="module", params=UNWRITTEN, ids=lambda table: table.name)
+def unwritten(app: cdk.App, cloud_assembly: Path, request: pytest.FixtureRequest) -> Target:
+    """Each table no deployment writes an item of, in the assembly."""
+    return target(app, cloud_assembly, request.param)
+
+
+def test_no_deployment_writes_an_item_of_the_table(templates: Templates, unwritten: Target) -> None:
+    assert item_writes(templates, unwritten) == []
 
 
 def _role(name: str, actions: list[str], resources: list[Any]) -> dict[str, Resource]:
@@ -379,44 +429,39 @@ def _served_by(runner: str) -> Resource:
 FUNCTION, MACHINE = "AWS::Lambda::Function", "AWS::StepFunctions::StateMachine"
 
 
-def _sdk_call(table: str, scaler: str) -> dict[str, Resource]:
-    del scaler
+def _sdk_call(table: Target) -> dict[str, Resource]:
     create = {
         "Fn::Join": [
             "",
-            ['{"service":"DynamoDB","action":"putItem","parameters":{"TableName":"', {"Ref": table}, '"}}'],
+            ['{"service":"DynamoDB","action":"putItem","parameters":{"TableName":"', {"Ref": table.logical_id}, '"}}'],
         ]
     }
     return {"Injected": {"Type": "Custom::AWS", "Properties": {"ServiceToken": "any", "Create": create}}}
 
 
-def _the_scaler(table: str, scaler: str) -> dict[str, Resource]:
-    del table
-    return {"Injected": _served_by(scaler)}
-
-
-def _a_provider(table: str, scaler: str) -> dict[str, Resource]:
-    del scaler
+def _a_provider(table: Target) -> dict[str, Resource]:
     handler = {"Fn::GetAtt": ["Handler", "Arn"]}
     return {
-        **_runner("Handler", FUNCTION, ["dynamodb:PutItem"], [{"Fn::GetAtt": [table, "Arn"]}]),
+        **_runner("Handler", FUNCTION, ["dynamodb:PutItem"], [{"Fn::GetAtt": [table.logical_id, "Arn"]}]),
         **_runner("Framework", FUNCTION, ["lambda:InvokeFunction"], [handler, {"Fn::Join": ["", [handler, ":*"]]}]),
         "Injected": _served_by("Framework"),
     }
 
 
-def _a_provider_s_waiter(table: str, scaler: str) -> dict[str, Resource]:
-    del scaler
+def _a_provider_s_waiter(table: Target) -> dict[str, Resource]:
     return {
-        **_runner("Handler", FUNCTION, ["dynamodb:*"], [{"Fn::GetAtt": [table, "Arn"]}]),
+        **_runner("Handler", FUNCTION, ["dynamodb:*"], [{"Fn::GetAtt": [table.logical_id, "Arn"]}]),
         **_runner("Waiter", MACHINE, ["lambda:InvokeFunction"], [{"Fn::GetAtt": ["Handler", "Arn"]}]),
         **_runner("Framework", FUNCTION, ["states:StartExecution"], [{"Ref": "Waiter"}]),
         "Injected": _served_by("Framework"),
     }
 
 
-def _an_alias_of_the_scaler(table: str, scaler: str) -> dict[str, Resource]:
-    del table
+def _the_scaler(scaler: str) -> dict[str, Resource]:
+    return {"Injected": _served_by(scaler)}
+
+
+def _an_alias_of_the_scaler(scaler: str) -> dict[str, Resource]:
     version = {"Type": "AWS::Lambda::Version", "Properties": {"FunctionName": {"Ref": scaler}}}
     alias = {"FunctionName": {"Ref": scaler}, "FunctionVersion": {"Fn::GetAtt": ["Version", "Version"]}, "Name": "live"}
     token = {"ServiceToken": {"Ref": "Alias"}}
@@ -427,8 +472,7 @@ def _an_alias_of_the_scaler(table: str, scaler: str) -> dict[str, Resource]:
     }
 
 
-def _a_topic_the_scaler_subscribes_to(table: str, scaler: str) -> dict[str, Resource]:
-    del table
+def _a_topic_the_scaler_subscribes_to(scaler: str) -> dict[str, Resource]:
     subscription = {"Protocol": "lambda", "TopicArn": {"Ref": "Topic"}, "Endpoint": {"Fn::GetAtt": [scaler, "Arn"]}}
     return {
         "Topic": {"Type": "AWS::SNS::Topic", "Properties": {}},
@@ -437,11 +481,10 @@ def _a_topic_the_scaler_subscribes_to(table: str, scaler: str) -> dict[str, Reso
     }
 
 
-def _a_provider_that_invokes_an_alias(table: str, scaler: str) -> dict[str, Resource]:
-    del scaler
+def _a_provider_that_invokes_an_alias(table: Target) -> dict[str, Resource]:
     alias = {"FunctionName": {"Ref": "Handler"}, "FunctionVersion": "$LATEST", "Name": "live"}
     return {
-        **_runner("Handler", FUNCTION, ["dynamodb:PutItem"], [{"Fn::GetAtt": [table, "Arn"]}]),
+        **_runner("Handler", FUNCTION, ["dynamodb:PutItem"], [{"Fn::GetAtt": [table.logical_id, "Arn"]}]),
         "Alias": {"Type": "AWS::Lambda::Alias", "Properties": alias},
         **_runner("Framework", FUNCTION, ["lambda:InvokeFunction"], [{"Ref": "Alias"}]),
         "Injected": _served_by("Framework"),
@@ -455,31 +498,31 @@ def _a_handler_whose_role(policies: dict[str, Resource], role: Resource | None =
     return {"Handler": function, "HandlerRole": role, **policies, "Injected": _served_by("Handler")}
 
 
-def _a_role_policy(table: str, scaler: str) -> dict[str, Resource]:
-    del scaler
-    statement = {"Effect": "Allow", "Action": "dynamodb:PutItem", "Resource": {"Fn::GetAtt": [table, "Arn"]}}
+def _a_role_policy(table: Target) -> dict[str, Resource]:
+    arn = {"Fn::GetAtt": [table.logical_id, "Arn"]}
+    statement = {"Effect": "Allow", "Action": "dynamodb:PutItem", "Resource": arn}
     policy = {"PolicyName": "Seed", "RoleName": {"Ref": "HandlerRole"}, "PolicyDocument": {"Statement": [statement]}}
     return _a_handler_whose_role({"HandlerPolicy": {"Type": "AWS::IAM::RolePolicy", "Properties": policy}})
 
 
-def _a_policy_that_names_the_role(table: str, scaler: str) -> dict[str, Resource]:
-    del scaler
-    statement = {"Effect": "Allow", "Action": "dynamodb:PutItem", "Resource": {"Fn::GetAtt": [table, "Arn"]}}
+def _a_policy_that_names_the_role(table: Target) -> dict[str, Resource]:
+    arn = {"Fn::GetAtt": [table.logical_id, "Arn"]}
+    statement = {"Effect": "Allow", "Action": "dynamodb:PutItem", "Resource": arn}
     policy = {"PolicyName": "Seed", "Roles": ["seed-role"], "PolicyDocument": {"Statement": [statement]}}
     role = {"Type": "AWS::IAM::Role", "Properties": {"AssumeRolePolicyDocument": {}, "RoleName": "seed-role"}}
     return _a_handler_whose_role({"HandlerPolicy": {"Type": "AWS::IAM::Policy", "Properties": policy}}, role)
 
 
-def _an_aws_managed_policy(table: str, scaler: str) -> dict[str, Resource]:
-    del table, scaler
+def _an_aws_managed_policy(table: Target) -> dict[str, Resource]:
+    del table
     arn = {"Fn::Join": ["", ["arn:", {"Ref": "AWS::Partition"}, ":iam::aws:policy/AmazonDynamoDBFullAccess"]]}
     role = {"Type": "AWS::IAM::Role", "Properties": {"AssumeRolePolicyDocument": {}, "ManagedPolicyArns": [arn]}}
     return _a_handler_whose_role({}, role)
 
 
-def _table_name_arns(table: str) -> tuple[Any, Any]:
-    """An ARN pattern that the pool-state table's name matches, built the two ways a template does."""
-    name = f"table/{POOLS_STACK_NAME}-{table}-*"
+def _table_name_arns(table: Target) -> tuple[Any, Any]:
+    """An ARN pattern that the table's name matches, built the two ways a template does."""
+    name = f"table/{table.stack_name}-{table.logical_id}-*"
     by_sub = {"Fn::Sub": f"arn:${{AWS::Partition}}:dynamodb:${{AWS::Region}}:${{AWS::AccountId}}:{name}"}
     parts = [
         "arn:",
@@ -493,16 +536,14 @@ def _table_name_arns(table: str) -> tuple[Any, Any]:
     return by_sub, {"Fn::Join": ["", parts]}
 
 
-def _a_name_pattern_by_sub(table: str, scaler: str) -> dict[str, Resource]:
-    del scaler
+def _a_name_pattern_by_sub(table: Target) -> dict[str, Resource]:
     return {
         **_runner("Handler", FUNCTION, ["dynamodb:PutItem"], [_table_name_arns(table)[0]]),
         "Injected": _served_by("Handler"),
     }
 
 
-def _a_name_pattern_by_join(table: str, scaler: str) -> dict[str, Resource]:
-    del scaler
+def _a_name_pattern_by_join(table: Target) -> dict[str, Resource]:
     return {
         **_runner("Handler", FUNCTION, ["dynamodb:UpdateItem"], [_table_name_arns(table)[1]]),
         "Injected": _served_by("Handler"),
@@ -526,38 +567,44 @@ def test_a_pattern_finds_only_the_tables_it_names() -> None:
     "injected",
     [
         _sdk_call,
-        _the_scaler,
         _a_provider,
         _a_provider_s_waiter,
         _a_name_pattern_by_sub,
         _a_name_pattern_by_join,
-        _an_alias_of_the_scaler,
-        _a_topic_the_scaler_subscribes_to,
         _a_provider_that_invokes_an_alias,
         _a_role_policy,
         _a_policy_that_names_the_role,
         _an_aws_managed_policy,
     ],
 )
-def test_a_deployment_that_writes_pool_state_is_found(
-    app: cdk.App, templates: Templates, pool_state: Node, injected: Callable[[str, str], dict[str, Resource]]
+def test_a_deployment_that_writes_an_item_of_the_table_is_found(
+    templates: Templates, unwritten: Target, injected: Callable[[Target], dict[str, Resource]]
+) -> None:
+    changed = copy.deepcopy(templates)
+    changed[unwritten.path]["Resources"].update(injected(unwritten))
+    assert item_writes(changed, unwritten) != []
+
+
+@pytest.mark.parametrize("injected", [_the_scaler, _an_alias_of_the_scaler, _a_topic_the_scaler_subscribes_to])
+def test_a_deployment_the_scaler_serves_writes_pool_state(
+    app: cdk.App, templates: Templates, pool_state: Target, injected: Callable[[str], dict[str, Resource]]
 ) -> None:
     stack = app.node.find_child("Rhi").pools  # ty: ignore[missing-attribute]
     scaler = stack.resolve(stack.get_logical_id(stack.scaler.function.node.default_child))
     changed = copy.deepcopy(templates)
-    changed[pool_state[0]]["Resources"].update(injected(pool_state[1], scaler))
-    assert pool_state_writes(changed, pool_state) != []
+    changed[pool_state.path]["Resources"].update(injected(scaler))
+    assert item_writes(changed, pool_state) != []
 
 
-def test_a_write_from_another_stack_or_an_import_is_found(
-    app: cdk.App, cloud_assembly: Path, templates: Templates, pool_state: Node
+def test_a_write_from_another_stack_is_found(
+    app: cdk.App, cloud_assembly: Path, templates: Templates, pool_state: Target
 ) -> None:
     stage = app.node.find_child("Rhi")
     pools = stage.pools  # ty: ignore[missing-attribute]
     scaler = pools.resolve(pools.get_logical_id(pools.scaler.function.node.default_child))
     (export,) = [
         output["Export"]["Name"]
-        for output in templates[pool_state[0]]["Outputs"].values()
+        for output in templates[pool_state.path]["Outputs"].values()
         if output["Value"] == {"Fn::GetAtt": [scaler, "Arn"]}
     ]
     changed = copy.deepcopy(templates)
@@ -566,8 +613,10 @@ def test_a_write_from_another_stack_or_an_import_is_found(
         "Type": "Custom::Injected",
         "Properties": {"ServiceToken": {"Fn::ImportValue": export}},
     }
-    assert pool_state_writes(changed, pool_state) != []
+    assert item_writes(changed, pool_state) != []
 
+
+def test_a_table_created_from_an_import_is_found(templates: Templates, unwritten: Target) -> None:
     changed = copy.deepcopy(templates)
-    changed[pool_state[0]]["Resources"][pool_state[1]]["Properties"]["ImportSourceSpecification"] = {}
-    assert pool_state_writes(changed, pool_state) != []
+    changed[unwritten.path]["Resources"][unwritten.logical_id]["Properties"]["ImportSourceSpecification"] = {}
+    assert item_writes(changed, unwritten) != []

@@ -512,8 +512,9 @@ def test_parked_holds_nothing_of_the_image(app_module: ModuleType, tmp_path: Pat
     assert not [r["Type"] for r in held if r["Type"].startswith(IMAGE_BUILDER)]
     # No security group but the seats: the build's group goes with the image.
     groups = [r["Properties"] for r in held if r["Type"] == GROUP]
-    assert sorted(tag["Value"] for group in groups for tag in group["Tags"] if tag["Key"] == SEAT_TAG) == ["1", "2"]
-    assert len(groups) == 2
+    numbers = sorted(int(tag["Value"]) for group in groups for tag in group["Tags"] if tag["Key"] == SEAT_TAG)
+    assert numbers == list(range(1, parked.hosts.seats + 1))
+    assert len(groups) == parked.hosts.seats
     # No archive either: the stack's one file asset is its template.
     assets = json.loads((Path(stage.outdir) / f"{stack.id}.assets.json").read_text(encoding="utf-8"))
     assert [entry["source"]["path"] for entry in assets["files"].values()] == [stack.template_file]
