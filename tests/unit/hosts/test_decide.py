@@ -364,19 +364,25 @@ def _incomplete_and_each_absence() -> tuple[Inputs, Decision]:
         row(3, READY, instance="instance-3"),  # a missing key
         row(4, generation=0, created_at=NOW - MINUTE),  # another generation
         row(5, unseen_since=None),  # a mark to set
+        row(6, ENDING, instance="instance-6", keyed=True),  # a deletion, its key's record missing
     )
-    instances = (instance("instance-3", 3), instance("instance-x", 9))  # instance-x: no row names it
+    instances = (
+        instance("instance-3", 3),
+        instance("instance-6", 6, InstanceState.TERMINATED),
+        instance("instance-x", 9),  # no row names it
+    )
     reads = Reads(hosts_table=False, instances=False, network_interfaces=False, keys_table=False)
     inputs = world(
         rows,
         instances,
         seats=(draining(9, 99, empty_since=NOW - HOUR),),
         interfaces={9: 0},
-        keys={hashed(3): None},
-        generations={n: 0 for n in range(1, 6)} | {4: 1},
+        keys={hashed(3): None, hashed(6): None},
+        generations={n: 0 for n in range(1, 7)} | {4: 1},
         reads=reads,
     )
-    return inputs, Decision(incomplete=True)
+    # The key that an incomplete read did not find may still be valid: its revocation is asked.
+    return inputs, Decision(revocations=(request(rows[5], HostAction.REVOKE),), incomplete=True)
 
 
 PAIRS: dict[str, Callable[[], tuple[Inputs, Decision]]] = {
@@ -423,6 +429,13 @@ def test_a_row_that_names_no_instance_has_every_instance_of_its_launch() -> None
     assert gone == Decision(deletions=(deletion(ending),))
     # Not while a read of the instances may have missed one of them.
     assert decide(world((ending,), (going, instances[3]), reads=Reads(instances=False))) == Decision(incomplete=True)
+    # Unwritten, every instance of the launch is the row's: each can end it, none is named by no row.
+    at_end = row(1, ends_at=NOW)
+    assert decide(world((at_end,), instances[:2])) == Decision(ends=(end(at_end, EndReason.END),))
+    leaving = dataclasses.replace(instances[1], state=InstanceState.STOPPING)
+    assert decide(world((starting,), (instances[0], leaving))) == Decision(
+        ends=(end(starting, EndReason.INSTANCE_LEAVING),)
+    )
 
 
 def _carry(inputs: Inputs, decision: Decision) -> Inputs:
@@ -465,6 +478,15 @@ def test_two_complete_reads() -> None:
         instance_writes=(write(kept.rows[0], sighting),), row_marks_cleared=(mark(kept.rows[0], None),)
     )
     assert cleared.rows[0].unseen_since is None
+    # A sighting in the run that ends the row clears the mark too: the absences after it start anew.
+    passed = dataclasses.replace(kept, rows=(dataclasses.replace(kept.rows[0], ends_at=NOW + 2 * MINUTE),))
+    ended, seen = _run(passed, NOW + 2 * MINUTE, instances=(sighting,))
+    assert seen == Decision(
+        ends=(end(passed.rows[0], EndReason.END, NOW + 2 * MINUTE),), row_marks_cleared=(mark(passed.rows[0], None),)
+    )
+    ending = dataclasses.replace(ended.rows[0], state=ENDING, ending_since=NOW + 2 * MINUTE)
+    _, absent = _run(dataclasses.replace(ended, rows=(ending,)), NOW + 2 * MINUTE + 7201, instances=())
+    assert absent == Decision(row_marks_set=(mark(ending, NOW + 2 * MINUTE + 7201),))
 
     # A draining seat: marked, kept through an incomplete read, cleared by an interface, and freed
     # 600 seconds after its mark, not 599.

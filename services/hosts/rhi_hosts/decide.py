@@ -31,9 +31,9 @@ no error.
 An `ending` row whose instance EC2 does not list is deleted only at a complete read more than
 `ending_row_hours` after its `ending_since`, the complete read before it not listing it either.
 
-**A row's instance** is the one it names. A row that names none has, if it is `ending`, every
-listed instance that carries its launch ID, and otherwise the first launched of them; any other is
-named by no row.
+**A row's instance** is the one it names. A row that names none has every listed instance that
+carries its launch ID: each of them can end it, and none is terminated for want of a row. Only
+when the first launched of them is written to a `launching` row are the others named by no row.
 
 **One end, one reason.** Only a `launching` or `ready` row is ended, with the first reason of
 `EndReason`'s order, and gets no other rule of a row in that run. The rules of an instance hold
@@ -41,7 +41,7 @@ whatever its row says.
 
 **Two complete reads.** A row's mark `unseen_since` and a seat's `empty_since` are set at the first
 complete read that finds the absence, and acted on at a later one. A sighting, from any read,
-clears them; an incomplete read sets none and acts on none.
+clears them, in the run that ends a row too; an incomplete read sets none and acts on none.
 
 **What rests on an absence**, and the read it needs complete: taking back a `launching` row, and
 deleting an `ending` row, for want of an instance (the instances); terminating for want of a row
@@ -53,7 +53,8 @@ host because its key's record is missing, ending a host for its generation, and 
 version, an end also its time, which the row keeps as `ending_since`; an instance's write the
 launch ID and `launching`, on the condition that the row names no instance; a freed seat its
 state, holder and mark. A mark is a note: the launch ID and the state, or a seat's state and
-holder, and no version. Every list of the decision is sorted.
+holder, and no version; as it carries the state the run read, the run writes a row's marks before
+its end. Every list of the decision is sorted.
 """
 
 from __future__ import annotations
@@ -323,8 +324,7 @@ def decide(inputs: Inputs) -> Decision:
         """The row's listed instances: the one it names, or those that carry its launch ID."""
         if row.instance_id is not None:
             return (listed[row.instance_id],) if row.instance_id in listed else ()
-        carrying = by_launch.get(row.launch_id, [])
-        return tuple(carrying if row.state is HostState.ENDING else carrying[:1])
+        return tuple(by_launch.get(row.launch_id, []))
 
     ends: list[End] = []
     writes: list[InstanceWrite] = []
@@ -335,9 +335,15 @@ def decide(inputs: Inputs) -> Decision:
     marks_set: list[RowMark] = []
     marks_cleared: list[RowMark] = []
     failed: Counter[str] = Counter()
+    # The instances a row names, read or found by its launch ID: none is terminated for want of a row.
+    named: set[str] = set()
 
     for row in inputs.rows:
         instances = instances_of(row)
+        named.update(instance.instance_id for instance in instances)
+        # A sighting clears the row's mark, whatever else the run does to the row.
+        if row.unseen_since is not None and instances:
+            marks_cleared.append(_mark(row, None))
         # The four reasons to end, for a row not already ending; an ended row gets no other rule.
         if row.state is not HostState.ENDING:
             reason = _end_reason(row, inputs, instances)
@@ -347,14 +353,14 @@ def decide(inputs: Inputs) -> Decision:
                     failed[row.size] += 1
                 continue
 
-        if row.unseen_since is not None and instances:
-            marks_cleared.append(_mark(row, None))
         if row.state is HostState.LAUNCHING and row.instance_id is not None:
             enrolments.append(_request(row, HostAction.ENROL))
         elif row.state is HostState.LAUNCHING and now - row.created_at > grace:
             if instances:
                 first = instances[0]
                 if first.private_address is not None:
+                    # The first launched is the row's; the others are now named by no row.
+                    named.difference_update(instance.instance_id for instance in instances[1:])
                     writes.append(
                         InstanceWrite(
                             row.github_id,
@@ -395,7 +401,6 @@ def decide(inputs: Inputs) -> Decision:
                 deletions.append(_deletion(row))
 
     # The rules of an instance, whatever its row says, after those of an `ending` row.
-    named = {instance.instance_id for row in inputs.rows for instance in instances_of(row)}
     for instance in sorted(inputs.instances, key=lambda each: each.instance_id):
         if instance.state in GONE or instance.instance_id in terminations:
             continue
