@@ -23,6 +23,7 @@ PACKAGES = {
     "rhi_common": "services/common",
     "rhi_gateway": "services/gateway",
     "rhi_issuer": "services/issuer",
+    "rhi_hosts": "services/hosts",
     "rhi_scaler": "services/scaler",
     "rhi_reporter": "services/reporter",
     "rhi_lifecycle": "services/engine/lifecycle",
