@@ -3,6 +3,9 @@ step 5, against the tables of `conftest.World` with stand-ins for EC2 and for th
 
 from __future__ import annotations
 
+import json
+import logging
+import threading
 from dataclasses import replace
 from typing import Any
 
@@ -10,10 +13,12 @@ import pytest
 from botocore.exceptions import ClientError
 
 from rhi_common.host_records import HostRow, HostState
+from rhi_common.host_requests import HostAction, HostRequest
 from rhi_common.host_settings import LATEST_END
 from rhi_common.students import KeyKind, RevocationGeneration, StudentKey
+from rhi_issuer import host_command
 from rhi_issuer.host_command import EnrolCause
-from rhi_issuer.host_enrol import Outcome
+from rhi_issuer.host_enrol import Outcome, attempt_enrolment
 from rhi_issuer.mint import host_expiry
 
 EIGHT_HOURS = LATEST_END.total_seconds()
@@ -188,3 +193,96 @@ def test_an_aws_error_is_other_and_named_by_its_class(world: Any) -> None:
     world.ec2.error = ClientError({"Error": {"Code": "RequestLimitExceeded", "Message": "m"}}, "DescribeInstances")
     assert world.attempt().outcome is Outcome.OTHER
     assert world.command.calls == []
+
+
+@pytest.mark.parametrize("stage", ["the row's read", "the instance's read", "the command"])
+def test_no_step_passes_on_a_time_taken_before_it_waited(world: Any, stage: str) -> None:
+    """The deadlines are checked on the clock as it reads once each step's wait is over."""
+
+    def later(seconds: float, call: Any) -> Any:
+        def waited(**kwargs: Any) -> Any:
+            answer = call(**kwargs)
+            world.clock.at += seconds
+            return answer
+
+        return waited
+
+    if stage == "the instance's read":
+        world.put_row()
+        world.ec2.instances = [world.instance(age=EIGHT_HOURS - 1)]
+        world.ec2.describe_instances = later(1, world.ec2.describe_instances)
+    else:
+        world.put_row(world.launching_row(latest_end=world.NOW + 1))
+        if stage == "the row's read":
+            world.hosts.get_item = later(2, world.hosts.get_item)
+        else:
+            world.command.meanwhile = lambda: setattr(world.clock, "at", world.NOW + 2)
+    before = world.items()
+
+    attempt = world.attempt()
+
+    expected = {
+        "the row's read": Outcome.NOT_LAUNCHING,
+        "the instance's read": Outcome.INSTANCE_REFUSED,
+        "the command": Outcome.NO_RESULT,
+    }
+    assert attempt.outcome is expected[stage]
+    assert len(world.command.calls) == (stage == "the command")
+    assert world.items() == before
+
+
+def _attempt(world: Any, row: HostRow, ssm: Any) -> Any:
+    # The command function of steps 3 and 4 itself, with a stand-in for Systems Manager.
+    request = HostRequest(row.github_id, row.name, row.launch_id, HostAction.ENROL)
+    common = {"hosts": world.hosts, "keys": world.keys, "roster": world.roster, "ec2": world.ec2}
+    return attempt_enrolment(
+        request, **common, ssm=ssm, clock=world.clock, document=world.DOCUMENT, course_end=world.COURSE_END
+    )
+
+
+def _lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [record.getMessage() for record in caplog.records if record.name.startswith("rhi_issuer")]
+
+
+def test_a_read_left_behind_adds_no_line_when_it_fails(
+    world: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    row = world.put_row(world.launching_row(enrolment_command="00000000-0000-4000-8000-000000000001"))
+    release, readers = threading.Event(), []
+
+    class Late:
+        def get_command_invocation(self, **_: Any) -> Any:
+            readers.append(threading.current_thread())
+            release.wait(5)
+            raise ClientError({"Error": {"Code": "InternalServerError", "Message": "m"}}, "GetCommandInvocation")
+
+    monkeypatch.setattr(host_command, "WAIT_SECONDS", 0.2)
+    caplog.set_level(logging.INFO)
+    try:
+        attempt = _attempt(world, row, Late())
+    finally:
+        release.set()
+        for reader in readers:
+            reader.join(5)
+
+    assert attempt.outcome is Outcome.NO_RESULT
+    assert readers and not any(reader.is_alive() for reader in readers)
+    [line] = _lines(caplog)
+    assert json.loads(line)["outcome"] == "no_result"
+
+
+def test_an_error_raised_to_a_send_is_named_by_its_class_in_the_line(
+    world: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    row = world.put_row()
+
+    class Denied:
+        def send_command(self, **_: Any) -> Any:
+            raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": "m"}}, "SendCommand")
+
+    caplog.set_level(logging.INFO)
+    assert _attempt(world, row, Denied()).outcome is Outcome.SEND_FAILED
+    [line] = _lines(caplog)
+    fields = json.loads(line)
+    assert (fields["outcome"], fields["error"]) == ("send_failed", "ClientError")
+    assert "AccessDeniedException" not in line

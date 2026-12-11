@@ -4,13 +4,15 @@
 row's key, the student's GitHub ID and the host's name, and the launch ID the row must hold. Then:
 
 1. **The row**, read consistently. It must be of that launch, `launching`, name an instance and not
-   be past its latest end (at or after it is past). Otherwise the attempt did nothing:
-   `not_launching`.
+   be past its latest end (at or after it is past) when the read has answered. Otherwise the
+   attempt did nothing: `not_launching`.
 2. **EC2.** The instance the row names must be listed, carry the tag `rhi-host` with the row's
-   launch ID, be `running`, and have been launched less than `LATEST_END` ago. Otherwise:
-   `instance_refused`.
+   launch ID, be `running`, and have been launched less than `LATEST_END` before the read
+   answered. Otherwise: `instance_refused`.
 3. and 4. **The command**, `rhi_issuer.host_command.run_host_command`, given the row of step 1 and
-   the enrolment document's name. One cause of its fixed list is the attempt's outcome.
+   the enrolment document's name. One cause of its fixed list is the attempt's outcome. Two lines
+   that come at or after the key's expiry, the earliest of the row's latest end, the instance's
+   eighth hour and the course's end, came late: `no_result`, and nothing is written.
 5. **One transaction**, in this order: the roster entry read consistently just before is still
    there under the alias and the time of addition read; the student's revocation generation is
    still the row's (`generation_unchanged`); the key's record, a `StudentKey` of kind `host` with
@@ -22,7 +24,8 @@ row's key, the student's GitHub ID and the host's name, and the launch ID the ro
    An entry that is not there at the read is `not_on_roster` too, with nothing written.
 
 **Two clocks in one.** The ages of steps 1 and 2, the key's times and the log's time are wall-clock
-seconds since the epoch, `AttemptClock.wall`; the command's wait is measured on the monotonic
+seconds since the epoch, `AttemptClock.wall`, read again after each read that decides on one, so
+that no step passes on a time taken before it waited; the command's wait is measured on the monotonic
 `now` and `sleep` of `rhi_issuer.host_command.Clock`, which is a different reading.
 
 **One outcome, one line.** An attempt ends with exactly one `Outcome`; any error, an AWS one
@@ -30,7 +33,7 @@ included, ends it as `other`. It returns, for the durations of the metrics, the 
 creation, the instance's launch time once step 2 has read it, and for `enrolled` the time of the
 transaction. It writes one structured log line (section 6.6): the alias, the host's name, the size,
 the instance's ID and private address, the time and the outcome, and an error's class when there
-was one. While the attempt runs, the SDK's loggers and the command function's own lines are held
+was one: an error that ended the attempt as `other`, or the one Systems Manager raised to a send. While the attempt runs, the SDK's loggers and the command function's own lines are held
 below a warning, so that the line is the attempt's only one and no debug record of a read or of the
 transaction carries the key's hash or the host key. Nothing returned, raised or logged holds the
 command's output, the key's hash, the SSH public host key or an AWS error's message.
@@ -141,6 +144,29 @@ class _Progress:
 
 
 type RunCommand = Callable[[HostRow, Any, Any, Clock, str], Enrolled | EnrolCause]
+
+
+class _Watched:
+    """The Systems Manager client as the command function is given it: an error a send raises is
+    noted by its class, for the attempt's line, and raised on. Everything else is the client's."""
+
+    def __init__(self, ssm: Any, progress: _Progress) -> None:
+        self._ssm = ssm
+        self._progress = progress
+
+    def __getattr__(self, name: str) -> Any:
+        value = getattr(self._ssm, name)
+        if name != "send_command":
+            return value
+
+        def send_command(**kwargs: Any) -> Any:
+            try:
+                return value(**kwargs)
+            except Exception as error:
+                self._progress.error = type(error).__name__
+                raise
+
+        return send_command
 
 
 @contextmanager
@@ -264,7 +290,7 @@ def _steps(
     if row is None or row.launch_id != request.launch_id:
         return Outcome.NOT_LAUNCHING
     progress.row = row
-    if row.state is not HostState.LAUNCHING or row.instance_id is None or wall >= row.latest_end:
+    if row.state is not HostState.LAUNCHING or row.instance_id is None or clock.wall() >= row.latest_end:
         return Outcome.NOT_LAUNCHING
 
     # Step 2: the instance, by the row's ID, checked against the row's launch.
@@ -272,12 +298,12 @@ def _steps(
     launched = None if instance is None else instance.get("LaunchTime")
     if isinstance(launched, datetime.datetime) and launched.tzinfo is not None:
         progress.launch_time = int(launched.timestamp())
-    launch_time = None if instance is None else _launch_time(instance, row, wall)
+    launch_time = None if instance is None else _launch_time(instance, row, clock.wall())
     if launch_time is None:
         return Outcome.INSTANCE_REFUSED
 
     # Steps 3 and 4: the command and its two lines.
-    result = run_command(row, hosts, ssm, clock, document)
+    result = run_command(row, hosts, _Watched(ssm, progress), clock, document)
     if isinstance(result, EnrolCause):
         return Outcome(result.value)
 
@@ -299,7 +325,11 @@ def _steps(
         launch_id=row.launch_id,
     )
     items = _transaction(row=row, entry=entry, enrolled=result, record=record, hosts=hosts, keys=keys, roster=roster)
-    enrolled_at = int(clock.wall())
+    at = clock.wall()
+    if at >= record.expires_at:
+        # Two lines that came when their key would already have expired came late (module docstring).
+        return Outcome.NO_RESULT
+    enrolled_at = int(at)
     try:
         # The table resource's client, which takes the items' values as the table resource does.
         keys.meta.client.transact_write_items(TransactItems=items)
