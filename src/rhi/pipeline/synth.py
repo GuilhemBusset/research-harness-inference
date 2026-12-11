@@ -10,17 +10,26 @@ The synth step is the one place that knows the real configuration. In this order
 5. runs the leak check: no value of a private key of that configuration is in the source tree
    (`scripts/pipeline/leak_check.py`; section 10);
 6. synthesizes with lookups off, from that file (`RHI_CONFIG=file`), bundling the functions;
-7. runs the tests, with four workers, which read the example configuration whatever the
-   environment.
+7. runs the tests of `tests/synth` and `tests/policy`, with four workers; they read the example
+   configuration whatever the environment.
+
+**The template and policy tests only.** The step runs the tests of two folders: `tests/synth`, the
+assertions over the synthesized templates, and `tests/policy`, the security invariants (section
+8.4, control 2). They are checked again here, in CodeBuild, on the exact commit the pipeline
+deploys. The rest of the suite (`tests/unit`, the tools' tests, `tests/replay` and the others) is
+not run here: it gates the merge in CI. The ruleset requires CI's `required` on a branch that is
+up to date with `main`, so the tree that lands is one on which the whole suite passed, and the
+whole suite here would repeat CI's `tests` job.
 
 **The fetched file is outside the source tree.** The source the pipeline hands CodeBuild has no
 `.git`, so the leak check cannot tell an untracked file from a tracked one, and would find a file
 written in the checkout. RHI_CONFIG_FILE names a file in the build's temporary directory instead.
 
-**A git work tree for the tests.** For the same reason the tests would find no git work tree, and
-some read the tree through git (the hygiene scan of the repository, for one). Before them the step
-makes the checkout one, with no commit: git then lists every file of the source as untracked, and
-leaves out what `.gitignore` names, which is what the build added.
+**A git work tree for the tests.** For the same reason a test that reads the tree through git
+would find no work tree. None of the two folders does today; those of the rest of the suite that
+do (the hygiene scan of the repository, for one) run in CI. Before the tests the step still makes
+the checkout a work tree, with no commit: git then lists every file of the source as untracked,
+and leaves out what `.gitignore` names, which is what the build added.
 
 **The import path.** The project is not installed, so a script sees only its own folder. A
 command of the step exports PYTHONPATH for those after it: the folders `pyproject.toml` puts on
@@ -31,11 +40,11 @@ the step runs before the self-update, and CDK Pipelines puts a hash of such a pr
 action's configuration. With the variable there, an edit of the list changed the pipeline, and
 the merge that carried it restarted its execution (section 8.2, step 3).
 
-**Four workers, on the large host.** Run one at a time, the tests take most of the step's time
-and outgrow the memory of CodeBuild's small host. The step's project runs on the large one
-(8 vCPUs, 15 GB), and pytest runs four workers, each test file on one of them. The workers are on
-the command line, not in PYTEST_ADDOPTS, which every pytest a test starts would inherit. The other
-projects of the pipeline keep the small host.
+**Four workers, on the large host.** Run one at a time, the whole suite took most of the step's
+time and outgrew the memory of CodeBuild's small host. The step's project runs on the large one
+(8 vCPUs, 15 GB), and pytest runs four workers, each test file on one of them: the two folders
+keep both. The workers are on the command line, not in PYTEST_ADDOPTS, which every pytest a test
+starts would inherit. The other projects of the pipeline keep the small host.
 
 **The role** may read the parameters under the configuration prefix and nothing else of SSM, and
 no secret: `tests/policy/test_pipeline.py` holds it to that.
@@ -80,7 +89,8 @@ COMMANDS = [
     "uv run --locked python scripts/pipeline/leak_check.py",
     "RHI_CONFIG=file node_modules/.bin/cdk synth --lookups=false",
     "git init --quiet",
-    "uv run --locked pytest -n 4 --dist loadfile",
+    # The template and policy tests only: the rest of the suite gated the merge, in CI.
+    "uv run --locked pytest -n 4 --dist loadfile tests/synth tests/policy",
 ]
 
 
