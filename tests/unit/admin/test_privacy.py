@@ -26,13 +26,14 @@ from rhi_admin import keys as admin_keys
 from rhi_admin import main, privacy
 from rhi_admin import roster as admin_roster
 from rhi_common.keys import key_hash
-from rhi_common.students import UsageDay
+from rhi_common.students import UsageDay, generation_key, generation_of
 from rhi_common.tables import KEYS, ROSTER, USAGE, Table
 from rhi_gateway.auth import CACHE_SECONDS
 from rhi_gateway.budget import DynamoDBLedger
 from rhi_gateway.errors import GatewayError
 from rhi_gateway.keystore import DynamoKeyStore
 from rhi_issuer import rules
+from rhi_issuer.revoke import generation_raise
 
 REPO = Path(__file__).resolve().parents[3]
 NOW = 1_800_000_000
@@ -149,8 +150,23 @@ class Deployed:
     def rows(self, github_id: int) -> list[dict[str, Any]]:
         tables = (self.admin.roster, self.admin.keys, self.usage)
         found = [item for table in tables for item in table.scan(ConsistentRead=True)["Items"]]
-        lock = rules.lock_key(github_id)[KEYS.partition_key.name]
-        return [item for item in found if item.get("github_id") == github_id or item.get("key_hash") == lock]
+        named = {key(github_id)[KEYS.partition_key.name] for key in (rules.lock_key, generation_key)}
+        return [item for item in found if item.get("github_id") == github_id or item.get("key_hash") in named]
+
+    def generation(self, github_id: int) -> int:
+        item = self.admin.keys.get_item(Key=generation_key(github_id), ConsistentRead=True).get("Item")
+        return generation_of(item)
+
+    def transactions(self) -> list[list[tuple[str, dict[str, Any]]]]:
+        """Every transaction of the keys table's client from now on, each as its writes: the operation and its request."""
+        sent: list[list[tuple[str, dict[str, Any]]]] = []
+
+        def record(params: dict[str, Any], **_: Any) -> None:
+            items = json.loads(params["body"])["TransactItems"]
+            sent.append([next(iter(item.items())) for item in items])
+
+        self.admin.keys.meta.client.meta.events.register("before-call.dynamodb.TransactWriteItems", record)
+        return sent
 
 
 @pytest.fixture
@@ -410,6 +426,105 @@ def test_an_erase_refuses_what_is_no_github_id_before_it_writes_anything(deploye
 def test_an_erase_run_again_removes_a_login_s_lock_left_alone(deployed: Deployed) -> None:
     deployed.admin.roster.delete_item(Key={"github_id": OTTER})
     deployed.admin.keys.put_item(Item={**rules.lock_key(OTTER), "locked_at": NOW, "holder": "a-login"})
+
+    status, printed = deployed.run("erase", str(OTTER))
+
+    assert status == 0, printed
+    assert deployed.rows(OTTER) == []
+
+
+def test_an_erase_raises_the_generation_with_its_guard_first_and_deletes_it_last(deployed: Deployed) -> None:
+    issue(deployed, OTTER)
+    issue(deployed, OTTER)
+    deployed.admin.keys.put_item(Item={**rules.lock_key(OTTER), "locked_at": NOW, "holder": "a-login"})
+    sent = deployed.transactions()
+    raised: list[int] = []
+    deployed.during_sleep.append(lambda: raised.append(deployed.generation(OTTER)))
+
+    status, printed = deployed.run("erase", str(OTTER))
+
+    assert status == 0, printed
+    # Raised at the start, and again with the second revocation; then deleted.
+    assert raised == [1] and deployed.generation(OTTER) == 0 and deployed.rows(OTTER) == []
+    counter = {KEYS.partition_key.name: {"S": generation_key(OTTER)[KEYS.partition_key.name]}}
+    keys, roster = deployed.admin.keys.name, deployed.admin.roster.name
+    # The erase's guarded writes to the keys table; the roster's own, which holds the alias back, aside.
+    *ours, release = [items for items in sent if any(request["TableName"] == keys for _, request in items)]
+    writes = [(n, op, request["Key"] == counter) for n, items in enumerate(ours) for op, request in items[1:]]
+    guards = {(op, request["TableName"]) for items in ours for op, request in items[:1]}
+    assert guards == {("ConditionCheck", roster)}
+    raises = [n for n, op, ours in writes if (op, ours) == ("Update", True)]
+    revocations = [n for n, op, ours in writes if (op, ours) == ("Update", False)]
+    deletes = [n for n, op, _ in writes if op == "Delete"]
+    assert len(raises) == 2 and raises[0] < min(revocations)
+    # The keys, the lock and the usage rows, then the counter.
+    assert [n for n, op, ours in writes if (op, ours) == ("Delete", True)] == [max(deletes)]
+    assert len(deletes) == 4
+    # The GitHub ID is given back with the counter deleted once more, in the same write.
+    assert [(op, request["TableName"]) for op, request in release] == [("Delete", keys), ("Delete", roster)]
+    assert release[0][1]["Key"] == counter
+
+
+def test_a_revocation_before_the_github_id_is_given_back_leaves_no_generation(deployed: Deployed) -> None:
+    issue(deployed, OTTER)
+    marker = {ROSTER.partition_key.name: {"N": str(admin_roster.erasing_id(OTTER))}}
+    revoked: list[int] = []
+
+    def before_release(params: dict[str, Any], **_: Any) -> None:
+        deletes = [op["Delete"] for op in json.loads(params["body"])["TransactItems"] if "Delete" in op]
+        if not revoked and any(request["Key"] == marker for request in deletes):
+            revoked.append(admin_keys.revoke(OTTER, keys=deployed.admin.keys, course_end=COURSE_END, now=NOW))
+
+    deployed.admin.keys.meta.client.meta.events.register("before-call.dynamodb.TransactWriteItems", before_release)
+
+    status, printed = deployed.run("erase", str(OTTER))
+
+    assert status == 0, printed
+    assert revoked == [0] and deployed.generation(OTTER) == 0 and deployed.rows(OTTER) == []
+
+
+def test_an_erase_taken_over_before_it_gives_the_github_id_back_reports_that_it_stopped(deployed: Deployed) -> None:
+    issue(deployed, OTTER)
+    marker = {ROSTER.partition_key.name: {"N": str(admin_roster.erasing_id(OTTER))}}
+    taken: list[int] = []
+
+    def before_release(params: dict[str, Any], **_: Any) -> None:
+        deletes = [op["Delete"] for op in json.loads(params["body"])["TransactItems"] if "Delete" in op]
+        if not taken and any(request["Key"] == marker for request in deletes):
+            # A revocation, then another erase that takes the GitHub ID over and raises the generation.
+            admin_keys.revoke(OTTER, keys=deployed.admin.keys, course_end=COURSE_END, now=NOW)
+            admin_roster.begin_erase(OTTER, roster=deployed.admin.roster, token="another-erase", until=NOW + 3600)
+            deployed.admin.keys.update_item(**generation_raise(OTTER, COURSE_END))
+            taken.append(deployed.generation(OTTER))
+
+    deployed.admin.keys.meta.client.meta.events.register("before-call.dynamodb.TransactWriteItems", before_release)
+
+    status, printed = deployed.run("erase", str(OTTER))
+
+    assert status == 1 and admin_roster.ERASE_TAKEN_OVER in printed and "Erased" not in printed
+    assert taken == [2] and deployed.generation(OTTER) == 2
+
+
+def test_an_erase_taken_over_raises_the_generation_no_more(deployed: Deployed) -> None:
+    issue(deployed, OTTER)
+    seen: list[int] = []
+
+    def taken_over() -> None:
+        admin_roster.begin_erase(OTTER, roster=deployed.admin.roster, token="another-erase", until=NOW + 3600)
+        seen.append(deployed.generation(OTTER))
+
+    deployed.during_sleep.append(taken_over)
+
+    status, printed = deployed.run("erase", str(OTTER))
+
+    assert status == 1 and admin_roster.ERASE_TAKEN_OVER in printed
+    assert seen == [1] and deployed.generation(OTTER) == 1
+
+
+def test_an_erase_run_again_removes_a_generation_left_alone(deployed: Deployed) -> None:
+    deployed.admin.roster.delete_item(Key={"github_id": OTTER})
+    admin_keys.revoke(OTTER, keys=deployed.admin.keys, course_end=COURSE_END, now=NOW)
+    assert deployed.rows(OTTER) != []
 
     status, printed = deployed.run("erase", str(OTTER))
 
