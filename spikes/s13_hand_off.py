@@ -73,7 +73,7 @@ attempts the opening unsigned.
 
 - `unsigned`, the baseline, built on by nothing. The session is started with the owner's
   credentials. The plugin is started with the switch and with no variable whose name begins with
-  `AWS_`: credentials `none`.
+  `AWS_` but the session's own (below): credentials `none`.
 - `signed_address`, form 1. The session is started with the owner's credentials, which stand for
   the hosts API's. Its stream address is given a SigV4 query signature of a GET, for the service
   `SERVICE` and the session's region, with those same credentials, valid `ADDRESS_SECONDS` seconds,
@@ -88,19 +88,73 @@ attempts the opening unsigned.
   seconds, under a session policy that allows `ssm:StartSession` on the one host and the one
   document of the connection, and `ssmmessages:OpenDataChannel`, and nothing else
   (`session_policy`). The proxy starts the session with those credentials, and the plugin with
-  them as its three variables, with no other variable whose name begins with `AWS_` and without
-  the switch: credentials `session`. Each assumption has a role session name of its own, made at
-  random: the role allows a data channel to the caller that started the session, and that name is
-  part of who a caller is.
+  them as its three variables, with no other variable whose name begins with `AWS_` but the
+  session's own, and without the switch: credentials `session`. Each assumption has a role session
+  name of its own, made at random: the role allows a data channel to the caller that started the
+  session, and that name is part of who a caller is.
 
-The session is the plugin's first argument, since no variable whose name begins with `AWS_` may
-hold it; its region and `StartSession` follow, as the module gives them.
+**The session reaches the plugin in its environment alone** (sections 6.1, step 4, and 6.2). The
+proxy starts the plugin with the session's ID, address and token as the value of the variable
+`AWS_SSM_START_SESSION_RESPONSE` (`hosts_fixture.SESSION_VARIABLE`, `hosts_fixture.session_of`),
+in the environment it gives the plugin and in no other, and with that variable's name as the
+plugin's first argument, its region and `StartSession` after it, as the AWS CLI starts it. The
+plugin reads the variable and then removes it (E37). A command line is never where a session goes:
+any user of the machine can read every process's command line, while a process's environment is
+its user's. So the session is on no command line, and the variable is in no environment but the
+plugin's: the script removes it from its own environment as it starts (`main`), so that whatever
+it was started with, no program it starts is given one; `ssh` and `scp` are started without it
+(`ssh_environment`), and so is the proxy they start, which puts it in the plugin's environment
+alone (`plugin_environment`), never in its own.
+
+**What opens** (section 12, row S13). The three cases that give a session's data channel to be
+opened, `opens_another_session`, `opens_an_ended_session` and `opens_a_session_it_did_not_start`,
+are read from the channel itself, never from the plugin's output nor from what `ssh` did. At the
+pinned release the plugin writes nothing when the channel's handshake completes, and the same line
+for a close with no reason whether or not the channel opened (`datachannel/streaming.go`, E37):
+nothing it prints, its status or what it read of its input tells a silent opening from a refusal.
+So for these three the script does not start the plugin: its own WebSocket client, written on the
+standard library (`open_channel`), opens the case's stream address as the plugin would, and sends,
+as the plugin does, the one text message that asks to open the data channel, the plugin's
+`OpenDataChannelInput` with the case's token (`opening_request`). An address with no query
+signature, the session of form 2, is opened with the upgrade's headers signed for `SERVICE` with
+the connect role's credentials, as the plugin started with them signs it (`signed_headers`); an
+address that carries a query signature is opened as it is. Like the plugin, the client opens only
+an address whose host the pinned release trusts for the run's region (its `validateStreamUrl`:
+the stream service's label and a region's, in the suffix of the region's partition or
+`amazon.com`; `stream_host_trusted`): for any other, it dials nothing and sends nothing, and the
+case has no answer. Those suffixes come from the partition data the pinned SDK ships alone, since
+the plugin's are compiled into it: a model on the machine cannot add a host. Then:
+
+- an opening is a data message from the service on that channel, any binary frame that comes after
+  the request: the agent's handshake request is the first the plugin expects, and no handshake
+  completes without it;
+- a refusal is the upgrade refused, a final HTTP status other than 101 (an interim 1xx answer is
+  read past to the final one), or a close frame from the service before any data message, the
+  request sent or not yet: a close that comes before the request goes out is a refusal, and the
+  request is then not sent;
+- anything else within `CHANNEL_SECONDS` seconds, a timeout, a network error, a 101 that is no
+  complete WebSocket upgrade (RFC 6455, section 4.1: one accept value, the key's, and no extension
+  or subprotocol the client did not offer), an answer that is no HTTP status line, a data message
+  the service wrote before the request went out, whether or not it came with the upgrade's
+  answer, a frame cut short or a frame that breaks RFC 6455, section 5 (a length not in
+  its fewest bytes, a text message that is no UTF-8, a close code no peer may send included), is
+  no answer: the case is not tried, and has no row. A frame answers only once all of
+  it has arrived, whatever its length, and the bound covers the whole attempt, the name's
+  resolution, every address dialled, the TLS handshake, each write and each read.
+
+The client sends nothing else on the channel: it never answers the handshake, so the session
+carries no data, and it closes the connection as soon as it has its answer. It keeps the token in
+memory only and nothing of what the service wrote, and its TLS context logs no traffic key,
+whatever `SSLKEYLOGFILE` says. A refusal of form 1 still counts only while the address's signature
+is valid (`Cases._still_signed`). `connects` and the cases after it are read through the plugin
+and `ssh`, as below.
 
 **What is printed** (sections 6.2 and 10). Session material in any form is never printed, logged
 or recorded: a session's ID, address and token, the signed address, the credentials of form 2 and
-the made-up ones. It lives in the memory of the script's processes, in the plugin's arguments and
-environment, and, between the script and its proxy, in the connection's hand-off file, which only
-the owner can read (mode 0600, in the module's temporary folder of mode 0700). The script removes
+the made-up ones. It lives in the memory of the script's processes, in the plugin's environment
+and on no command line (above), and, between the script and its proxy, in the connection's
+hand-off file, which only the owner can read (mode 0600, in the module's temporary folder of mode
+0700). The script removes
 that file when the connection has ended, and the folder when it ends. A run starts only on a
 machine whose plugin has no logging configuration (above). What the plugin writes reaches only
 `ssh`, and of what it writes to its output only SSH's own lines and bytes do; the proxy points
@@ -140,14 +194,14 @@ and a connection that did not come that far leaves the case not tried. An outcom
 connection that was tried (`Run.attempt`): when `ssh` was not started, because a key pair, a file
 or the role's credentials could not be made, the case is not tried.
 
-For the three cases that give the plugin a session it should not open (`opens_another_session`,
+For the three cases that give a session it should not open (`opens_another_session`,
 `opens_an_ended_session`, `opens_a_session_it_did_not_start`), the script starts the session
-itself, with the owner's credentials, and the connection's hand-off file carries it: the proxy
-then starts none, and its three other steps are as for any connection. These cases ask what the
-plugin opens, so each needs a plugin that was started: a proxy that failed before it, or that the
-system could not start the plugin for, leaves the known-hosts file with no entry (`take_back`),
-and the case not tried. So does, for the two of form 1, a refusal that came once the address's
-signature had ended.
+itself, with the owner's credentials, and reads whether its data channel opens with its own client
+(above), with the address and the token the case gives and, for form 2, the connect role's
+credentials (`Run.opens`): no proxy, no plugin and no `ssh` is started for that reading. The first
+connection of `opens_an_ended_session`, the one whose session then ends, is an `ssh` through the
+proxy as any other. A reading that gives neither an opening nor a refusal leaves the case not
+tried; so does, for the two of form 1, a refusal that came once the address's signature had ended.
 
 The cases from `refuses_a_wrong_host_key` on connect as the first `connects` row of forms 1 and 2
 that was true did: with none, they are not tried. `scp` runs with the options of `ssh` and the
@@ -253,6 +307,8 @@ editor, the alias, what to do, the question, `EDITOR_HELD` and `EDITOR_LEFT`.
 from __future__ import annotations
 
 import argparse
+import base64
+import codecs
 import contextlib
 import hashlib
 import json
@@ -265,19 +321,24 @@ import shlex
 import shutil
 import signal
 import socket
+import ssl
 import string
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import uuid
 import warnings
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
+from urllib.parse import parse_qs, urlsplit
 
-from botocore.auth import SigV4QueryAuth
+import botocore.loaders
+from botocore.auth import SigV4Auth, SigV4QueryAuth
 from botocore.awsrequest import AWSRequest
 from botocore.credentials import Credentials as SdkCredentials
 
@@ -359,6 +420,38 @@ WINDOWS_NULL = "NUL"
 # SSH's. And the bytes the proxy reads of the plugin's output at a time.
 SSH_START = b"SSH-"
 RELAY_BYTES = 1 << 16
+
+# The script's own WebSocket client, which reads whether a session's data channel opens (the
+# module's docstring, "What opens"). The most seconds it waits for the channel's answer, from its
+# dial to the first frame that answers: anything else within them is no answer.
+CHANNEL_SECONDS = 30
+# The scheme and the port of a stream address, and the query parameter of a SigV4 query signature.
+WSS, TLS_PORT = "wss", 443
+QUERY_SIGNATURE = "X-Amz-Signature"
+# What the plugin at the pinned release asks of a stream address's host (E37, its `session.go`):
+# the suffix it trusts in every region, the words one of which its service label holds, and the
+# shape of its region label, a region's name or a code of three letters.
+AMAZON_SUFFIX = "amazon.com"
+STREAM_SERVICES = ("ssmmessages", "fips", "mgs", "gamma", "beta")
+STREAM_REGION = re.compile(r"[a-z]{2,4}(-[a-z]+)+-[0-9]+|[a-z]{3}")
+# The upgrade's answer (RFC 6455, section 4): the status of a switch, the GUID of its accept value,
+# the end of its head and the most bytes the client reads of a head.
+SWITCHING = 101
+WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+HTTP_END = b"\r\n\r\n"
+HEAD_BYTES = 1 << 14
+# The opcodes of RFC 6455, section 5.2, the most bytes of a control frame's payload (section 5.5)
+# and the close codes a peer may send: those defined or registered (section 7.4 and the IANA
+# registry of close codes), and the ranges kept for libraries and applications. The two lengths
+# above which a length takes 16 and then 64 bits: a shorter one so written is no minimal encoding.
+CONTINUATION, TEXT, BINARY, CLOSE, PING, PONG = 0x0, 0x1, 0x2, 0x8, 0x9, 0xA
+CONTROL_BYTES = 125
+SHORT_LENGTH, MEDIUM_LENGTH = 126, 1 << 16
+CLOSE_CODES = frozenset({1000, 1001, 1002, 1003, *range(1007, 1015), *range(3000, 5000)})
+# A field name of an HTTP head (RFC 9110, section 5.1): a token.
+FIELD_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+# The schema version of the plugin's `OpenDataChannelInput` at the pinned release (E37).
+OPENING_SCHEMA = "1.0"
 # How often a rename over a file, or the removal of one, is tried while Windows refuses it because
 # another program holds the file open, and the seconds between two tries. A removal that Windows
 # still refuses then is tried on, every `HELD_OPEN_WAIT` seconds, until the file is let go.
@@ -469,6 +562,7 @@ def make_key_pair(private: Path, platform: str = sys.platform) -> str:
         capture_output=True,
         timeout=hosts_fixture.KEYGEN_TIMEOUT,
         check=True,
+        env=ssh_environment(os.environ),
     )
     return Path(f"{private}.pub").read_text(encoding="ascii").strip()
 
@@ -535,14 +629,26 @@ def session_policy(*, role: str, region: str, instance: str, document: str) -> d
     }
 
 
-def plugin_environment(own: Mapping[str, str], credentials: Credentials, keys: Mapping[str, str]) -> dict[str, str]:
+def plugin_environment(
+    own: Mapping[str, str], credentials: Credentials, keys: Mapping[str, str], *, session: str
+) -> dict[str, str]:
     """The environment the plugin is started with: `own` without the switch and without any variable
     whose name begins with `AWS_`, then the switch for the credentials `none`, and for the two
-    others their variables, `keys`, and no switch."""
+    others their variables, `keys`, and no switch; and the session, `session`, as the value of
+    `hosts_fixture.SESSION_VARIABLE`, which the plugin reads and removes. Only the plugin is
+    started with it."""
     if set(keys) != VARIABLES[credentials]:
         raise ValueError("the credentials are the variables of their kind")
     environment = {name: value for name, value in own.items() if not name.startswith(AWS_VARIABLES) and name != SWITCH}
-    return environment | ({SWITCH: "true"} if credentials is Credentials.NONE else dict(keys))
+    given = {SWITCH: "true"} if credentials is Credentials.NONE else dict(keys)
+    return environment | given | {hosts_fixture.SESSION_VARIABLE: session}
+
+
+def ssh_environment(own: Mapping[str, str]) -> dict[str, str]:
+    """The environment `ssh` and `scp` are started with: `own`, the script's, without
+    `hosts_fixture.SESSION_VARIABLE`, so that no session reaches them, nor the proxy they start,
+    whatever the script was started with. The proxy takes the owner's credentials from it."""
+    return {name: value for name, value in own.items() if name != hosts_fixture.SESSION_VARIABLE}
 
 
 # The plugin's own log.
@@ -678,13 +784,18 @@ def hand(
     and an editor in an environment of its own, where the same `PATH` may lead to another
     install. Only a hand-off file that names none, which no run writes, leaves the proxy to find
     one. The proxy does not look for that plugin's logging configuration: the run looked once,
-    before its first session."""
+    before its first session.
+
+    The plugin's command line is the variable's name, the region and `StartSession`; the session
+    is the value of that variable, in the environment returned for the plugin alone
+    (`plugin_environment`)."""
     named = given.get("plugin")
     plugin = program(hosts_fixture.PLUGIN, platform) if named is None else str(named)
     session = hosts_fixture.default_session() if session is None else session
     clients = hosts_fixture.connect(session)
     form, credentials, keys = Form(given["form"]), Credentials(given["credentials"]), given["keys"]
-    environment = plugin_environment(os.environ, credentials, keys)
+    if set(keys) != VARIABLES[credentials]:
+        raise ValueError("the credentials are the variables of their kind")
 
     pushed = clients.instance_connect.send_ssh_public_key(
         InstanceId=given["instance"], InstanceOSUser=hosts_fixture.USER, SSHPublicKey=given["public_key"]
@@ -706,10 +817,12 @@ def hand(
             document=given["document"],
             parameters=given["parameters"],
         )
-    command = [plugin, hosts_fixture.session_of(answer), region]
+    # The session is in the plugin's environment alone; its command line names the variable.
+    environment = plugin_environment(os.environ, credentials, keys, session=hosts_fixture.session_of(answer))
+    command = [plugin, hosts_fixture.SESSION_VARIABLE, region, hosts_fixture.START_SESSION]
 
     write_known_hosts(Path(given["known_hosts"]), given["host_key"])
-    return [*command, hosts_fixture.START_SESSION], environment
+    return command, environment
 
 
 def relayed(read: Callable[[int], bytes]) -> Iterator[bytes]:
@@ -801,6 +914,402 @@ def proxy(hand_off: Path, *, session: Any = None, platform: str = sys.platform) 
         return relay(plugin)
     except Exception:  # noqa: BLE001 - see above; nothing of it is written
         return 1
+
+
+# The channel's own answer (the module's docstring, "What opens").
+
+
+class Unread(Exception):
+    """What the service wrote on the channel that the client cannot read: no answer."""
+
+
+def resolved(host: str, port: int, seconds: float) -> list[Any]:
+    """The addresses of `host` on `port`, as the system resolves them within `seconds`: the
+    resolver takes no timeout of its own, so it runs on a thread the client stops waiting for."""
+    found: list[list[Any]] = []
+
+    def resolve() -> None:
+        with contextlib.suppress(OSError):
+            found.append(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
+
+    worker = threading.Thread(target=resolve, daemon=True)
+    worker.start()
+    worker.join(seconds)
+    if not found:
+        raise TimeoutError
+    return found[0]
+
+
+def dial(host: str, port: int, seconds: float) -> Any:
+    """A TLS connection to `host` on `port`, its certificate checked for that name, within
+    `seconds`: the socket the client reads the channel on. The name's resolution, each address
+    tried in turn and the TLS handshake all share those seconds, whatever number of addresses the
+    name has. Its TLS context writes no traffic key anywhere, whatever `SSLKEYLOGFILE` the script
+    was started with: those keys would read the session's token off a capture of the channel
+    (section 10)."""
+    deadline = time.monotonic() + seconds
+
+    def left() -> float:
+        rest = deadline - time.monotonic()
+        if rest <= 0:
+            raise TimeoutError
+        return rest
+
+    context = ssl.create_default_context()
+    context.keylog_filename = None  # ty: ignore[invalid-assignment] - None turns key logging off; the stub reads str only
+    failure: OSError = TimeoutError()
+    connection: Any = None
+    for family, kind, protocol, _, address in resolved(host, port, left()):
+        connection = socket.socket(family, kind, protocol)
+        try:
+            connection.settimeout(left())
+            connection.connect(address)
+            break
+        except OSError as error:
+            connection.close()
+            connection, failure = None, error
+            if isinstance(error, TimeoutError) and deadline <= time.monotonic():
+                break
+    if connection is None:
+        raise failure
+    try:
+        # The handshake has what is left once the context is made and the connection is up.
+        connection.settimeout(left())
+        return context.wrap_socket(connection, server_hostname=host)
+    except BaseException:
+        connection.close()
+        raise
+
+
+def presigned(address: str) -> bool:
+    """Whether a stream address carries a SigV4 query signature: the plugin then signs nothing."""
+    return QUERY_SIGNATURE in parse_qs(urlsplit(address).query)
+
+
+def stream_suffixes(region: str) -> tuple[str, ...]:
+    """The DNS suffixes the plugin at the pinned release trusts for a stream address in `region`,
+    started as the proxy starts it, with no SSM endpoint of its own (its `trustedDnsSuffixes`):
+    those of the SSM endpoint the SDK resolves for the region, with and without dual stack, which
+    are the suffixes of the region's partition, and `AMAZON_SUFFIX`. A region that no partition
+    names or matches is in the first, as the SDK has it. Read from the partition data the pinned
+    SDK ships, and from nothing else: the plugin's are compiled into it, so a model in the user's
+    folder of the SDK or in `AWS_DATA_PATH`, which the SDK's default loader reads first, never
+    widens the hosts a session is sent to."""
+    bundled = os.path.join(os.path.dirname(botocore.__file__), "data")
+    loader = botocore.loaders.Loader(extra_search_paths=[bundled], include_default_search_paths=False)
+    partitions = loader.load_data("partitions")["partitions"]
+    chosen = next(
+        (
+            partition
+            for partition in partitions
+            if region in partition.get("regions", {}) or re.match(partition["regionRegex"], region)
+        ),
+        partitions[0],
+    )
+    outputs = chosen["outputs"]
+    return (outputs["dnsSuffix"], outputs["dualStackDnsSuffix"], AMAZON_SUFFIX)
+
+
+def stream_host_trusted(address: str, region: str) -> bool:
+    """Whether the plugin at the pinned release, started as the proxy starts it, would connect to
+    the stream address `address` in `region` (its `validateStreamUrl`, E37): a host with no user
+    information that ends with one of `stream_suffixes` and whose labels before it are a stream
+    service and a region, directly or through an endpoint of a VPC. The proxy passes the plugin no
+    list of further hosts, so the client trusts none either."""
+    parts = urlsplit(address)
+    host = (parts.hostname or "").lower().removesuffix(".")
+    if not region.strip() or not host or "@" in parts.netloc:
+        return False
+    for suffix in stream_suffixes(region.lower()):
+        if not host.endswith(f".{suffix}"):
+            continue
+        labels = host.removesuffix(f".{suffix}").split(".")
+        if len(labels) == 2:
+            service, named = labels
+        elif len(labels) == 4 and labels[0].startswith("vpce-") and labels[3] == "vpce":
+            service, named = labels[1], labels[2]
+        else:
+            continue
+        if STREAM_REGION.fullmatch(named) and any(word in service for word in STREAM_SERVICES):
+            return True
+    return False
+
+
+def signed_headers(address: str, credentials: SdkCredentials, region: str) -> dict[str, str]:
+    """The headers of a GET of `address` signed for the service `SERVICE` and `region` with
+    `credentials`, as the plugin started with those credentials signs its opening of an address
+    with no query signature: the SDK's own header signer."""
+    request = AWSRequest(method="GET", url=address)
+    SigV4Auth(credentials, SERVICE, region).add_auth(request)
+    return {name: str(value) for name, value in request.headers.items()}
+
+
+def opening_request(token: str, version: str) -> bytes:
+    """The one text message the plugin sends to open a session's data channel, its
+    `OpenDataChannelInput`, with the session's token: the plugin's own fields."""
+    return json.dumps(
+        {
+            "MessageSchemaVersion": OPENING_SCHEMA,
+            "RequestId": str(uuid.uuid4()),
+            "TokenValue": token,
+            "ClientId": str(uuid.uuid4()),
+            "ClientVersion": version,
+        }
+    ).encode()
+
+
+def masked_frame(opcode: int, payload: bytes) -> bytes:
+    """One whole frame from the client, masked as a client's must be (RFC 6455, section 5.3)."""
+    size = len(payload)
+    if size < 126:
+        header = struct.pack("!BB", 0x80 | opcode, 0x80 | size)
+    elif size < 1 << 16:
+        header = struct.pack("!BBH", 0x80 | opcode, 0x80 | 126, size)
+    else:
+        header = struct.pack("!BBQ", 0x80 | opcode, 0x80 | 127, size)
+    mask = os.urandom(4)
+    return header + mask + bytes(byte ^ mask[at % 4] for at, byte in enumerate(payload))
+
+
+class Reader:
+    """What the service writes on `connection`, read by the byte count asked, each read within
+    what is left of `deadline` on `clock`, as is each write of the client's. A connection that
+    ended gives `Unread`; a timeout or a network error goes up as the system raised it."""
+
+    def __init__(self, connection: Any, deadline: float, clock: Callable[[], float]) -> None:
+        self.connection, self.deadline, self.clock, self.held = connection, deadline, clock, b""
+
+    def _bound(self) -> None:
+        left = self.deadline - self.clock()
+        if left <= 0:
+            raise TimeoutError
+        self.connection.settimeout(left)
+
+    def send(self, data: bytes) -> None:
+        self._bound()
+        self.connection.sendall(data)
+
+    def _more(self) -> None:
+        self._bound()
+        more = self.connection.recv(RELAY_BYTES)
+        if not more:
+            raise Unread
+        self.held += more
+
+    def exactly(self, size: int) -> bytes:
+        while len(self.held) < size:
+            self._more()
+        taken, self.held = self.held[:size], self.held[size:]
+        return taken
+
+    def skip(self, size: int, check: Callable[[bytes], object] | None = None) -> None:
+        """Read past `size` bytes, keeping none of them: a frame's payload of any length. Each
+        piece read is given to `check` first, when one is given."""
+        while size:
+            if not self.held:
+                self._more()
+            taken = min(size, len(self.held))
+            if check is not None:
+                check(self.held[:taken])
+            self.held, size = self.held[taken:], size - taken
+
+    def waiting(self) -> bool:
+        """Whether the service has already written anything the client has not asked for: what
+        `held` keeps, or what a read that does not wait finds on the connection, decrypted or not
+        yet, or its end. A TLS record that holds no data, such as a session ticket, is none."""
+        if self.held:
+            return True
+        self.connection.setblocking(False)
+        try:
+            more = self.connection.recv(RELAY_BYTES)
+        except (ssl.SSLWantReadError, BlockingIOError):
+            return False
+        if not more:
+            raise Unread
+        # What was found is kept, to be read as frames.
+        self.held += more
+        return True
+
+    def head(self) -> bytes:
+        """The answer to the upgrade, up to its empty line, of at most `HEAD_BYTES`."""
+        while HTTP_END not in self.held:
+            if len(self.held) > HEAD_BYTES:
+                raise Unread
+            self._more()
+        head, _, self.held = self.held.partition(HTTP_END)
+        return head
+
+
+def upgraded(head: bytes, key: str) -> bool | None:
+    """Whether the answer to the upgrade, `head`, is the switch to a WebSocket for the `key` the
+    client sent (RFC 6455, section 4.1): false for a final HTTP status other than 101, the upgrade
+    refused; None for an interim answer, a 1xx other than 101, which comes before the final one
+    (RFC 9110, section 15.2); `Unread` for a 101 the client cannot check, or an answer that is no
+    HTTP. A 101 is the
+    switch when its field lines, each a name and a value, those of a name taken together as one
+    list (RFC 9110, section 5.3), hold exactly one accept value, the key's, an upgrade to
+    `websocket` alone, a connection list that names the upgrade, and no extension and no
+    subprotocol, since the client offered none."""
+    status, *lines = head.decode("latin-1").split("\r\n")
+    words = status.split(" ", 2)
+    # A status line is the version and a status of three digits (RFC 9110, section 15); an interim
+    # answer, 1xx, other than the switch refuses nothing: the final answer follows it.
+    if len(words) < 2 or not re.fullmatch(r"HTTP/\d\.\d", words[0]) or not re.fullmatch(r"[1-5]\d\d", words[1]):
+        raise Unread
+    code = int(words[1])
+    if code != SWITCHING:
+        return None if code < 200 else False
+    fields: dict[str, list[str]] = {}
+    for line in lines:
+        name, colon, value = line.partition(":")
+        # A line with no name, such as one folded onto the line before it, is no field to read.
+        if not colon or not FIELD_NAME.fullmatch(name):
+            raise Unread
+        fields.setdefault(name.lower(), []).append(value.strip(" \t"))
+
+    def listed(name: str) -> list[str]:
+        return [item.strip(" \t").lower() for value in fields.get(name, []) for item in value.split(",") if item.strip(" \t")]
+
+    expected = base64.b64encode(hashlib.sha1((key + WEBSOCKET_GUID).encode()).digest()).decode()
+    if (
+        fields.get("sec-websocket-accept") != [expected]
+        or listed("upgrade") != ["websocket"]
+        or "upgrade" not in listed("connection")
+        # An extension or a subprotocol field, even an empty one, answers an offer the client did
+        # not make.
+        or "sec-websocket-extensions" in fields
+        or "sec-websocket-protocol" in fields
+    ):
+        raise Unread
+    return True
+
+
+def first_answer(reader: Reader) -> bool:
+    """Read the service's frames until one answers: a data message, a binary frame, is an opening;
+    a close frame before it, a refusal. A ping, a pong or a text message answers nothing and is
+    read past, unanswered. A frame answers only once all of it has arrived: one cut short within
+    the bound is no answer, whatever its length. A frame the client cannot read, one that breaks
+    RFC 6455, section 5, is `Unread`: masked, with a reserved bit and no extension agreed, of an
+    unknown opcode, a length not in its fewest bytes, a control frame that is cut in fragments or
+    longer than 125 bytes, a fragment out of order, a text message that is no UTF-8 (section 8.1),
+    or a close whose body is no status code a peer may send and UTF-8 reason."""
+    fragmented = False
+    text: codecs.IncrementalDecoder | None = None
+    while True:
+        first, second = reader.exactly(2)
+        final, opcode, size = bool(first & 0x80), first & 0x0F, second & 0x7F
+        if second & 0x80 or first & 0x70:
+            raise Unread  # a server's frame is never masked (section 5.1), and no extension was agreed
+        if opcode not in (CONTINUATION, TEXT, BINARY, CLOSE, PING, PONG):
+            raise Unread
+        if size == SHORT_LENGTH:
+            (size,) = struct.unpack("!H", reader.exactly(2))
+            if size < SHORT_LENGTH:
+                raise Unread
+        elif size == SHORT_LENGTH + 1:
+            (size,) = struct.unpack("!Q", reader.exactly(8))
+            if size >> 63 or size < MEDIUM_LENGTH:
+                raise Unread
+        if opcode >= CLOSE:
+            if not final or size > CONTROL_BYTES:
+                raise Unread
+            body = reader.exactly(size)
+            if opcode == CLOSE:
+                return closed(body)
+            continue
+        if (opcode == CONTINUATION) != fragmented:
+            raise Unread
+        if opcode == TEXT:
+            text = codecs.getincrementaldecoder("utf-8")()
+        # A piece of a text message that is no UTF-8 raises UnicodeError, no answer.
+        reader.skip(size, text.decode if text is not None else None)
+        if opcode == BINARY:
+            return True
+        fragmented = not final
+        if final and text is not None:
+            text.decode(b"", final=True)  # a text message cut inside a character is no UTF-8
+            text = None
+
+
+def closed(body: bytes) -> bool:
+    """A close frame's `body` read as a refusal: false, the channel did not open. `Unread` for a
+    body that is no status code a peer may send with a UTF-8 reason (RFC 6455, sections 5.5.1 and
+    7.4, and the IANA registry of close codes)."""
+    if not body:
+        return False
+    if len(body) < 2:
+        raise Unread
+    (code,) = struct.unpack("!H", body[:2])
+    if code not in CLOSE_CODES:
+        raise Unread
+    body[2:].decode()  # a reason that is no UTF-8 raises UnicodeError, no answer
+    return False
+
+
+def open_channel(
+    address: str,
+    token: str,
+    *,
+    region: str,
+    version: str,
+    credentials: SdkCredentials | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> bool | None:
+    """Whether the data channel of the session whose stream address is `address` opens, as the
+    channel itself answers (the module's docstring, "What opens"): true for a data message from
+    the service after the request to open, false for the upgrade refused or a close before any
+    data message, and None for anything else within `CHANNEL_SECONDS`. The upgrade is signed with
+    `credentials`, when given, for an address with no query signature, as the plugin signs it. The
+    one message sent is the request to open, with `token`; the connection is closed at once, and
+    nothing of what either side wrote is kept."""
+    deadline = clock() + CHANNEL_SECONDS
+    parts = urlsplit(address)
+    if parts.scheme != WSS or not parts.hostname or not stream_host_trusted(address, region):
+        # An address the plugin would not open: nothing of the session or of a credential is sent.
+        return None
+    host, port = parts.hostname, parts.port or TLS_PORT
+    target = parts.path + (f"?{parts.query}" if parts.query else "")
+    key = base64.b64encode(os.urandom(16)).decode()
+    headers = {"Host": parts.netloc}
+    if credentials is not None and not presigned(address):
+        headers |= signed_headers(address, credentials, region)
+    headers |= {
+        "Upgrade": "websocket",
+        "Connection": "Upgrade",
+        "Sec-WebSocket-Key": key,
+        "Sec-WebSocket-Version": "13",
+    }
+    upgrade = f"GET {target} HTTP/1.1\r\n" + "".join(f"{name}: {value}\r\n" for name, value in headers.items())
+    connection: Any = None
+    try:
+        connection = dial(host, port, max(deadline - clock(), 0.001))
+        reader = Reader(connection, deadline, clock)
+        reader.send(upgrade.encode() + b"\r\n")
+        # Interim answers are read past, each within the bound, to the final one.
+        while (switched := upgraded(reader.head(), key)) is None:
+            pass
+        if not switched:
+            return False
+        # The request is made whole first, so that nothing stands between the last look at the
+        # channel and its sending.
+        request = masked_frame(TEXT, opening_request(token, version))
+        if reader.waiting():
+            # The service wrote on the channel before it was asked anything, whether or not it
+            # came in the same read as the upgrade's answer. A close before any data message is a
+            # refusal, and the request is not sent; a data message before the request is no
+            # opening after it, and what follows could not be told from it: no answer.
+            if first_answer(reader):
+                raise Unread
+            return False
+        reader.send(request)
+        return first_answer(reader)
+    except (OSError, ValueError, UnicodeError, struct.error, Unread):
+        # A timeout, a network or TLS error, or what the client cannot read: no answer.
+        return None
+    finally:
+        if connection is not None:
+            with contextlib.suppress(OSError):
+                connection.close()
 
 
 # The connection.
@@ -1000,6 +1509,7 @@ class Run(hosts_fixture.Script):
                 stderr=subprocess.DEVNULL,
                 cwd=folder,
                 check=False,
+                env=ssh_environment(os.environ),
             )
             copied = ended.returncode == 0, self._clock() - began
         except (OSError, ValueError):
@@ -1046,6 +1556,7 @@ class Run(hosts_fixture.Script):
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
                     cwd=folder,
+                    env=ssh_environment(os.environ),
                 )
             except (OSError, ValueError):
                 self._step(Step.CONNECT, Outcome.NOT_CONNECTED.value, started)
@@ -1138,6 +1649,23 @@ class Run(hosts_fixture.Script):
             )
             self._sessions.append(answer["SessionId"])
         return {name: answer[name] for name in ("SessionId", "StreamUrl", "TokenValue")}
+
+    def opens(self, session: Mapping[str, str], keys: Mapping[str, str] | None = None, *, version: str) -> bool | None:
+        """Whether the data channel of `session` opens, as the channel answers the script's own
+        client (`open_channel`), with the session's address and token, in the region of the run's
+        clients, the plugin's `version` as the client's, and the upgrade signed with `keys`, the
+        credentials of form 2, when given: no proxy, no plugin and no `ssh` is started. None when
+        it gave no answer."""
+        credentials = (
+            None if keys is None else SdkCredentials(keys[ACCESS_KEY], keys[SECRET_KEY], keys.get(SESSION_TOKEN))
+        )
+        return open_channel(
+            session["StreamUrl"],
+            session["TokenValue"],
+            region=self.clients.ssm.meta.region_name,
+            version=version,
+            credentials=credentials,
+        )
 
     def probe(self, client: Any, **asked: Any) -> None:
         """Start a session with `client`, as a call whose answer is read by its code alone. Of
@@ -1307,7 +1835,14 @@ class Run(hosts_fixture.Script):
         try:
             # `ssh` is started in the folder, as the module starts it, with the script's environment,
             # which the proxy takes the owner's credentials from.
-            ended = subprocess.run(words, stdin=subprocess.DEVNULL, capture_output=True, cwd=folder, check=False)
+            ended = subprocess.run(
+                words,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                cwd=folder,
+                check=False,
+                env=ssh_environment(os.environ),
+            )
         except (OSError, ValueError):
             # `ssh` could not be started with this command.
             return None
@@ -1599,6 +2134,8 @@ def versions(platform: str = sys.platform, plugin: str | None = None) -> dict[st
                 text=True,
                 timeout=hosts_fixture.PLUGIN_TIMEOUT,
                 check=False,
+                # No program the script asks is given a session, whatever the script was started with.
+                env=ssh_environment(os.environ),
             )
         except (OSError, subprocess.SubprocessError, UnicodeError):
             return None
@@ -1628,9 +2165,7 @@ def meets(rows: Sequence[Row], form: str, needs: Mapping[str, Sequence[Any]] = N
     return True if all(value is needed for value, needed in held) else None
 
 
-def form_rows(
-    rows: Sequence[Row], labels: Mapping[str, str], needs: Mapping[str, Sequence[Any]] = NEEDS
-) -> list[Row]:
+def form_rows(rows: Sequence[Row], labels: Mapping[str, str], needs: Mapping[str, Sequence[Any]] = NEEDS) -> list[Row]:
     """The row `form_meets_its_row` of each form that is not undetermined."""
     judged = {form: meets(rows, form, needs) for form in needs}
     return [Row(MEETS, met, labels={"form": form, **labels}) for form, met in judged.items() if met is not None]
@@ -1848,14 +2383,27 @@ class Cases:
         form, credentials, document = chosen
         return {"form": form, "credentials": credentials, "document": DOCUMENTS[document]}
 
-    def _connection(self, host_key: str, *, opens: bool = False, **how: Any) -> Connection:
+    def _connection(self, host_key: str, **how: Any) -> Connection:
         """One connection to host 1 that runs `true`, for a case its outcome answers. A connection
-        `ssh` was not started for answers nothing: the case is not tried. With `opens`, the case
-        asks what the plugin opens, and so is not tried either when the proxy started no plugin."""
+        `ssh` was not started for answers nothing: the case is not tried."""
         attempt = self.run.attempt(self.hosts[0], host_key, "true", **how)
-        if attempt is None or (opens and not attempt.handed):
+        if attempt is None:
             raise NotTried
         return attempt.connection
+
+    def _opened(
+        self, session: Mapping[str, str], *, signed_at: float | None = None, keys: Mapping[str, str] | None = None
+    ) -> bool:
+        """Whether the data channel of `session` opens, read from the channel alone (`Run.opens`):
+        true for an opening, false for a refusal. A channel that gave neither answers nothing: the
+        case is not tried. With `signed_at`, a refusal counts only while the address's signature
+        was valid (`_still_signed`)."""
+        opened = self.run.opens(session, keys, version=self.labels.get("plugin", ""))
+        if opened is None:
+            raise NotTried
+        if not opened and signed_at is not None:
+            self._still_signed(signed_at)
+        return opened
 
     def _still_signed(self, signed_at: float) -> None:
         """A connection that was refused answers for its session only while the signature of its
@@ -1911,10 +2459,7 @@ class Cases:
             # The address does not hold the session's ID, or the two sessions are one.
             raise NotTried
         given = {"SessionId": second["SessionId"], "StreamUrl": address, "TokenValue": second["TokenValue"]}
-        opened = self._connection(self.keys[0], opens=True, form=Form.SIGNED_ADDRESS, session=given).outcome
-        if opened is not Outcome.RAN:
-            self._still_signed(signed_at)
-        self._row(ANOTHER_SESSION, opened is Outcome.RAN, form=FORM_1)
+        self._row(ANOTHER_SESSION, self._opened(given, signed_at=signed_at), form=FORM_1)
 
     def opens_an_ended_session(self) -> None:
         """The signed address and the token of a session, given again once its connection closed
@@ -1924,10 +2469,7 @@ class Cases:
         first = self._connection(self.keys[0], form=Form.SIGNED_ADDRESS, session=session)
         if first.outcome is not Outcome.RAN or not self.run.ended(session):
             raise NotTried
-        again = self._connection(self.keys[0], opens=True, form=Form.SIGNED_ADDRESS, session=session).outcome
-        if again is not Outcome.RAN:
-            self._still_signed(signed_at)
-        self._row(ENDED_SESSION, again is Outcome.RAN, form=FORM_1)
+        self._row(ENDED_SESSION, self._opened(session, signed_at=signed_at), form=FORM_1)
 
     def starts_on_another_host(self) -> None:
         role = self._role(AWS_SSH)
@@ -1943,19 +2485,12 @@ class Cases:
         )
 
     def opens_a_session_it_did_not_start(self) -> None:
-        """A session the owner's credentials started, given to the plugin with the role's."""
+        """A session the owner's credentials started, its data channel opened with the role's, which
+        sign the opening as they would sign the plugin's."""
         host = self.hosts[0]
         keys = self.run.assume(host, hosts_fixture.SSH_DOCUMENT)
         session = self.run.open_session(host)
-        connection = self._connection(
-            self.keys[0],
-            opens=True,
-            form=Form.SESSION_CREDENTIALS,
-            credentials=Credentials.SESSION,
-            session=session,
-            keys=keys,
-        )
-        self._row(NOT_ITS_OWN, connection.outcome is Outcome.RAN, form=FORM_2)
+        self._row(NOT_ITS_OWN, self._opened(session, keys=keys), form=FORM_2)
 
     def starts_with_another_document(self) -> None:
         role = self._role(AWS_SSH)
@@ -2221,7 +2756,9 @@ def arguments(argv: Sequence[str]) -> argparse.Namespace:
             " file, waits for your answer, and removes the file"
         ),
     )
-    relay = commands.add_parser(PROXY_WORD, help="what ssh runs as its proxy command, with a connection's hand-off file")
+    relay = commands.add_parser(
+        PROXY_WORD, help="what ssh runs as its proxy command, with a connection's hand-off file"
+    )
     relay.add_argument("hand_off", type=Path, help="the file a connection of this script wrote for its proxy")
     given = parser.parse_args(argv)
     # The idle limit is the run linux's, and it alone needs it.
@@ -2320,6 +2857,9 @@ def main(
     macOS or on Windows. `platform` is the system, as Python names it, and `ask` what puts a
     question to the owner: arguments so that a test gives each."""
     given = arguments(sys.argv[1:] if argv is None else argv)
+    # No session the script was started with goes on to a program it starts: `git` before a run
+    # and when the record is written, `ssh` and the rest. Only a plugin's own environment holds one.
+    os.environ.pop(hosts_fixture.SESSION_VARIABLE, None)
     if given.command == PROXY_WORD:
         return proxy(given.hand_off, session=session, platform=platform)
     # A run starts from committed spikes, then on the system it is a run of.
