@@ -44,11 +44,12 @@ SECTION_17 = {
     "retry_after_not_ready_seconds": 5,
 }
 
-# Every entry away from its default, and within the rules.
+# Every entry away from its default, and within the rules: the cap and the maximums under their
+# ceilings, below the defaults that are ceilings.
 EVERY_ENTRY_CHANGED = {
     "family": "m7i",
-    "max_per_student": {"small": 4, "medium": 3, "large": 2, "xlarge": 1},
-    "max_vcpus": 128,
+    "max_per_student": {"small": 2, "medium": 1, "large": 0, "xlarge": 1},
+    "max_vcpus": 64,
     "seats": 40,
     "lifetime_default_minutes": 90,
     "lifetime_min_minutes": 15,
@@ -133,6 +134,11 @@ def test_the_table_of_settings_reads_back_to_them() -> None:
         pytest.param({"max_vcpus": 4}, "max_vcpus", "4", id="cap-below-large"),
         pytest.param({"seats": 1.5}, "seats", "1.5", id="seats-not-whole"),
         pytest.param({"ready_timeout_minutes": "10"}, "ready_timeout_minutes", "10", id="number-as-text"),
+        pytest.param({"max_vcpus": 97}, "max_vcpus", "97", id="cap-above-its-ceiling"),
+        pytest.param({"max_per_student": {"small": 4}}, "max_per_student", "4", id="small-above-its-ceiling"),
+        pytest.param({"max_per_student": {"medium": 3}}, "max_per_student", "3", id="medium-above-its-ceiling"),
+        pytest.param({"max_per_student": {"large": 2}}, "max_per_student", "2", id="large-above-its-ceiling"),
+        pytest.param({"max_per_student": {"xlarge": 2}}, "max_per_student", "2", id="xlarge-above-its-ceiling"),
     ],
 )
 def test_a_refused_table_names_the_entry_and_not_the_value(table: dict[str, object], entry: str, value: str) -> None:
@@ -142,6 +148,14 @@ def test_a_refused_table_names_the_entry_and_not_the_value(table: dict[str, obje
     message = str(raised.value)
     assert f"entry {entry!r}" in message
     assert value not in message.lower()
+
+
+def test_the_ceilings_are_accepted() -> None:
+    ceilings = {"small": 3, "medium": 2, "large": 1, "xlarge": 1}
+    assert host_settings.MAX_VCPUS_CEILING == 96
+    assert dict(host_settings.MAX_PER_STUDENT_CEILINGS) == ceilings
+    at_the_ceilings = parse_host_settings({"max_vcpus": 96, "max_per_student": ceilings})
+    assert (at_the_ceilings.max_vcpus, at_the_ceilings.max_per_student) == (96, ceilings)
 
 
 def test_an_unknown_size_is_named() -> None:
