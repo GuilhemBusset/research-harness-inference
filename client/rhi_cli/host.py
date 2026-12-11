@@ -1,0 +1,322 @@
+"""`rhi host up`: launch a host, or several, and wait until each is ready (agent hosts, sections 5.1 to 5.6).
+
+`rhi host up [--size small] [--name <name>] [--for 1h] [--count <n>]` asks the hosts API, at the
+stored endpoint and with the stored key as `Authorization: Bearer`, for each host in turn:
+
+1. It makes the host's launch ID, 32 lower-case hexadecimal characters from the operating
+   system's random source, and sends `POST /hosts` with it, the size, the name when there is one,
+   and the length of `--for` in whole minutes when it is given. Hours and minutes are read here
+   (`90m`, `2h`, `1h30m`); the bounds, the size's name and the host's name are the API's to refuse.
+2. After `busy`, an answer it cannot read, or a call that does not answer, it sends the same
+   request again, with the same launch ID, 10 seconds after that answer (`busy`'s `Retry-After`),
+   so a launch the API has recorded is repeated, not doubled (section 5.4). Any other refusal is
+   final for that host.
+3. Once the launch is accepted it prints a line with the host's name and the time the launch took,
+   then reads `GET /hosts/<name>` every 3 seconds, counted from one read to the next, until the
+   host is `ready`, and prints a line with the time that took and the host's end in the machine's
+   time zone. A host that is ending, gone (`not_found`) or replaced by another launch has ended.
+4. Resending and waiting stop 10 minutes after the launch was first sent, `ready_timeout`: the
+   sweeper then ends the host, and nothing is left to clean up (section 5.3).
+
+`--count n` sends n requests, for `<name>-1` to `<name>-n` with `--name` and unnamed otherwise (the
+API gives each the first free name), each with its own launch ID, and reports each on its own
+line: ready, or its cause. It is not all or nothing, and the command exits 0 only when every host
+is ready. A refusal is printed as `rhi_cli.login.refusal` gives it, the cause and sentence of the
+API's body: the client keeps no sentence of the API's.
+
+The client imports nothing of `services/`: the routes, fields and cause names below are its own
+copy, which a test holds to the hosts API. Every call goes through a `Transport`, and the waiting
+through `sleep` and `clock`, as in `rhi_cli.wait`: the tests give all three.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import re
+import secrets
+import sys
+import time
+import urllib.parse
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, TextIO
+
+from rhi_cli import login, store
+
+# The routes the client calls, as the hosts API's table writes them; `<name>` is a host's name.
+LAUNCH_ROUTE = ("POST", "/hosts")
+READ_ROUTE = ("GET", "/hosts/<name>")
+
+# The members of a launch's body, and those of a host in an answer (`private_address` once known).
+LAUNCH_FIELDS = ("launch_id", "name", "size", "lifetime_minutes")
+HOST_FIELDS = ("name", "size", "state", "launch_id", "created_at", "ends_at", "latest_end", "private_address")
+
+# The causes the client acts on: `busy` is sent again, `not_found` while waiting is a host that ended.
+BUSY = "busy"
+NOT_FOUND = "not_found"
+CAUSES = (BUSY, NOT_FOUND)
+
+READY = "ready"
+ENDING = "ending"
+
+DEFAULT_SIZE = "small"
+RETRY_SECONDS = 10
+POLL_SECONDS = 3
+READY_TIMEOUT_SECONDS = 10 * 60
+
+_LENGTH = re.compile(r"(?:([0-9]+)h)?(?:([0-9]+)m)?")
+
+
+def length_minutes(text: str) -> int:
+    """A length written as hours and minutes, `90m`, `2h` or `1h30m`, in whole minutes.
+
+    `ValueError` for anything else; the bounds are the API's.
+    """
+    found = _LENGTH.fullmatch(text.strip())
+    if not text.strip() or found is None:
+        raise ValueError(text)
+    hours, minutes = found.groups()
+    return int(hours or 0) * 60 + int(minutes or 0)
+
+
+def new_launch_id() -> str:
+    """A launch ID: 32 lower-case hexadecimal characters from the operating system's random source."""
+    return secrets.token_hex(16)
+
+
+@dataclass(frozen=True)
+class Host:
+    """A host as an answer gives it: its times in whole seconds since the epoch."""
+
+    name: str
+    size: str | None
+    state: str
+    launch_id: str
+    created_at: int | None
+    ends_at: int
+    latest_end: int | None
+    private_address: str | None
+
+
+def _whole(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _host(body: Any) -> Host | None:
+    """The host an answer's body gives, None when the body is no host."""
+    if not isinstance(body, dict):
+        return None
+    name, size, state, launch_id, created_at, ends_at, latest_end, address = (body.get(field) for field in HOST_FIELDS)
+    if not all(isinstance(value, str) for value in (name, state, launch_id)) or _whole(ends_at) is None:
+        return None
+    return Host(
+        name=str(name),
+        size=size if isinstance(size, str) else None,
+        state=str(state),
+        launch_id=str(launch_id),
+        created_at=_whole(created_at),
+        ends_at=int(ends_at),
+        latest_end=_whole(latest_end),
+        private_address=address if isinstance(address, str) else None,
+    )
+
+
+def _cause(body: Any) -> str | None:
+    """The cause an error's body names, None when it names none."""
+    error = body.get("error") if isinstance(body, dict) else None
+    code = error.get("code") if isinstance(error, dict) else None
+    return code if isinstance(code, str) and code else None
+
+
+def _when(epoch: int) -> str:
+    """That time in the machine's own time zone, with its offset."""
+    try:
+        return datetime.datetime.fromtimestamp(epoch, tz=datetime.UTC).astimezone().strftime("%Y-%m-%d %H:%M %z")
+    except (OverflowError, OSError, ValueError):
+        return "at no time the client can read"
+
+
+def _took(seconds: float) -> str:
+    whole = max(0, round(seconds))
+    return f"{whole // 60}m{whole % 60:02d}s" if whole >= 60 else f"{whole}s"
+
+
+class _Failed(Exception):
+    """A host that is not ready, and why; the message never holds the key."""
+
+
+@dataclass(frozen=True)
+class _Api:
+    """The stored endpoint, with the stored key on every call."""
+
+    address: str
+    key: str
+    transport: login.Transport
+
+    def call(self, route: tuple[str, str], name: str | None = None, fields: dict[str, Any] | None = None) -> Any:
+        method, path = route
+        if name is not None:
+            path = path.replace("<name>", urllib.parse.quote(name, safe=""))
+        headers = {"Authorization": f"Bearer {self.key}"}
+        return self.transport(login.Call(method, self.address + path, fields, headers=headers))
+
+
+@dataclass(frozen=True)
+class _Waiting:
+    """One host's launch, on the command's sleep and clock."""
+
+    api: _Api
+    sleep: Callable[[float], object]
+    clock: Callable[[], float]
+    out: TextIO
+
+    def launch(self, request: dict[str, Any]) -> tuple[Host, float, float]:
+        """The host the launch gives, when it was first sent and when it was accepted."""
+        first = self.clock()
+        deadline = first + READY_TIMEOUT_SECONDS
+        while True:
+            try:
+                status, body = self.api.call(LAUNCH_ROUTE, fields=request)
+            except login.LoginError as error:  # the call did not answer: the same request again
+                last = str(error)
+            else:
+                host = _host(body) if status == 200 else None
+                if host is not None:
+                    return host, first, self.clock()
+                cause = _cause(body)
+                if cause is not None and cause != BUSY:
+                    raise _Failed(login.refusal(status, body))
+                last = login.refusal(status, body) if cause else f"an answer the client cannot read (HTTP {status})"
+            # Ten seconds from the answer, `busy`'s Retry-After; none once the ten minutes are past.
+            again = self.clock() + RETRY_SECONDS
+            if again >= deadline:
+                raise _Failed(f"the launch was not accepted within {READY_TIMEOUT_SECONDS // 60} minutes: {last}")
+            self.sleep(max(0.0, again - self.clock()))
+
+    def ready(self, host: Host, first: float, accepted: float) -> Host:
+        """The host once it is ready; `_Failed` when it ends first or the ten minutes pass."""
+        deadline = first + READY_TIMEOUT_SECONDS
+        ended = f"{host.name} ended before it was ready"
+        late = (
+            f"{host.name} is not ready {READY_TIMEOUT_SECONDS // 60} minutes after its launch: stopped waiting. "
+            "The platform ends it; nothing is left to clean up."
+        )
+        asked = accepted
+        while host.state != READY:
+            if host.state == ENDING:
+                raise _Failed(ended)
+            # Three seconds from one read to the next, whatever the answer took.
+            if asked + POLL_SECONDS >= deadline:
+                raise _Failed(late)
+            self.sleep(max(0.0, asked + POLL_SECONDS - self.clock()))
+            asked = self.clock()
+            try:
+                status, body = self.api.call(READ_ROUTE, name=host.name)
+            except login.LoginError:
+                continue
+            if self.clock() >= deadline:  # the answer came after the ten minutes, whatever it says
+                raise _Failed(late)
+            read = _host(body) if status == 200 else None
+            if read is not None:
+                if read.launch_id != host.launch_id:
+                    raise _Failed(f"{ended}: another launch holds its name")
+                host = read
+                continue
+            cause = _cause(body)
+            if cause == NOT_FOUND:
+                raise _Failed(f"{ended}: {login.refusal(status, body)}")
+            if cause is not None and cause != BUSY:
+                raise _Failed(login.refusal(status, body))
+        return host
+
+    def up(self, request: dict[str, Any]) -> None:
+        host, first, accepted = self.launch(request)
+        print(f"{host.name}: launch accepted in {_took(accepted - first)}", file=self.out, flush=True)
+        if host.state != READY:
+            host = self.ready(host, first, accepted)
+        took = _took(self.clock() - accepted)
+        print(f"{host.name}: ready in {took}, ends {_when(host.ends_at)}", file=self.out, flush=True)
+
+
+def up(
+    size: str = DEFAULT_SIZE,
+    name: str | None = None,
+    minutes: int | None = None,
+    count: int = 1,
+    *,
+    transport: login.Transport = login.http_transport,
+    sleep: Callable[[float], object] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    out: TextIO | None = None,
+    err: TextIO | None = None,
+) -> int:
+    """Launch `count` hosts, one after another, and wait until each is ready; the command's exit status.
+
+    0 when every host is ready; 1, with each host's cause on its own line of `err`, otherwise.
+    """
+    out, err = out or sys.stdout, err or sys.stderr
+    try:
+        address, key = login.signed_in()
+    except (login.LoginError, store.StoreError) as error:
+        print(f"rhi host up: {error}", file=err)
+        return 1
+    waiting = _Waiting(_Api(address, key, transport), sleep, clock, out)
+    failed = 0
+    for number in range(1, count + 1):
+        named = name if count == 1 or name is None else f"{name}-{number}"
+        request: dict[str, Any] = {"launch_id": new_launch_id(), "size": size}
+        if named is not None:
+            request["name"] = named
+        if minutes is not None:
+            request["lifetime_minutes"] = minutes
+        try:
+            waiting.up(request)
+        except _Failed as failure:
+            failed += 1
+            label = named or ("host" if count == 1 else f"host {number}")
+            print(f"rhi host up: {label}: {failure}", file=err, flush=True)
+    return 1 if failed else 0
+
+
+def _length(text: str) -> int:
+    try:
+        return length_minutes(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is no length: write hours and minutes, as 90m, 2h or 1h30m")
+
+
+def _count(text: str) -> int:
+    if not text.isdigit() or int(text) < 1:
+        raise argparse.ArgumentTypeError(f"{text!r} is no number of hosts: write 1 or more")
+    return int(text)
+
+
+def _run_up(arguments: argparse.Namespace) -> int:
+    return up(
+        arguments.size,
+        arguments.name,
+        arguments.minutes,
+        arguments.count,
+        transport=login.http_transport,
+        sleep=time.sleep,
+        clock=time.monotonic,
+    )
+
+
+def register(commands: argparse._SubParsersAction) -> None:
+    """Add `rhi host up` to the CLI's commands."""
+    parser = commands.add_parser("host", help="launch hosts to run coding agents on")
+    acts = parser.add_subparsers(dest="act", metavar="act", required=True)
+    one = acts.add_parser("up", help="launch a host, or several, and wait until each is ready")
+    one.add_argument("--size", default=DEFAULT_SIZE, help=f"the host's size ({DEFAULT_SIZE} by default)")
+    one.add_argument("--name", help="the host's name; with --count, the hosts are <name>-1 to <name>-n")
+    one.add_argument(
+        "--for",
+        dest="minutes",
+        type=_length,
+        metavar="LENGTH",
+        help="how long the host lasts, as 90m, 2h or 1h30m (one hour by default)",
+    )
+    one.add_argument("--count", type=_count, default=1, help="how many hosts to launch (1 by default)")
+    one.set_defaults(run=_run_up)

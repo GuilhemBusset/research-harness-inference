@@ -5,9 +5,9 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 
-from rhi_cli import harness_switch, login, revoke, token, wait
+from rhi_cli import harness_switch, host, login, revoke, token, wait
 
-COMMANDS = [login, token, wait, revoke, harness_switch]
+COMMANDS = [login, token, wait, revoke, harness_switch, host]
 
 
 def parser() -> argparse.ArgumentParser:
