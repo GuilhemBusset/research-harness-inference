@@ -201,6 +201,23 @@ def test_a_read_that_does_not_answer_is_not_waited_for_past_the_wait(table: Any)
     assert time.monotonic() - began < POLL_SECONDS + 1
 
 
+@pytest.mark.parametrize("end", [ended("Success", "Success", 0, VALID), ended("Failed", "Failed", 1)])
+def test_an_end_that_answers_after_the_wait_is_no_result(table: Any, end: dict[str, Any]) -> None:
+    clock = Clock()
+
+    class Late(RunCommand):
+        def get_command_invocation(self, *, CommandId: str, InstanceId: str) -> dict[str, Any]:
+            clock.sleep(WAIT_SECONDS + POLL_SECONDS)
+            return super().get_command_invocation(CommandId=CommandId, InstanceId=InstanceId)
+
+    row = put_row(table, command="cmd-0")
+    ssm = Late({"cmd-0": [end]}, ["cmd-1"])
+
+    assert run_host_command(row, table, ssm, clock, DOCUMENT) is EnrolCause.NO_RESULT
+    assert ssm.sent == []
+    assert stored(table, row) == row
+
+
 def sdk_ssm(replies: list[tuple[int, dict[str, Any]]], sent: list[str]) -> Any:
     """A client of the SDK, with its retries on, whose requests never leave the process: each is
     answered by the next reply."""

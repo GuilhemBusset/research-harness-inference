@@ -10,8 +10,9 @@ that launch, still names that instance, is still `launching`, and still names th
 function read, or none. A note whose condition fails changes nothing here: another attempt sent at
 the same moment, the program run again prints the same two lines, and step 5's conditions let one
 attempt succeed. So the function still waits for its own command and goes on. It then reads the
-invocation every second for at most `WAIT_SECONDS`: no read starts after that, and a read that has
-not answered by then is left behind, its answer unread.
+invocation every second for at most `WAIT_SECONDS`: no read starts after that, a read that has
+not answered by then is left behind, its answer unread, and an answer that came after it by the
+clock is not read either: for this attempt, that command gave no result.
 
 The send and each read are one request each: on a client of the SDK, the function turns off the
 SDK's own retries of those two operations, as the spikes' `one_request` does. Sent again after an
@@ -254,11 +255,15 @@ def _within(call: Callable[[], Mapping[str, Any]], seconds: float) -> Mapping[st
 
 def _end(ssm: Any, command: str, instance: str, clock: Clock) -> Mapping[str, Any] | None:
     """The invocation once it has ended, read every second until the wait is over; None when it has
-    not ended by then, or was never shown. No read starts at or after the deadline, and none is
-    waited for past it."""
+    not ended by then, or was never shown. No read starts at or after the deadline, none is waited
+    for past it, and an answer the clock says came after it is not read."""
     deadline = clock.now() + WAIT_SECONDS
     while (left := deadline - clock.now()) > 0:
         invocation = _within(lambda: ssm.get_command_invocation(CommandId=command, InstanceId=instance), left)
+        if clock.now() > deadline:
+            if invocation is not None:
+                LOGGER.info("enrolment read late")
+            return None
         if invocation is not None and invocation.get("Status") in ENDED:
             return invocation
         if deadline - clock.now() <= POLL_SECONDS:
