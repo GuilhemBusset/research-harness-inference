@@ -1,4 +1,4 @@
-"""The five tables, the hosts table and their keys (`rhi_common.tables`), and every item against
+"""The six tables and their keys (`rhi_common.tables`), and every item against
 its table's keys."""
 
 from __future__ import annotations
@@ -136,7 +136,7 @@ def carries(item: Mapping[str, object], key: KeyAttribute | None) -> bool:
     return key is None or type(item.get(key.name)) is PYTHON_TYPE[key.type]
 
 
-def test_the_tables_are_the_five_of_the_design() -> None:
+def test_the_tables_are_the_six_of_the_design() -> None:
     """The table of the issue's Context, written out: a key that changes here replaces a table."""
     described = {
         table.name: (
@@ -164,19 +164,11 @@ def test_the_tables_are_the_five_of_the_design() -> None:
         "usage": (("github_id", "N"), ("day", "S"), {}, "expires_at"),
         "pool-state": (("pool", "S"), ("record", "S"), {}, "expires_at"),
         "heartbeats": (("pool", "S"), ("source", "S"), {}, "expires_at"),
+        "hosts": (("partition", "S"), ("entry", "S"), {}, "expires_at"),
     }
-    assert len(tables.TABLES) == 5
-
-
-def test_the_hosts_table_has_its_keys_and_stays_out_of_the_stacks_tables() -> None:
-    """The stacks build `TABLES`; no stack builds the hosts table yet."""
-    assert HOSTS.name == "hosts"
-    assert (HOSTS.partition_key.name, HOSTS.partition_key.type) == ("partition", AttributeType.STRING)
-    assert HOSTS.sort_key is not None
-    assert (HOSTS.sort_key.name, HOSTS.sort_key.type) == ("entry", AttributeType.STRING)
-    assert HOSTS.indexes == ()
-    assert HOSTS.expiry_attribute == "expires_at"
-    assert HOSTS not in tables.TABLES
+    assert len(tables.TABLES) == 6
+    # The keys `rhi_common.host_records` writes are the hosts table's.
+    assert (tables.HOSTS_PARTITION_KEY, tables.HOSTS_SORT_KEY) == (HOSTS.partition_key, HOSTS.sort_key)
 
 
 def test_the_pool_state_records_and_the_mark_of_the_memory() -> None:

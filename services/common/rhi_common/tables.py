@@ -1,4 +1,4 @@
-"""The five tables and their keys (system design, sections 2 and 8.5).
+"""The six tables and their keys (system design, sections 2 and 8.5; agent hosts design, section 5.1).
 
 The stack creates the tables, and the issuer, the admin CLI, the gateway, the scaler and the
 lifecycle agent read and write them. A key cannot change once its table exists without replacing
@@ -12,18 +12,15 @@ a table is plain data that the stack turns into a construct and that a reader tu
 | usage | `github_id` (number) | `day` (string) | none | One student's day |
 | pool-state | `pool` (string) | `record` (string) | none | A pool's `note`, `memory` and `session` |
 | heartbeats | `pool` (string) | `source` (string) | none | One instance's heartbeat |
+| hosts | `partition` (string) | `entry` (string) | none | A host row, a student record, a seat or the class record |
 
 A table's `name` is the name the code knows it by, not the name of the deployed table, which the
 deployment gives. Every table's expiry attribute is `expires_at`, whole seconds since the epoch;
 an item without it does not expire. The items of keys, roster and usage are in
 `rhi_common.students`, those of heartbeats and the `note` and `session` of pool-state in
-`rhi_common.records`. The record `memory` of pool-state holds the scaler's memory of earlier runs:
-its attributes are the scaler's own, except `launch_suspended`, the mark the admin CLI clears.
-
-A sixth table, `HOSTS`, holds the agent hosts' items (agent hosts, section 5.1): a host row, a
-student record, a seat and the class record, each under a `partition` (string) and an `entry`
-(string), whose values and items are in `rhi_common.host_records`. No stack builds it yet, so it is
-not in `TABLES`, the tables the stacks hold.
+`rhi_common.records`, and those of hosts in `rhi_common.host_records`. The record `memory` of
+pool-state holds the scaler's memory of earlier runs: its attributes are the scaler's own, except
+`launch_suspended`, the mark the admin CLI clears.
 """
 
 from __future__ import annotations
@@ -111,9 +108,10 @@ USAGE = Table(name="usage", partition_key=_number("github_id"), sort_key=_string
 POOL_STATE = Table(name="pool-state", partition_key=_string("pool"), sort_key=_string("record"))
 HEARTBEATS = Table(name="heartbeats", partition_key=_string("pool"), sort_key=_string("source"))
 
-TABLES = (KEYS, ROSTER, USAGE, POOL_STATE, HEARTBEATS)
-
 # The agent hosts' table: its two key attributes, whose values `rhi_common.host_records` gives.
 HOSTS_PARTITION_KEY = _string("partition")
 HOSTS_SORT_KEY = _string("entry")
 HOSTS = Table(name="hosts", partition_key=HOSTS_PARTITION_KEY, sort_key=HOSTS_SORT_KEY)
+
+# The tables the stacks hold.
+TABLES = (KEYS, ROSTER, USAGE, POOL_STATE, HEARTBEATS, HOSTS)

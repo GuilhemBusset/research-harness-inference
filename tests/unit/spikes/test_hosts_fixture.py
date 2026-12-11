@@ -754,7 +754,11 @@ def test_the_launch_call(programs: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     # The names a script looks for are the stack's, and the seats it expects are the fixture's.
     assert hosts_fixture.LAUNCH_TEMPLATE_NAME == LAUNCH_TEMPLATE_NAME
     assert hosts_fixture.DOCUMENT_NAME == DOCUMENT_NAME
-    assert hosts_fixture.SEATS == constants("src/rhi/hosts/stack.py")["SEATS"] == len(SEATS)
+    # The fixture needs seats 1 and 2, the first of the configuration's `seats`, which the stack
+    # builds. Imported here: the stand-ins run this module where `rhi_common` is not importable.
+    from rhi_common.host_settings import HostSettings
+
+    assert hosts_fixture.SEATS == len(SEATS) == 2 <= HostSettings().seats
     assert hosts_fixture.SEAT_TAG == constants("src/rhi/hosts/seats.py")["SEAT_TAG"]
     assert hosts_fixture.HOST_TAG == constants("src/rhi/hosts/connect.py")["HOST_TAG"]
     assert hosts_fixture.PRIVATE == constants("src/rhi/network/vpc.py")["PRIVATE"]
