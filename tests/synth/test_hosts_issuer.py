@@ -246,18 +246,36 @@ def function_arn() -> list[Any]:
     return [t for p in [*parts, ":function:", NAME] for t in (list(p) if isinstance(p, str) else [p])]
 
 
+def naming_the_function(template: dict[str, Any], function: str) -> set[str]:
+    """The resources of `template` whose properties name the function, or a resource that names it,
+    in any form: a reference, an attribute or a variable of `Fn::Sub`. Any of them, a version or an
+    alias, may stand for an ARN of the function."""
+    resources = template["Resources"]
+    # Its properties make a resource's value; an order of deployment (`DependsOn`) does not.
+    texts = {name: json.dumps(resource.get("Properties", {})) for name, resource in resources.items()}
+    naming: set[str] = set()
+    found = {function}
+    while found:
+        naming |= found
+        # A logical ID is alphanumeric: one that a text holds, not as part of a longer one, names it.
+        mentioned = re.compile(r"(?<![A-Za-z0-9])(?:" + "|".join(map(re.escape, naming)) + r")(?![A-Za-z0-9])")
+        found = {name for name, text in texts.items() if name not in naming and mentioned.search(text)}
+    return naming - {function}
+
+
 def resource_tokens(value: Any, template: dict[str, Any], function: str) -> list[Any]:
     """A resource of a statement as the tokens of its pattern: the function's name and ARN as their
     fields, a value of a resource that names the function, a parameter or any form this cannot read
     as `UNREADABLE`, and a value of any other resource as itself."""
     resources = template["Resources"]
+    naming = naming_the_function(template, function)
 
     def referred(name: str, attribute: str | None) -> list[Any]:
         if attribute is None and name in FIELDS:
             return [FIELDS[name]]
         if name == function:
             return {None: [NAME], "Arn": function_arn()}.get(attribute, [UNREADABLE])
-        if name in resources and json.dumps(function) not in json.dumps(resources[name]):
+        if name in resources and name not in naming:
             return [Other(f"{name}.{attribute}")]
         return [UNREADABLE]
 
@@ -376,9 +394,17 @@ def test_a_grant_counts_when_it_allows_invoking_the_function_in_any_policy(unpar
     statements = resources[unparked.logical_id(unparked.stage.hosts.issuer.role.node.find_child("DefaultPolicy"))][
         "Properties"
     ]["PolicyDocument"]["Statement"]
-    # A denial, an allowance of another function only, by its reference or of another kind of
-    # resource of another service, and an exclusion of the function and its versions both.
+    # A denial, an allowance of another function or its version only, by its reference, or of
+    # another kind of resource of another service, and an exclusion of the function and its
+    # versions both.
     resources["Other"] = copy.deepcopy(resources[function])
+    # A published version of each function, and an alias of the function's version.
+    resources["Revision"] = {"Type": "AWS::Lambda::Version", "Properties": {"FunctionName": {"Fn::Sub": "${" + function + "}"}}}
+    resources["OtherRevision"] = {"Type": "AWS::Lambda::Version", "Properties": {"FunctionName": {"Ref": "Other"}}}
+    resources["Current"] = {
+        "Type": "AWS::Lambda::Alias",
+        "Properties": {"FunctionName": "example", "FunctionVersion": {"Fn::GetAtt": ["Revision", "Version"]}, "Name": "live"},
+    }
     arn = {"Fn::GetAtt": [function, "Arn"]}
     invoke = {"Effect": "Allow", "Action": "lambda:InvokeFunction"}
     statements += [
@@ -386,6 +412,7 @@ def test_a_grant_counts_when_it_allows_invoking_the_function_in_any_policy(unpar
         invoke | {"Resource": {"Fn::GetAtt": ["Other", "Arn"]}},
         invoke | {"Resource": {"Fn::Sub": "${Other.Arn}"}},
         invoke | {"Resource": {"Fn::Sub": "${Other.Arn}:*"}},
+        invoke | {"Resource": {"Ref": "OtherRevision"}},
         invoke | {"Resource": {"Fn::Join": ["", ["arn:", {"Ref": "AWS::Partition"}, ":sqs:*:*:*"]]}},
         invoke | {"NotResource": "*"},
         invoke | {"NotResource": [arn, {"Fn::Join": ["", [arn, ":*"]]}]},
@@ -393,13 +420,17 @@ def test_a_grant_counts_when_it_allows_invoking_the_function_in_any_policy(unpar
     ]
     assert invocation_grants(hosts, function) == []
     # An allowance that reaches the function or a version of it, from a policy of any kind: by
-    # reference, by a pattern in any partition, by a name written as text, which may be the one
-    # CloudFormation gives it, or by an exclusion of something else.
+    # reference, its own or a version's or an alias's that names it, by a pattern in any partition,
+    # by a name written as text, which may be the one CloudFormation gives it, or by an exclusion of
+    # something else.
     allowed = [
         {"Effect": "Allow", "Action": "Lambda:Invoke*", "Resource": "*"},
         invoke | {"Resource": arn},
         invoke | {"Resource": {"Fn::Join": ["", [arn, ":$LATEST"]]}},
         invoke | {"Resource": {"Fn::Sub": ["${Function}:7", {"Function": arn}]}},
+        invoke | {"Resource": {"Ref": "Revision"}},
+        invoke | {"Resource": {"Fn::Sub": "${Revision}"}},
+        invoke | {"Resource": {"Ref": "Current"}},
         {"Effect": "Allow", "NotAction": "s3:*", "Resource": {"Fn::Join": ["", [arn, ":*"]]}},
         invoke | {"Resource": "arn:aws:lambda:*:*:function:*"},
         invoke | {"Resource": {"Fn::Sub": "arn:${AWS::Partition}:lambda:*:*:function:*"}},
