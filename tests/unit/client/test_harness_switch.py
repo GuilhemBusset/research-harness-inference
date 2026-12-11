@@ -10,6 +10,7 @@ from __future__ import annotations
 import builtins
 import contextlib
 import errno
+import io
 import json
 import os
 import re
@@ -228,8 +229,8 @@ def test_a_file_that_cannot_be_changed_is_left_as_it_is_and_named_in_one_sentenc
 ) -> None:
     path = home / FILES[name]
     path.parent.mkdir(parents=True)
-    # Codex's helper as a dotted key, which no change of one line removes or sets; for the others, no JSON.
-    unchangeable = 'model_providers.rhi.auth = { command = "another" }\n' if name == "codex" else '{ "mine"\n}\n'
+    # A file its harness cannot read either: no TOML for Codex, no JSON for the others.
+    unchangeable = 'model = "mine\n' if name == "codex" else '{ "mine"\n}\n'
     path.write_text(unchangeable, encoding="utf-8")
 
     assert str(path) in refused(run(capsys, state, name))
@@ -267,14 +268,21 @@ def test_a_write_that_fails_part_of_the_way_leaves_the_file_as_it_was(
     assert [*path.parent.iterdir()] == [path]
 
 
-def test_a_file_that_takes_no_more_writes_after_the_first_bytes_holds_what_it_held(
-    student: Path, gateway: Gateway, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("more", [None, 10], ids=["forty bytes", "what the file holds and ten bytes more"])
+def test_a_disk_that_takes_no_more_writes_after_the_first_bytes_leaves_the_file_holding_what_it_held(
+    more: int | None,
+    student: Path,
+    gateway: Gateway,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A disk that takes forty bytes of the file and then refuses every write to it, the one that would put them back
-    too: the file's content is still what it was."""
+    """A disk that takes some bytes and then refuses every write, to any file, so that nothing written over can be
+    written back: the file's content is still what it was."""
     path = student / FILES["pi"]
     assert run(capsys, "on", "pi")[0] == 0
-    before, file, room = path.read_bytes(), path.stat(), [40]
+    path.chmod(0o640)
+    before = path.read_bytes()
+    room = [40 if more is None else len(before) + more]
 
     class Failing:
         def __init__(self, opened: Any) -> None:
@@ -295,20 +303,22 @@ def test_a_file_that_takes_no_more_writes_after_the_first_bytes_holds_what_it_he
                 raise OSError(errno.EIO, "no write reaches the disk")
             written = self.opened.write(data[: room[0]])
             room[0] -= written
+            if written < len(data) and not isinstance(self.opened, io.RawIOBase):
+                raise OSError(errno.EIO, "no write reaches the disk")
             return written
 
     def faulty_open(name: Any, mode: str = "r", *rest: Any, **named: Any) -> Any:
         opened = open_file(name, mode, *rest, **named)
-        writes = set(mode) & set("wax+") and os.path.samestat(os.fstat(opened.fileno()), file)
-        return Failing(opened) if writes else opened
+        return Failing(opened) if set(mode) & set("wax+") else opened
 
     open_file = builtins.open
     monkeypatch.setattr(builtins, "open", faulty_open)
     status, out, error = main.main(["harness", "off", "pi"]), *capsys.readouterr()
     monkeypatch.undo()
 
+    assert room == [0]
     assert str(path) in refused((status, out, error))
-    assert path.read_bytes() == before
+    assert (path.read_bytes(), stat.S_IMODE(path.stat().st_mode)) == (before, 0o640)
     assert [*path.parent.iterdir()] == [path]
 
 
@@ -327,6 +337,7 @@ def test_a_file_kept_as_a_link_stays_that_file_with_its_mode_and_a_read_only_one
     assert run(capsys, "on", "pi") == (0, f"Wrote {path}\n", "")
     assert path.is_symlink() and "rhi" in held(home, "pi")["providers"]
     assert (kept.stat().st_ino, stat.S_IMODE(kept.stat().st_mode)) == (file, 0o640)
+    assert [*kept.parent.iterdir()] == [kept]
 
     kept.chmod(0o440)
     switched_on = kept.read_bytes()
@@ -376,6 +387,91 @@ def test_off_codex_takes_out_a_setting_written_over_several_lines(
 
     assert run(capsys, "off", "codex") == (0, f"Wrote {path}\n", "")
     assert path.read_text(encoding="utf-8") == BEFORE["codex"]
+
+
+# The course's settings as TOML lets a profile write them, each with a setting of the student's beside them.
+PROFILES = {
+    "after a string that ends with quotes of its own": '''notify = ["sh", "-c", """printf "%s" "done""""]
+model_provider = "rhi"
+model = "coursework"
+
+[model_providers.rhi]
+name = "rhi"
+base_url = "https://course.example.com/v1"
+wire_api = "responses"
+''',
+    "the helper with dotted keys": """model_reasoning_effort = "low"
+model_provider = "rhi"
+model = "coursework"
+
+[model_providers.rhi]
+name = "rhi"
+base_url = "https://course.example.com/v1"
+wire_api = "responses"
+auth.command = "rhi"
+auth . "args" = ["token"]
+""",
+    "every setting with a dotted key": """model_reasoning_effort = "low"
+model_provider = "rhi"
+model_providers.rhi.name = "rhi"
+model_providers.rhi.base_url = "https://course.example.com/v1"
+model_providers.'rhi'.auth.command = "rhi"
+model_providers.mine.name = "mine"
+""",
+    "inline tables": """model_reasoning_effort = "low"
+model = "coursework"
+
+[model_providers]
+mine = { name = "mine" }
+rhi = { name = "rhi", base_url = "https://course.example.com/v1", auth = { command = "rhi", args = ["token"] }, \
+request_max_retries = 2 }
+""",
+    "one inline table": """model_reasoning_effort = "low"
+model_provider = "rhi"
+model_providers = { rhi = { base_url = "https://course.example.com/v1", auth = { args = ["token"] } } }
+""",
+}
+STUDENT_S = {
+    "after a string that ends with quotes of its own": {"notify": ["sh", "-c", 'printf "%s" "done"']},
+    "the helper with dotted keys": {"model_reasoning_effort": "low"},
+    "every setting with a dotted key": {"model_reasoning_effort": "low", "model_providers": {"mine": {"name": "mine"}}},
+    "inline tables": {
+        "model_reasoning_effort": "low",
+        "model_providers": {"mine": {"name": "mine"}, "rhi": {"request_max_retries": 2}},
+    },
+    "one inline table": {"model_reasoning_effort": "low"},
+}
+
+
+@pytest.mark.parametrize("written", sorted(PROFILES))
+def test_off_codex_takes_out_the_course_s_settings_however_the_profile_writes_them(
+    written: str, home: Path, gateway: Gateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = home / FILES["codex"]
+    path.parent.mkdir(parents=True)
+    path.write_text(PROFILES[written], encoding="utf-8")
+    assert ENDPOINT in path.read_text(encoding="utf-8")
+
+    assert run(capsys, "off", "codex") == (0, f"Wrote {path}\n", "")
+    assert held(home, "codex") == STUDENT_S[written]
+    assert ENDPOINT not in path.read_text(encoding="utf-8")
+    assert run(capsys, "off", "codex") == (0, "", "")
+
+
+def test_on_codex_sets_a_helper_that_the_profile_writes_with_dotted_keys(
+    home: Path, gateway: Gateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = home / FILES["codex"]
+    path.parent.mkdir(parents=True)
+    path.write_text('[model_providers.rhi]\nauth.command = "another"\nauth.env = { MINE = "1" }\n', encoding="utf-8")
+
+    assert run(capsys, "on", "codex") == (0, f"Wrote {path}\n", "")
+    provider = held(home, "codex")["model_providers"]["rhi"]
+    assert provider["base_url"] == ENDPOINT + "/v1"
+    assert provider["auth"] == {"command": "rhi", "args": ["token"], "env": {"MINE": "1"}}
+
+    assert run(capsys, "off", "codex") == (0, f"Wrote {path}\n", "")
+    assert held(home, "codex") == {"model_providers": {"rhi": {"auth": {"env": {"MINE": "1"}}}}}
 
 
 def with_comments(text: str) -> Any:
