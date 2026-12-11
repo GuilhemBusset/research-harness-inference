@@ -217,10 +217,11 @@ starts then, its address signed, given with its own token:
   60-second signature's or a renewed signer's, and given with its token. The
   two waits overlap: the run lasts about ten minutes longer;
 - `token_opens_while_in_use`, and `first_connection_survives`: a connection through the hand-off
-  is held on a session the script started; while it is open, as a look just before shows, the
-  client is given that session's address, signed afresh, and its token; then whether that
-  connection's `ssh` still runs `SURVIVE_SECONDS` seconds later, kept once the token went out,
-  even when the opening gave no answer;
+  is held on a session the script started; while it is open, as a look last before the token
+  goes out shows, the client is given that session's address, signed afresh, and its token; a
+  second opening refused before the token went out, while that connection runs, is false; then
+  whether that connection's `ssh` still runs `SURVIVE_SECONDS` seconds later, kept once the token
+  went out, even when the opening gave no answer;
 - `opens_with_a_broken_signature`, the canary: the signed address of one session, its session ID
   replaced by a second's, with the second's token. It turns false on the day the service checks
   signatures (section 8.6, step 3).
@@ -1289,6 +1290,7 @@ def open_channel(
     version: str,
     credentials: SdkCredentials | None = None,
     clock: Callable[[], float] = time.monotonic,
+    ready: Callable[[], bool] | None = None,
     sent: Callable[[], object] | None = None,
 ) -> bool | None:
     """Whether the data channel of the session whose stream address is `address` opens, as the
@@ -1296,9 +1298,10 @@ def open_channel(
     the service after the request to open, false for the upgrade refused or a close before any
     data message, and None for anything else within `CHANNEL_SECONDS`. The upgrade is signed with
     `credentials`, when given, for an address with no query signature, as the plugin signs it. The
-    one message sent is the request to open, with `token`, and `sent`, when given, is called once
-    it went out; the connection is closed at once, and nothing of what either side wrote is
-    kept."""
+    one message sent is the request to open, with `token`. `ready`, when given, is asked last
+    before it goes out: when it answers false, the request is not sent and there is no answer.
+    `sent`, when given, is called once it went out; the connection is closed at once, and nothing
+    of what either side wrote is kept."""
     deadline = clock() + CHANNEL_SECONDS
     parts = urlsplit(address)
     if parts.scheme != WSS or not parts.hostname or not stream_host_trusted(address, region):
@@ -1338,6 +1341,9 @@ def open_channel(
             if first_answer(reader):
                 raise Unread
             return False
+        if ready is not None and not ready():
+            # What the opening was to measure no longer holds: the token is not sent.
+            return None
         reader.send(request)
         if sent is not None:
             sent()
@@ -1694,13 +1700,16 @@ class Run(hosts_fixture.Script):
         keys: Mapping[str, str] | None = None,
         *,
         version: str,
+        ready: Callable[[], bool] | None = None,
         sent: Callable[[], object] | None = None,
     ) -> bool | None:
         """Whether the data channel of `session` opens, as the channel answers the script's own
         client (`open_channel`), with the session's address and token, in the region of the run's
         clients, the plugin's `version` as the client's, and the upgrade signed with `keys`, the
         fallback's credentials, when given: no proxy, no plugin and no `ssh` is started. None when
-        it gave no answer. `sent`, when given, is called once the token went out."""
+        it gave no answer. `ready`, when given, is asked last before the token goes out, which it
+        then does not when `ready` answers false (no answer); `sent`, when given, is called once
+        the token went out."""
         credentials = (
             None if keys is None else SdkCredentials(keys[ACCESS_KEY], keys[SECRET_KEY], keys.get(SESSION_TOKEN))
         )
@@ -1710,6 +1719,7 @@ class Run(hosts_fixture.Script):
             region=self.clients.ssm.meta.region_name,
             version=version,
             credentials=credentials,
+            ready=ready,
             sent=sent,
         )
 
@@ -2523,11 +2533,13 @@ class Cases:
     def token_opens_while_in_use(self) -> None:
         """A connection through the hand-off held on a session the script started. While it is
         open, that session's address, signed afresh, is given with its token, after its control:
-        a session started then, its address signed, with its own. A held connection that a look
-        just before the second opening saw ended leaves the case not tried. Then, in a row of its
-        own, whether the held connection's `ssh` still runs `SURVIVE_SECONDS` seconds later: kept
-        once the token went out on the second channel, even when that channel gave no answer,
-        which leaves `IN_USE` alone not tried."""
+        a session started then, its address signed, with its own. The held connection's `ssh` is
+        looked at last before the token goes out on the second channel: one that ended by then
+        leaves the case not tried, its token unsent. A second opening refused before the token
+        went out, its upgrade or a close, while the held connection still runs, is `IN_USE` false,
+        with no row of survival. Once the token went out, in a row of its own, whether the held
+        connection's `ssh` still runs `SURVIVE_SECONDS` seconds later: kept even when the second
+        channel gave no answer, which leaves `IN_USE` alone not tried."""
         host = self.hosts[0]
         session = self.run.open_session(host)
         tokens_sent: list[bool] = []
@@ -2537,16 +2549,21 @@ class Cases:
             self._control(self._fresh())
             given = self.run.afresh(session)
             signed_at = self.clock()
-            if process.poll() is not None:
-                # The first connection ended during the control: the token is not in use.
-                raise NotTried
             opened = self.run.opens(
-                given, version=self.labels.get("plugin", ""), sent=lambda: tokens_sent.append(True)
+                given,
+                version=self.labels.get("plugin", ""),
+                ready=lambda: process.poll() is None,
+                sent=lambda: tokens_sent.append(True),
             )
             if opened is False and self.clock() - signed_at >= ADDRESS_SECONDS:
                 # A refusal after the signature's end may be the signature's.
                 opened = None
             if not tokens_sent:
+                if opened is False and process.poll() is None:
+                    # Refused before the token went out, the first connection open all along.
+                    self._row(IN_USE, False, access=Access.HAND_OFF.value)
+                    return
+                # No answer, or the first connection ended before the token could go out.
                 raise NotTried
             self.sleep(SURVIVE_SECONDS)
             survives = process.poll() is None

@@ -1920,7 +1920,8 @@ class Clock:
         if holding != self.holding:
             self.holding, self.since, self.limit = holding, self.now, self.hang_ups.pop(0)
         self.now += seconds
-        if holding is not None and self.limit is not None and self.now - self.since >= self.limit:
+        # Within a nanosecond, so that the sum of ticks and sleeps does not round a hang-up away.
+        if holding is not None and self.limit is not None and self.now - self.since >= self.limit - 1e-9:
             # The connection ends: its `ssh` has exited before the script looks at it again.
             os.kill(holding, signal.SIGTERM)
             os.waitid(os.P_PID, holding, os.WEXITED | os.WNOWAIT)
@@ -2460,25 +2461,47 @@ def test_an_address_signed_afresh_is_signed_by_the_set_that_started_its_session(
         assert signers[opening["address"]] == starts[opening["token"]]["keys"]["aws_access_key_id"]
 
 
+@pytest.mark.parametrize("hang_up_at", ["control", "second_dial"])
 def test_the_token_in_use_is_tried_only_while_the_first_connection_is_open(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hang_up_at: str
 ) -> None:
-    # The held connection ends while the control is tried: the token is no longer in use, so it
-    # is not given, and neither row is kept.
+    # The held connection ends after the control, or while the second channel is being set up:
+    # the token is no longer in use, so it is not sent, and neither row is kept.
     world = World(tmp_path, monkeypatch, channel=["data", "data"])
     clock = Clock(world.state, [1.0])
     with cases_of(world, clock) as tried:
-        opens = tried.run.opens
+        opens, dial = tried.run.opens, s13_hand_off.dial
 
         def control_then_hang_up(*given: Any, **how: Any) -> bool | None:
             opened = opens(*given, **how)
-            clock.sleep(1.0)
+            if hang_up_at == "control":
+                clock.sleep(1.0)
             return opened
 
+        def hang_up_on_second_dial(host: str, port: int, seconds: float) -> Any:
+            channel = dial(host, port, seconds)
+            if hang_up_at == "second_dial" and len(world.log("dial")) == 2:
+                clock.sleep(1.0)
+            return channel
+
         monkeypatch.setattr(tried.run, "opens", control_then_hang_up)
+        monkeypatch.setattr(s13_hand_off, "dial", hang_up_on_second_dial)
         tried.attempt("token_opens_while_in_use", tried.token_opens_while_in_use)
-    assert len(world.log("channel")) == 1, "the control's opening alone"
+    assert len(world.log("dial")) == 2
+    assert len(world.log("channel")) == 1, "the control's token alone went out"
     assert not tried.rows
+
+
+def test_a_second_opening_refused_while_the_first_connection_is_open_is_recorded_false(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The second channel refuses the upgrade, before any token goes out, while the held
+    # connection runs: the token did not open the session in use; survival has no row.
+    world = World(tmp_path, monkeypatch, channel=["data", "refused"])
+    with cases_of(world, Clock(world.state, [None])) as tried:
+        tried.attempt("token_opens_while_in_use", tried.token_opens_while_in_use)
+    assert len(world.log("dial")) == 2
+    assert {row.name: row.value for row in tried.rows} == {"token_opens_while_in_use": False}
 
 
 def test_the_first_connection_s_survival_is_kept_when_the_second_opening_is_silent(
