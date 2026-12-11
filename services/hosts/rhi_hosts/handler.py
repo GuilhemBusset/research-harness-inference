@@ -136,6 +136,14 @@ def _client(service: str) -> Any:
     return boto3.client(service)
 
 
+# What the sweeper's entry shares with the API's (`rhi_hosts.sweeper`): the forms of a table's and a
+# function's names, and the SDK's resource and clients of the execution environment.
+TABLE_NAME = _TABLE
+FUNCTION_NAME = _FUNCTION
+dynamodb = _dynamodb
+client = _client
+
+
 def from_environment(*, ec2: Any = None, functions: Any = None, clock: Callable[[], float] = time.time) -> HostsApi:
     """The API its environment describes; a variable that is absent or malformed raises."""
     hosts_table = _named(HOSTS_TABLE_VARIABLE, _TABLE, "a table's name")

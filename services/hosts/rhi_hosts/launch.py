@@ -37,6 +37,9 @@ its transaction lands, and taking it back does not give that back; a launch past
 
 `take_back` is the way back of section 5.4: when EC2 refuses definitely, one transaction deletes the
 row and gives back the counts. The seat stays the student's, and `recent_launches` stays as it is.
+`give_back` is that transaction, for a `launching` row and for an `ending` one at its end: it says
+whether a condition failed, and raises a cancellation for another reason. The sweeper takes a
+`launching` row back with `take_back` and deletes an `ending` one at its end with `give_back`.
 
 The table is the table resource of the AWS SDK; its client takes the items' values as the resource
 does. Every refusal is a `rhi_common.hosts.HostRefusal`, which carries one cause of
@@ -93,6 +96,8 @@ if TYPE_CHECKING:
 ATTEMPTS = 5
 
 _CANCELLED = "TransactionCanceledException"
+# What a cancelled transaction reports for an item whose condition failed.
+_CONDITION_FAILED = "ConditionalCheckFailed"
 # What a cancelled take-back may report for an item and still be tried again: no condition failed.
 _CONFLICT_REASONS = frozenset({"None", "TransactionConflict"})
 _NAMES = {
@@ -499,27 +504,33 @@ def begin(
     raise HostRefusal(HostCause.BUSY)
 
 
-def take_back(table: Any, row: HostRow) -> bool:
-    """Takes a launch back when EC2 refused it definitely: one transaction that deletes the row and
-    gives back the student's count and the class's vCPUs, leaving the seat and `recent_launches`.
+def give_back(table: Any, row: HostRow) -> bool:
+    """One transaction that deletes the row and gives back the student's count of its size and the
+    class's vCPUs, leaving the seat and `recent_launches`. Whether it landed: `False` when a
+    condition failed, another writer having got there first.
 
-    The row is deleted only while it is that launch, `launching`, at the version read and with no
-    instance. Whether the launch was taken back: a condition that fails gives nothing back.
+    The row is deleted only while it is that launch, in the state read and at the version read; a
+    `launching` row also only while it names no instance. The count is lowered only while it is at
+    least one, and the vCPUs only while they are at least the size's. A cancellation that reports
+    only conflicts is tried again, `ATTEMPTS` transactions in all; any other error, or the last
+    cancellation by conflicts, raises as the SDK raised it.
     """
     vcpus = size_vcpus(row.size)
-    names = _pick("#launch", "#state", "#version", "#instance")
+    condition = "#launch = :launch AND #state = :state AND #version = :version"
+    names = _pick("#launch", "#state", "#version")
+    if row.state is HostState.LAUNCHING:
+        condition += " AND attribute_not_exists(#instance)"
+        names |= _pick("#instance")
     items: list[dict[str, Any]] = [
         {
             "Delete": {
                 "TableName": table.name,
                 "Key": row.key(),
-                "ConditionExpression": (
-                    "#launch = :launch AND #state = :launching AND #version = :version AND attribute_not_exists(#instance)"
-                ),
+                "ConditionExpression": condition,
                 "ExpressionAttributeNames": names,
                 "ExpressionAttributeValues": {
                     ":launch": row.launch_id,
-                    ":launching": HostState.LAUNCHING.value,
+                    ":state": row.state.value,
                     ":version": row.version,
                 },
             }
@@ -552,10 +563,25 @@ def take_back(table: Any, row: HostRow) -> bool:
             table.meta.client.transact_write_items(TransactItems=items)
         except ClientError as error:
             codes = _cancellation(error)
-            if codes is None:
-                raise
-            if not all(code in _CONFLICT_REASONS for code in codes):
+            if codes is not None and _CONDITION_FAILED in codes:
                 return False
+            if codes is None or attempt == ATTEMPTS - 1 or not all(code in _CONFLICT_REASONS for code in codes):
+                raise
             continue
         return True
-    return False
+    raise AssertionError("unreachable: the last attempt returns or raises")
+
+
+def take_back(table: Any, row: HostRow, *, strict: bool = False) -> bool:
+    """Takes a launch back: `give_back` on the row as a `launching` one, with no instance. Whether
+    the launch was taken back: a condition that fails gives nothing back, and so does another
+    cancellation, which raises instead with `strict`, for a caller that tells the two apart (the
+    sweeper). An error that is no cancellation raises."""
+    if row.state is not HostState.LAUNCHING:
+        return False
+    try:
+        return give_back(table, row)
+    except ClientError as error:
+        if strict or _cancellation(error) is None:
+            raise
+        return False
