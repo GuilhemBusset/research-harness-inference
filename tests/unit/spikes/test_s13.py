@@ -2431,6 +2431,77 @@ def test_the_verdict_reads_the_deciding_rows_alone() -> None:
     )
     assert verdict_of([]) == ("pending", "not measured")
 
+def test_an_address_signed_afresh_is_signed_by_the_set_that_started_its_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The owner's credentials are renewed a minute into the run: the two tokens left unopened are
+    # still tried on addresses signed with the set that started their sessions, and each control
+    # with the set that started its own.
+    world = World(tmp_path, monkeypatch)
+    clock = Clock(world.state, [])
+    sign, signers = s13_hand_off.signed, {}
+
+    def owner() -> SdkCredentials:
+        return SdkCredentials("before-renewal" if clock.now < 60 else "after-renewal", "stand-in")
+
+    def signed(address: str, keys: Any, region: str) -> str:
+        result = sign(address, keys, region)
+        signers[digest(result)] = digest(keys.access_key)
+        return result
+
+    monkeypatch.setattr(world.account, "get_credentials", owner)
+    monkeypatch.setattr(s13_hand_off, "signed", signed)
+    with cases_of(world, clock) as tried:
+        tried.attempt("token_opens_after_minutes", tried.token_opens_after_minutes)
+    starts = {entry["issued"]["TokenValue"]: entry for entry in world.log("start")}
+    openings = world.log("channel")
+    assert len(openings) == 4
+    for opening in openings:
+        assert signers[opening["address"]] == starts[opening["token"]]["keys"]["aws_access_key_id"]
+
+
+def test_the_token_in_use_is_tried_only_while_the_first_connection_is_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The held connection ends while the control is tried: the token is no longer in use, so it
+    # is not given, and neither row is kept.
+    world = World(tmp_path, monkeypatch, channel=["data", "data"])
+    clock = Clock(world.state, [1.0])
+    with cases_of(world, clock) as tried:
+        opens = tried.run.opens
+
+        def control_then_hang_up(*given: Any, **how: Any) -> bool | None:
+            opened = opens(*given, **how)
+            clock.sleep(1.0)
+            return opened
+
+        monkeypatch.setattr(tried.run, "opens", control_then_hang_up)
+        tried.attempt("token_opens_while_in_use", tried.token_opens_while_in_use)
+    assert len(world.log("channel")) == 1, "the control's opening alone"
+    assert not tried.rows
+
+
+def test_the_first_connection_s_survival_is_kept_when_the_second_opening_is_silent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The second channel was given the token and answered nothing: the opening has no row, but
+    # whether the first connection outlived it does.
+    world = World(tmp_path, monkeypatch, channel=["data", "silent"])
+    with cases_of(world, Clock(world.state, [None])) as tried:
+        tried.attempt("token_opens_while_in_use", tried.token_opens_while_in_use)
+    assert len(world.log("channel")) == 2
+    assert {row.name: row.value for row in tried.rows} == {"first_connection_survives": True}
+
+
+def test_the_fallback_connects_the_session_whose_start_it_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    world = World(tmp_path, monkeypatch)
+    with cases_of(world) as tried:
+        tried.attempt("starts", tried.starts)
+    assert {row.name: row.value for row in tried.rows} == {"starts": True, "connects": True}
+    started = [entry["issued"]["SessionId"] for entry in world.log("start") if entry["issued"]]
+    assert started == [entry["session"]["SessionId"] for entry in world.log(hosts_fixture.PLUGIN)]
+
+
 def test_an_answer_is_read_by_its_code(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:

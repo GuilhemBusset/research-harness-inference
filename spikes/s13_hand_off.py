@@ -212,13 +212,15 @@ Recorded, to size the exposure, deciding nothing; the control of each is a sessi
 starts then, its address signed, given with its own token:
 
 - `token_opens_after_minutes`, labelled `minutes` `2` and `10`: two sessions started together and
-  left unopened; once their 2 or 10 minutes have passed, each one's address is signed afresh, so
-  that a refusal is the token's and not the 60-second signature's, and given with its token. The
+  left unopened; once their 2 or 10 minutes have passed, each one's address is signed afresh, with
+  the set of credentials that started that session, so that a refusal is the token's and not the
+  60-second signature's or a renewed signer's, and given with its token. The
   two waits overlap: the run lasts about ten minutes longer;
 - `token_opens_while_in_use`, and `first_connection_survives`: a connection through the hand-off
-  is held on a session the script started; while it is open the client is given that session's
-  address, signed afresh, and its token; then whether that connection's `ssh` still runs
-  `SURVIVE_SECONDS` seconds later;
+  is held on a session the script started; while it is open, as a look just before shows, the
+  client is given that session's address, signed afresh, and its token; then whether that
+  connection's `ssh` still runs `SURVIVE_SECONDS` seconds later, kept once the token went out,
+  even when the opening gave no answer;
 - `opens_with_a_broken_signature`, the canary: the signed address of one session, its session ID
   replaced by a second's, with the second's token. It turns false on the day the service checks
   signatures (section 8.6, step 3).
@@ -1287,14 +1289,16 @@ def open_channel(
     version: str,
     credentials: SdkCredentials | None = None,
     clock: Callable[[], float] = time.monotonic,
+    sent: Callable[[], object] | None = None,
 ) -> bool | None:
     """Whether the data channel of the session whose stream address is `address` opens, as the
     channel itself answers (the module's docstring, "What opens"): true for a data message from
     the service after the request to open, false for the upgrade refused or a close before any
     data message, and None for anything else within `CHANNEL_SECONDS`. The upgrade is signed with
     `credentials`, when given, for an address with no query signature, as the plugin signs it. The
-    one message sent is the request to open, with `token`; the connection is closed at once, and
-    nothing of what either side wrote is kept."""
+    one message sent is the request to open, with `token`, and `sent`, when given, is called once
+    it went out; the connection is closed at once, and nothing of what either side wrote is
+    kept."""
     deadline = clock() + CHANNEL_SECONDS
     parts = urlsplit(address)
     if parts.scheme != WSS or not parts.hostname or not stream_host_trusted(address, region):
@@ -1335,6 +1339,8 @@ def open_channel(
                 raise Unread
             return False
         reader.send(request)
+        if sent is not None:
+            sent()
         return first_answer(reader)
     except (OSError, ValueError, UnicodeError, struct.error, Unread):
         # A timeout, a network or TLS error, or what the client cannot read: no answer.
@@ -1440,6 +1446,10 @@ class Run(hosts_fixture.Script):
         # The sessions the script started itself and has not ended yet, by their IDs, and how
         # many it ended and could not end.
         self._sessions: list[str] = []
+        # The one set of credentials each session `open_session` started was started with, by the
+        # session's ID, so that its address signed afresh is signed with that same set: credentials,
+        # never printed.
+        self._starters: dict[str, dict[str, str]] = {}
         self.sessions_ended = 0
         self.sessions_left = 0
         # How many keys and files the script made in its folder for a case.
@@ -1662,26 +1672,35 @@ class Run(hosts_fixture.Script):
         address and its token: session material, never printed. The run ends the session
         (`end_sessions`): no signal is taken between its start and its record."""
         owner = self._session_of_owner()
+        starter = frozen(owner) if keys is None else dict(keys)
         with unsignalled():
-            answer, _ = started(owner, frozen(owner) if keys is None else keys, sign=sign, instance=host.instance)
+            answer, _ = started(owner, starter, sign=sign, instance=host.instance)
             self._sessions.append(answer["SessionId"])
+        self._starters[answer["SessionId"]] = starter
         return {name: answer[name] for name in ("SessionId", "StreamUrl", "TokenValue")}
 
     def afresh(self, session: Mapping[str, str]) -> dict[str, str]:
-        """`session` with its address, as `StartSession` answered it, signed now with the owner's
-        credentials as they are at this moment (`signed`): valid `ADDRESS_SECONDS` seconds from
-        now, whatever became of an earlier signature."""
-        owner = self._session_of_owner()
-        keys = frozen(owner)
+        """`session`, one `open_session` started, with its address, as `StartSession` answered it,
+        signed now (`signed`) with the one set of credentials that started it, whatever the owner's
+        became since: valid `ADDRESS_SECONDS` seconds from now, whatever became of an earlier
+        signature, so that what changed since its start is the time alone."""
+        keys = self._starters[session["SessionId"]]
         credentials = SdkCredentials(keys[ACCESS_KEY], keys[SECRET_KEY], keys.get(SESSION_TOKEN))
         return {**session, "StreamUrl": signed(session["StreamUrl"], credentials, self.clients.ssm.meta.region_name)}
 
-    def opens(self, session: Mapping[str, str], keys: Mapping[str, str] | None = None, *, version: str) -> bool | None:
+    def opens(
+        self,
+        session: Mapping[str, str],
+        keys: Mapping[str, str] | None = None,
+        *,
+        version: str,
+        sent: Callable[[], object] | None = None,
+    ) -> bool | None:
         """Whether the data channel of `session` opens, as the channel answers the script's own
         client (`open_channel`), with the session's address and token, in the region of the run's
         clients, the plugin's `version` as the client's, and the upgrade signed with `keys`, the
         fallback's credentials, when given: no proxy, no plugin and no `ssh` is started. None when
-        it gave no answer."""
+        it gave no answer. `sent`, when given, is called once the token went out."""
         credentials = (
             None if keys is None else SdkCredentials(keys[ACCESS_KEY], keys[SECRET_KEY], keys.get(SESSION_TOKEN))
         )
@@ -1691,6 +1710,7 @@ class Run(hosts_fixture.Script):
             region=self.clients.ssm.meta.region_name,
             version=version,
             credentials=credentials,
+            sent=sent,
         )
 
     def probe(self, client: Any, **asked: Any) -> None:
@@ -2503,19 +2523,37 @@ class Cases:
     def token_opens_while_in_use(self) -> None:
         """A connection through the hand-off held on a session the script started. While it is
         open, that session's address, signed afresh, is given with its token, after its control:
-        a session started then, its address signed, with its own. Then, in a row of its own,
-        whether the held connection's `ssh` still runs `SURVIVE_SECONDS` seconds later."""
+        a session started then, its address signed, with its own. A held connection that a look
+        just before the second opening saw ended leaves the case not tried. Then, in a row of its
+        own, whether the held connection's `ssh` still runs `SURVIVE_SECONDS` seconds later: kept
+        once the token went out on the second channel, even when that channel gave no answer,
+        which leaves `IN_USE` alone not tried."""
         host = self.hosts[0]
         session = self.run.open_session(host)
+        tokens_sent: list[bool] = []
         with self.run.held(host, self.keys[0], HOLD_COMMAND, HELD, **HAND, session=self.run.afresh(session)) as process:
             if process is None or process.poll() is not None:
                 raise NotTried
             self._control(self._fresh())
+            given = self.run.afresh(session)
             signed_at = self.clock()
-            opened = self._opened(self.run.afresh(session), signed_at=signed_at)
+            if process.poll() is not None:
+                # The first connection ended during the control: the token is not in use.
+                raise NotTried
+            opened = self.run.opens(
+                given, version=self.labels.get("plugin", ""), sent=lambda: tokens_sent.append(True)
+            )
+            if opened is False and self.clock() - signed_at >= ADDRESS_SECONDS:
+                # A refusal after the signature's end may be the signature's.
+                opened = None
+            if not tokens_sent:
+                raise NotTried
             self.sleep(SURVIVE_SECONDS)
             survives = process.poll() is None
-        self._row(IN_USE, opened, access=Access.HAND_OFF.value)
+        if opened is None:
+            self._not_tried(IN_USE, Access.HAND_OFF.value)
+        else:
+            self._row(IN_USE, opened, access=Access.HAND_OFF.value)
         self._row(SURVIVES, survives, access=Access.HAND_OFF.value)
 
     def opens_with_a_broken_signature(self) -> None:
@@ -2538,18 +2576,23 @@ class Cases:
 
     def starts(self) -> None:
         """The role starts a session on host 1 with the stack's document, read by the code of
-        `StartSession`'s answer; then a connection through the fallback, the plugin given the
-        role's credentials."""
+        `StartSession`'s answer; then that same session connects through the fallback, the plugin
+        given it and the role's credentials. A start that was refused, or gave no answer, leaves
+        the connection not tried."""
         host, keys = self.hosts[0], self.run.assume(self.hosts[0])
+        answered: dict[str, str] = {}
         self._answer(
             STARTS,
-            lambda: self.run.probe(self.run.client("ssm", keys), Target=host.instance, DocumentName=HOST_DOCUMENT),
+            lambda: answered.update(self.run.open_session(host, keys=keys)),
             access=Access.FALLBACK.value,
         )
         labels = {"access": Access.FALLBACK.value, "credentials": Credentials.SESSION.value}
+        if not answered:
+            self._not_tried(CONNECTS, *labels.values())
+            return
         try:
             connection = self._connection(
-                self.keys[0], access=Access.FALLBACK, credentials=Credentials.SESSION, keys=keys
+                self.keys[0], access=Access.FALLBACK, credentials=Credentials.SESSION, keys=keys, session=answered
             )
         except NotTried:
             self._not_tried(CONNECTS, *labels.values())
