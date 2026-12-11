@@ -288,6 +288,30 @@ def test_an_error_raised_to_a_send_is_named_by_its_class_in_the_line(
     assert "AccessDeniedException" not in line
 
 
+def test_a_command_id_not_noted_is_named_by_its_class_in_the_line(
+    world: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    row = world.put_row()
+    detail = "a detail of the service"
+
+    def refused(**_: Any) -> Any:
+        raise ClientError({"Error": {"Code": "ProvisionedThroughputExceededException", "Message": detail}}, "Update")
+
+    class Answers:
+        def send_command(self, **_: Any) -> Any:
+            return {"Command": {"CommandId": "00000000-0000-4000-8000-000000000001"}}
+
+        def get_command_invocation(self, **_: Any) -> Any:
+            return {"Status": "Success", "StandardOutputContent": f"{world.HASH}\n{world.HOST_KEY}\n"}
+
+    monkeypatch.setattr(world.hosts, "update_item", refused)
+    caplog.set_level(logging.INFO)
+    assert _attempt(world, row, Answers()).outcome is Outcome.ENROLLED
+    [line] = _lines(caplog)
+    assert json.loads(line)["error"] == "ClientError"
+    assert detail not in line and "ProvisionedThroughput" not in line
+
+
 def test_a_late_result_is_rejected_before_the_roster_is_read(world: Any) -> None:
     world.put_row(world.launching_row(latest_end=world.NOW + 1))
     world.roster.delete_item(Key={"github_id": world.OTTER.github_id})

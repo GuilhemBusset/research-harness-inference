@@ -36,7 +36,7 @@ transaction. It writes one structured log line (section 6.6): the alias, the hos
 the instance's ID and private address, the time and the outcome, and an error's class when there
 was one: the error that ended the attempt as `other`, or else the first an AWS call of the attempt
 raised, EC2's read, a send or a read of Systems Manager (other than a read of an invocation not
-shown yet) or the transaction. An AWS service's error is named `ClientError`, whatever class its
+shown yet), the note of the command's ID on the row, or the transaction. An AWS service's error is named `ClientError`, whatever class its
 client made for it. While the attempt runs, the SDK's loggers are held below a warning, so that no
 debug record of a read or of the transaction carries the key's hash or the host key, and the
 command function's own lines are left out for the threads of the attempt: its own, and each that
@@ -174,16 +174,17 @@ host_command.LOGGER.addFilter(_OutsideAttempts())
 
 
 class _Watched:
-    """The Systems Manager client as the command function is given it: the thread of each call is
-    marked as working for the attempt, and an error a call raises is noted by its class, for the
-    attempt's line, and raised on. A read of an invocation not shown yet is not an error here."""
+    """The Systems Manager client or the hosts table as the command function is given it: the
+    thread of each call is marked as working for the attempt, and an error a call raises is noted by
+    its class, for the attempt's line, and raised on. A read of an invocation not shown yet is not an
+    error here."""
 
-    def __init__(self, ssm: Any, progress: _Progress) -> None:
-        self._ssm = ssm
+    def __init__(self, target: Any, progress: _Progress) -> None:
+        self._target = target
         self._progress = progress
 
     def __getattr__(self, name: str) -> Any:
-        value = getattr(self._ssm, name)
+        value = getattr(self._target, name)
         if not callable(value):
             return value
 
@@ -338,7 +339,7 @@ def _steps(
         return Outcome.INSTANCE_REFUSED
 
     # Steps 3 and 4: the command and its two lines.
-    result = run_command(row, hosts, _Watched(ssm, progress), clock, document)
+    result = run_command(row, _Watched(hosts, progress), _Watched(ssm, progress), clock, document)
     if isinstance(result, EnrolCause):
         return Outcome(result.value)
 
