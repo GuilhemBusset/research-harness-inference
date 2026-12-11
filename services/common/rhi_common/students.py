@@ -8,7 +8,7 @@ reads and writes it. The tables and their keys are in `rhi_common.tables`.
 
 | Table | Item | Attributes |
 | --- | --- | --- |
-| keys | `StudentKey` | `key_hash`, `github_id`, `alias`, `installation`, `issued_at`, `expires_at`, `revoked_at`, `concurrency_limit` |
+| keys | `StudentKey` | `key_hash`, `github_id`, `alias`, `installation`, `issued_at`, `expires_at`, `revoked_at`, `concurrency_limit`, `kind`, `launch_id` |
 | roster | `RosterEntry` | `github_id`, `alias`, `concurrency_limit`, `added_at`, `expires_at` |
 | usage | `UsageDay` | `github_id`, `day`, `alias`, `leases`, `expires_at`, `affinity_cookies`, `rebalance_applied` |
 
@@ -34,6 +34,14 @@ alone, for a reader that keeps what else the item holds (the privacy export).
 `expires_at` is the attribute the table deletes an item by, and whoever writes the item sets it.
 On a key it is the course end, and the key is refused after it whatever the table has deleted.
 
+**A key's kind** (agent-hosts design, section 6.3): a key is a student's or a host's, `KeyKind`. A
+host's key is made on an agent host and recorded by the host issuer: the same student, alias and
+concurrency limit as a student's key, with no installation, and it carries the kind `host` and the
+host's launch ID. A student's key is written with neither attribute, as before there were hosts,
+so an item with no kind reads as a student's key and no stored item changes. The names of the two
+attributes and the value `host` are written here and in no other module: `KIND` and `LAUNCH_ID`
+name the attributes, `KeyKind.HOST` is the value.
+
 **The owner's own entries** are on the roster under GitHub IDs no GitHub account has, which GitHub
 numbers upward from 1 and is far below 10^18: the canary of the pipeline's verification
 (`CANARY_GITHUB_ID`, `rhi_admin.canary`) and the spikes' students, from `SPIKE_GITHUB_ID_BASE` on
@@ -48,6 +56,7 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
+from enum import StrEnum
 from typing import Self
 
 from rhi_common.records import RecordError, _optional_time, _text, _whole
@@ -58,6 +67,18 @@ type Item = dict[str, str | int | dict[str, str] | dict[str, int] | dict[str, di
 CANARY_GITHUB_ID = 0
 # The spikes' student n has the nth ID after this one; no student can have an ID from here on.
 SPIKE_GITHUB_ID_BASE = 10**18
+
+# The attributes of a key item that tell a host's key from a student's.
+KIND = "kind"
+LAUNCH_ID = "launch_id"
+
+
+class KeyKind(StrEnum):
+    """Whose key it is: a student's, from a login or the admin, or an agent host's."""
+
+    STUDENT = "student"
+    HOST = "host"
+
 
 _KEY_HASH = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
@@ -114,6 +135,10 @@ class StudentKey:
     login. `expires_at` is the course end. `revoked_at` is `None` until the key is revoked. The
     concurrency limit is the roster entry's when the key was issued, so that the gateway reads one
     item per request.
+
+    `kind` is `KeyKind.STUDENT` unless the key is a host's, and `launch_id` the host's launch ID,
+    which a host's key has and a student's has not. A host's key expires at the earliest of the
+    host's latest end, eight hours after its launch and the course end (`rhi_issuer.mint.host_expiry`).
     """
 
     key_hash: str
@@ -124,10 +149,16 @@ class StudentKey:
     expires_at: int
     revoked_at: int | None
     concurrency_limit: int
+    kind: KeyKind = KeyKind.STUDENT
+    launch_id: str | None = None
 
     def __post_init__(self) -> None:
         if _KEY_HASH.fullmatch(self.key_hash) is None:
             raise RecordError("`key_hash` is not a SHA-256 in lower-case hexadecimal")
+        if not isinstance(self.kind, KeyKind):
+            raise RecordError(f"`{KIND}` is not a kind of key")
+        if (self.kind is KeyKind.HOST) != (self.launch_id is not None):
+            raise RecordError(f"`{LAUNCH_ID}` is on a host's key, and on no other")
 
     def to_item(self) -> Item:
         item: Item = {
@@ -142,6 +173,10 @@ class StudentKey:
             item["installation"] = self.installation
         if self.revoked_at is not None:
             item["revoked_at"] = self.revoked_at
+        # A student's key is written as before there were hosts, with neither attribute.
+        if self.kind is KeyKind.HOST and self.launch_id is not None:
+            item[KIND] = self.kind.value
+            item[LAUNCH_ID] = self.launch_id
         return item
 
     @classmethod
@@ -155,7 +190,19 @@ class StudentKey:
             expires_at=_whole(item, "expires_at"),
             revoked_at=_optional_time(item, "revoked_at"),
             concurrency_limit=_whole(item, "concurrency_limit"),
+            kind=_kind(item),
+            launch_id=_optional_text(item, LAUNCH_ID),
         )
+
+
+def _kind(item: Mapping[str, object]) -> KeyKind:
+    """A key item's kind: a student's when it has none."""
+    if item.get(KIND) is None:
+        return KeyKind.STUDENT
+    try:
+        return KeyKind(_text(item, KIND))
+    except ValueError:
+        raise RecordError(f"`{KIND}` is not a kind of key") from None
 
 
 @dataclass(frozen=True)
