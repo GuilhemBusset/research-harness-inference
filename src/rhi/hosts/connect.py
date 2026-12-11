@@ -1,25 +1,33 @@
 """What spike S13 adds to the fixture: a connect role for one session, and an SSH document with its
 port fixed (agent hosts design, sections 6.2 and 12).
 
-S13 settles which form of section 6.2 hands a session to a machine with no AWS identity. Form 2
-gives that machine credentials of a connect role, valid fifteen minutes, under a session policy
-that names one host and the SSH document. The fixture has no API to assume such a role, so in
-phase H0 the S13 script assumes it with the owner's credentials and writes the session policy
-itself. The role's own policy reaches every host; the session policy narrows one set of
-credentials to one host and one document. Nothing assumes the role and nothing starts a session
-with the document until the owner runs S13.
+The role is the fallback of section 6.2, for the day the service refuses the hand-off of one
+session (decision 14, section 15). It is built in the fixture of phase H0, measured by S13, and
+given to no student unless a decision of its own takes it. In S13 the role gives a machine
+credentials valid fifteen minutes, under a session policy that names one host and the stack's
+document. The fixture has no API to assume such a role, so in phase H0 the S13 script assumes it
+with the owner's credentials and writes the session policy itself. The role's own policy reaches
+every host; the session policy narrows one set of credentials to one host and one document.
+Nothing assumes the role and nothing starts a session with the document until the owner runs S13.
 
 **The role** holds three statements, and nothing else (evidence E37):
 
-- `ssm:StartSession` on the instances of the deploying account and region, under two conditions:
-  the instance carries the tag `rhi-host`, whatever its value, and
-  `ssm:SessionDocumentAccessCheck` is true, so that a session that names no document, and so the
-  default shell, is refused. The second is written under `Bool`, which a request that carries no
-  such key does not meet: under `BoolIfExists` the statement would hold without the check;
+- `ssm:StartSession` on the instances of the deploying account and region, under one condition:
+  the instance carries the tag `rhi-host`, whatever its value. There is no condition on
+  `ssm:SessionDocumentAccessCheck`, as AWS's current SSH page writes it. Under `Bool` on that key,
+  every `StartSession` of S13's run `linux` was refused, with either document, which suggests that
+  the request carries no such key; `BoolIfExists` holds wherever the key is absent, and would add
+  nothing. So no operator on that key is written. Without it, a session that names no document,
+  and so the default shell, is refused only while no policy in effect names the default shell's
+  document, `SSM-SessionManagerRunShell`, which AWS's current page on the default session document
+  asks for before it allows such a session (E37): neither this role nor S13's session policy
+  names it;
 - `ssm:StartSession` on two documents and no other: AWS's `AWS-StartSSHSession` of the region,
   whose ARN holds no account, and the stack's `rhi-host-ssh` below. IAM reads a condition on each
   resource a call names, and a document carries no host's tag, so the instances and the documents
-  are two statements, as the spikes' role holds Run Command (`rhi.pipeline.spikes`);
+  are two statements, as the spikes' role holds Run Command (`rhi.pipeline.spikes`). The fixture's
+  role keeps AWS's document so that S13 can compare the two documents; S13's session policy names
+  the stack's document only;
 - `ssmmessages:OpenDataChannel` on the sessions of the deploying account and region, under the
   condition AWS's sample policies give for a caller's own sessions: the session's tag
   `aws:ssmmessages:session-id` is the caller's user ID.
@@ -40,11 +48,11 @@ every role of the stage does (`rhi.stage`).
 
 **The document** `rhi-host-ssh` is of type Session and of session type Port. AWS's SSH document
 takes the port as a parameter, and no IAM condition fixes a parameter's value; this one gives the
-port 22 and declares no parameter. That such a document works with the plugin is from memory, and
-S13's to check. A change to its content is a new version of the same document.
+port 22 and declares no parameter. S13's run `linux` connected with it through the plugin (E37). A
+change to its content is a new version of the same document.
 
-After S13, phase H1 gives the role to the hosts API and narrows its trust, or removes it; whether
-it keeps the document follows from what S13 records.
+The fallback as phase H1 would build it, if a decision takes it, does not keep AWS's document: its
+role names the stack's document alone, so that port 22 does not rest on each session policy.
 """
 
 from __future__ import annotations
@@ -99,11 +107,9 @@ def statements(stack: cdk.Stack) -> list[iam.PolicyStatement]:
             actions=[START_SESSION],
             resources=[instances],
             conditions={
-                # The tag exists, whatever its value: only a host carries it.
+                # The tag exists, whatever its value: only a host carries it. No condition on the
+                # document check, as AWS's SSH page writes it (see the module's docstring).
                 "Null": {f"ssm:resourceTag/{HOST_TAG}": "false"},
-                # The call names a document, and the statement below must allow it. `Bool` and
-                # not `BoolIfExists`: a request with no such key is refused, not let through.
-                "Bool": {"ssm:SessionDocumentAccessCheck": "true"},
             },
         ),
         iam.PolicyStatement(actions=[START_SESSION], resources=documents),
