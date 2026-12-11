@@ -32,8 +32,10 @@ An `ending` row whose instance EC2 does not list is deleted only at a complete r
 `ending_row_hours` after its `ending_since`, the complete read before it not listing it either.
 
 **A row's instance** is the one it names. A row that names none has every listed instance that
-carries its launch ID: each of them can end it, and none is terminated for want of a row. Only
-when the first launched of them is written to a `launching` row are the others named by no row.
+carries its launch ID and that no other row names: each of them can end it, and none is terminated
+for want of a row. Only when the first launched of them is written to a `launching` row are the
+others named by no row. An instance any row names is never terminated for want of a row, whatever
+the order of the rows.
 
 **One end, one reason.** Only a `launching` or `ready` row is ended, with the first reason of
 `EndReason`'s order, and gets no other rule of a row in that run. The rules of an instance hold
@@ -320,11 +322,14 @@ def decide(inputs: Inputs) -> Decision:
     for instance in sorted(inputs.instances, key=lambda each: (each.launched_at, each.instance_id)):
         by_launch.setdefault(instance.launch_id, []).append(instance)
 
+    # The instances a row names outright: no other row finds them by its launch ID.
+    written = {row.instance_id for row in inputs.rows if row.instance_id is not None}
+
     def instances_of(row: HostRow) -> tuple[Instance, ...]:
         """The row's listed instances: the one it names, or those that carry its launch ID."""
         if row.instance_id is not None:
             return (listed[row.instance_id],) if row.instance_id in listed else ()
-        return tuple(by_launch.get(row.launch_id, []))
+        return tuple(each for each in by_launch.get(row.launch_id, []) if each.instance_id not in written)
 
     ends: list[End] = []
     writes: list[InstanceWrite] = []
@@ -336,11 +341,12 @@ def decide(inputs: Inputs) -> Decision:
     marks_cleared: list[RowMark] = []
     failed: Counter[str] = Counter()
     # The instances a row names, read or found by its launch ID: none is terminated for want of a row.
-    named: set[str] = set()
+    # Gathered whole before any is checked, so the order of the rows changes nothing.
+    named: set[str] = set(written)
 
     for row in inputs.rows:
         instances = instances_of(row)
-        named.update(instance.instance_id for instance in instances)
+        claimed = {instance.instance_id for instance in instances}
         # A sighting clears the row's mark, whatever else the run does to the row.
         if row.unseen_since is not None and instances:
             marks_cleared.append(_mark(row, None))
@@ -351,6 +357,7 @@ def decide(inputs: Inputs) -> Decision:
                 ends.append(End(row.github_id, row.name, row.launch_id, row.state, row.version, now, reason))
                 if reason is EndReason.READY_TIMEOUT:
                     failed[row.size] += 1
+                named.update(claimed)
                 continue
 
         if row.state is HostState.LAUNCHING and row.instance_id is not None:
@@ -359,8 +366,8 @@ def decide(inputs: Inputs) -> Decision:
             if instances:
                 first = instances[0]
                 if first.private_address is not None:
-                    # The first launched is the row's; the others are now named by no row.
-                    named.difference_update(instance.instance_id for instance in instances[1:])
+                    # The first launched is the row's; the others are named by no row.
+                    claimed = {first.instance_id}
                     writes.append(
                         InstanceWrite(
                             row.github_id,
@@ -399,6 +406,7 @@ def decide(inputs: Inputs) -> Decision:
                     marks_set.append(_mark(row, now))
             if key_done and gone:
                 deletions.append(_deletion(row))
+        named.update(claimed)
 
     # The rules of an instance, whatever its row says, after those of an `ending` row.
     for instance in sorted(inputs.instances, key=lambda each: each.instance_id):

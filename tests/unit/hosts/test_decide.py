@@ -438,6 +438,22 @@ def test_a_row_that_names_no_instance_has_every_instance_of_its_launch() -> None
     )
 
 
+def test_an_instance_a_row_names_is_no_other_rows_to_take_or_to_leave_to_no_row() -> None:
+    # Two rows of one launch: one names the later instance, the other names none and finds the earlier.
+    placed = dataclasses.replace(row(1, instance="instance-later"), launch_id=launch(2), seat=2)
+    unplaced = row(2, seat=3)
+    earlier = instance("instance-earlier", 2, launched_at=NOW - 4 * MINUTE)
+    later = instance("instance-later", 2, launched_at=NOW - 3 * MINUTE)
+    expected = Decision(enrolments=(request(placed, HostAction.ENROL),), instance_writes=(write(unplaced, earlier),))
+    for rows in ((placed, unplaced), (unplaced, placed)):
+        assert decide(world(rows, (earlier, later))) == expected
+    # Whichever comes first, the instance the placed row names is never the unplaced row's.
+    first = dataclasses.replace(later, launched_at=NOW - 5 * MINUTE)
+    for rows in ((placed, unplaced), (unplaced, placed)):
+        decision = decide(world(rows, (earlier, first)))
+        assert decision.instance_writes == (write(unplaced, earlier),) and decision.terminations == ()
+
+
 def _carry(inputs: Inputs, decision: Decision) -> Inputs:
     """The next run's inputs: the marks the decision wrote, on the rows and the seats."""
     marks = {(m.github_id, m.name): m.unseen_since for m in (*decision.row_marks_set, *decision.row_marks_cleared)}
