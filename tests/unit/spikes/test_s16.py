@@ -1244,6 +1244,11 @@ ANSWERS: list[tuple[bytes, bool | None]] = [
     (bytes([0xC1, 0]), None),  # a reserved bit set, with no extension negotiated
     (bytes([0x81, 0x80]) + bytes(4), None),  # a masked frame from the service
     (bytes([0x89, 0]), None),  # a ping, neither acknowledgement nor refusal
+    (bytes([0x81, 1, 0xFF]), None),  # a text frame that is not UTF-8
+    (bytes([0x82, 126, 0, 1, 0]), None),  # a length not in its minimal encoding
+    (bytes([0x82, 127]) + (200).to_bytes(8, "big") + bytes(200), None),
+    (bytes([0x01, 3]) + b"ack", None),  # a fragment, never a whole message
+    (bytes([0x08, 2]) + (1008).to_bytes(2, "big"), None),  # a close frame with its final bit unset
     (b"", None),
 ]
 

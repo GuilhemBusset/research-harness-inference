@@ -87,8 +87,10 @@ the service's acknowledgement, **reads as opened** (true); a whole close frame w
 code an endpoint may send (RFC 6455, section 7.4), the service's refusal of the message, **reads as
 refused** (false), and so does a status from 400 to 499 but a throttled one that refuses the upgrade
 outright. Any other answer — a header cut short, an upgrade that did not complete the handshake, no
-frame after the message, a frame cut short of its declared payload, a masked frame or one with a
-reserved bit set, a close frame that no endpoint may send — is neither and leaves the row out. It
+frame after the message, a frame cut short of its declared payload, a fragment (a frame whose final
+bit is unset), a masked frame or one with a reserved bit set, a length not in its minimal encoding,
+a text frame that is not UTF-8, a close frame that no endpoint may send — is neither and leaves the
+row out. It
 is tried only when that registration was granted, and when its body held a token: a body cut short
 still leaves the registration granted, with no opening tried. It is kept apart from the
 registration's row, and decides
@@ -736,12 +738,15 @@ def _opening_answer(tls: socket.socket) -> int:
     """The service's answer to the first message on the opened transport: `SWITCHING` when it
     acknowledged it with a whole text or binary frame, the code of a whole close frame when it
     refused the message with one, 0 for anything else, which leaves the row out: no frame, a frame
-    cut short of its declared payload, a masked frame or one with a reserved bit set (no extension
-    was negotiated), a control frame longer than 125 bytes, or a close frame that no endpoint may
-    send (RFC 6455, sections 5.1, 5.2 and 5.5). The payload is read only to know that the frame is
-    whole, and kept only for a close frame's code: it is never written, printed or logged."""
+    cut short of its declared payload, a frame whose final bit is unset (a fragment, never a whole
+    message, and a protocol error on a control frame), a masked frame or one with a reserved bit set
+    (no extension was negotiated), a payload length not in its minimal encoding, a control frame
+    longer than 125 bytes, a text frame whose payload is not UTF-8, or a close frame that no
+    endpoint may send (RFC 6455, sections 5.1, 5.2, 5.4, 5.5 and 8.1). The payload is read only to
+    know that the frame is whole and well formed, and kept only for a close frame's code: it is
+    never written, printed or logged."""
     head = _recv_exactly(tls, 2)
-    if head is None or head[0] & 0x70 or head[1] & 0x80:
+    if head is None or not head[0] & 0x80 or head[0] & 0x70 or head[1] & 0x80:
         return 0
     opcode, length = head[0] & 0x0F, head[1] & 0x7F
     if opcode not in (OPCODE_TEXT, OPCODE_BINARY, OPCODE_CLOSE) or (opcode == OPCODE_CLOSE and length > 125):
@@ -750,13 +755,23 @@ def _opening_answer(tls: socket.socket) -> int:
         extended = _recv_exactly(tls, 2 if length == 126 else 8)
         if extended is None or (length == 127 and extended[0] & 0x80):
             return 0
+        least = 126 if length == 126 else 1 << 16
         length = int.from_bytes(extended, "big")
+        if length < least:
+            return 0
     if length > OPENING_FRAME_LIMIT:
         return 0
     payload = _recv_exactly(tls, length)
     if payload is None:
         return 0
-    return _close_code(payload) if opcode == OPCODE_CLOSE else SWITCHING
+    if opcode == OPCODE_CLOSE:
+        return _close_code(payload)
+    if opcode == OPCODE_TEXT:
+        try:
+            payload.decode("utf-8")
+        except UnicodeDecodeError:
+            return 0
+    return SWITCHING
 
 
 def _recv_exactly(tls: socket.socket, count: int) -> bytes | None:
