@@ -167,7 +167,10 @@ sys.exit(0 if refusals == 3 else 1)
 """
 
 # A driver that saves a booking intent, forks a process that outlives it, and exits. The child
-# never touches the journal: it waits for the end of its input, says so, and leaves.
+# never touches the journal: it waits for the end of its input, says so, and leaves. The driver
+# exits only once the child has written a byte on a pipe made before the fork: a child's first
+# statement runs after its at-fork hooks, where the journal has it drop its copy of the lock's
+# descriptor, so the driver's exit then releases the lock whatever the child does next.
 OUTLIVED_DRIVER = """
 import os, sys
 from pathlib import Path
@@ -176,9 +179,16 @@ from evaluate.journal import Action, Journal
 journal = Journal.create(Path(sys.argv[1]))
 journal.adopt_issue(12)
 journal.intend(Action.BOOK, {"minutes": 45})
+running, started = os.pipe()
 if os.fork() == 0:
+    os.write(started, b"1")
+    os.close(started)
+    os.close(running)
     os.read(0, 1)
     os.write(1, b"left")
+    os._exit(0)
+os.close(started)
+os.read(running, 1)
 os._exit(0)
 """
 
@@ -438,7 +448,7 @@ def test_a_run_is_recovered_while_a_process_its_owner_forked_is_still_alive(tmp_
     with subprocess.Popen(command, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as driver:
         assert driver.stdin is not None
         assert driver.stdout is not None
-        assert driver.wait() == 0  # the owner is gone, and the lock with it
+        assert driver.wait() == 0  # the owner is gone and its child has run, so the lock went with it
 
         (run_id,) = journals.runs(tmp_path)
         with Journal.open(tmp_path, run_id) as recovered:
