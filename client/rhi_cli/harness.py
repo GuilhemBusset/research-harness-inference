@@ -105,9 +105,15 @@ or one it found with nothing to change: if the name went meanwhile, it starts ag
 has it, and says so in a `HarnessError` when `WAIT` seconds have gone. So a command that says it
 wrote a file has written the one the harness reads, and an `off` that says nothing has read it. The
 name is the one the harness opens, and where it is a link, the file the link leads to as well: a
-link that another program replaced with a file is a name that went. No name can be held between a
-look and the step after it: a save that lands in that instant is the one case left to the other
-program.
+link that another program replaced with a file, or pointed at another file, is a name that went. No
+name can be held between a look and the step after it: a save that lands in that instant is the one
+case left to the other program.
+
+Undoing a write is about the file that was written over, under its own name, whatever the harness's
+name leads to by then: a file whose link was pointed elsewhere meanwhile is still where it was, and
+is put back there, and the link and the file it now leads to stay as that program left them. The
+spare goes only when the file holds what it held again, or has no name left; a file that could be
+put back under no name the command knows keeps its spare, which the `HarnessError` names.
 """
 
 from __future__ import annotations
@@ -308,16 +314,18 @@ def _named(fd: int, *names: Path) -> bool:
         return False
 
 
-def _put_back(fd: int, path: Path, target: Path, held: bytes, spare: Path | None, new: bool) -> str:
+def _put_back(fd: int, target: Path, held: bytes, spare: Path | None, new: bool) -> str:
     """After a write that stopped: make the file hold what it held again, and say what is left of it.
 
-    Nothing is taken from a name that is no longer the file's: what another program saved there meanwhile stays.
-    The name is looked at last, with nothing between the look and the step that takes it.
+    `target` is the file's own name, not a link to it: the file that was written over is put back where it is,
+    wherever the harness's name leads by now. Nothing is taken from a name that is no longer the file's: what
+    another program saved there meanwhile stays. The name is looked at last, with nothing between the look and
+    the step that takes it.
     """
     if new:
         # The command made the file, and it held nothing.
         with contextlib.suppress(OSError):
-            if _named(fd, path, target):
+            if _named(fd, target):
                 target.unlink()
         return LEFT
     if spare is None:
@@ -325,15 +333,21 @@ def _put_back(fd: int, path: Path, target: Path, held: bytes, spare: Path | None
     try:
         _fill(fd, held)
     except OSError:
-        if _named(fd, path, target):
+        kept = f"what it held is in {spare}"
+        if _named(fd, target):
             _like(fd, spare)
             try:
                 # A file saved while the spare was made like this one has the name by now, and keeps it.
-                if _named(fd, path, target):
+                if _named(fd, target):
                     os.replace(spare, target)
                     return LEFT
             except OSError:
-                return f"what it held is in {spare}"
+                return kept
+        try:
+            if os.fstat(fd).st_nlink:
+                return kept  # the file is somewhere under another name, written over: the spare is all it held
+        except OSError:
+            return kept
     with contextlib.suppress(OSError):
         spare.unlink()
     return LEFT
@@ -408,7 +422,7 @@ def _change(path: Path, edit: Edit) -> Path | None:
             try:
                 edited = edit(text)
                 if edited is None:
-                    _put_back(fd, path, target, held, None, new)
+                    _put_back(fd, target, held, None, new)
                     if new:
                         return None
                 else:
@@ -418,7 +432,7 @@ def _change(path: Path, edit: Edit) -> Path | None:
                         spare = _spare(target, held)
                     _fill(fd, content)
             except BaseException as error:
-                left = _put_back(fd, path, target, held, spare, new)
+                left = _put_back(fd, target, held, spare, new)
                 if isinstance(error, (OSError, UnicodeEncodeError)):
                     raise HarnessError(f"{path} cannot be written: {left}.") from error
                 raise

@@ -20,7 +20,7 @@ import stat
 import struct
 import threading
 import tomllib
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -634,6 +634,70 @@ def test_a_file_that_another_program_saves_at_every_write_is_one_sentence(
 
     assert path.read_bytes() == saved
     assert [*path.parent.iterdir()] == [path]
+
+
+def stops_after_forty_bytes(file: os.stat_result, patch: pytest.MonkeyPatch, meanwhile: Callable[[], object]) -> None:
+    """The command's first write to that file takes forty bytes, another program then does `meanwhile`, and no
+    write reaches the file after that: what was written over cannot be written back."""
+    taken: list[int] = []
+
+    def write(fd: int, data: Any, offset: int) -> int:
+        if not os.path.samestat(os.fstat(fd), file):
+            return pwrite(fd, data, offset)
+        if taken:
+            raise OSError(errno.EIO, "no write reaches this file again")
+        taken.append(pwrite(fd, bytes(data[:40]), offset))
+        meanwhile()
+        return taken[0]
+
+    pwrite = os.pwrite
+    patch.setattr(os, "pwrite", write)
+
+
+def test_a_write_that_fails_is_undone_in_the_file_whose_link_another_program_pointed_elsewhere_meanwhile(
+    student: Path, gateway: Gateway, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pi's file is a link to one the student keeps. The link is pointed at another file while the kept one is
+    written, and the write fails: the kept one holds what it held, under its own name and with its mode, and the
+    link and the file it now leads to are as the other program left them."""
+    path = student / FILES["pi"]
+    kept, other = path.with_name("kept.json"), path.with_name("other.json")
+    path.symlink_to(path.rename(kept).name)
+    assert run(capsys, "on", "pi")[0] == 0
+    kept.chmod(0o640)
+    before, theirs = kept.read_bytes(), json.dumps({"providers": {"theirs": OTHER}}).encode()
+    other.write_bytes(theirs)
+
+    def point_elsewhere() -> None:
+        link = path.with_name("the new link")
+        link.symlink_to(other.name)
+        link.replace(path)
+
+    with monkeypatch.context() as patch:
+        stops_after_forty_bytes(kept.stat(), patch, point_elsewhere)
+        assert str(path) in refused(run(capsys, "off", "pi"))
+
+    assert (kept.read_bytes(), stat.S_IMODE(kept.stat().st_mode)) == (before, 0o640)
+    assert (os.readlink(path), other.read_bytes()) == (other.name, theirs)
+    assert sorted(path.parent.iterdir()) == sorted([path, kept, other])
+
+
+def test_a_file_moved_to_another_name_while_a_write_to_it_fails_keeps_the_copy_of_what_it_held(
+    student: Path, gateway: Gateway, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The file is somewhere, written over, under a name the command does not know: the copy of what it held
+    stays, its owner's alone, and the one sentence names it."""
+    path = student / FILES["pi"]
+    assert run(capsys, "on", "pi")[0] == 0
+    before, moved = path.read_bytes(), path.with_name("moved.json")
+
+    with monkeypatch.context() as patch:
+        stops_after_forty_bytes(path.stat(), patch, lambda: path.rename(moved))
+        error = refused(run(capsys, "off", "pi"))
+
+    (copy,) = set(path.parent.iterdir()) - {moved}
+    assert str(path) in error and str(copy) in error
+    assert (copy.read_bytes(), stat.S_IMODE(copy.stat().st_mode) & 0o077) == (before, 0)
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="no file is read-only to root")
