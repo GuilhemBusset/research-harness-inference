@@ -330,9 +330,10 @@ elif program == "session-manager-plugin":
     elif answer == "refused":
         sys.stdout.write("\n\nExiting session with sessionId: " + session["SessionId"] + ".\n\n")
     elif answer == "reason":
-        sys.stdout.write("\n\nSessionId: " + session["SessionId"] + " : the host's port is not open\n\n")
+        # A reason's words, like an error's, may run over lines, one of which begins like SSH's.
+        sys.stdout.write("\n\nSessionId: " + session["SessionId"] + " : the host's port\nSSH-side unreachable\n\n")
     else:
-        sys.stdout.write("Cannot perform start session: a stand-in's error\n")
+        sys.stdout.write("Cannot perform start session: a stand-in's\nSSH-side error\n")
 else:
     options = dict(word.split("=", 1) for flag, word in zip(arguments, arguments[1:]) if flag == "-o")
     known_hosts = options["UserKnownHostsFile"]
@@ -1044,6 +1045,29 @@ def test_no_program_the_script_asks_is_given_a_session(tmp_path: Path, monkeypat
     monkeypatch.setenv("PATH", f"{programs}{os.pathsep}{os.environ['PATH']}")
     assert s13_hand_off.versions("linux") == {"plugin": "1.2.896.0", "openssh": "9.6p1"}
     assert sorted(marker.read_text().split()) == sorted(f"{name}=" for name in ("ssh", hosts_fixture.PLUGIN))
+
+
+def test_git_is_given_no_session_the_script_was_started_with(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Whatever the script was started with, the `git` that checks the spikes are committed, and
+    # every program the run starts after, is given no session's variable.
+    git, marker = tmp_path / "git", tmp_path / "given"
+    git.write_text(
+        f'#!/bin/sh\necho "git=${{{hosts_fixture.SESSION_VARIABLE}+present}}" >> "{marker}"\n'
+        f'case " $* " in *" rev-parse "*) echo "{tmp_path}";; esac\n'
+    )
+    git.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv(hosts_fixture.SESSION_VARIABLE, hosts_fixture.session_of(SESSION))
+    taken: list[bool] = []
+
+    def take(*_arguments: object, **_given: object) -> int:
+        taken.append(hosts_fixture.SESSION_VARIABLE in os.environ)
+        return 0
+
+    monkeypatch.setattr(s13_hand_off, "take", take)
+    assert s13_hand_off.main(["--idle-limit-minutes", "20"], checkout=tmp_path, platform="linux") == 0
+    assert taken == [False]
+    assert set(marker.read_text().split()) == {"git="}
 
 
 def test_the_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -100,9 +100,10 @@ in the environment it gives the plugin and in no other, and with that variable's
 plugin's first argument, its region and `StartSession` after it. The plugin reads the variable and
 then removes it (E37). A command line is never where a session goes: any user of the machine can
 read every process's command line. So the session is on no command line, and the variable is in
-no environment but the plugin's: `ssh` and `scp` are started without it, whatever the script was
-started with (`ssh_environment`), and so is the proxy they start, which puts it in the plugin's
-environment alone (`plugin_environment`), never in its own.
+no environment but the plugin's: the script removes it from its own environment as it starts
+(`main`), so that whatever it was started with no program it starts, `git` among them, is given
+one; `ssh` and `scp` are started without it (`ssh_environment`), and so is the proxy they start,
+which puts it in the plugin's environment alone (`plugin_environment`), never in its own.
 
 **What opens.** Whether the plugin opened a session's data channel is read from the channel, as the
 plugin writes its answer, never from what `ssh` did after (section 12, row S13). The proxy of a
@@ -122,9 +123,12 @@ connection the script gave a session reads it from the lines the plugin writes (
   for a failure after the channel opened), or was ended by a signal. So is the close message
   with words after it, `SessionId: <ID> : <words>`: at the pinned release the plugin writes it
   for whatever reason the close carries, the agent's failure to reach the host's port after the
-  channel's handshake among them, so it says nothing of whether the channel opened. A plugin
-  whose opening the service refused at the websocket's upgrade writes that only to its own log,
-  which a run keeps off, tries again and then waits: that is neither too.
+  channel's handshake among them, so it says nothing of whether the channel opened. Once the
+  plugin has written either of those two lines (`ends`), nothing it writes after is an answer:
+  the words of a reason or of an error may run over several lines, and a line of them that
+  begins with `SSH-` is not the host's. A plugin whose opening the service refused at the
+  websocket's upgrade writes that only to its own log, which a run keeps off, tries again and
+  then waits: that is neither too.
 
 The proxy writes the first answer it reads, one word, `opened` or `refused`, to a file beside the
 connection's hand-off file, for the owner alone (`channel_file`), and nothing when it reads
@@ -403,6 +407,10 @@ LINE_BYTES = 1 << 12
 # the session's ID in place of `%s` (E37). With a reason, it writes `SessionId: <ID> : <reason>`
 # instead, which is no refusal (the module's docstring).
 CHANNEL_CLOSED = b"Exiting session with sessionId: %s."
+# How the close message with a reason begins, the session's ID in place of `%s`, and how the
+# plugin's own error begins (E37): after either, nothing the plugin writes is an answer.
+CLOSED_WITH_REASON = b"SessionId: %s : "
+PLUGIN_ERROR = b"Cannot perform start session"
 # The name of the file of the channel's answer: the hand-off file's, and this.
 CHANNEL_SUFFIX = ".channel"
 # How often a rename over a file, or the removal of one, is tried while Windows refuses it because
@@ -828,23 +836,35 @@ def closes(line: bytes, session: str) -> bool:
     return text == CHANNEL_CLOSED % named
 
 
+def ends(line: bytes, session: str) -> bool:
+    """Whether a line the plugin wrote before SSH's first begins the close message for `session`
+    with a reason, or the plugin's own error: what the plugin writes as it ends, whose words may
+    run over several lines, so that nothing it writes after is an answer of the channel's."""
+    return line.startswith((CLOSED_WITH_REASON % session.encode(), PLUGIN_ERROR))
+
+
 @dataclass
 class Answer:
     """The channel's answer for one connection given a session, `session` its ID, as the proxy
     reads it: the first of an opening and a refusal it reads is written once to `path` (`tell`),
-    before the proxy gives `ssh` anything more."""
+    before the proxy gives `ssh` anything more. Once the plugin has ended with a reason or an
+    error (`ends`), nothing is written: `ended`."""
 
     path: Path
     session: str
     given: Channel | None = None
+    ended: bool = False
 
     def heard(self, line: bytes) -> None:
-        """A line of the plugin's own: the channel's close message is a refusal."""
+        """A line of the plugin's own: the channel's close message is a refusal, and a close with a
+        reason or the plugin's error the end of any answer."""
         if closes(line, self.session):
             self.tell(Channel.REFUSED)
+        elif ends(line, self.session):
+            self.ended = True
 
     def tell(self, channel: Channel) -> None:
-        if self.given is not None:
+        if self.given is not None or self.ended:
             return
         self.given = channel
         # For the owner alone from its making, like the folder it is in. A file not written is no
@@ -2474,6 +2494,9 @@ def main(
     macOS or on Windows. `platform` is the system, as Python names it, and `ask` what puts a
     question to the owner: arguments so that a test gives each."""
     given = arguments(sys.argv[1:] if argv is None else argv)
+    # No session the script was started with goes on to a program it starts: `git` before a run
+    # and when the record is written, `ssh` and the rest. Only a plugin's own environment holds one.
+    os.environ.pop(hosts_fixture.SESSION_VARIABLE, None)
     if given.command == PROXY_WORD:
         return proxy(given.hand_off, session=session, platform=platform)
     # A run starts from committed spikes, then on the system it is a run of.
