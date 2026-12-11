@@ -519,6 +519,45 @@ def test_a_stalled_ask_does_not_hold_back_a_warning(host: Host, monkeypatch: pyt
     assert host.calls() == ["poweroff"]
 
 
+def test_a_warning_written_late_gives_the_minutes_left(host: Host, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The first answer comes five minutes before the end, when the ten-minute warning is due
+    # already: it is written at once, and says the five minutes that are left.
+    end = P - 30 * MINUTE
+    monkeypatch.setattr(expiry, "ask_end", lambda folder, seconds: end)
+    host.boot(FIRST, launched=LAUNCH, now=end - 5 * MINUTE)
+    assert host.start() == 0
+    walls = host.walls()
+    assert [clock for clock, _, _ in walls] == [end - 5 * MINUTE, end - 2 * MINUTE]
+    assert [" 5 minutes" in walls[0][2], " 2 minutes" in walls[1][2]] == [True, True]
+    assert " 30 seconds" not in walls[0][2]
+    assert expiry.minutes_left(end - timedelta(seconds=30), end) == "1 minute"
+    assert expiry.minutes_left(end - timedelta(minutes=9, seconds=59), end) == "10 minutes"
+
+
+def test_a_start_after_another_does_not_write_a_warning_again(host: Host, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(expiry, "ask_end", lambda folder, seconds: E)
+    host.boot(FIRST, launched=LAUNCH, now=E - 10 * MINUTE)
+
+    def restart(seconds: float) -> None:
+        if host.walls():
+            raise Rebooted
+        host.wait(seconds)
+
+    with pytest.raises(Rebooted):
+        host.start(restart)
+    assert [clock for clock, _, _ in host.walls()] == [E - 10 * MINUTE]
+    # The unit starts the program again a minute later: the same end, the ten-minute warning kept
+    # as written, the two-minute one written at its time.
+    host.clock = E - 9 * MINUTE
+    assert host.start() == 0
+    assert [clock for clock, _, _ in host.walls()] == [E - 10 * MINUTE, E - 2 * MINUTE]
+    # Another instance does not take this one's warnings as its own.
+    host.boot(SECOND, launched=LAUNCH, now=E - 10 * MINUTE)
+    with pytest.raises(Rebooted):
+        host.start(reboot)
+    assert [clock for clock, _, _ in host.walls()][2:] == [E - 10 * MINUTE]
+
+
 class Answers(ThreadingHTTPServer):
     """Answers every GET with `status`, and a redirect to `location` when it is set; records whether
     each call carried an Authorization header."""
@@ -567,7 +606,7 @@ def test_what_wall_and_systemctl_write_stays_out_of_its_lines(
         failing.write_text(f"#!/bin/sh\necho '{name}: /dev/pts/99' ; echo '{name}: /dev/pts/99' >&2\nexit 1\n")
         failing.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
-    expiry.warn(A.WARN_TEN, 5)
+    expiry.warn(E - 10 * MINUTE, E, 5)
     assert expiry.poweroff() == 1
     written = capfd.readouterr()
     assert written.out == ""

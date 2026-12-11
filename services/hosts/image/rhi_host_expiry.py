@@ -21,8 +21,10 @@ with that key as a bearer token, at the address of the CLI's configuration, and 
 it learned: an error, an answer other than a 200 or one it cannot read leaves it. It follows no
 redirect, so the key goes to that address only. An ask lasts at most until the next warning or the
 power-off is due, so that no stalled ask holds them back. Ten minutes and two minutes before
-that end it runs `wall` once each, with fixed text; an end that moves gets its own two warnings, and
-when both are due at once only the two-minute one is written. What it does next is `next_act`, a
+that end it runs `wall` once each, with fixed text that gives the minutes left, fewer when a warning is written
+late; an end that moves gets its own two warnings, and when both are due at once only the two-minute
+one is written. The warnings written are kept in a file under /var/lib with the instance's ID, so a
+start after another one on the same instance does not write them again. What it does next is `next_act`, a
 pure function of the time and of what it knows.
 
 At the stored time it runs `systemctl poweroff` once and exits, whatever the API answered: no answer
@@ -69,6 +71,9 @@ ANSWER_SECONDS = 10
 
 # The file that holds the instance's ID and its power-off time. Not under /run, which a reboot empties.
 STATE = Path("/var/lib/rhi-host-expiry/poweroff.json")
+# The file that holds the instance's ID and the warnings written, each with the end it was written
+# for, so that a start of the program after another one does not write a warning again.
+WARNED = Path("/var/lib/rhi-host-expiry/warned.json")
 
 # A time as the identity document writes its `pendingTime`, and as the file holds the power-off
 # time: UTC, to the second.
@@ -103,7 +108,7 @@ class Act(Enum):
 BEFORE = {Act.WARN_TEN: timedelta(minutes=10), Act.WARN_TWO: timedelta(minutes=2)}
 # What a warning says: the minutes left, and that nothing on the host is kept (section 5.6).
 WARNING = (
-    "This agent host ends in {minutes} minutes. Nothing on it is kept: its disk is deleted with it, "
+    "This agent host ends in {minutes}. Nothing on it is kept: its disk is deleted with it, "
     "so push or copy elsewhere now what you want to keep."
 )
 
@@ -170,11 +175,39 @@ def stored_time(state: Path, instance: str) -> datetime | None:
         return None
 
 
+def _written(moment: datetime) -> str:
+    """`moment` in the form _time reads, with the year's four digits whatever the year."""
+    return moment.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
 def store_time(state: Path, instance: str, end: datetime) -> None:
     """Write the instance's ID and its power-off time to the file, replacing the file whole."""
-    # In the form _time reads, with the year's four digits whatever the year.
-    time = end.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
-    text = json.dumps({"instance_id": instance, "poweroff_time": time}) + "\n"
+    _replace(state, json.dumps({"instance_id": instance, "poweroff_time": _written(end)}) + "\n")
+
+
+def stored_warnings(record: Path, instance: str) -> set[tuple[datetime, Act]]:
+    """The warnings the file holds as written for `instance`, each with its end; none when the file
+    is not there, is of another instance, or is not what this program writes."""
+    try:
+        held = json.loads(record.read_bytes())
+        if not isinstance(held, dict) or held.get("instance_id") != instance:
+            return set()
+        written = held.get("warned")
+        if not isinstance(written, list):
+            return set()
+        return {(_time(end), Act(act)) for end, act in written if Act(act) in BEFORE}
+    except (OSError, ValueError, TypeError, RecursionError):  # TypeError: an entry that is not a pair
+        return set()
+
+
+def store_warnings(record: Path, instance: str, warned: Collection[tuple[datetime, Act]]) -> None:
+    """Write the instance's ID and the warnings written to the file, replacing the file whole."""
+    written = sorted([_written(end), act.value] for end, act in warned)
+    _replace(record, json.dumps({"instance_id": instance, "warned": written}) + "\n")
+
+
+def _replace(state: Path, text: str) -> None:
+    """Write `text` to the file, replacing it whole."""
     state.parent.mkdir(parents=True, exist_ok=True)
     # Written beside the file and moved over it: a reader finds the old file or the new one.
     descriptor, name = tempfile.mkstemp(dir=state.parent, prefix=state.name + ".")
@@ -274,9 +307,16 @@ def ask_end(folder: Path, seconds: float) -> datetime | None:
         return None
 
 
-def warn(act: Act, seconds: float) -> None:
-    """Write the warning to every terminal of the host."""
-    message = WARNING.format(minutes=int(BEFORE[act].total_seconds()) // 60)
+def minutes_left(now: datetime, end: datetime) -> str:
+    """The minutes from `now` to `end`, counted up to a whole minute and at least one, in words."""
+    minutes = max(1, -int((now - end).total_seconds() // 60))
+    return "1 minute" if minutes == 1 else f"{minutes} minutes"
+
+
+def warn(now: datetime, end: datetime, seconds: float) -> None:
+    """Write the warning to every terminal of the host: the time left until `end`, which is the
+    warning's own ten or two minutes when it is written on time, and less when it is written late."""
+    message = WARNING.format(minutes=minutes_left(now, end))
     # What wall writes is not the program's: only fixed lines go to the unit's log.
     try:
         ran = subprocess.run(
@@ -295,15 +335,23 @@ def warn(act: Act, seconds: float) -> None:
         print("rhi-host-expiry: wall failed.", file=sys.stderr)
 
 
-def watch(poweroff_at: datetime, folder: Path, now: Callable[[], datetime], sleep: Callable[[float], None]) -> None:
+def watch(
+    poweroff_at: datetime,
+    folder: Path,
+    now: Callable[[], datetime],
+    sleep: Callable[[float], None],
+    record: Path | None = None,
+    instance: str = "",
+) -> None:
     """Ask for the host's end and warn of it until the clock reaches `poweroff_at`, then return.
 
     `folder` is the CLI's folder of the user `ubuntu`. The clock is read again after each sleep. An
     ask lasts at most until the act after it is due, a warning or the power-off, and a warning at
-    most until `poweroff_at`.
+    most until `poweroff_at`. `record`, when given, is the file of the warnings written on
+    `instance`: they are not written again, and each warning is added to it before it is written.
     """
     end: datetime | None = None
-    warned: set[tuple[datetime, Act]] = set()
+    warned = set() if record is None else stored_warnings(record, instance)
     last_ask: datetime | None = None
     while True:
         moment = now()
@@ -325,7 +373,13 @@ def watch(poweroff_at: datetime, folder: Path, now: Callable[[], datetime], slee
                 print(f"rhi-host-expiry: the host ends at {end.strftime(_FORM)}.", file=sys.stderr)
         elif end is not None:  # a warning is due only for an end that is known
             warned.add((end, act))
-            warn(act, seconds)
+            if record is not None:
+                # Only the warnings of ends still to come are worth keeping.
+                try:
+                    store_warnings(record, instance, {(each, done) for each, done in warned if each > moment})
+                except OSError:
+                    print(f"rhi-host-expiry: {WARNED} cannot be written.", file=sys.stderr)
+            warn(moment, end, seconds)
 
 
 def poweroff() -> int:
@@ -374,7 +428,7 @@ def start(
         except OSError:
             # The host still powers off at this time; a reboot before it would compute the time again.
             print(f"rhi-host-expiry: {STATE} cannot be written.", file=sys.stderr)
-    watch(end, root / CLI_FOLDER.relative_to("/"), now, sleep)
+    watch(end, root / CLI_FOLDER.relative_to("/"), now, sleep, root / WARNED.relative_to("/"), instance)
     return poweroff()
 
 
