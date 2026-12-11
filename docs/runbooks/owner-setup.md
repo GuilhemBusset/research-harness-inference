@@ -699,7 +699,9 @@ Neither number is copied from this page: each part is set as follows.
 
 **The class cap.** It is `max_vcpus` (agent hosts design, sections 5.5 and 17). Take the value the
 hosts are configured with: 96 is its default, and a class of another size has another cap. When
-the cap changes later, the request changes by as much, and this step is done again.
+the cap changes later, the request changes by as much, and this step is done again. A cap above
+96 is above its ceiling, which the configuration refuses: raising the ceiling is a reviewed change
+of `services/common/rhi_common/host_settings.py` and `tests/policy/test_fleet_cap.py` together.
 
 **What else runs under the quota.** The 16 is a round number, and neither a floor nor a ceiling:
 it is set from what the account shows in use. The account seldom shows its two parts at once, so
