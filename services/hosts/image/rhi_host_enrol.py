@@ -9,8 +9,13 @@ host. The script:
   `rhi token` reads the file first, and that is what the harnesses' key helpers call;
 - stores the address in the CLI's configuration, as `rhi login --endpoint` stores it, so that
   `rhi status` and `rhi wait` work on the host;
-- writes Claude Code's settings as `rhi login` does. It writes no Codex profile: the profile names
-  a model that only the gateway can tell, and the host's key is not recorded yet;
+- writes Claude Code's settings as `rhi login` does, and OpenCode's and Pi's entries as `rhi harness
+  on` does, the student guide's, which need the address alone (section 6.3). OpenCode's entry reads
+  the key from the variable `RHI_API_KEY` of the shell that starts it, which this script does not
+  set; Pi's asks `rhi token`. It writes no Codex profile: the profile names a model that only the
+  gateway can tell, and the host's key is not recorded yet. How a host's Codex learns the model,
+  and whether a host sets OpenCode's variable, are the owner's to decide: until then a student runs
+  `rhi harness on codex` on a `ready` host, and sets the variable;
 - then prints two lines on standard output and nothing else: the SHA-256 of the stored key, and
   the type and base64 body of the host's ed25519 SSH public host key, without the file's comment,
   which names the host.
@@ -23,8 +28,9 @@ is. The key is never printed, and no sentence quotes the address or a file's con
 nobody foresaw included: what Run Command records is a hash and a public key.
 
 Every file is written by the CLI's own writers, as `rhi login` writes it: the key file and the
-configuration by `rhi_cli.store`, Claude Code's settings by `configure_claude_code`, which writes
-in place so that a link or a mode a student keeps stays so. A write that fails refuses the run,
+configuration by `rhi_cli.store`, Claude Code's settings by `configure_claude_code`, OpenCode's and
+Pi's files by `configure_opencode` and `configure_pi`, each of which writes in place so that a link
+or a mode a student keeps stays so. A write that fails refuses the run,
 and nothing here undoes a write: what a write that the system cuts short leaves (a full disk, a
 file-size limit), and what a path that is a link does, is the CLI's behaviour, the same as for
 `rhi login`.
@@ -190,12 +196,18 @@ def enrol(address: str) -> tuple[str, str]:
     key = _stored_key()
     config = _stored_config()
 
-    # Each file by the CLI's own writer. Claude Code's settings first, the one file whose content
-    # can still refuse the run; the key last, so that a run refused before it leaves no key file.
-    try:
-        harness.configure_claude_code(address)
-    except (harness.HarnessError, OSError) as error:
-        raise Refusal("Claude Code's settings cannot be read or written.") from error
+    # Each file by the CLI's own writer. The harnesses' files first, the files whose content can
+    # still refuse the run; the key last, so that a run refused before it leaves no key file.
+    harnesses = (
+        (harness.configure_claude_code, "Claude Code's settings cannot be read or written."),
+        (harness.configure_opencode, "OpenCode's configuration cannot be read or written."),
+        (harness.configure_pi, "Pi's providers cannot be read or written."),
+    )
+    for configure, refusal in harnesses:
+        try:
+            configure(address)
+        except (harness.HarnessError, OSError) as error:
+            raise Refusal(refusal) from error
     try:
         if config.endpoint != address:
             store.save_config(store.Config(endpoint=address, installation=config.installation))
