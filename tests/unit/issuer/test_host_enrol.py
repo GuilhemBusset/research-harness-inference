@@ -1,0 +1,190 @@
+"""The host issuer's enrolment attempt: steps 1 and 2, the command's causes, and the transaction of
+step 5, against the tables of `conftest.World` with stand-ins for EC2 and for the command."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from typing import Any
+
+import pytest
+from botocore.exceptions import ClientError
+
+from rhi_common.host_records import HostRow, HostState
+from rhi_common.host_settings import LATEST_END
+from rhi_common.students import KeyKind, RevocationGeneration, StudentKey
+from rhi_issuer.host_command import EnrolCause
+from rhi_issuer.host_enrol import Outcome
+from rhi_issuer.mint import host_expiry
+
+EIGHT_HOURS = LATEST_END.total_seconds()
+
+
+def _row(world: Any) -> HostRow:
+    item = world.row()
+    assert item is not None
+    return HostRow.from_item(item)
+
+
+STEPS = {
+    "row absent": ("none", {}, {}, Outcome.NOT_LAUNCHING),
+    "row of another launch": ("other launch", {}, {}, Outcome.NOT_LAUNCHING),
+    "row ready": ("row", {"state": HostState.READY, "key_hash": "cd" * 32, "ssh_host_key": "k"}, {}, "not_launching"),
+    "row with no instance": ("row", {"instance_id": None, "private_address": None, "zone": None}, {}, "not_launching"),
+    "row past its latest end": ("row", {"latest_end": 1_800_000_000}, {}, Outcome.NOT_LAUNCHING),
+    "tag of another launch": ("row", {}, {"launch": "fedcba9876543210fedcba9876543210"}, "instance_refused"),
+    "instance not running": ("row", {}, {"state": "pending"}, Outcome.INSTANCE_REFUSED),
+    "launched eight hours ago": ("row", {}, {"age": EIGHT_HOURS}, Outcome.INSTANCE_REFUSED),
+    "instance not listed": ("unlisted", {}, {}, Outcome.INSTANCE_REFUSED),
+}
+
+
+@pytest.mark.parametrize("case", list(STEPS))
+def test_the_steps(world: Any, case: str) -> None:
+    put, row_changes, instance_changes, outcome = STEPS[case]
+    if put in ("row", "unlisted"):
+        world.put_row(world.launching_row(**row_changes))
+    if put == "other launch":
+        world.put_row(world.launching_row(launch_id=world.OTHER_LAUNCH))
+    world.ec2.instances = [] if put == "unlisted" else [world.instance(**instance_changes)]
+    before = world.items()
+
+    attempt = world.attempt()
+
+    assert attempt.outcome == outcome
+    assert world.command.calls == []
+    assert world.items() == before
+    # A row of another launch is not the row asked for: nothing of it is returned.
+    assert (attempt.size is None) == (put in ("none", "other launch"))
+    assert attempt.enrolled_at is None
+
+
+def test_an_instance_launched_just_under_eight_hours_ago_passes_step_2(world: Any) -> None:
+    world.put_row()
+    world.ec2.instances = [world.instance(age=EIGHT_HOURS - 1)]
+    assert world.attempt().outcome is Outcome.ENROLLED
+
+
+@pytest.mark.parametrize("cause", list(EnrolCause))
+def test_a_cause_of_the_command_is_the_outcome_and_writes_nothing(world: Any, cause: EnrolCause) -> None:
+    row = world.put_row()
+    world.command.result = cause
+    before = world.items()
+    attempt = world.attempt()
+    assert attempt.outcome == cause.value
+    assert world.command.calls == [(row, world.DOCUMENT)]
+    assert world.items() == before
+
+
+def _enrolled(world: Any) -> None:
+    # A latest end after the instance's eighth hour, so that the launch time step 2 read decides the expiry.
+    row = world.put_row(world.launching_row(latest_end=world.NOW + 29_000))
+    attempt = world.attempt()
+
+    assert attempt.outcome is Outcome.ENROLLED
+    launched = int(world.instance()["LaunchTime"].timestamp())
+    assert (attempt.size, attempt.created_at) == (row.size, row.created_at)
+    assert (attempt.launch_time, attempt.enrolled_at) == (launched, world.NOW)
+    [key] = world.stored_keys()
+    assert key == StudentKey(
+        key_hash=world.HASH,
+        github_id=world.OTTER.github_id,
+        alias=world.OTTER.alias,
+        installation=None,
+        issued_at=world.NOW,
+        expires_at=host_expiry(row.latest_end, launched, world.COURSE_END),
+        revoked_at=None,
+        concurrency_limit=world.OTTER.concurrency_limit,
+        kind=KeyKind.HOST,
+        launch_id=row.launch_id,
+    )
+    assert key.expires_at == launched + 8 * 3600 < row.latest_end
+    assert _row(world) == replace(
+        row, state=HostState.READY, key_hash=world.HASH, ssh_host_key=world.HOST_KEY, version=row.version + 1
+    )
+
+    # A host that is ready is never enrolled again.
+    before = world.items()
+    world.command.calls.clear()
+    assert world.attempt().outcome is Outcome.NOT_LAUNCHING
+    assert world.command.calls == []
+    assert world.items() == before
+
+
+def _off_roster(world: Any) -> None:
+    world.roster.delete_item(Key={"github_id": world.OTTER.github_id})
+
+
+def _back_on_roster(world: Any) -> None:
+    # Removed and put back while the command ran: not the entry read, so the condition fails.
+    world.roster.put_item(Item=replace(world.OTTER, added_at=world.NOW).to_item())
+
+
+def _generation_moved(world: Any) -> None:
+    world.keys.put_item(Item=RevocationGeneration(world.OTTER.github_id, 1, world.NOW).to_item())
+
+
+def _row_changed(world: Any) -> None:
+    world.put_row(world.launching_row(version=4, ends_at=world.NOW + 60))
+
+
+def _key_stored(world: Any) -> None:
+    stored = StudentKey(world.HASH, 1, "heron", None, world.NOW, world.NOW + 60, None, 3)
+    world.keys.put_item(Item=stored.to_item())
+
+
+CONDITIONS = {
+    "a student off the roster": ("before", _off_roster, Outcome.NOT_ON_ROSTER),
+    "an entry that changed after it was read": ("after the read", _back_on_roster, Outcome.NOT_ON_ROSTER),
+    "a generation that moved": ("during the command", _generation_moved, Outcome.GENERATION_MOVED),
+    "a hash already stored": ("before", _key_stored, Outcome.KEY_EXISTS),
+    "a row that changed": ("during the command", _row_changed, Outcome.ROW_CHANGED),
+}
+
+
+def _cancelled(world: Any, case: str) -> None:
+    when, change, outcome = CONDITIONS[case]
+    world.put_row()
+    changed: list[list[list[str]]] = []
+
+    def another_writer() -> None:
+        change(world)
+        changed.append(world.items())
+
+    if when == "before":
+        another_writer()
+    elif when == "during the command":
+        world.command.meanwhile = another_writer
+    else:
+        # Step 5 reads the entry first: the change lands between that read and the transaction.
+        read = world.roster.get_item
+
+        def read_then_change(**kwargs: Any) -> Any:
+            answer = read(**kwargs)
+            another_writer()
+            return answer
+
+        world.roster.get_item = read_then_change
+
+    attempt = world.attempt()
+
+    assert attempt.outcome is outcome
+    assert attempt.enrolled_at is None
+    # The tables are as the other writer left them: the attempt wrote nothing.
+    assert world.items() == changed[-1]
+    assert _row(world).state is HostState.LAUNCHING
+
+
+@pytest.mark.parametrize("case", ["enrolled", *CONDITIONS])
+def test_the_transaction(world: Any, case: str) -> None:
+    """The key's record and the ready row written together; a failed condition its cause, and nothing written."""
+    if case == "enrolled":
+        _enrolled(world)
+    else:
+        _cancelled(world, case)
+
+
+def test_an_aws_error_is_other_and_named_by_its_class(world: Any) -> None:
+    world.put_row()
+    world.ec2.error = ClientError({"Error": {"Code": "RequestLimitExceeded", "Message": "m"}}, "DescribeInstances")
+    assert world.attempt().outcome is Outcome.OTHER
+    assert world.command.calls == []
