@@ -9,7 +9,9 @@ capacity, whatever else it may do. A user or a group of the app never may.
 What sets a group's capacity: the actions in `CAPACITY_ACTIONS`, which change the desired, minimum
 or maximum capacity, or which add or remove instances. An identity policy's `Allow` statement grants
 one when an entry of its `Action` matches it (IAM's wildcards, without regard to case), or when its
-`NotAction` matches none of them.
+`NotAction` matches none of them. An `Effect`, or an entry of `Action`, that the test cannot read
+(an intrinsic, a dynamic reference) may be `Allow` and may match every action; an entry of
+`NotAction` that it cannot read excludes none.
 
 Who holds a statement: a role, user or group holds its inline policies; an `AWS::IAM::Policy` (and
 the like) is held by those its `Roles`, `Users` and `Groups` name, by `Ref`, by import or by the name a principal
@@ -36,26 +38,30 @@ exist yet, and fails closed: a role that does what only a missing role may do is
   template to carry a tag it does not carry.
 - *Terminating a host*: a statement that may call `ec2:TerminateInstances` on a resource that may
   name an instance, unless a condition requires the instance to carry a tag a host never carries
-  (one but `HOST_TAG_KEYS` and AWS's own). Each statement of the sweeper that may terminate an
-  instance, one the app creates included, requires `HOST_TAG`.
+  (one but `HOST_TAG_KEYS` and AWS's own). An instance the app creates is a host when it may
+  carry `HOST_TAG`: by its tags, by the hosts' launch template, by another launch template that
+  tags its instances so, or because the test cannot read which. Each statement of the sweeper that
+  may terminate an instance, one the app creates included, requires `HOST_TAG`.
 - *Writing the keys table*: a statement that may call one of `ITEM_WRITE_ACTIONS` on a resource
   that may name the access stack's table `Keys`, whose logical ID `stateful_logical_ids.json`
   records. The rule covers every role a module whose name starts with `hosts_` created.
 - *What each role may not do*: the actions of `MAY_NOT`, on any resource and under any condition,
-  but the hosts API's `ec2:CreateTags` in a launch (`ec2:CreateAction` equal to `RunInstances`).
+  but the hosts API's `ec2:CreateTags` in a launch: a condition matches `ec2:CreateAction` to
+  `RunInstances` alone, and the key must be present.
 
 **How a resource is read.** Each entry of `Resource` is written out as a pattern: the partition,
 the region and the account become `*`; another pseudo parameter, a template parameter or an
 intrinsic the test cannot follow becomes any string; an import becomes the value its export gives,
 and a read of a stack's output the value of that stack's output; a reference to a resource of
-the app becomes that resource's own mark. The entry may name a target when some ARN matches both the
+the app becomes that resource's own mark. An ARN with fields left out is read, as IAM reads it,
+with `*` in each. The entry may name a target when some ARN matches both the
 entry and the target's pattern (`overlaps`), and a mark of another resource of the target's type
 (another launch template, another table, an instance the app creates) matches none of the target's
 wildcards. So a resource names the target unless the test can read it as something else: `*`, a
 pattern of every template, table or instance, a pattern of some of them, and a value the test
 cannot follow all name it. A `NotResource` may name anything. A dynamic reference (`{{resolve:…}}`) is a value the test cannot
-read; a read of a stack's output follows only the stack it names, and the access stack is the
-template the assembly names after `ACCESS_STACK`.
+read; a read of a stack's output follows only the stack it names exactly, in the deploying
+region, and the access stack is the template the assembly writes for the stack `ACCESS_STACK`.
 
 A condition requires a tag when its key is `aws:ResourceTag/<key>` or `ec2:ResourceTag/<key>` and
 its operator is `Null` with `false`, or one of `REQUIRING`: a negated operator, a form that ends in
@@ -180,25 +186,38 @@ def as_list(value: Any) -> list[Any]:
     return value if isinstance(value, list) else [value]
 
 
+DYNAMIC_REFERENCE = re.compile(r"\{\{resolve:.*?\}\}", re.DOTALL)
+
+
+def allows(statement: dict[str, Any]) -> bool:
+    """Whether a statement's `Effect` may be `Allow`: in some branch of an `Fn::If`, or because the
+    test cannot read it (another intrinsic, or a dynamic reference)."""
+    return any(
+        (effect == "Allow" or bool(DYNAMIC_REFERENCE.search(effect))) if isinstance(effect, str) else effect is not None
+        for effect in branches(statement.get("Effect"))
+    )
+
+
 def allowed(statement: Any, actions: Iterable[str]) -> list[str]:
-    """Those of `actions` a statement allows. What is not written out as a statement allows all."""
+    """Those of `actions` a statement allows. What is not written out as a statement allows all,
+    an entry of `Action` the test cannot read allows all, and one of `NotAction` excludes none."""
     if not isinstance(statement, dict):
         return list(actions)
-    if statement.get("Effect") != "Allow":
+    if not allows(statement):
         return []
 
-    def matched(action: str, patterns: Any) -> bool:
-        return any(
-            isinstance(pattern, str) and fnmatch.fnmatchcase(action.lower(), pattern.lower())
-            for pattern in as_list(patterns)
-        )
+    def matched(action: str, patterns: list[Any]) -> bool:
+        return any(fnmatch.fnmatchcase(action.lower(), pattern.lower()) for pattern in patterns)
 
     if "NotAction" in statement:
-        return [action for action in actions if not matched(action, statement["NotAction"])]
+        excluding = [
+            p for p in as_list(statement["NotAction"]) if isinstance(p, str) and not DYNAMIC_REFERENCE.search(p)
+        ]
+        return [action for action in actions if not matched(action, excluding)]
     patterns = as_list(statement.get("Action", []))
     if any(not isinstance(pattern, str) for pattern in patterns):
         return list(actions)
-    return [action for action in actions if matched(action, patterns)]
+    return [action for action in actions if matched(action, [DYNAMIC_REFERENCE.sub("*", p) for p in patterns])]
 
 
 def sets_capacity(statement: Any) -> bool:
@@ -238,23 +257,36 @@ def requires_another_tag(statement: Any, carried: Iterable[str]) -> bool:
 
 
 def in_a_launch(statement: Any) -> bool:
-    """Whether a statement allows its actions only while `RunInstances` creates the resource."""
+    """Whether a statement allows its actions only while `RunInstances` creates the resource: a
+    condition matches `ec2:CreateAction` to `RunInstances` alone, and the key must be present,
+    since that operator, or a `Null` with `false`, is false without it."""
     conditions = statement.get("Condition") if isinstance(statement, dict) else None
     if not isinstance(conditions, dict):
         return False
     # A `Like` operator matches the value given exactly when it holds no wildcard.
     exact = {"stringequals", "stringequalsignorecase", "stringlike", "stringlikeignorecase"}
-    return any(
-        operator.lower() in exact
-        and isinstance(block, dict)
-        and any(
-            key.lower() == "ec2:createaction"
-            and as_list(value)
-            and all(isinstance(v, str) and v.lower() == "runinstances" for v in as_list(value))
-            for key, value in block.items()
-        )
-        for operator, block in conditions.items()
-    )
+    restricted = present = False
+    for operator, block in conditions.items():
+        values = [
+            value
+            for key, value in (block.items() if isinstance(block, dict) else ())
+            if key.lower() == "ec2:createaction"
+        ]
+        if not values:
+            continue
+        qualifier, _, base = operator.lower().rpartition(":")
+        if base == "null":
+            present |= all(str(v).lower() == "false" for value in values for v in as_list(value))
+            continue
+        if_exists = base.endswith("ifexists")
+        if base.removesuffix("ifexists") in exact and all(
+            as_list(value) and all(isinstance(v, str) and v.lower() == "runinstances" for v in as_list(value))
+            for value in values
+        ):
+            restricted = True
+            # A form that ends in `IfExists`, or one qualified `ForAllValues`, is true without the key.
+            present |= not if_exists and qualifier != "forallvalues"
+    return restricted and present
 
 
 def branches(value: Any) -> list[Any]:
@@ -316,7 +348,7 @@ def holder(templates: Templates, path: str, reference: Any) -> list[Holder]:
             for p, template in templates.items()
             for logical_id, resource in template.get("Resources", {}).items()
             if resource.get("Type") in PRINCIPALS
-            and reference in {resource.get("Properties", {}).get(k) for k in ("RoleName", "UserName", "GroupName")}
+            and reference in [resource.get("Properties", {}).get(k) for k in ("RoleName", "UserName", "GroupName")]
         ]
         return named or [UNREADABLE]
     if found is not None and templates[found[0]].get("Resources", {}).get(found[1], {}).get("Type") in PRINCIPALS:
@@ -529,9 +561,9 @@ MOST_READINGS = 64
 
 @dataclass(frozen=True)
 class Target:
-    """What a resource may name: a pattern of its ARNs, and the one resource of the app among those
-    of its type that its wildcards may stand for (none for an instance: a host is no resource of
-    the app)."""
+    """What a resource may name: a pattern of its ARNs, and the resources of the app among those of
+    its type that its wildcards may stand for (for a host, the instances the app creates that may
+    be one)."""
 
     pattern: str
     kind: str
@@ -585,17 +617,12 @@ class App:
         ]
 
     def stack(self, name: Any) -> list[str]:
-        """The templates of the stack of that name: the assembly names a stage's stack's template
-        after the stack's path without its separators and a hash, and another after its name."""
+        """The templates of the stack of that name, exactly: the assembly writes a stack of the stage
+        `<stage>` with the ID `<id>`, named `<stage>-<id>`, to `assembly-<stage>/<stage><id><hash>`,
+        and another stack to a template named after it."""
         if not isinstance(name, str):
             return []
-        artifact = re.escape(re.sub(r"[^A-Za-z0-9]", "", name)) + "[0-9A-F]{8}"
-        return [
-            path
-            for path in self.templates
-            if (stem := path.rsplit("/", 1)[-1].removesuffix(".template.json")) == name
-            or re.fullmatch(artifact, stem)
-        ]
+        return [path for path in self.templates if stack_name(path) == name]
 
     def keys_tables(self) -> list[Holder]:
         """The access stack's table `Keys`, under the logical ID `stateful_logical_ids.json` records."""
@@ -608,6 +635,56 @@ class App:
 
     def instances(self) -> frozenset[Holder]:
         return frozenset(r for r in self.marks if self.kind(r) == INSTANCE.kind)
+
+    def may_be_hosts(self) -> frozenset[Holder]:
+        """The instances the app creates that may carry the tag `HOST_TAG`: those that carry it, or
+        whose tags the test cannot read, and those started from the hosts' launch template, from one
+        whose instances carry the tag, or from one the test cannot follow."""
+        return frozenset(i for i in self.instances() if self.may_carry_host_tag(i[0], self.properties(i)))
+
+    def properties(self, resource: Holder) -> Any:
+        return self.templates[resource[0]]["Resources"][resource[1]].get("Properties", {})
+
+    def may_carry_host_tag(self, path: str, properties: Any) -> bool:
+        if not isinstance(properties, dict):
+            return True
+        tags = properties.get("Tags", [])
+        if not isinstance(tags, list) or any(
+            not isinstance(tag, dict) or tag.get("Key") == HOST_TAG or not isinstance(tag.get("Key"), str)
+            for tag in tags
+        ):
+            return True
+        launch = properties.get("LaunchTemplate")
+        if launch is None:
+            return False
+        named = launch.get("LaunchTemplateId", launch.get("LaunchTemplateName")) if isinstance(launch, dict) else None
+        if isinstance(named, dict) and set(named) in ({"Ref"}, {"Fn::GetAtt"}):
+            argument = named.get("Ref", named.get("Fn::GetAtt"))
+            logical_id = (argument.split(".", 1) if isinstance(argument, str) else as_list(argument))[0]
+            used = [(path, logical_id)]
+        else:
+            used = [
+                (p, i)
+                for p, t in self.templates.items()
+                for i, r in t.get("Resources", {}).items()
+                if isinstance(named, str) and r.get("Properties", {}).get("LaunchTemplateName") == named
+            ]
+        if not used or any(u not in self.marks or self.kind(u) != "AWS::EC2::LaunchTemplate" for u in used):
+            return True
+        for template in used:
+            if template in self.launch_templates():
+                return True
+            data = self.properties(template).get("LaunchTemplateData", {})
+            specifications = data.get("TagSpecifications", []) if isinstance(data, dict) else None
+            if not isinstance(specifications, list):
+                return True
+            for spec in specifications:
+                kind = spec.get("ResourceType") if isinstance(spec, dict) else None
+                if (not isinstance(kind, str) or kind == "instance") and self.may_carry_host_tag(
+                    path, spec if isinstance(spec, dict) else None
+                ):
+                    return True
+        return False
 
     def launch_template_tags(self) -> set[str]:
         """The tag keys the hosts' launch template carries."""
@@ -664,8 +741,14 @@ class App:
                 return self.substituted(path, text, variables, depth)
         if function == "Fn::ImportValue":
             sources = self.outputs(argument, exported=True)
-        elif function == "Fn::GetStackOutput" and isinstance(argument, dict) and "RoleArn" not in argument:
-            # Another account's stack, given its role, is none of the app's.
+        elif (
+            function == "Fn::GetStackOutput"
+            and isinstance(argument, dict)
+            and "RoleArn" not in argument
+            and argument.get("Region", {"Ref": "AWS::Region"}) == {"Ref": "AWS::Region"}
+        ):
+            # Another account's stack, given its role, is none of the app's, and a stack of another
+            # region, or of a region the test cannot read, may be none of them either.
             paths = self.stack(argument.get("StackName"))
             sources = self.outputs(argument.get("OutputName"), exported=False, paths=paths) if paths else []
         else:
@@ -700,7 +783,7 @@ class App:
             if self.kind(resource) == target.kind and resource not in target.resources
         }
         return any(
-            overlaps(pattern, target.pattern, others)
+            overlaps(pattern, target.pattern, others) or overlaps(completed(pattern), target.pattern, others)
             for entry in as_list(statement["Resource"])
             for pattern in self.read(path, entry)
         )
@@ -732,6 +815,7 @@ class App:
         sweeper = self.roles().get(SWEEPER)
         # The sweeper's terminate requires the tag on every instance, those the app creates too.
         swept = Target(INSTANCE.pattern, INSTANCE.kind, self.instances())
+        hosts = Target(INSTANCE.pattern, INSTANCE.kind, self.may_be_hosts())
         return sorted(
             {
                 who
@@ -740,7 +824,7 @@ class App:
                 and (
                     HOST_TAG not in required_tags(statement) and self.names(path, statement, swept)
                     if who == sweeper
-                    else not requires_another_tag(statement, HOST_TAG_KEYS) and self.names(path, statement, INSTANCE)
+                    else not requires_another_tag(statement, HOST_TAG_KEYS) and self.names(path, statement, hosts)
                 )
             }
         )
@@ -775,10 +859,27 @@ class App:
         return sorted(found)
 
 
+def stack_name(path: str) -> str | None:
+    """The name of the stack the assembly writes to a template's path (`App.stack`)."""
+    stem = path.rsplit("/", 1)[-1].removesuffix(".template.json")
+    folder = path.rsplit("/", 1)[0] if "/" in path else ""
+    if not folder:
+        return stem
+    stage = folder.rsplit("/", 1)[-1].removeprefix("assembly-")
+    found = re.fullmatch(re.escape(stage) + r"([A-Za-z0-9]+)[0-9A-F]{8}", stem)
+    return f"{stage}-{found[1]}" if folder == f"assembly-{stage}" and found else None
+
+
 def literal(text: str) -> str:
     """A string of a template as a pattern: CloudFormation gives a dynamic reference's value at
     deployment, which the test cannot read."""
-    return re.sub(r"\{\{resolve:.*?\}\}", ANY, text, flags=re.DOTALL).lower()
+    return DYNAMIC_REFERENCE.sub(ANY, text).lower()
+
+
+def completed(pattern: str) -> str:
+    """An ARN of an identity policy with fields left out: IAM reads each missing field as `*`."""
+    colons = pattern.count(":")
+    return pattern + ":*" * (5 - colons) if pattern.startswith("arn:") and colons < 5 else pattern
 
 
 def overlaps(pattern: str, target: str, others: set[str]) -> bool:
@@ -930,11 +1031,16 @@ def test_detects_a_second_launcher_or_terminator_of_hosts() -> None:
         {"Fn::Join": ["", [arn("ec2", "launch-template/"), {"Ref": "LaunchTemplate"}]]},
         {"Fn::Sub": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${LaunchTemplate}"},
     ]
-    for resource in ["*", arn("ec2", "launch-template/*"), "arn:aws:ec2:*:*:launch-template/lt-0a*",
+    for resource in ["*", arn("ec2", "launch-template/*"), "arn:aws:ec2:*:*:launch-template/lt-0a*", "arn:aws:ec2",
                      {"Fn::Select": [0, ["a"]]}, *hosts_template_by_reference]:  # fmt: skip
         assert hosts_app(other(grant(RUN, resource))).second_launchers() == other_role, resource
     assert hosts_app(other(grant("EC2:Run*", "*"))).second_launchers() == other_role
     assert hosts_app(other(grant("s3:*", "*", key="NotAction"))).second_launchers() == other_role
+    # An `Effect` or an `Action` CloudFormation gives at deployment may be `Allow` and `RunInstances`.
+    for statement in (grant(RUN) | {"Effect": {"Fn::If": ["Enabled", "Deny", "Allow"]}},
+                      grant("{{resolve:ssm:/example/action:1}}"),
+                      grant("{{resolve:ssm:/example/action:1}}", key="NotAction")):  # fmt: skip
+        assert hosts_app(other(statement)).second_launchers() == other_role, statement
 
     # A managed policy of AWS that the test cannot read grants everything: it launches and terminates.
     full = hosts_app(other(managed=["arn:aws:iam::aws:policy/AmazonEC2FullAccess"]))
@@ -969,6 +1075,28 @@ def test_detects_a_second_launcher_or_terminator_of_hosts() -> None:
     ]:
         assert hosts_app(other(terminate)).terminators() == other_role, terminate
     instance = ("Instance", "pools_group", {"Type": "AWS::EC2::Instance"})
+    on_instance = grant(TERMINATE, {"Fn::Join": ["", [arn("ec2", "instance/"), {"Ref": "Instance"}]]})
+    assert hosts_app(instance, other(on_instance)).terminators() == []
+
+    # An instance the app creates that may carry the tag: by its tags, or by its launch template.
+    def pool(tag: str) -> tuple[str, str, dict[str, Any]]:
+        tags = [{"ResourceType": "instance", "Tags": [{"Key": tag, "Value": "x"}]}]
+        properties = {"LaunchTemplateData": {"TagSpecifications": tags}}
+        return "Pool", "pools_group", {"Type": "AWS::EC2::LaunchTemplate", "Properties": properties}
+
+    from_pool = {"LaunchTemplate": {"LaunchTemplateId": {"Ref": "Pool"}}}
+    for properties in (
+        {"Tags": [{"Key": HOST_TAG, "Value": "true"}]},
+        {"Tags": {"Ref": "Tags"}},
+        {"LaunchTemplate": {"LaunchTemplateId": {"Ref": "LaunchTemplate"}}},
+        {"LaunchTemplate": {"LaunchTemplateName": HOSTS_LAUNCH_TEMPLATE}},
+        {"LaunchTemplate": {"LaunchTemplateName": "example-template"}},
+        from_pool,
+    ):
+        tagged = ("Instance", "pools_group", {"Type": "AWS::EC2::Instance", "Properties": properties})
+        assert hosts_app(tagged, pool(HOST_TAG), other(on_instance)).terminators() == other_role, properties
+    pooled = ("Instance", "pools_group", {"Type": "AWS::EC2::Instance", "Properties": from_pool})
+    assert hosts_app(pooled, pool("rhi-engine"), other(on_instance)).terminators() == []
     for untagged in (
         grant(TERMINATE),
         grant(TERMINATE, "*", {"StringEquals": {"aws:ResourceTag/rhi-seat": "x"}}),
@@ -1007,6 +1135,8 @@ def test_detects_a_writer_of_the_keys_table_among_the_hosts_roles() -> None:
     unreadable = [
         {"Fn::ImportValue": "Rhi-Access:Unknown"},
         {"Fn::GetStackOutput": {"StackName": "Rhi-Other", "OutputName": "RosterArn"}},
+        {"Fn::GetStackOutput": {"StackName": "RhiAccess", "OutputName": "RosterArn"}},
+        {"Fn::GetStackOutput": {"StackName": ACCESS_STACK, "OutputName": "RosterArn", "Region": "us-west-2"}},
         "{{resolve:ssm:/example/table-arn:1}}",
     ]
     for resource in (by_import, by_output, every_table, *unreadable):
@@ -1045,11 +1175,18 @@ def test_detects_what_each_hosts_role_may_not_do() -> None:
     resources["ApiRole"]["Properties"]["RoleName"] = "ExampleApiRole"
     resources["ApiPolicy"]["Properties"]["Roles"] = ["ExampleApiRole"]
     assert by_name.forbidden() == [(HOSTS_API, "ec2:StopInstances")]
+    # Whatever name another role is given.
+    resources["SweeperRole"]["Properties"]["RoleName"] = {"Fn::Sub": "${AWS::StackName}-sweeper"}
+    assert (by_name.forbidden(), by_name.second_launchers()) == ([(HOSTS_API, "ec2:StopInstances")], [])
 
     for in_launch in ({"StringEquals": {"ec2:CreateAction": "RunInstances"}},
-                      {"StringLike": {"ec2:CreateAction": "RunInstances"}}):  # fmt: skip
+                      {"StringLike": {"ec2:CreateAction": "RunInstances"}},
+                      {"ForAnyValue:StringEquals": {"ec2:CreateAction": "RunInstances"}},
+                      {"Null": {"ec2:CreateAction": "false"},
+                       "StringEqualsIfExists": {"ec2:CreateAction": "RunInstances"}}):  # fmt: skip
         assert hosts_app(granted={"Api": [grant(CREATE_TAGS, arn("ec2", "instance/*"), in_launch)]}).forbidden() == []
     for outside in ({"StringEquals": {"ec2:CreateAction": ["RunInstances", "CreateImage"]}},
                     {"StringLike": {"ec2:CreateAction": "Run*"}},
-                    {"StringEqualsIfExists": {"ec2:CreateAction": "RunInstances"}}):  # fmt: skip
+                    {"StringEqualsIfExists": {"ec2:CreateAction": "RunInstances"}},
+                    {"ForAllValues:StringEquals": {"ec2:CreateAction": "RunInstances"}}):  # fmt: skip
         assert hosts_app(granted={"Api": [grant(CREATE_TAGS, "*", outside)]}).forbidden() == [(HOSTS_API, CREATE_TAGS)]
