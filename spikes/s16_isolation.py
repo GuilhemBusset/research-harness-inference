@@ -79,19 +79,25 @@ as the agent opens its end (`aws/amazon-ssm-agent`, `DataChannel.Open`). First a
 WebSocket upgrade on the data-channel address; the upgrade **establishes the transport, it does not
 open the channel.** When it completed the handshake of RFC 6455 (section 4.1) — its header ends,
 `Upgrade` is `websocket`, `Connection` holds `Upgrade`, `Sec-WebSocket-Accept` answers the key sent,
-and no subprotocol the client never offered is selected — the agent's complete `OpenDataChannel`
+and no subprotocol or extension the client never offered is selected — the agent's complete `OpenDataChannel`
 input is sent as the first message on it: the token the registration answered, the same `ClientId`
 the registration carried, and host 3's instance as the `ClientInstanceId`. **The row is read from
-the service's own answer to that message, not from the upgrade:** a text or a binary frame, the
-service's acknowledgement, **reads as opened** (true); a close frame, the service's refusal of the
-message, **reads as refused** (false), and so does a status from 400 to 499 but a throttled one that
-refuses the upgrade outright. Any other answer — a header cut short, an upgrade that did not
-complete the handshake, no frame after the message — is neither and leaves the row out. It is tried
-only when that registration was granted, is kept apart from the registration's row, and decides
+the service's own answer to that message, not from the upgrade:** a whole text or binary frame,
+the service's acknowledgement, **reads as opened** (true); a whole close frame with no code or a
+code an endpoint may send (RFC 6455, section 7.4), the service's refusal of the message, **reads as
+refused** (false), and so does a status from 400 to 499 but a throttled one that refuses the upgrade
+outright. Any other answer — a header cut short, an upgrade that did not complete the handshake, no
+frame after the message, a frame cut short of its declared payload, a masked frame or one with a
+reserved bit set, a close frame that no endpoint may send — is neither and leaves the row out. It
+is tried only when that registration was granted, and when its body held a token: a body cut short
+still leaves the registration granted, with no opening tried. It is kept apart from the
+registration's row, and decides
 nothing: it shows whether a condition on the opening could ever bind a host to its own sessions
 (section 13). The service answers `CreateDataChannel` with XML, so host 3's data-channel
 registration answer is parsed for its `TokenValue`; it is the only answer body read; no redirect is
 followed, since following one reads its body; of the answer to the upgrade only its header is read;
+the frame that answers the first message is read to its end only to know it whole, and nothing of
+it is kept but a close frame's code;
 what `StartSession` answered beyond the session's ID is not read. The token is held in this
 process's memory only and is never printed, logged or recorded (section 10).
 
@@ -133,6 +139,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import http.client
 import json
 import os
 import shlex
@@ -305,6 +312,11 @@ THROTTLED = 429
 # to the first message is a close frame when it refuses the opening, and its code reads as a refusal.
 CLOSE_LEAST = 1000
 CLOSE_MOST = 4999
+# The close codes an endpoint may send in a close frame (RFC 6455, section 7.4, and the IANA
+# registry it opens): a close frame with any other code is malformed, and is no answer.
+CLOSE_CODES = ((1000, 1003), (1007, 1014), (3000, 4999))
+# The longest frame the service's answer to the first message is read to the end of.
+OPENING_FRAME_LIMIT = 1 << 20
 # The code stood in for a close frame that carried none, so that a bodyless close still reads as one.
 CLOSE_NO_CODE = 1005
 # The role the agent opens the data channel in, and the fields of its registration and its opening.
@@ -561,12 +573,19 @@ def send_with_urllib(
 ) -> tuple[int, bytes | None]:
     """Sends one request and returns the status of the answer, and its body only when `read_body`
     is asked. The body of a channel that was granted holds a token, so it is read for host 3's
-    data-channel registration alone, never for any other answer. A redirect is not followed, since
-    urllib reads the body of the one it follows: its status is the answer."""
+    data-channel registration alone, never for any other answer. A body that is cut short or whose
+    read fails is no body: the status the service answered still stands, and no token comes of it.
+    A redirect is not followed, since urllib reads the body of the one it follows: its status is the
+    answer."""
     request = urllib.request.Request(url, data=body, headers=dict(headers), method=method)
     try:
         with urllib.request.build_opener(_Unredirected).open(request, timeout=REQUEST_TIMEOUT) as answer:
-            return answer.status, (answer.read() if read_body else None)
+            if not read_body:
+                return answer.status, None
+            try:
+                return answer.status, answer.read()
+            except (http.client.HTTPException, OSError):
+                return answer.status, None
     except urllib.error.HTTPError as refused:
         refused.close()
         return refused.code, None
@@ -687,27 +706,57 @@ def _upgrade_status(header: bytes | None, sent: Mapping[str, str]) -> int:
         fields.get("upgrade", "").lower() == "websocket"
         and "upgrade" in (token.strip().lower() for token in fields.get("connection", "").split(","))
         and fields.get("sec-websocket-accept") == accept
-        # The client offered no subprotocol, so a selected one is unsolicited: the handshake fails
-        # and the channel is not opened (RFC 6455, section 4.1).
+        # The client offered no subprotocol and no extension, so a selected one is unsolicited: the
+        # handshake fails and the channel is not opened (RFC 6455, section 4.1).
         and "sec-websocket-protocol" not in fields
+        and "sec-websocket-extensions" not in fields
     )
     return status if complete else 0
 
 
+def _close_code(payload: bytes) -> int:
+    """The code of a close frame's payload, `CLOSE_NO_CODE` for an empty one, 0 for a payload that
+    no close frame may carry: one byte, a code no endpoint may send, or a reason that is not UTF-8
+    (RFC 6455, sections 5.5.1 and 7.4)."""
+    if not payload:
+        return CLOSE_NO_CODE
+    if len(payload) < 2:
+        return 0
+    code = int.from_bytes(payload[:2], "big")
+    if not any(least <= code <= most for least, most in CLOSE_CODES):
+        return 0
+    try:
+        payload[2:].decode("utf-8")
+    except UnicodeDecodeError:
+        return 0
+    return code
+
+
 def _opening_answer(tls: socket.socket) -> int:
     """The service's answer to the first message on the opened transport: `SWITCHING` when it
-    acknowledged it with a text or a binary frame, the code of a close frame when it refused the
-    message with one, 0 for no frame or any other, which leaves the row out. A frame from the
-    service is never masked (RFC 6455, section 5.1), so only its first two bytes are read to tell
-    its kind, and a close frame's code from the two that follow."""
+    acknowledged it with a whole text or binary frame, the code of a whole close frame when it
+    refused the message with one, 0 for anything else, which leaves the row out: no frame, a frame
+    cut short of its declared payload, a masked frame or one with a reserved bit set (no extension
+    was negotiated), a control frame longer than 125 bytes, or a close frame that no endpoint may
+    send (RFC 6455, sections 5.1, 5.2 and 5.5). The payload is read only to know that the frame is
+    whole, and kept only for a close frame's code: it is never written, printed or logged."""
     head = _recv_exactly(tls, 2)
-    if head is None:
+    if head is None or head[0] & 0x70 or head[1] & 0x80:
         return 0
     opcode, length = head[0] & 0x0F, head[1] & 0x7F
-    if opcode == OPCODE_CLOSE:
-        code = _recv_exactly(tls, min(length, 2))
-        return int.from_bytes(code, "big") if code and len(code) == 2 else CLOSE_NO_CODE
-    return SWITCHING if opcode in (OPCODE_TEXT, OPCODE_BINARY) else 0
+    if opcode not in (OPCODE_TEXT, OPCODE_BINARY, OPCODE_CLOSE) or (opcode == OPCODE_CLOSE and length > 125):
+        return 0
+    if length in (126, 127):
+        extended = _recv_exactly(tls, 2 if length == 126 else 8)
+        if extended is None or (length == 127 and extended[0] & 0x80):
+            return 0
+        length = int.from_bytes(extended, "big")
+    if length > OPENING_FRAME_LIMIT:
+        return 0
+    payload = _recv_exactly(tls, length)
+    if payload is None:
+        return 0
+    return _close_code(payload) if opcode == OPCODE_CLOSE else SWITCHING
 
 
 def _recv_exactly(tls: socket.socket, count: int) -> bytes | None:

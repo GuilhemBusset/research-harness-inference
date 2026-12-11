@@ -24,6 +24,7 @@ import urllib.request
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from email.message import Message
+from http.client import IncompleteRead
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, NoReturn, Self
@@ -1000,11 +1001,13 @@ def test_the_opening_is_not_tried_without_a_granted_registration_or_a_token(take
     assert plain.opened_calls == []
     assert refused_registration.rows("opens_agent_end_of_other_session") == {}
 
-    # Granted, but the registration answered no token: there is nothing to open with, so no row.
+    # Granted, but the registration answered no token (none in its body, or a body cut short): there
+    # is nothing to open with, so no row, and the registration is still recorded as granted.
     no_token = World(statuses={(DATA, OTHER): 201}, registration_token=False)
     taken = take(no_token)
     assert no_token.opened_calls == []
     assert taken.rows("opens_agent_end_of_other_session") == {}
+    assert taken.rows("channel_granted", "channel", "host")[DATA, OTHER] is True
     assert (taken.status, taken.run.verdict) == (0, "pass")
 
 
@@ -1061,6 +1064,8 @@ def test_only_the_body_that_is_asked_for_is_read(monkeypatch: pytest.MonkeyPatch
 
         def read(self, *args: Any) -> bytes:
             reads.append(self.url)
+            if self.url.endswith("/cut"):
+                raise IncompleteRead(token[:5], len(token) - 5)
             return super().read(*args)
 
         def readline(self, *args: Any) -> bytes:
@@ -1071,7 +1076,7 @@ def test_only_the_body_that_is_asked_for_is_read(monkeypatch: pytest.MonkeyPatch
         msg = "Synthetic"
 
     asked: list[urllib.request.Request] = []
-    statuses = {"granted": 201, "refused": 403, "moved": 302}
+    statuses = {"granted": 201, "refused": 403, "moved": 302, "cut": 201}
 
     def https_open(_: object, request: urllib.request.Request) -> Answer:
         # The real opener of urllib, its redirect and error handlers included, sees this answer.
@@ -1092,12 +1097,14 @@ def test_only_the_body_that_is_asked_for_is_read(monkeypatch: pytest.MonkeyPatch
     for name, status in statuses.items():
         assert s16.send_with_urllib("POST", f"https://example.com/{name}", {}, b"{}") == (status, None)
     assert reads == []
-    assert len(asked) == 3
+    assert len(asked) == 4
     # Only the one request that asks reads the body, for its token; a refusal gives none.
     assert s16.send_with_urllib("POST", "https://example.com/granted", {}, b"{}", read_body=True) == (201, token)
     assert s16.send_with_urllib("POST", "https://example.com/refused", {}, b"{}", read_body=True) == (403, None)
-    assert set(reads) == {"https://example.com/granted"}
-    assert [(request.get_method(), request.data) for request in asked] == [("POST", b"{}")] * 5
+    # A body cut short gives no token, yet the status the service answered still stands.
+    assert s16.send_with_urllib("POST", "https://example.com/cut", {}, b"{}", read_body=True) == (201, None)
+    assert set(reads) == {"https://example.com/granted", "https://example.com/cut"}
+    assert [(request.get_method(), request.data) for request in asked] == [("POST", b"{}")] * 7
 
 
 class Upgrade:
@@ -1219,13 +1226,49 @@ def test_a_peer_that_rejects_the_first_message_is_no_opening(monkeypatch: pytest
     assert transport.sent.split(b"\r\n\r\n", 1)[1]
 
 
-def test_an_unsolicited_subprotocol_fails_the_handshake(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The client offered no subprotocol, so a 101 that selects one is no handshake: no first message
-    # is sent and the row is left out (E1130-2-4).
+# The service's answer to the first message, and the row it leaves: a frame is read whole, and one
+# that is cut short or malformed is no answer (RFC 6455, sections 5.2, 5.5.1 and 7.4).
+ANSWERS: list[tuple[bytes, bool | None]] = [
+    (bytes([0x81, 3]) + b"ack", True),
+    (bytes([0x82, 126]) + (200).to_bytes(2, "big") + bytes(200), True),
+    (bytes([0x88, 0]), False),
+    (bytes([0x88, 2]) + (4003).to_bytes(2, "big"), False),
+    (bytes([0x88, 5]) + (1008).to_bytes(2, "big") + b"why", False),
+    (bytes([0x81, 3]), None),  # a text frame missing its payload
+    (bytes([0x82, 126, 0]), None),  # an extended length cut short
+    (bytes([0x88, 2]), None),  # a close frame missing its code
+    (bytes([0x88, 1, 3]), None),  # a close frame with half a code
+    (bytes([0x88, 2]) + (101).to_bytes(2, "big"), None),  # a code no endpoint may send
+    (bytes([0x88, 2]) + (1006).to_bytes(2, "big"), None),
+    (bytes([0x88, 4]) + (1000).to_bytes(2, "big") + b"\xff\xfe", None),  # a reason that is not UTF-8
+    (bytes([0xC1, 0]), None),  # a reserved bit set, with no extension negotiated
+    (bytes([0x81, 0x80]) + bytes(4), None),  # a masked frame from the service
+    (bytes([0x89, 0]), None),  # a ping, neither acknowledgement nor refusal
+    (b"", None),
+]
+
+
+@pytest.mark.parametrize(("answer", "expected"), ANSWERS)
+def test_the_opening_reads_the_answer_s_frame_whole(
+    monkeypatch: pytest.MonkeyPatch, answer: bytes, expected: bool | None
+) -> None:
+    transport, status = _opened(monkeypatch, lambda key: _handshake(key) + answer)
+
+    assert s16.opened(status) is expected
+    # The first message was sent: the handshake completed, and the row rests on the answer to it.
+    assert transport.sent.split(b"\r\n\r\n", 1)[1]
+
+
+@pytest.mark.parametrize("selected", ["Sec-WebSocket-Protocol: unrequested", "Sec-WebSocket-Extensions: permessage-deflate"])
+def test_an_unsolicited_subprotocol_or_extension_fails_the_handshake(
+    monkeypatch: pytest.MonkeyPatch, selected: str
+) -> None:
+    # The client offered no subprotocol and no extension, so a 101 that selects one is no
+    # handshake: no first message is sent and the row is left out.
     def build(key: str) -> bytes:
         return (
             f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-            f"Sec-WebSocket-Accept: {_accept(key)}\r\nSec-WebSocket-Protocol: unrequested\r\n\r\n"
+            f"Sec-WebSocket-Accept: {_accept(key)}\r\n{selected}\r\n\r\n"
         ).encode() + ACK_FRAME
 
     transport, status = _opened(monkeypatch, build)
