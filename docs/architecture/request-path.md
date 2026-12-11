@@ -67,10 +67,11 @@ in cleartext.
 | 20 | `/auth/*` | The key issuer (see [access and security](access-and-security.md)) |
 | 30 | `/oauth2/idpresponse`, `/grafana/*` | Cognito sign-in, then Grafana (see [observability and guardrails](observability-and-guardrails.md)) |
 
-The web ACL applies four rules in this order: `ip-reputation` (the AWS managed list),
-`issuer-rate` (under `/auth/`), `grafana-rate` (under `/grafana/`) and `per-address-rate`, a
-generous one, since a campus shares one address. Each counts one source address over 5 minutes
-against the configuration's `rate_limits`. No rule inspects a body (the cross-site-scripting rule
+The web ACL applies five rules in this order: `ip-reputation` (the AWS managed list),
+`issuer-rate` (under `/auth/`), `grafana-rate` (under `/grafana/`), `per-address-rate`, a
+generous one, since a campus shares one address, and `nat-address-rate`, for the NAT gateway's
+address, which every agent host leaves through and `per-address-rate` leaves out. Each counts one
+source address over 5 minutes against the configuration's `rate_limits`. No rule inspects a body (the cross-site-scripting rule
 blocks real coding prompts) or samples requests (a sample would show the key headers), and the
 ACL's log redacts both key headers.
 

@@ -16,9 +16,10 @@ in full (`zones`, below): CloudFormation resolves each in the deploying region a
 A zone is only ever appended (`rhi.network.vpc`). Nothing is looked up.
 
 **Parked** (the configuration's `parked`, sections 5.6 and 11.2), the stack holds no public load
-balancer, listener, alias record or web ACL, and the VPC no NAT gateway (`rhi.network.vpc`). The
-VPC, its subnets, the security groups, the S3 endpoint and the access-log bucket stay, and so does
-the web ACL's log group, whose name is fixed (`rhi.network.waf.log_group`).
+balancer, listener, alias record or web ACL, so no IP set of the NAT gateway's address, and the
+VPC no NAT gateway (`rhi.network.vpc`). The VPC, its subnets, the security groups, the S3 endpoint
+and the access-log bucket stay, and so does the web ACL's log group, whose name is fixed
+(`rhi.network.waf.log_group`).
 """
 
 from __future__ import annotations
@@ -94,8 +95,14 @@ class NetworkStack(cdk.Stack):
             self.load_balancer = edge.load_balancer
             self.https_listener = edge.https_listener
             # The web ACL limits rates on the load balancer, with the listener on or off (waf.py).
+            # It limits the NAT gateway's address on its own: unparked, the VPC has one.
+            assert network.nat_address is not None
             self.web_acl = waf.WebAcl(
-                self, "Waf", load_balancer=edge.load_balancer, rate_limits=config.rate_limits
+                self,
+                "Waf",
+                load_balancer=edge.load_balancer,
+                rate_limits=config.rate_limits,
+                nat_address=network.nat_address,
             ).web_acl
         # The VPC strips its default security group of every rule (the flag of `cdk.json`), through
         # a function the CDK puts at the stack's root. That function names its role's ARN, which
