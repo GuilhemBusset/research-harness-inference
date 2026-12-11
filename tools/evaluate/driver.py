@@ -841,21 +841,34 @@ class Unanswered(Exception):
 
 
 def call(socket_path: Path, message: Mapping[str, Any], *, timeout: float = 120.0) -> dict[str, Any]:
-    """Sends one request to the driver and returns its answer."""
+    """Sends one request to the driver and returns its answer. A driver that refuses the peer
+    answers without reading the request and closes: the request's write may then fail, and the
+    answer, already in the connection, is still read."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(timeout)
         try:
             connection.connect(str(socket_path))
+        except OSError as error:
+            raise Unanswered(type(error).__name__) from error
+        lost: OSError | None = None
+        try:
             connection.sendall(json.dumps(message).encode() + b"\n")
             connection.shutdown(socket.SHUT_WR)
-            answer = b""
+        except (BrokenPipeError, ConnectionResetError) as error:
+            lost = error
+        except OSError as error:
+            raise Unanswered(type(error).__name__) from error
+        answer = b""
+        try:
             while not answer.endswith(b"\n"):
                 chunk = connection.recv(4096)
                 if not chunk:
                     break
                 answer += chunk
         except OSError as error:
-            raise Unanswered(type(error).__name__) from error
+            lost = lost or error
+        if lost is not None and not answer.endswith(b"\n"):
+            raise Unanswered(type(lost).__name__) from lost
     try:
         found = json.loads(answer)
     except ValueError as error:
