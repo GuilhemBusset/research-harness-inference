@@ -36,8 +36,8 @@ platform. The owner's answer about the editor is a stand-in that first connects 
 the run wrote, with the stand-in `ssh`.
 
 The stand-in plugin takes its session, as AWS's does, from the variable its first argument names,
-and removes it. Its channel then answers: SSH's first line for an opening, the channel's close
-message with no reason for a refusal. A world can set either answer, or neither, or a close with a
+and removes it. Its channel then answers: SSH's first line for an opening, the plugin then reading
+its input, the channel's close message with no reason for a refusal, its input left unread. A world can set either answer, or neither, or a close with a
 reason, or a close with no reason after the host's bytes, neither of which is a refusal, apart
 from what the service would answer, and can have the host refuse the key of one `ssh` whatever its proxy gave
 (`World`'s `channel` and `drops`).
@@ -211,6 +211,7 @@ STAND_IN = r"""
 import hashlib
 import json
 import os
+import select
 import shlex
 import subprocess
 import sys
@@ -302,6 +303,15 @@ elif program == "session-manager-plugin":
     given = os.environ.pop(arguments[0])
     session = json.loads(given)
     query = parse_qs(session["StreamUrl"].partition("?")[2])
+    before = sum(line["by"] == program for line in lines_of())
+    answer = world["channel"][before] if before < len(world["channel"]) else None
+    if answer is None:
+        answer = "opened" if world["relays"] and opens(session) else "refused"
+    # As AWS's plugin does, it reads its input only once the channel's handshake completed, and
+    # so not when the channel gave it no host: `ssh`'s first line then waits there, unread.
+    taken = answer == "opened"
+    if not taken:
+        select.select([sys.stdin], [], [], 5)
     seen(
         first=arguments[0],
         variable=digest(given),
@@ -314,7 +324,7 @@ elif program == "session-manager-plugin":
             name: digest(value) for name, value in os.environ.items() if name.startswith(("AWS_", "SSM_"))
         },
         known_hosts=digest(known),
-        input=sys.stdin.buffer.read().decode(),
+        input=sys.stdin.buffer.read().decode() if taken else None,
     )
     sys.stderr.write(world["plugin_errors"])
     # As AWS's plugin does, it first names the session on its output, whatever comes of it. Then
@@ -322,10 +332,6 @@ elif program == "session-manager-plugin":
     # closed it, or, from a world that says so for the plugin started so many times before, a
     # close with a reason (the host's port, after the channel's handshake) or an error of its own.
     sys.stdout.write("\nStarting session with SessionId: " + session["SessionId"] + "\n")
-    before = sum(line["by"] == program for line in lines_of()) - 1
-    answer = world["channel"][before] if before < len(world["channel"]) else None
-    if answer is None:
-        answer = "opened" if world["relays"] and opens(session) else "refused"
     if answer == "opened":
         sys.stdout.write("SSH-2.0-a-stand-in\r\n")
     elif answer == "refused":
@@ -819,25 +825,45 @@ def test_the_proxy_gives_ssh_only_what_follows_ssh_s_first_line(size: int) -> No
 
 
 @pytest.mark.parametrize(
-    ("host", "answer"),
+    ("host", "written", "taken", "answer"),
     [
-        (b"", s13_hand_off.Channel.REFUSED),
-        (b"Host is shutting down.\r\n", None),
-        (b"\r\n", None),
-        (b"\n", None),
-        (b"a host's bytes with no end of line", None),
+        (b"", b"SSH-2.0-a-client\r\n", False, s13_hand_off.Channel.REFUSED),
+        (b"", b"SSH-2.0-a-client\r\n", True, s13_hand_off.Channel.OPENED),
+        (b"", b"", False, None),
+        (b"Host is shutting down.\r\n", b"SSH-2.0-a-client\r\n", False, None),
+        (b"Host is shutting down.\r\n", b"SSH-2.0-a-client\r\n", True, s13_hand_off.Channel.OPENED),
+        (b"\r\n", b"SSH-2.0-a-client\r\n", False, None),
+        (b"\n", b"SSH-2.0-a-client\r\n", False, None),
+        (b"a host's bytes with no end of line", b"SSH-2.0-a-client\r\n", False, None),
     ],
 )
-def test_a_close_after_the_host_s_bytes_is_no_refusal(host: bytes, answer: s13_hand_off.Channel | None) -> None:
+def test_a_close_is_a_refusal_only_from_a_plugin_that_took_none_of_its_input(
+    host: bytes, written: bytes, taken: bool, answer: s13_hand_off.Channel | None
+) -> None:
     # The channel's close with no reason is a refusal only when nothing came between the line that
-    # names the session and the close: bytes of the host there, SSH's first line never following,
-    # mean the channel opened before it closed, and the close then says neither.
+    # names the session and the close, and the plugin left unread what `ssh` had written on its
+    # input: bytes of the host there, SSH's first line never following, may mean the channel
+    # opened before it closed, and a plugin reads its input only once the handshake completed,
+    # which it does without a word, so a plugin that took some had its channel opened.
     named = SESSION["SessionId"].encode()
-    written = b"\nStarting session with SessionId: %s\n%s\n\nExiting session with sessionId: %s.\n\n" % (named, host, named)
-    told = s13_hand_off.Answer(None, SESSION["SessionId"])
-    parts = iter([written])
-    assert b"".join(s13_hand_off.relayed(lambda _most: next(parts, b""), told.heard)) == b""
-    assert told.given is answer
+    reading, writing = os.pipe()
+    try:
+        os.write(writing, written)
+        told = s13_hand_off.Answer(None, SESSION["SessionId"], lambda: s13_hand_off.waiting(reading))
+        parts = iter([b"\nStarting session with SessionId: %s\n" % named, b"%s\n\nExiting session with sessionId: %s.\n\n" % (host, named)])
+
+        def read(_most: int) -> bytes:
+            part = next(parts, b"")
+            if taken and part.endswith(b".\n\n"):
+                os.read(reading, 1 << 10)
+            return part
+
+        assert b"".join(s13_hand_off.relayed(read, told.heard)) == b""
+        told.settle()
+        assert told.given is answer
+    finally:
+        os.close(reading)
+        os.close(writing)
 
 
 def test_a_known_hosts_file_another_connection_reads_is_written_once_it_is_let_go(

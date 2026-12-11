@@ -111,24 +111,37 @@ connection the script gave a session reads it from the lines the plugin writes (
 
 - an opening is SSH's first line, the one that begins with `SSH-`, coming from the plugin: only a
   data channel that opened carries the host's bytes. It is read before `ssh` is given a byte of
-  it, so an `ssh` that fails after, its key refused, say, changes nothing of it;
+  it, so an `ssh` that fails after, its key refused, say, changes nothing of it. So is a plugin
+  that took bytes of its input, which `ssh` gives it from the start, its own first line: at the
+  pinned release the plugin reads its input only once the channel's handshake completed
+  (`portsession/standardstreamforwarding.go`, after `session/session.go` has waited for the
+  session's type, E37), so the channel opened, whatever the plugin wrote after. The proxy reads
+  what waits unread on its input, which it shares with the plugin and never reads itself, when the
+  plugin names the session and again once it ended (`waiting`, `Answer.settle`);
 - a refusal is the channel's close message for that session with no words after it,
   `CHANNEL_CLOSED`, the line the plugin writes when the service closes the data channel and gives
   no reason, the session's ID in it (`closes`; `datachannel/streaming.go` at the pinned release,
   E37), coming right after the line the plugin writes before it opens the channel, the one that
   names the session (`NAMED`, `session/session.go`), with nothing between but the two empty lines
-  the close message itself begins with. The service closed the session's channel before a byte
-  of the host came through it: the session gave the plugin nothing;
-- anything else is neither: a plugin that ended without one of those two, and so one that only
-  named the session, wrote its own error (`Cannot perform start session`, which it also writes
-  for a failure after the channel opened), or was ended by a signal. So is the close message
-  with words after it, `SessionId: <ID> : <words>`: at the pinned release the plugin writes it
-  for whatever reason the close carries, the agent's failure to reach the host's port after the
-  channel's handshake among them, so it says nothing of whether the channel opened. So is the
-  close with no reason when any other line came between the line that names the session and it:
-  the plugin writes that close whatever the channel carried before, and a host may send lines
-  before SSH's first (RFC 4253, section 4.2), which the proxy cannot tell from the plugin's own,
-  so the channel may have opened. Once the plugin has written a close message or its error
+  the close message itself begins with, from a plugin that ended with every byte its input held
+  as it named the session still unread. The close alone is not one: the plugin writes nothing
+  when the handshake completes, and that same close when a channel that opened closes before the
+  host's first byte; but a plugin whose handshake completed reads its input, and this one read
+  none of it. The service closed the session's channel before its handshake: the session gave the
+  plugin nothing. The one close this misreads is one that reaches the plugin in the instant after
+  its handshake completed and before its next step read its input;
+- anything else is neither: a plugin that ended without one of those, and so one that only named
+  the session, wrote its own error (`Cannot perform start session`, which it also writes for a
+  failure after the channel opened), or was ended by a signal, with its input untaken. So is the
+  close with no reason when the input held nothing as the plugin named the session, or held more
+  when it ended, and on a system that cannot say what waits on it (Windows). So is the close
+  message with words after it, `SessionId: <ID> : <words>`: at the pinned release the plugin
+  writes it for whatever reason the close carries, the agent's failure to reach the host's port
+  after the channel's handshake among them, so it says nothing of whether the channel opened. So
+  is the close with no reason when any other line came between the line that names the session
+  and it: the plugin writes that close whatever the channel carried before, and a host may send
+  lines before SSH's first (RFC 4253, section 4.2), which the proxy cannot tell from the plugin's
+  own, so the channel may have opened. Once the plugin has written a close message or its error
   (`ends`), nothing it writes after is an answer, and `ssh` is given none of it: the words of a
   reason or of an error may run over several lines, and a line of them that begins with `SSH-`
   is not the host's. A plugin whose opening the service refused at the websocket's upgrade writes
@@ -414,7 +427,8 @@ LINE_BYTES = 1 << 12
 CHANNEL_CLOSED = b"Exiting session with sessionId: %s."
 # The line that names the session, which the plugin writes before it opens the data channel, and
 # the lines the close message itself begins with: a refusal is that close coming right after the
-# line that names the session, with these and nothing else between (the module's docstring).
+# line that names the session, with these and nothing else between, while the plugin has taken
+# nothing of its input (the module's docstring).
 NAMED = b"Starting session with SessionId: %s"
 CLOSE_LEADS = [b"", b""]
 # How the close message with a reason begins, the session's ID in place of `%s`, and how the
@@ -858,25 +872,46 @@ def ends(line: bytes, session: str) -> bool:
     return line.startswith((CLOSED_WITH_REASON % session.encode(), PLUGIN_ERROR))
 
 
+def waiting(descriptor: int = 0) -> int | None:
+    """How many bytes wait unread on `descriptor`, the proxy's input, which it shares with the
+    plugin and never reads itself; None where the system cannot say (Windows)."""
+    if sys.platform == "win32":
+        return None
+    # Neither module is on Windows.
+    import fcntl
+    import termios
+
+    try:
+        return int.from_bytes(fcntl.ioctl(descriptor, termios.FIONREAD, bytes(4)), sys.byteorder, signed=True)
+    except OSError:
+        return None
+
+
 @dataclass
 class Answer:
     """The channel's answer for one connection, `session` its session's ID, as the proxy reads it:
-    the first of an opening and a refusal it reads is written once to `path` (`tell`), before the
-    proxy gives `ssh` anything more, when the script gave the connection its session; with no
-    `path`, nothing is written. Once the plugin has written a close message or its own error
-    (`closes`, `ends`), nothing is an answer any more: `ended`.
+    the first of an opening and a refusal it reads is written once to `path` (`tell`), when the
+    script gave the connection its session; with no `path`, nothing is written. Once the plugin has
+    written a close message or its own error (`closes`, `ends`), nothing it writes is an answer any
+    more: `ended`. What the plugin took of its input, read by `waiting` when it named the session
+    (`named`) and once it ended (`settle`), is: the plugin reads it only once the channel's
+    handshake completed (`portsession` at the pinned release, E37).
 
     A close with no reason is a refusal only when it comes right after the line that names the
-    session (`NAMED`), with the close's own leading lines (`CLOSE_LEADS`) and nothing else between:
-    `between` holds the lines since the line that names it, at most one more than those. Any other
-    line there may be bytes of the host, which SSH allows before its first line (RFC 4253,
-    section 4.2), and the channel then opened before it closed: the close says neither."""
+    session (`NAMED`), with the close's own leading lines (`CLOSE_LEADS`) and nothing else between
+    (`silent`), and when the plugin ended with every byte its input held as it named the session
+    still unread there. Any other line there may be bytes of the host, which SSH allows before its
+    first line (RFC 4253, section 4.2); and a plugin that took bytes of its input had its handshake
+    completed: the channel opened, whatever it wrote."""
 
     path: Path | None
     session: str
+    waiting: Callable[[], int | None] = field(default=lambda: None)
     given: Channel | None = None
     ended: bool = False
     between: list[bytes] | None = None
+    named: int | None = None
+    silent: bool = False
 
     def heard(self, line: bytes) -> bool:
         """A line of the plugin's own, before SSH's first, and whether the plugin is ending with
@@ -884,19 +919,30 @@ class Answer:
         if self.ended:
             return True
         if closes(line, self.session):
-            if self.between == CLOSE_LEADS:
-                self.tell(Channel.REFUSED)
+            self.silent = self.between == CLOSE_LEADS
             self.ended = True
         elif ends(line, self.session):
             self.ended = True
         elif line.rstrip(b"\r") == NAMED % self.session.encode():
-            self.between = []
+            self.between, self.named = [], self.waiting()
         elif self.between is not None and len(self.between) <= len(CLOSE_LEADS):
             self.between.append(line)
         return self.ended
 
+    def settle(self) -> None:
+        """Once the plugin has ended: what it took of its input, against what waited there as it
+        named the session, answers when nothing else did. Fewer bytes left is an opening; as many,
+        after a close with no reason right after the naming, a refusal; anything else, neither."""
+        left = self.waiting()
+        if not self.named or left is None:
+            return
+        if left < self.named:
+            self.tell(Channel.OPENED)
+        elif left == self.named and self.silent:
+            self.tell(Channel.REFUSED)
+
     def tell(self, channel: Channel) -> None:
-        if self.given is not None or self.ended:
+        if self.given is not None:
             return
         self.given = channel
         if self.path is None:
@@ -916,8 +962,9 @@ def relay(plugin: subprocess.Popen[bytes], answer: Answer | None = None) -> int:
     return the plugin's status. A signal the module takes goes on to the plugin, which Windows can
     only end: `ssh` sends its proxy command one when it ends. When `ssh` reads no more, the plugin
     is ended. With `answer`, the channel's answer is told it: an opening when SSH's first line
-    comes, before a byte of it is given to `ssh`, and the plugin's own lines before it (`Answer`),
-    after the one that ends it of which `ssh` is given nothing."""
+    comes, before a byte of it is given to `ssh`, the plugin's own lines before it (`Answer`),
+    after the one that ends it of which `ssh` is given nothing, and, once the plugin has ended,
+    what it took of its input."""
 
     def pass_on(number: int, _frame: object) -> None:
         with contextlib.suppress(OSError):
@@ -948,6 +995,8 @@ def relay(plugin: subprocess.Popen[bytes], answer: Answer | None = None) -> int:
         if plugin.stdout is not None:
             plugin.stdout.close()
         status = plugin.wait()
+        if answer is not None:
+            answer.settle()
     finally:
         for number, handler in before.items():
             signal.signal(number, handler)
@@ -974,7 +1023,7 @@ def proxy(hand_off: Path, *, session: Any = None, platform: str = sys.platform) 
         # Every connection reads the plugin's own lines, of the session it gives the plugin; only
         # one the script gave a session writes the channel's answer.
         named = json.loads(environment[hosts_fixture.SESSION_VARIABLE])["SessionId"]
-        answer = Answer(None if given.get("session") is None else channel_file(hand_off), str(named))
+        answer = Answer(None if given.get("session") is None else channel_file(hand_off), str(named), waiting)
         try:
             # The descriptor 0 is the pipe `ssh` gave the proxy, for the plugin alone to read.
             plugin = subprocess.Popen(
