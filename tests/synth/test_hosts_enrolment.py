@@ -1,7 +1,7 @@
 """The enrolment document of the hosts stack (`rhi.hosts.enrolment`; agent hosts design, sections
 4.3, 5.1 and 8.5): one Command document, `rhi-host-enrol`, with no parameter, whose one step runs
 the enrolment program as ubuntu with the endpoint's address and nothing else; no role of the app
-may send it; and a parked stage holds none.
+but the host issuer's may send it (`rhi.hosts.issuer`); and a parked stage holds none.
 
 The CDK is imported inside the tests, after `app_module` has started jsii (see conftest.py).
 """
@@ -44,10 +44,16 @@ ANY, SEGMENT = "any", "segment"
 
 
 @pytest.fixture(scope="module")
-def hosts(app: cdk.App, cloud_assembly: Path, templates: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def hosts_path(app: cdk.App, cloud_assembly: Path) -> str:
+    """The path of the hosts stack's template in the cloud assembly."""
     stage = app.node.find_child("Rhi")
     stack = stage.hosts  # ty: ignore[missing-attribute] - the app's stage, typed as a construct
-    return templates[(Path(stage.outdir) / stack.template_file).relative_to(cloud_assembly).as_posix()]  # ty: ignore[missing-attribute] - as above
+    return (Path(stage.outdir) / stack.template_file).relative_to(cloud_assembly).as_posix()  # ty: ignore[missing-attribute] - as above
+
+
+@pytest.fixture(scope="module")
+def hosts(templates: dict[str, dict[str, Any]], hosts_path: str) -> dict[str, Any]:
+    return templates[hosts_path]
 
 
 def documents(template: dict[str, Any]) -> list[dict[str, Any]]:
@@ -220,26 +226,46 @@ def covers(statement: dict[str, Any], key: str, wanted: str, template: dict[str,
     return any(may_match(pattern, wanted) for pattern in patterns)
 
 
-def may_send(templates: dict[str, dict[str, Any]], name: str) -> list[tuple[str, dict[str, Any]]]:
+def may_send(templates: dict[str, dict[str, Any]], name: str) -> list[tuple[str, str, dict[str, Any]]]:
     """The statements that may allow `ssm:SendCommand` on the document `name` of the deploying
-    account, wherever it deploys, each with its template's path."""
+    account, wherever it deploys, each with its template's path and the logical ID of the resource
+    that holds it."""
     arn = f"arn:{PARTITION}:ssm:{REGION}:{ACCOUNT}:document/{name}"
     return [
-        (path, statement)
+        (path, logical_id, statement)
         for path, template in templates.items()
-        for statement in statements(template.get("Resources", {}))
+        for logical_id, resource in template.get("Resources", {}).items()
+        for statement in statements(resource)
         if covers(statement, "Effect", "Allow", template)
         and covers(statement, "Action", SEND, template)
         and covers(statement, "Resource", arn, template)
     ]
 
 
-def test_no_statement_of_the_app_allows_sending_the_document(templates: dict[str, dict[str, Any]]) -> None:
+def test_only_the_host_issuer_s_role_may_send_the_document(
+    templates: dict[str, dict[str, Any]], hosts_path: str, hosts: dict[str, Any]
+) -> None:
     from rhi.hosts.enrolment import DOCUMENT_NAME
+    from rhi.hosts.issuer import HANDLER
 
     # The reading finds a grant that is there: the spikes' role may send the pools' contract check.
     assert may_send(templates, "rhi-engine-contract")
-    assert may_send(templates, DOCUMENT_NAME) == []
+    # The host issuer's role: that of the hosts stack's one function with the host issuer's handler,
+    # and the one policy that names it.
+    (function,) = [
+        r["Properties"]
+        for r in hosts["Resources"].values()
+        if r["Type"] == "AWS::Lambda::Function" and r["Properties"]["Handler"] == HANDLER
+    ]
+    role, _ = function["Role"]["Fn::GetAtt"]
+    (policy,) = [
+        logical_id
+        for logical_id, r in hosts["Resources"].items()
+        if r["Type"] == "AWS::IAM::Policy" and {"Ref": role} in r["Properties"]["Roles"]
+    ]
+    assert hosts["Resources"][policy]["Properties"]["Roles"] == [{"Ref": role}]
+    # Every statement of the app that may send the document is that policy's, and one is.
+    assert {(path, holder) for path, holder, _ in may_send(templates, DOCUMENT_NAME)} == {(hosts_path, policy)}
 
 
 def policy(**statement: Any) -> dict[str, dict[str, Any]]:

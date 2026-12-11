@@ -1,0 +1,34 @@
+# What the role of `src/rhi/hosts/issuer.py` may do, each action on each resource, with its
+# reason. The file's tables hold only what cdk-nag and the wildcard check read, so the inventory
+# is written here as comments. `tests/synth/test_hosts_issuer.py` holds the role to it.
+#
+# The host issuer's function's own role, trusted by Lambda alone, with no AWS managed policy. In
+# its one policy, eight statements:
+# - ssm:SendCommand on document/rhi-host-enrol of the deploying account and region only: an
+#   enrolment attempt sends the one command that makes a host ready (`rhi.hosts.enrolment`).
+# - ssm:SendCommand on instance/* of the deploying account and region, under one condition: the
+#   instance carries the tag rhi-host, whatever its value (Null on ssm:resourceTag/rhi-host is
+#   false). A statement of its own, since IAM reads the condition on each resource the call names
+#   and the document carries no such tag.
+# - ssm:GetCommandInvocation and ec2:DescribeInstances on every resource, the only way AWS grants
+#   them: an attempt reads the command's result on the host, and the instance's state and launch
+#   time.
+# - the item reads of DynamoDB on the roster table, by its ARN: whether the host's student is on
+#   the roster.
+# - the item reads and writes of DynamoDB on the keys table, by its ARN, and no index: the host's
+#   key is written in the enrolment's transaction, and found and revoked by the hash its row records.
+# - dynamodb:GetItem and dynamodb:UpdateItem on the hosts table, by its ARN, and no other action:
+#   an attempt reads a host's row and moves it to ready; it creates no row and deletes none.
+# - logs:CreateLogStream and logs:PutLogEvents on its own log group, /rhi/hosts/issuer.
+# - aps:RemoteWrite on the metrics workspace only, by its ARN.
+# Nothing else: no launch, no terminate, no session, no other table, no secret, no parameter. No
+# role is granted here to invoke the function: the sweeper and the hosts API each grant their own.
+
+[nag]
+"AwsSolutions-L1" = "The host issuer runs on the Lambda runtime of the Python that .python-version names, the one its tests and its bundle's libraries are built for, which packaging.RUNTIME holds for every function of the app."
+"AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ec2:<AWS::Region>:<AWS::AccountId>:instance/*]" = "A host's instance ID is chosen by EC2 when a student launches it, so the statement that sends the enrolment command names the instances of the deploying account and region by pattern, and holds only for an instance that carries the tag rhi-host."
+"AwsSolutions-IAM5[Resource::*]" = "AWS grants GetCommandInvocation and DescribeInstances only on every resource: one statement holds those two reads alone, of a command's result and of an instance's state."
+
+[wildcard_actions]
+"ssm:GetCommandInvocation" = "AWS grants this action only on every resource, and the host issuer reads with it the result of the enrolment command it sent to a host."
+"ec2:DescribeInstances" = "AWS grants this action only on every resource, and the host issuer reads with it the state, the launch time and the tags of the instance a host's row names."

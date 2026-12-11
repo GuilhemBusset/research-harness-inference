@@ -13,9 +13,8 @@ stack, the observability stack and the access stack then import nothing, and eac
 every stack it imported from (`PARKED_ORDER`). The pools stack still imports from the network stack
 and the observability stack, and keeps the exports of theirs it imported unparked
 (`rhi.pools.stack`); the guardrails stack reads the pools stack through outputs, not exports.
-The hosts stack imports the VPC's ID, which parking keeps under the same export, and, unparked, the
-ID of the first zone's private subnet, whose export the pools stack keeps while parked, so it has
-no entry in `PARKED_ORDER`: it deploys last both ways. `tests/synth/test_parked.py` holds the rule
+The hosts stack reads every other stack through outputs, not exports, so it holds no export in
+use and has no entry in `PARKED_ORDER`: it deploys last both ways. `tests/synth/test_parked.py` holds the rule
 over both syntheses.
 """
 
@@ -108,7 +107,15 @@ class EndpointStage(cdk.Stage):
         # The agent hosts' part of the stage, in the network's VPC: its seats (`rhi.hosts.stack`).
         # It is deployed last, unparked and parked: what fails in it fails the execution after the
         # endpoint's stacks have changed (agent hosts design, sections 4.2 and 8.2).
-        self.hosts = HostsStack(self, "Hosts", config=config, network=self.network)
+        # Its host issuer reads the access stack's tables and the observability stack's workspace.
+        self.hosts = HostsStack(
+            self,
+            "Hosts",
+            config=config,
+            network=self.network,
+            access=self.access,
+            observability=self.observability,
+        )
         for stack in self.node.children:
             if isinstance(stack, cdk.Stack) and stack is not self.hosts:
                 self.hosts.add_stack_dependency(stack, "The hosts stack is the last the stage deploys.")

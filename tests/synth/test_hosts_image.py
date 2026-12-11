@@ -55,7 +55,8 @@ PSEUDO = {"AWS::Partition": PARTITION, "AWS::Region": REGION, "AWS::AccountId": 
 def text(value: Any) -> str:
     """A value of a template as deployment reads it, for the functions these resources use. What
     only a deployment knows is written between angle brackets: a resource of the stack as its
-    logical ID, with the attribute read of it, and an import as the name of its export."""
+    logical ID, with the attribute read of it, and a read of another stack's output as the stack's
+    name and the output's."""
     if isinstance(value, str):
         return value
     ((function, argument),) = value.items()
@@ -63,8 +64,8 @@ def text(value: Any) -> str:
         return PSEUDO.get(argument, f"<{argument}>")
     if function == "Fn::GetAtt":
         return f"<{'.'.join(argument)}>"
-    if function == "Fn::ImportValue":
-        return f"<{argument}>"
+    if function == "Fn::GetStackOutput":
+        return f"<{argument['StackName']}.{argument['OutputName']}>"
     if function == "Fn::Sub":
         return re.sub(r"\$\{([^}]+)\}", lambda found: PSEUDO[found[1]], argument)
     assert function == "Fn::Join", function
@@ -369,7 +370,7 @@ def test_a_build_runs_on_one_small_instance_in_the_first_zone_s_private_subnet_i
 ) -> None:
     _, configuration = hosts.one(INFRASTRUCTURE)
     assert configuration["InstanceTypes"] == ["m7i-flex.large"]
-    # One subnet, the network stack's private subnet of the first zone, by its export.
+    # One subnet, the network stack's private subnet of the first zone, read through its output.
     private = {
         name: subnet
         for name, subnet in network["Resources"].items()
@@ -377,8 +378,11 @@ def test_a_build_runs_on_one_small_instance_in_the_first_zone_s_private_subnet_i
     }
     (first,) = [name for name, subnet in private.items() if subnet["Properties"]["AvailabilityZone"] == FIRST_ZONE]
     assert len(private) >= 3
-    (export,) = [o["Export"]["Name"] for o in network["Outputs"].values() if o["Value"] == {"Ref": first}]
-    assert configuration["SubnetId"] == {"Fn::ImportValue": export}
+    outputs = [name for name, o in network["Outputs"].items() if o["Value"] == {"Ref": first}]
+    read = configuration["SubnetId"]["Fn::GetStackOutput"]
+    assert read["StackName"] == "Rhi-Network"
+    assert read.get("Region", {"Ref": "AWS::Region"}) == {"Ref": "AWS::Region"}
+    assert read["OutputName"] in outputs
     # The build instance's profile: the one profile of the role tagged as the build instance's.
     build_role = [{"Ref": hosts.role('"image-build"')}]
     (profile,) = [name for name, held in hosts.of_type(PROFILE).items() if held["Roles"] == build_role]

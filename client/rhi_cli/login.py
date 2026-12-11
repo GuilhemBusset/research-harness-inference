@@ -96,7 +96,9 @@ def http_transport(call: Call) -> tuple[int, Any]:
     """The transport of a real command: the standard library's HTTP client.
 
     A call that gets no whole answer (no connection, a timeout, a connection closed before or
-    during the answer) is a `LoginError`; an answer whose body is not JSON gives None.
+    during the answer) is a `LoginError`, and so is a call that cannot be sent at all (a header
+    value the HTTP client refuses, a key holding a line break, say), whose message names no header.
+    An answer whose body is not JSON gives None.
     """
     data = None
     headers = {"Accept": "application/json", "User-Agent": "rhi-cli", **(call.headers or {})}
@@ -122,6 +124,8 @@ def http_transport(call: Call) -> tuple[int, Any]:
     except (OSError, http.client.HTTPException) as error:
         host = urllib.parse.urlsplit(call.url).hostname
         raise LoginError(f"{host} could not be reached: check the address and your connection.") from error
+    except ValueError:  # the request cannot be sent; `from None`, as its message quotes the headers
+        raise LoginError("The request could not be sent: run rhi login again.") from None
     try:
         return status, json.loads(raw)
     except (ValueError, RecursionError):  # not JSON, or nested deeper than the decoder goes
@@ -151,8 +155,11 @@ def address_of(endpoint: str | None, config: store.Config) -> str | None:
 
 
 def signed_in() -> tuple[str, str]:
-    """The stored endpoint's address and the stored key; `LoginError` before the first login."""
-    address, key = store.load_config().endpoint, store.load_key()
+    """The stored endpoint's address and the stored key; `LoginError` before the first login.
+
+    The key is read without the white space around it: a key file written by hand ends in a line break.
+    """
+    address, key = store.load_config().endpoint, (store.load_key() or "").strip()
     if not address or not key:
         raise LoginError("No key is stored. Run rhi login.")
     return address, key

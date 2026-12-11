@@ -1,7 +1,7 @@
 """The hosts stack (agent hosts design, sections 2, 6.5, 8.2, 8.5 and 12): the hosts table, on demand
 and protected, and the configuration's `seats` seats in the network stack's VPC, each a security
-group that admits only itself, both kept parked under the same logical IDs, and the stack the stage
-deploys last. Its one other security group is the group of the image's builds, which
+group that admits only itself, both kept parked under the same logical IDs, the stack the stage
+deploys last, and every read of another stack through its outputs, never its exports. Its one other security group is the group of the image's builds, which
 `test_hosts_image.py` reads.
 
 The CDK is imported inside the tests, after `app_module` has started jsii (see conftest.py).
@@ -56,12 +56,12 @@ def hosts(app: cdk.App, cloud_assembly: Path, templates: dict[str, dict[str, Any
 
 
 @pytest.fixture(scope="module")
-def vpc_export(app: cdk.App, cloud_assembly: Path, templates: dict[str, dict[str, Any]]) -> str:
-    """The name of the network stack's export whose value is its VPC's ID."""
-    network = template_of(app, cloud_assembly, templates, "Network")
-    (vpc,) = of_type(network, "AWS::EC2::VPC")
-    (name,) = [o["Export"]["Name"] for o in network["Outputs"].values() if o["Value"] == {"Ref": vpc}]
-    return name
+def outputs(app: cdk.App, cloud_assembly: Path, templates: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """The outputs of every other stack of the stage, by the stack's name."""
+    return {
+        f"Rhi-{stack}": template_of(app, cloud_assembly, templates, stack).get("Outputs", {})
+        for stack in ("Network", "Access", "Observability", "Pools", "Gateway", "Guardrails")
+    }
 
 
 def functions(node: Any, name: str) -> Iterator[Any]:
@@ -136,16 +136,31 @@ def test_the_stack_holds_one_protected_hosts_table(hosts: dict[str, Any]) -> Non
     assert (resource["DeletionPolicy"], resource["UpdateReplacePolicy"]) == ("Retain", "Retain")
 
 
-def test_the_stack_imports_the_vpc_id_and_the_builds_subnet_and_nothing_else(
-    hosts: dict[str, Any], vpc_export: str
+def test_the_stack_reads_the_vpc_id_and_the_builds_subnet_through_the_network_stack_s_outputs(
+    app: cdk.App, cloud_assembly: Path, templates: dict[str, dict[str, Any]], hosts: dict[str, Any], outputs: Any
 ) -> None:
-    for name, group in of_type(hosts, GROUP).items():
-        assert group["VpcId"] == {"Fn::ImportValue": vpc_export}, name
-    # Beside the VPC's ID, the one subnet the image's infrastructure configuration names.
+    network = template_of(app, cloud_assembly, templates, "Network")
+    (vpc,) = of_type(network, "AWS::EC2::VPC")
+    reads = list(functions(hosts, "Fn::GetStackOutput"))
+    # Every read of another stack is of an output that stack declares, in the deploying region and
+    # with the deploying credentials, and none is an import: the stack holds no export in use.
+    assert reads
+    for read in reads:
+        assert read.keys() <= {"StackName", "OutputName", "Region"}, read
+        assert read.get("Region", {"Ref": "AWS::Region"}) == {"Ref": "AWS::Region"}, read
+        assert read["OutputName"] in outputs[read["StackName"]], read
+    assert list(functions(hosts, "Fn::ImportValue")) == []
+    vpc_reads = {name: group["VpcId"]["Fn::GetStackOutput"] for name, group in of_type(hosts, GROUP).items()}
+    for name, vpc_read in vpc_reads.items():
+        assert vpc_read["StackName"] == NETWORK, name
+        assert outputs[NETWORK][vpc_read["OutputName"]]["Value"] == {"Ref": vpc}, name
+    # Beside the VPC's ID, the one subnet the image's infrastructure configuration names
+    # (`test_hosts_image.py`): nothing else of the network stack.
     (configuration,) = of_type(hosts, "AWS::ImageBuilder::InfrastructureConfiguration").values()
-    subnet_export = configuration["SubnetId"]["Fn::ImportValue"]
-    assert set(functions(hosts, "Fn::ImportValue")) == {vpc_export, subnet_export}
-    assert list(functions(hosts, "Fn::GetStackOutput")) == []
+    subnet = configuration["SubnetId"]["Fn::GetStackOutput"]
+    assert subnet["StackName"] == NETWORK
+    of_network = {r["OutputName"] for r in reads if r["StackName"] == NETWORK}
+    assert of_network == {r["OutputName"] for r in vpc_reads.values()} | {subnet["OutputName"]}
     # The one parameter is the CDK's, the version of the bootstrap: no value is passed in.
     assert set(hosts.get("Parameters", {})) == {"BootstrapVersion"}
     assert "Outputs" not in hosts

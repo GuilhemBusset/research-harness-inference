@@ -27,6 +27,20 @@ is ready. A refusal is printed as `rhi_cli.login.refusal` gives it, the cause an
 API's body: the client keeps no sentence of the API's. A line names a host only by a name of a DNS
 label's shape, so a name the API refuses (or one that holds the key) is printed as its number.
 
+`rhi host ls` lists the student's hosts (`GET /hosts`), one line each: its name, size, state,
+private address and time left, the host's end as the API gives it less `wall`, in whole minutes,
+and `none left` once that end has passed; a line says so when there is no host.
+
+`rhi host set <name> --for <length>` or `--max`, and `rhi host rm <name>…`, list the student's
+hosts once and send, for each host named, `POST /hosts/<name>/set` or `POST /hosts/<name>/rm` with
+the launch ID that list gave, never a name alone: a command meant for a host that has gone cannot
+change a new host of the same name, which the API answers `not_found` (section 5.1). `--all` sends
+one request per host of that list. Each host is reported on its own line, its end or its cause; a
+name the list does not hold is reported as naming no host, and nothing is sent for it. The rules
+are the API's (`not_ready` once the end has passed, `lifetime_limit` past the latest end), and so
+is the end of an `rm`: the host is answered as it stands when it is already ending. Each of these
+commands sends every call once and exits 0 only when every call succeeded.
+
 The client imports nothing of `services/`: the routes, fields and cause names below are its own
 copy, which a test holds to the hosts API. Every call goes through a `Transport`, and the waiting
 through `sleep` and `clock`, as in `rhi_cli.wait`, with `wall` for the epoch a host's end is
@@ -37,13 +51,14 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import ipaddress
 import re
 import secrets
 import sys
 import threading
 import time
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, TextIO
 
@@ -52,6 +67,9 @@ from rhi_cli import login, store
 # The routes the client calls, as the hosts API's table writes them; `<name>` is a host's name.
 LAUNCH_ROUTE = ("POST", "/hosts")
 READ_ROUTE = ("GET", "/hosts/<name>")
+LIST_ROUTE = ("GET", "/hosts")
+SET_ROUTE = ("POST", "/hosts/<name>/set")
+RM_ROUTE = ("POST", "/hosts/<name>/rm")
 
 # The members of a launch's body, and those of a host in an answer (`private_address` once known).
 LAUNCH_FIELDS = ("launch_id", "name", "size", "lifetime_minutes")
@@ -374,6 +392,172 @@ def up(
     return 1 if failed else 0
 
 
+@dataclass(frozen=True)
+class _Command:
+    """One run of `ls`, `set` or `rm`: its calls, each sent once, and its lines, none with the key."""
+
+    command: str
+    api: _Api
+    out: TextIO
+    err: TextIO
+
+    def say(self, line: str) -> None:
+        print(_redacted(line, self.api.key), file=self.out, flush=True)
+
+    def fail(self, line: str) -> None:
+        print(_redacted(f"rhi host {self.command}: {line}", self.api.key), file=self.err, flush=True)
+
+    def named(self, name: str) -> str:
+        return _label(name, self.api.key, "that name")
+
+    def call(self, route: tuple[str, str], name: str | None = None, fields: dict[str, Any] | None = None) -> Any:
+        """The answer's status and body; `_Failed` for a call that did not answer."""
+        try:
+            return self.api.call(route, self.api.clock() + login.TIMEOUT_SECONDS, name, fields)
+        except _TooLate:
+            raise _Failed("the call was not answered in time") from None
+        except login.LoginError as error:
+            raise _Failed(str(error)) from None
+
+    def listed(self) -> list[Host]:
+        """The student's hosts, as one list gives them; `_Failed` with the cause otherwise."""
+        status, body = self.call(LIST_ROUTE)
+        if status != 200:
+            raise _Failed(login.refusal(status, body))
+        hosts = body.get("hosts") if isinstance(body, dict) else None
+        read = [_host(each) for each in hosts] if isinstance(hosts, list) else [None]
+        if None in read:
+            raise _Failed("an answer the client cannot read (HTTP 200)")
+        return [each for each in read if each is not None]
+
+    def changed(self, route: tuple[str, str], host: Host, fields: dict[str, Any]) -> Host:
+        """The host as the API answers a change sent with its listed launch ID; `_Failed` with the cause."""
+        status, body = self.call(route, host.name, {"launch_id": host.launch_id, **fields})
+        changed = _host(body) if status == 200 else None
+        if changed is not None:
+            return changed
+        raise _Failed(login.refusal(status, body) if status != 200 else "an answer the client cannot read (HTTP 200)")
+
+
+def _command(
+    command: str, transport: login.Transport, clock: Callable[[], float], out: TextIO | None, err: TextIO | None
+) -> _Command | None:
+    """The run of a command, with the stored endpoint and key; None, said on `err`, before the first login."""
+    err = err or sys.stderr
+    try:
+        address, key = login.signed_in()
+    except (login.LoginError, store.StoreError) as error:
+        print(f"rhi host {command}: {error}", file=err)
+        return None
+    return _Command(command, _Api(address, key, transport, clock), out or sys.stdout, err)
+
+
+def _address(address: str | None) -> str:
+    try:
+        return str(ipaddress.ip_address(address)) if address is not None else "-"
+    except ValueError:
+        return "-"
+
+
+def ls(
+    *,
+    transport: login.Transport = login.http_transport,
+    clock: Callable[[], float] = time.monotonic,
+    wall: Callable[[], float] = time.time,
+    out: TextIO | None = None,
+    err: TextIO | None = None,
+) -> int:
+    """Print the student's hosts, one line each; the command's exit status."""
+    run = _command("ls", transport, clock, out, err)
+    if run is None:
+        return 1
+    try:
+        hosts = run.listed()
+    except _Failed as failure:
+        run.fail(str(failure))
+        return 1
+    if not hosts:
+        run.say("You have no host.")
+        return 0
+    now, key = wall(), run.api.key
+    rows = [
+        (
+            _label(each.name, key, "?"),
+            _label(each.size, key, "?"),
+            _label(each.state, key, "?"),
+            _address(each.private_address),
+            f"{int(each.ends_at - now) // 60} min left" if each.ends_at > now else "none left",
+        )
+        for each in hosts
+    ]
+    widths = [max(len(row[column]) for row in rows) for column in range(4)]
+    for row in rows:
+        run.say("  ".join([*(word.ljust(width) for word, width in zip(row, widths, strict=False)), row[4]]))
+    return 0
+
+
+def _change(
+    run: _Command, names: Sequence[str] | None, route: tuple[str, str], fields: dict[str, Any], done: str
+) -> int:
+    """List once, then send the change for each host named (every host listed when `names` is None)."""
+    try:
+        hosts = run.listed()
+    except _Failed as failure:
+        run.fail(str(failure))
+        return 1
+    if names is None and not hosts:
+        run.say("You have no host.")
+    listed = {each.name: each for each in hosts}
+    failed = 0
+    for name in [each.name for each in hosts] if names is None else dict.fromkeys(names):
+        host = listed.get(name)
+        if host is None:
+            failed += 1
+            run.fail(f"{run.named(name)}: names no host; nothing was sent for it")
+            continue
+        try:
+            changed = run.changed(route, host, fields)
+        except _Failed as failure:
+            failed += 1
+            run.fail(f"{run.named(name)}: {failure}")
+            continue
+        run.say(f"{run.named(name)}: {done} {_when(changed.ends_at)}")
+    return 1 if failed else 0
+
+
+def set_end(
+    name: str | None,
+    minutes: int | None = None,
+    *,
+    transport: login.Transport = login.http_transport,
+    clock: Callable[[], float] = time.monotonic,
+    out: TextIO | None = None,
+    err: TextIO | None = None,
+) -> int:
+    """Move the end of the host named (of every host when `name` is None) to `minutes` from now, or
+    to its latest end when `minutes` is None; the command's exit status."""
+    run = _command("set", transport, clock, out, err)
+    if run is None:
+        return 1
+    fields: dict[str, Any] = {"max": True} if minutes is None else {"lifetime_minutes": minutes}
+    return _change(run, None if name is None else [name], SET_ROUTE, fields, "ends")
+
+
+def rm(
+    names: Sequence[str] | None,
+    *,
+    transport: login.Transport = login.http_transport,
+    clock: Callable[[], float] = time.monotonic,
+    out: TextIO | None = None,
+    err: TextIO | None = None,
+) -> int:
+    """End the hosts named (every host when `names` is None) now; the command's exit status."""
+    run = _command("rm", transport, clock, out, err)
+    if run is None:
+        return 1
+    return _change(run, names, RM_ROUTE, {}, "ending, its end")
+
+
 # A value the parser refuses is not repeated in its message: it may be the key, pasted in the wrong place.
 def _length(text: str) -> int:
     try:
@@ -401,8 +585,21 @@ def _run_up(arguments: argparse.Namespace) -> int:
     )
 
 
+def _run_ls(arguments: argparse.Namespace) -> int:
+    return ls(transport=login.http_transport, clock=time.monotonic, wall=time.time)
+
+
+def _run_set(arguments: argparse.Namespace) -> int:
+    name = None if arguments.all else arguments.name
+    return set_end(name, None if arguments.max else arguments.minutes, transport=login.http_transport)
+
+
+def _run_rm(arguments: argparse.Namespace) -> int:
+    return rm(None if arguments.all else arguments.names, transport=login.http_transport)
+
+
 def register(commands: argparse._SubParsersAction) -> None:
-    """Add `rhi host up` to the CLI's commands."""
+    """Add `rhi host up`, `ls`, `set` and `rm` to the CLI's commands."""
     parser = commands.add_parser("host", help="launch hosts to run coding agents on")
     acts = parser.add_subparsers(dest="act", metavar="act", required=True)
     one = acts.add_parser("up", help="launch a host, or several, and wait until each is ready")
@@ -417,3 +614,25 @@ def register(commands: argparse._SubParsersAction) -> None:
     )
     one.add_argument("--count", type=_count, help="how many hosts to launch, named <name>-1 to <name>-n (1 by default)")
     one.set_defaults(run=_run_up)
+
+    listing = acts.add_parser("ls", help="list your hosts and the time each has left")
+    listing.set_defaults(run=_run_ls)
+
+    moving = acts.add_parser("set", help="move a host's end, or every host's")
+    which = moving.add_mutually_exclusive_group(required=True)
+    which.add_argument("name", nargs="?", metavar="NAME", help="the host's name")
+    which.add_argument("--all", action="store_true", help="every host you have")
+    until = moving.add_mutually_exclusive_group(required=True)
+    until.add_argument(
+        "--for", dest="minutes", type=_length, metavar="LENGTH", help="the new end, that long from now: 90m, 2h, 1h30m"
+    )
+    until.add_argument("--max", action="store_true", help="the new end at the latest, eight hours after the launch")
+    moving.set_defaults(run=_run_set)
+
+    ending = acts.add_parser("rm", help="end hosts now")
+    names = ending.add_mutually_exclusive_group(required=True)
+    # The default keeps the positional optional on Python 3.12, whose argparse otherwise counts a
+    # `*` positional as required and refuses it in a mutually exclusive group.
+    names.add_argument("names", nargs="*", default=[], metavar="NAME", help="the hosts' names")
+    names.add_argument("--all", action="store_true", help="every host you have")
+    ending.set_defaults(run=_run_rm)
