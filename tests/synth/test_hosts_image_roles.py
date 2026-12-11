@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 import tomllib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -43,6 +44,8 @@ LOG_ACTIONS = {"logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents
 LOG_GROUP_NAME = "/rhi/hosts/image"
 ROLE = "AWS::IAM::Role"
 POLICY = "AWS::IAM::Policy"
+# The resources that attach a policy to a role, each with its property that names the role.
+ATTACHED = {POLICY: "Roles", "AWS::IAM::ManagedPolicy": "Roles", "AWS::IAM::RolePolicy": "RoleName"}
 PROFILE = "AWS::IAM::InstanceProfile"
 LOG_GROUP = "AWS::Logs::LogGroup"
 # In the deploying account and region, and in the deploying region: an image and a snapshot have
@@ -129,6 +132,28 @@ def statements_of(hosts: dict[str, Any], role: str) -> list[dict[str, Any]]:
     return policy["PolicyDocument"]["Statement"]
 
 
+def held_by(hosts: dict[str, Any], role: str) -> list[dict[str, Any]]:
+    """The statements of every policy a role holds, whichever resource attaches it: the role has
+    no policy in its own properties, inline or by ARN."""
+    properties = of_type(hosts, ROLE)[role]
+    assert "ManagedPolicyArns" not in properties
+    assert "Policies" not in properties
+    return [
+        statement
+        for kind, naming in ATTACHED.items()
+        for policy in of_type(hosts, kind).values()
+        if role in json.dumps(policy.get(naming))
+        for statement in as_list(policy["PolicyDocument"]["Statement"])
+    ]
+
+
+def allows(written: str, action: str) -> bool:
+    """Whether an action as a statement writes it allows an action, as IAM reads it: in any case,
+    `*` for any characters and `?` for one."""
+    pattern = re.escape(written).replace(r"\*", ".*").replace(r"\?", ".")
+    return re.fullmatch(pattern, action, re.IGNORECASE) is not None
+
+
 def named_by(statements: list[dict[str, Any]], action: str) -> set[tuple[frozenset[str], str]]:
     """What the statements that allow an action name, each with its condition, written as JSON."""
     return {
@@ -137,7 +162,7 @@ def named_by(statements: list[dict[str, Any]], action: str) -> set[tuple[frozens
             condition(statement.get("Condition")),
         )
         for statement in statements
-        if action in as_list(statement["Action"])
+        if any(allows(written, action) for written in as_list(statement["Action"]))
     }
 
 
@@ -234,6 +259,59 @@ def test_what_a_build_creates_is_named_by_pattern_here_and_acted_on_by_its_tag(
             name = text(resource)
             assert name == "*" or name.endswith(".Arn}") or "${AWS::Region}" in name, name
             assert ":*:" not in name, name
+
+
+# AWS's policy for Image Builder's lifecycle execution, version 1, beyond the deletion of an AMI and
+# its snapshots: the lifecycle's rules and their undoing, the removal of a tag, the images of ECR,
+# and what the policy holds on every resource beside the describing of images.
+LEFT_OUT_OF_THE_LIFECYCLE_POLICY = {
+    "ec2:EnableImage",
+    "ec2:EnableImageDeprecation",
+    "ec2:DisableImageDeprecation",
+    "ec2:DeleteTags",
+    "ecr:BatchGetImage",
+    "ecr:BatchDeleteImage",
+    "tag:GetResources",
+    "imagebuilder:DeleteImage",
+}
+
+
+def test_an_image_s_deletion_acts_only_on_what_carries_image_builder_s_tag(
+    hosts: dict[str, Any], execution_role: str
+) -> None:
+    # What the role holds: its own policy, the grant of the image's construct, and any other
+    # policy the template would attach to it.
+    held = held_by(hosts, execution_role)
+    # Each statement allows the actions it lists on the resources it lists.
+    assert all(s["Effect"] == "Allow" and not {"NotAction", "NotResource"} & set(s) for s in held)
+    # The deletion of the image resource: its image, and the image's snapshots.
+    tagged_images = on(OF_THE_REGION + "image/*", under=CARRIES_THE_TAG)
+    of_an_image = {"ec2:DeregisterImage", "ec2:DescribeImageAttribute", "ec2:DisableImage"}
+    for action in of_an_image:
+        assert named_by(held, action) == {tagged_images}, action
+    assert named_by(held, "ec2:DeleteSnapshot") == {on(OF_THE_REGION + "snapshot/*", under=CARRIES_THE_TAG)}
+    # Beside them a tagged image is given its tags (the synthesized policy merges the statements
+    # of one resource and one condition), and nothing else is done to it.
+    written = {action for statement in held for action in as_list(statement["Action"])}
+    assert {action for action in written if tagged_images in named_by(held, action)} == of_an_image | {"ec2:CreateTags"}
+    assert not [action for action in sorted(LEFT_OUT_OF_THE_LIFECYCLE_POLICY) if named_by(held, action)]
+
+
+@pytest.mark.parametrize("kind", ATTACHED)
+@pytest.mark.parametrize("written", ["tag:GetResources", "tag:getresources", "tag:GetResource?", "tag:*"])
+def test_a_grant_to_the_execution_role_is_read_however_it_is_attached_and_however_its_action_is_written(
+    hosts: dict[str, Any], execution_role: str, kind: str, written: str
+) -> None:
+    # The hosts' template with one more policy on the role, which no file of the repository holds.
+    named = {"Ref": execution_role}
+    attachment = {ATTACHED[kind]: named if ATTACHED[kind] == "RoleName" else [named]}
+    document = {"Statement": [{"Effect": "Allow", "Action": written, "Resource": "*"}]}
+    grant = {"Type": kind, "Properties": attachment | {"PolicyDocument": document}}
+    widened = hosts | {"Resources": hosts["Resources"] | {"OneMoreGrant": grant}}
+    assert not named_by(held_by(hosts, execution_role), "tag:GetResources")
+    assert named_by(held_by(widened, execution_role), "tag:GetResources") == {on("*")}
+    with pytest.raises(AssertionError):
+        test_an_image_s_deletion_acts_only_on_what_carries_image_builder_s_tag(widened, execution_role)
 
 
 def test_a_tag_is_written_when_its_resource_is_created_or_on_what_a_build_created(
