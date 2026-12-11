@@ -6,18 +6,20 @@ from __future__ import annotations
 
 import json
 import logging
+import traceback
 from dataclasses import replace
 from typing import Any
 
 import boto3
 import pytest
+from botocore.exceptions import ClientError
 
 from rhi_common import retention
 from rhi_common.host_records import HostState
 from rhi_common.host_requests import HostAction, HostRequest, to_event
 from rhi_common.students import KeyKind, StudentKey
 from rhi_issuer import host_handler
-from rhi_issuer.host_revoke import RevokeOutcome, revoke_host_key
+from rhi_issuer.host_revoke import RevocationFailed, RevokeOutcome, revoke_host_key
 
 
 def ending_row(world: Any, **changes: Any) -> Any:
@@ -169,3 +171,27 @@ def test_nothing_identifying_is_logged(
         assert (line["name"], line["time"]) == ("h1", world.NOW)
         assert (line["alias"], line["instance_id"]) == ((world.OTTER.alias, world.INSTANCE) if named else (None, None))
         assert world.HASH not in caplog.text
+
+
+class RejectedWrite(RevokedMeanwhile):
+    """The keys table, whose write is refused with an error whose message holds the key's hash."""
+
+    def update_item(self, **kwargs: Any) -> Any:
+        self.writes += 1
+        message = f"denied on {self.world.HASH}"
+        raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": message}}, "UpdateItem")
+
+
+def test_a_failed_revocation_names_no_hash(world: Any, caplog: pytest.LogCaptureFixture) -> None:
+    ending_row(world)
+    host_key(world)
+    with pytest.raises(RevocationFailed) as raised:
+        revoke(world, RejectedWrite(world))
+    # What the function's runtime reports of the error: its type, its message and its traceback.
+    report = "".join(traceback.format_exception(raised.value))
+    assert raised.value.__context__ is None and raised.value.__cause__ is None
+    assert "ClientError" in str(raised.value)
+    assert world.HASH not in report
+    assert world.HASH not in caplog.text
+    lines = [json.loads(r.getMessage()) for r in caplog.records if r.name.startswith("rhi_issuer")]
+    assert [(line["outcome"], line["error"]) for line in lines] == [(None, "ClientError")]

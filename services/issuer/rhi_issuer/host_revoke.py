@@ -28,6 +28,8 @@ The gateway's lookup cache keeps a revoked key alive for up to 60 seconds, as fo
 that launch, the host's name, the time and the outcome, and an error's class when one ended the
 revocation, an AWS service's error being `ClientError`. While the revocation runs, the SDK's loggers
 are held below a warning, so that no debug record of a read or of the write carries the key's hash.
+An error that ends the revocation is raised as `RevocationFailed`, which names its class only and
+chains nothing, so that the report the function's runtime makes of it holds no AWS error's message.
 Nothing returned, raised or logged holds the key's hash or an AWS error's message.
 """
 
@@ -69,6 +71,15 @@ class RevokeOutcome(StrEnum):
 
 class ExpiryMoved(RuntimeError):
     """The item's expiry moved between the read and the write, which wrote nothing."""
+
+
+class RevocationFailed(RuntimeError):
+    """An error ended the revocation, which had no outcome; it names the error's class only, never its
+    message, which may hold the key's hash. The sweeper asks again at its next run."""
+
+    def __init__(self, error: str | None) -> None:
+        super().__init__(f"the revocation failed: {error}")
+        self.error = error
 
 
 class WallClock(Protocol):
@@ -163,11 +174,14 @@ def revoke_host_key(
 
     `hosts` and `keys` are table resources of the AWS SDK, `clock` gives the time of the revocation
     and of the line, and `course_end` is the course's last day, which the retention of the item's
-    expiry counts from. An error is logged by its class and raised: the revocation had no outcome.
+    expiry counts from. An error is logged by its class, and `RevocationFailed`, naming that class
+    only and chaining nothing, is raised in its place: the revocation had no outcome.
     """
     wall = clock.wall()
     row: HostRow | None = None
     line: dict[str, object] = {"event": "revocation", "name": request.name, "time": int(wall)}
+    failure: str | None = None
+    outcome: RevokeOutcome | None = None
     try:
         with host_command._quiet_sdk():  # the one counter of the SDK's levels, shared with the enrolment
             item = hosts.get_item(Key=host_row_key(request.github_id, request.name), ConsistentRead=True).get("Item")
@@ -175,10 +189,14 @@ def revoke_host_key(
             # Only a row of that launch is named in the line.
             row = read if read is not None and read.launch_id == request.launch_id else None
             outcome = _revoke(request, read, keys=keys, now=int(wall), course_end=course_end)
-    except Exception as error:
-        line.update(_row_fields(row), outcome=None, error=_class_of(error))
+    except Exception as error:  # noqa: BLE001 - any error is raised again as its class only, never its message
+        failure = _class_of(error)
+    if failure is not None or outcome is None:
+        line.update(_row_fields(row), outcome=None, error=failure)
         LOGGER.info(json.dumps(line, sort_keys=True))
-        raise
+        # Raised outside the handler of the error, so that the runtime's report of it chains nothing:
+        # the original error's message may hold the key's hash.
+        raise RevocationFailed(failure)
     line.update(_row_fields(row), outcome=outcome.value)
     LOGGER.info(json.dumps(line, sort_keys=True))
     return outcome
