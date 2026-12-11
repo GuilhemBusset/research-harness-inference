@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import json
 import secrets
+import socket
 import time
+import traceback
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -167,12 +169,13 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 def run(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
     """`rhi host <arguments>` through `main`, logged in to the stand-in, at `NOW` on the machine's clock.
 
-    Its exit status, its output and its errors; the key is in no line of either.
+    Its exit status, its output and its errors; the key is in no line of either. `stored` is the
+    key file's text, when the key is stored there rather than as a login stores it.
     """
 
-    def running(api: HostsApi, *arguments: str) -> tuple[int, list[str], list[str]]:
+    def running(api: HostsApi, *arguments: str, stored: str | None = None) -> tuple[int, list[str], list[str]]:
         store.save_config(store.Config(endpoint=ENDPOINT, installation=secrets.token_urlsafe(32)))
-        store.save_key(api.key)
+        store.save_key(api.key) if stored is None else store.save_key_file(stored)
         monkeypatch.setattr(login, "http_transport", api)
         monkeypatch.setattr(time, "time", lambda: NOW)
         try:
@@ -207,6 +210,23 @@ def test_ls_prints_each_host_and_the_minutes_it_has_left(run) -> None:
     code, out, err = run(HostsApi({}), "ls")
     assert (code, err) == (0, [])
     assert len(out) == 1 and "no host" in out[0]
+
+
+def test_a_key_file_ending_in_a_line_break_is_sent_without_it_and_never_printed(
+    run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transport, api = login.http_transport, HostsApi({"web": row("web")})  # the real one, before `run` replaces it
+    code, out, err = run(api, "ls", stored=api.key + "\n")
+    assert (code, err, len(out)) == (0, [], 1)
+
+    def offline(*_: Any, **__: Any) -> None:
+        raise OSError("offline")
+
+    # A key the HTTP client cannot put in a header: the call fails before any connection, keyless.
+    monkeypatch.setattr(socket, "create_connection", offline)
+    with pytest.raises(login.LoginError) as raised:
+        transport(login.Call("GET", ENDPOINT + "/hosts", headers={"Authorization": f"Bearer {api.key}\nX"}))
+    assert api.key not in "".join(traceback.format_exception(raised.value))
 
 
 def test_a_hosts_key_is_refused_and_its_cause_printed(run) -> None:
