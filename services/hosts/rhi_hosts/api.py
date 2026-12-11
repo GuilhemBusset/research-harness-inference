@@ -33,7 +33,9 @@ A read answers the student's row of that name, read consistently, or `not_found`
 `launching` row with an instance, the API marks the row's `enrolment_asked_at`, on the conditions
 that the row is that launch, still `launching` and holds no mark less than
 `enrolment_interval_seconds` old, without raising its version, and when that write lands asks the
-host issuer for one enrolment attempt, without waiting for it. Neither failing changes the answer.
+host issuer for one enrolment attempt, without waiting for it. Neither failing changes the answer:
+an error of the service, or a timeout or a lost connection; an error the SDK raises before it sends
+anything is not caught.
 
 **The answers.** Every answer is JSON, with `Cache-Control: no-store`, its headers in the event's
 form: `multiValueHeaders`, each a list of one value, for an event that carries them, else `headers`. A host is the object of
@@ -41,7 +43,8 @@ form: `multiValueHeaders`, each a list of one value, for an event that carries t
 `private_address`: never its instance's ID, zone, seat or subnet, which a student could paste where
 the repository is public. An error is one cause of `rhi_common.host_causes`, rendered there, with
 the `Retry-After` seconds of the `HostSettings`. A throttled call to a table or to a function is
-`busy`; any other error is not caught, so that the function's errors count it.
+`busy`, a transaction among them that DynamoDB cancelled because one of its items was throttled;
+any other error is not caught, so that the function's errors count it.
 
 **The log.** A launch whose request wrote the instance to its row writes one JSON line to the
 function's log: `act`, `alias`, `name`, `size`, `instance_id`, `private_address` and `time`, and no
@@ -60,7 +63,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import ClientError
 
 from rhi_common.host_causes import HostCause, render
 from rhi_common.host_records import HostRow, HostState, host_row_key
@@ -71,6 +74,7 @@ from rhi_common.keys import is_valid_key, key_hash
 from rhi_common.records import RecordError
 from rhi_common.students import KeyKind, StudentKey, generation_key, generation_of
 from rhi_hosts import ec2 as ec2_launch
+from rhi_hosts.ec2 import TRANSPORT
 from rhi_hosts.launch import begin
 from rhi_hosts.routes import SELF, Act, match
 
@@ -89,6 +93,10 @@ THROTTLED = frozenset(
         "TooManyRequestsException",
     }
 )
+# What a cancelled transaction reports for an item that was throttled, and for the items that were
+# not at fault beside it.
+THROTTLED_ITEM = frozenset({"ThrottlingError", "ProvisionedThroughputExceeded"})
+_INNOCENT_ITEM = frozenset({"None", "TransactionConflict", "ConditionalCheckFailed"})
 
 
 @dataclass(frozen=True)
@@ -103,8 +111,19 @@ class LaunchOutcome:
 
 
 def is_throttled(error: BaseException) -> bool:
-    """Whether an error of the AWS SDK says the call was throttled."""
-    return isinstance(error, ClientError) and error.response.get("Error", {}).get("Code") in THROTTLED
+    """Whether an error of the AWS SDK says the call was throttled: a throttled call, or a
+    transaction cancelled because an item was throttled and for no reason other than a race."""
+    if not isinstance(error, ClientError):
+        return False
+    code = error.response.get("Error", {}).get("Code")
+    if code in THROTTLED:
+        return True
+    if code != "TransactionCanceledException":
+        return False
+    reasons = [reason.get("Code", "None") for reason in error.response.get("CancellationReasons") or []]
+    return any(reason in THROTTLED_ITEM for reason in reasons) and all(
+        reason in THROTTLED_ITEM | _INNOCENT_ITEM for reason in reasons
+    )
 
 
 def _answer(status: int, body: Mapping[str, object]) -> Answer:
@@ -393,5 +412,5 @@ class HostsApi:
                 InvocationType="Event",
                 Payload=json.dumps(to_event(request)).encode("utf-8"),
             )
-        except (ClientError, BotoCoreError):
+        except (ClientError, *TRANSPORT):
             return

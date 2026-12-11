@@ -23,7 +23,10 @@ What EC2 answers decides the rest, by its error code:
 A write to the table whose condition fails reads the row again, and one that times out or loses
 its connection leaves the outcome unknown, as above. Any other error of the table, a throttled call
 among them, is raised to the caller as the SDK gave it: the row, the counts and the seat stay as
-they are, and the caller tells a throttled call (`busy`) from an error its alarm must count.
+they are, and the caller tells a throttled call (`busy`) from an error its alarm must count. Only
+a timeout or a lost connection (`TRANSPORT`) is an unknown outcome, of a call to EC2 as of a write:
+an error the SDK raises before it sends anything, a request it finds invalid among them, is raised
+too.
 
 Only the codes of a definite refusal prove that nothing started: after any other answer a new zone
 would start a second instance, so the launch stays charged until the sweeper knows it, and the same
@@ -46,7 +49,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import ClientError, HTTPClientError
+from botocore.exceptions import ConnectionError as SdkConnectionError
 
 from rhi_common.host_causes import HostCause
 from rhi_common.host_records import HostRow, HostState
@@ -65,6 +69,8 @@ HOST_TAG = "rhi-host"
 SEAT_TAG = "rhi-seat"
 
 _CONDITION_FAILED = "ConditionalCheckFailedException"
+# The errors of the SDK that leave a call's outcome unknown: a timeout, a lost connection.
+TRANSPORT = (HTTPClientError, SdkConnectionError)
 _NAMES = {
     "#launch": "launch_id",
     "#state": "state",
@@ -162,7 +168,7 @@ def _ask(ec2: Any, call: dict[str, Any]) -> tuple[_Answer, _Instance | None]:
     except ClientError as error:
         code = error.response.get("Error", {}).get("Code")
         return (_BY_CODE.get(code, _Answer.UNKNOWN) if isinstance(code, str) else _Answer.UNKNOWN), None
-    except BotoCoreError:
+    except TRANSPORT:
         # A timeout, a lost connection: the call may have started an instance.
         return _Answer.UNKNOWN, None
     instance = _instance(answer)
@@ -182,7 +188,7 @@ def _stored(table: Any, row: HostRow) -> HostRow | None:
     or cannot be read."""
     try:
         item = table.get_item(Key=row.key(), ConsistentRead=True).get("Item")
-    except BotoCoreError:
+    except TRANSPORT:
         return None
     if item is None:
         return None
@@ -218,7 +224,7 @@ def _write_attempt(table: Any, row: HostRow, subnet: str) -> HostRow | None:
         except ClientError as error:
             if not _condition_failed(error):
                 raise
-        except BotoCoreError:
+        except TRANSPORT:
             # The write's outcome is unknown: the row records this attempt or the next, and the
             # same launch repeated makes the call it records.
             return None
@@ -262,7 +268,7 @@ def _write_instance(
         if not _condition_failed(error):
             raise
         return _stored(table, row)
-    except BotoCoreError:
+    except TRANSPORT:
         return _stored(table, row)
     placed = HostRow.from_item(answer["Attributes"])
     if on_placed is not None:
@@ -274,7 +280,7 @@ def _taken_back(table: Any, row: HostRow) -> bool:
     """Whether the launch was taken back; a take-back whose outcome is unknown gave nothing back."""
     try:
         return take_back(table, row)
-    except BotoCoreError:
+    except TRANSPORT:
         return False
 
 

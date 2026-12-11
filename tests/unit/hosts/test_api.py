@@ -9,7 +9,7 @@ import json
 from typing import Any
 
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, ParamValidationError
 
 from rhi_common.host_causes import HostCause
 from rhi_common.host_records import HostState, Launches
@@ -299,6 +299,76 @@ def test_any_other_error_of_the_table_reaches_the_function(
     with pytest.raises(ClientError) as raised:
         launch(world, api, world.key())
     assert raised.value.response["Error"]["Code"] == "AccessDeniedException"
+
+
+def test_a_request_the_sdk_refuses_reaches_the_function(world: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An error the SDK raises before it sends the write of the instance is no unknown outcome: it
+    is not caught, and the row is left with no instance."""
+    failure = ParamValidationError(report="invalid")
+
+    def refuse(**_: Any) -> Any:
+        raise failure
+
+    monkeypatch.setattr(world.hosts, "update_item", refuse)
+    with pytest.raises(ParamValidationError) as raised:
+        launch(world, world.api(SETTINGS), world.key(), name="web")
+    assert raised.value is failure
+
+
+def _cancelled(*reasons: str) -> ClientError:
+    return ClientError(
+        {
+            "Error": {"Code": "TransactionCanceledException", "Message": "cancelled"},
+            "CancellationReasons": [{"Code": reason} for reason in reasons],
+        },
+        "TransactWriteItems",
+    )
+
+
+def _cancel_once(world: Any, monkeypatch: pytest.MonkeyPatch, error: ClientError, *, deleting: bool) -> list[int]:
+    """Cancels the first transaction that deletes (a take-back) or does not (a launch) with `error`;
+    every other reaches the table. The count of transactions sent."""
+    client = world.hosts.meta.client
+    transact = client.transact_write_items
+    sent = [0]
+
+    def cancel(**call: Any) -> Any:
+        sent[0] += 1
+        if any("Delete" in item for item in call["TransactItems"]) == deleting and sent[0] == 1 + deleting:
+            raise error
+        return transact(**call)
+
+    monkeypatch.setattr(client, "transact_write_items", cancel)
+    return sent
+
+
+@pytest.mark.parametrize("stage", ["launch", "take_back"])
+def test_a_transaction_dynamodb_refuses_reaches_the_function(
+    world: Any, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    """A transaction cancelled because DynamoDB refused an item, not for a condition, a conflict or a
+    throttle, is neither read again nor taken for a refusal: it is not caught."""
+    if stage == "take_back":
+        world.ec2.refuse = "InstanceLimitExceeded"
+    failure = _cancelled("None", "ValidationError", "None")
+    sent = _cancel_once(world, monkeypatch, failure, deleting=stage == "take_back")
+    with pytest.raises(ClientError) as raised:
+        launch(world, world.api(SETTINGS), world.key(), name="web")
+    assert raised.value is failure
+    assert sent[0] == (2 if stage == "take_back" else 1)
+
+
+@pytest.mark.parametrize("reason", ["ThrottlingError", "ProvisionedThroughputExceeded"])
+@pytest.mark.parametrize("stage", ["launch", "take_back"])
+def test_a_throttled_transaction_is_busy(world: Any, monkeypatch: pytest.MonkeyPatch, stage: str, reason: str) -> None:
+    """A transaction cancelled because an item was throttled answers `busy`, and is not tried again."""
+    if stage == "take_back":
+        world.ec2.refuse = "InstanceLimitExceeded"
+    sent = _cancel_once(world, monkeypatch, _cancelled("None", reason), deleting=stage == "take_back")
+    answer, outcome = launch(world, world.api(SETTINGS), world.key(), name="web")
+    assert_cause(world, answer, HostCause.BUSY)
+    assert outcome == LaunchOutcome("small" if stage == "take_back" else None, HostCause.BUSY)
+    assert sent[0] == (2 if stage == "take_back" else 1)
 
 
 def _invoked_at(world: Any) -> list[float]:
