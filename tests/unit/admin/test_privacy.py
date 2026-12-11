@@ -446,11 +446,12 @@ def test_an_erase_raises_the_generation_with_its_guard_first_and_deletes_it_last
     # Raised at the start, and again with the second revocation; then deleted.
     assert raised == [1] and deployed.generation(OTTER) == 0 and deployed.rows(OTTER) == []
     counter = {KEYS.partition_key.name: {"S": generation_key(OTTER)[KEYS.partition_key.name]}}
-    # The erase's transactions with the keys table; the roster's own, which holds the alias back, aside.
-    ours = [items for items in sent if any(request["TableName"] == deployed.admin.keys.name for _, request in items)]
+    keys, roster = deployed.admin.keys.name, deployed.admin.roster.name
+    # The erase's guarded writes to the keys table; the roster's own, which holds the alias back, aside.
+    *ours, release = [items for items in sent if any(request["TableName"] == keys for _, request in items)]
     writes = [(n, op, request["Key"] == counter) for n, items in enumerate(ours) for op, request in items[1:]]
     guards = {(op, request["TableName"]) for items in ours for op, request in items[:1]}
-    assert guards == {("ConditionCheck", deployed.admin.roster.name)}
+    assert guards == {("ConditionCheck", roster)}
     raises = [n for n, op, ours in writes if (op, ours) == ("Update", True)]
     revocations = [n for n, op, ours in writes if (op, ours) == ("Update", False)]
     deletes = [n for n, op, _ in writes if op == "Delete"]
@@ -458,6 +459,27 @@ def test_an_erase_raises_the_generation_with_its_guard_first_and_deletes_it_last
     # The keys, the lock and the usage rows, then the counter.
     assert [n for n, op, ours in writes if (op, ours) == ("Delete", True)] == [max(deletes)]
     assert len(deletes) == 4
+    # The GitHub ID is given back with the counter deleted once more, in the same write.
+    assert [(op, request["TableName"]) for op, request in release] == [("Delete", keys), ("Delete", roster)]
+    assert release[0][1]["Key"] == counter
+
+
+def test_a_revocation_before_the_github_id_is_given_back_leaves_no_generation(deployed: Deployed) -> None:
+    issue(deployed, OTTER)
+    marker = {ROSTER.partition_key.name: {"N": str(admin_roster.erasing_id(OTTER))}}
+    revoked: list[int] = []
+
+    def before_release(params: dict[str, Any], **_: Any) -> None:
+        deletes = [op["Delete"] for op in json.loads(params["body"])["TransactItems"] if "Delete" in op]
+        if not revoked and any(request["Key"] == marker for request in deletes):
+            revoked.append(admin_keys.revoke(OTTER, keys=deployed.admin.keys, course_end=COURSE_END, now=NOW))
+
+    deployed.admin.keys.meta.client.meta.events.register("before-call.dynamodb.TransactWriteItems", before_release)
+
+    status, printed = deployed.run("erase", str(OTTER))
+
+    assert status == 0, printed
+    assert revoked == [0] and deployed.generation(OTTER) == 0 and deployed.rows(OTTER) == []
 
 
 def test_an_erase_taken_over_raises_the_generation_no_more(deployed: Deployed) -> None:

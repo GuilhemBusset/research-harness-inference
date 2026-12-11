@@ -33,8 +33,9 @@ order leaves none of them a row behind:
    raised and every key revoked again. `GATEWAY_SECONDS` then outwaits the gateway's 60-second cache.
 3. Then every key item, the issuer's lock of the student, every usage row and, last, the item of
    the revocation generation are deleted, each read with a consistent read, and a last read
-   confirms that none is left; only then is the GitHub ID given back to `roster add`
-   (`rhi_admin.roster.end_erase`).
+   confirms that none is left; only then is the GitHub ID given back to `roster add`, in one
+   transaction that deletes the revocation generation again, which a revocation made meanwhile
+   may have raised.
 4. A request accepted before the erase reads its key again, past its cache, right after it writes
    its reservation, the write that makes a usage row (`rhi_gateway.auth.Authenticator.confirm`).
    When the key is revoked or gone, the read fails, or the request is cancelled before the read
@@ -85,12 +86,13 @@ from rhi_admin.roster import (
     check_github_id,
     end_erase,
     erasing,
+    erasing_id,
     get,
     hold_alias,
 )
 from rhi_common import retention
 from rhi_common.students import RosterEntry, generation_key, without_budget
-from rhi_common.tables import BY_STUDENT, EXPIRES_AT, KEYS, USAGE
+from rhi_common.tables import BY_STUDENT, EXPIRES_AT, KEYS, ROSTER, USAGE
 from rhi_issuer.revoke import generation_raise
 from rhi_issuer.rules import every_key, lock_key
 
@@ -349,6 +351,33 @@ def _any_left(github_id: int, keys: Any, usage: Any) -> bool:
     )
 
 
+def _give_back(github_id: int, *, roster: Any, keys: Any, token: str) -> None:
+    """Gives the GitHub ID back to `roster add`, as `rhi_admin.roster.end_erase` does, and in the same
+    transaction deletes the student's revocation generation once more: a revocation (`rhi revoke --all`,
+    `key revoke`) made after the last read and before this write raises it again, and an erase that
+    ends leaves no row of the student. Not when another erase has taken the GitHub ID over."""
+    release = {
+        "Key": {ROSTER.partition_key.name: erasing_id(github_id)},
+        "ConditionExpression": "#erase = :token",
+        "ExpressionAttributeNames": {"#erase": "erase"},
+        "ExpressionAttributeValues": {":token": token},
+    }
+    try:
+        # The table resource's client, which takes the item's values as the table resource does.
+        roster.meta.client.transact_write_items(
+            TransactItems=[
+                {"Delete": {"TableName": keys.name, "Key": generation_key(github_id)}},
+                {"Delete": {"TableName": roster.name, **release}},
+            ]
+        )
+    except ClientError as error:
+        if error.response.get("Error", {}).get("Code") != "TransactionCanceledException":
+            raise
+        reasons = [reason.get("Code") for reason in error.response.get("CancellationReasons") or []]
+        if reasons[1:2] != ["ConditionalCheckFailed"]:
+            raise
+
+
 def erase(
     github_id: int,
     *,
@@ -396,7 +425,7 @@ def erase(
     deleted_keys, rows = guarded.sweep(github_id, keys, stores.usage)
     if _any_left(github_id, keys, stores.usage):
         raise AdminError("rows of the student were written during the erase: run it again")
-    end_erase(github_id, roster=roster, token=token)
+    _give_back(github_id, roster=roster, keys=keys, token=token)
     return Erased(
         entry=entry is not None, alias=None if entry is None else entry.alias, keys=deleted_keys, usage_rows=rows
     )
