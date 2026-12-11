@@ -33,6 +33,7 @@ from rhi_gateway.budget import DynamoDBLedger
 from rhi_gateway.errors import GatewayError
 from rhi_gateway.keystore import DynamoKeyStore
 from rhi_issuer import rules
+from rhi_issuer.revoke import generation_raise
 
 REPO = Path(__file__).resolve().parents[3]
 NOW = 1_800_000_000
@@ -480,6 +481,28 @@ def test_a_revocation_before_the_github_id_is_given_back_leaves_no_generation(de
 
     assert status == 0, printed
     assert revoked == [0] and deployed.generation(OTTER) == 0 and deployed.rows(OTTER) == []
+
+
+def test_an_erase_taken_over_before_it_gives_the_github_id_back_reports_that_it_stopped(deployed: Deployed) -> None:
+    issue(deployed, OTTER)
+    marker = {ROSTER.partition_key.name: {"N": str(admin_roster.erasing_id(OTTER))}}
+    taken: list[int] = []
+
+    def before_release(params: dict[str, Any], **_: Any) -> None:
+        deletes = [op["Delete"] for op in json.loads(params["body"])["TransactItems"] if "Delete" in op]
+        if not taken and any(request["Key"] == marker for request in deletes):
+            # A revocation, then another erase that takes the GitHub ID over and raises the generation.
+            admin_keys.revoke(OTTER, keys=deployed.admin.keys, course_end=COURSE_END, now=NOW)
+            admin_roster.begin_erase(OTTER, roster=deployed.admin.roster, token="another-erase", until=NOW + 3600)
+            deployed.admin.keys.update_item(**generation_raise(OTTER, COURSE_END))
+            taken.append(deployed.generation(OTTER))
+
+    deployed.admin.keys.meta.client.meta.events.register("before-call.dynamodb.TransactWriteItems", before_release)
+
+    status, printed = deployed.run("erase", str(OTTER))
+
+    assert status == 1 and admin_roster.ERASE_TAKEN_OVER in printed and "Erased" not in printed
+    assert taken == [2] and deployed.generation(OTTER) == 2
 
 
 def test_an_erase_taken_over_raises_the_generation_no_more(deployed: Deployed) -> None:

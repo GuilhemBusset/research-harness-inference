@@ -355,7 +355,8 @@ def _give_back(github_id: int, *, roster: Any, keys: Any, token: str) -> None:
     """Gives the GitHub ID back to `roster add`, as `rhi_admin.roster.end_erase` does, and in the same
     transaction deletes the student's revocation generation once more: a revocation (`rhi revoke --all`,
     `key revoke`) made after the last read and before this write raises it again, and an erase that
-    ends leaves no row of the student. Not when another erase has taken the GitHub ID over."""
+    ends leaves no row of the student. When another erase has taken the GitHub ID over, or given it back,
+    it writes nothing, leaves that erase's rows to it, and raises `ERASE_TAKEN_OVER`: this erase did not end."""
     release = {
         "Key": {ROSTER.partition_key.name: erasing_id(github_id)},
         "ConditionExpression": "#erase = :token",
@@ -376,6 +377,7 @@ def _give_back(github_id: int, *, roster: Any, keys: Any, token: str) -> None:
         reasons = [reason.get("Code") for reason in error.response.get("CancellationReasons") or []]
         if reasons[1:2] != ["ConditionalCheckFailed"]:
             raise
+        raise AdminError(ERASE_TAKEN_OVER) from None
 
 
 def erase(
