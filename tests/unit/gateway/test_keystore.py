@@ -17,7 +17,7 @@ from moto import mock_aws
 from starlette.datastructures import Headers
 
 from rhi_common.keys import generate_key, key_hash
-from rhi_common.students import StudentKey
+from rhi_common.students import KeyKind, StudentKey
 from rhi_common.tables import KEYS, KeyAttribute
 from rhi_gateway.auth import Authenticator
 from rhi_gateway.errors import GatewayError
@@ -143,6 +143,26 @@ def test_both_stores_give_the_same_answers(table: Any) -> None:
     ):
         assert [store.lookup(key_hash(key)) for store in stores] == [record, record]
         assert [accepted(store, key) for store in stores] == [key is active, key is active]
+
+
+def test_a_host_key_is_served_as_any_key(table: Any) -> None:
+    key = generate_key()
+    host = replace(issued(key), installation=None, kind=KeyKind.HOST, launch_id="launch-1")
+
+    def served(item: StudentKey) -> KeyRecord | None:
+        table.put_item(Item=item.to_item())
+        # A new authenticator each time: no answer is cached from the item as it was.
+        authenticator = Authenticator(DynamoKeyStore(table), wall_clock=lambda: NOW)
+        try:
+            return asyncio.run(authenticator.authenticate(Headers({"x-api-key": key})))
+        except GatewayError:
+            return None
+
+    student = served(host)
+    assert student is not None
+    assert (student.github_id, student.alias, student.concurrency_limit) == (4242, "otter", 4)
+    assert served(replace(host, revoked_at=NOW - 60)) is None
+    assert served(replace(host, expires_at=NOW - 1)) is None
 
 
 def test_an_item_that_is_not_a_key_item_gives_no_record(table: Any) -> None:
