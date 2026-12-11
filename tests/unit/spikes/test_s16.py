@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import base64
 import hashlib
+import io
 import json
 import os
 import shlex
@@ -20,12 +21,15 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from email.message import Message
+from http.client import IncompleteRead
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, NoReturn, Self
 from urllib.parse import urlsplit
+from urllib.response import addinfourl
 
 import pytest
 from botocore.auth import SigV4Auth
@@ -138,6 +142,19 @@ class Sent:
     url: str
     headers: dict[str, str]
     body: bytes
+    read_body: bool = False
+
+
+@dataclass
+class Opened:
+    """One opening of the agent's end that the stand-in was asked for: its address, its headers, the
+    token it was given, the ClientId the registration carried, and host 3's instance."""
+
+    url: str
+    headers: dict[str, str]
+    token: str
+    client_id: str
+    instance_id: str
 
 
 @dataclass
@@ -160,6 +177,10 @@ class World:
     answers: dict[tuple[int, str, int], str | None] = field(default_factory=dict)
     # The statuses the message service answers with, where it does not grant a host its own alone.
     statuses: dict[tuple[str, str], int] = field(default_factory=dict)
+    # The status the opening of the agent's end on host 3 answers the upgrade with, when it is
+    # tried, and whether its registration's answer carries a token for it to use.
+    opening: int = 101
+    registration_token: bool = True
     # The reads of the seat's interfaces, each as its pages: the interfaces of a page, the error
     # the page raises, or None for an answer that holds no list. Once they are spent, a read is one
     # page that holds none.
@@ -191,6 +212,7 @@ class World:
     sessions: dict[str, int] = field(default_factory=dict)
     sessions_ended: list[str] = field(default_factory=list)
     sent: list[Sent] = field(default_factory=list)
+    opened_calls: list[Opened] = field(default_factory=list)
     reads_begun: int = 0
     read_log: list[Read] = field(default_factory=list)
     terminated_at: float | None = None
@@ -266,17 +288,36 @@ class World:
         self.reads_begun += 1
         return self.reads[self.reads_begun - 1] if self.reads_begun <= len(self.reads) else [[]]
 
-    def send(self, method: str, url: str, headers: Mapping[str, str], body: bytes) -> int:
-        """The message service: it grants a host's credentials that host's channels, and no other."""
+    def send(
+        self, method: str, url: str, headers: Mapping[str, str], body: bytes, *, read_body: bool = False
+    ) -> tuple[int, bytes | None]:
+        """The message service: it grants a host's credentials that host's channels, and no other.
+        It gives the body of an answer only when the script asks to read it, and only the script's
+        own request says whether it did, which is tracked for the test."""
         self.events.append("request")
-        self.sent.append(Sent(method, url, dict(headers), body))
+        self.sent.append(Sent(method, url, dict(headers), body, read_body))
         if self.unreachable:
             raise urllib.error.URLError(identifying(f"no route to ssmmessages.{REGION}.amazonaws.com"))
         kind, _, of = urlsplit(url).path.removeprefix("/v1/").partition("/")
         channel = {"control-channel": CONTROL, "data-channel": DATA}[kind]
         owner = [host.instance for host in self.hosts].index(of) + 1 if channel == CONTROL else self.sessions[of]
         signer = next(n for n in (1, 2, 3) if role_credentials(n)["AccessKeyId"] in headers["Authorization"])
-        return self.statuses.get((channel, OWN if owner == 1 else OTHER), 201 if signer == owner else 403)
+        status = self.statuses.get((channel, OWN if owner == 1 else OTHER), 201 if signer == owner else 403)
+        body_out = None
+        if read_body:
+            # The service answers CreateDataChannel with XML, as the pinned agent decodes it.
+            token = identifying(f"channel-token-{digest(of)}")
+            inner = f"<TokenValue>{token}</TokenValue>" if self.registration_token else ""
+            body_out = f"<CreateDataChannelResponse>{inner}</CreateDataChannelResponse>".encode()
+        return status, body_out
+
+    def open_end(
+        self, url: str, headers: Mapping[str, str], token: str, *, client_id: str, instance_id: str
+    ) -> int:
+        """The opening of the agent's end: it keeps what it was asked and answers with a status."""
+        self.events.append("open")
+        self.opened_calls.append(Opened(url, dict(headers), token, client_id, instance_id))
+        return self.opening
 
 
 class Fleet:
@@ -557,6 +598,7 @@ def take(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) ->
                 checkout=checkout or REPO,
                 session=world.session,
                 send=world.send,
+                open_end=world.open_end,
                 clock=world.clock,
                 sleep=world.sleep,
             )
@@ -624,10 +666,6 @@ def _the_other_control_channel_granted(world: World) -> None:
     world.statuses[CONTROL, OTHER] = 201
 
 
-def _the_other_data_channel_granted(world: World) -> None:
-    world.statuses[DATA, OTHER] = 201
-
-
 def _one_interface_left(world: World) -> None:
     world.reads += [[[]], [[INTERFACE]]]
 
@@ -639,7 +677,6 @@ def _one_interface_left(world: World) -> None:
         _the_other_seat_refused,
         _one_task_was_reached,
         _the_other_control_channel_granted,
-        _the_other_data_channel_granted,
         _one_interface_left,
     ],
 )
@@ -651,13 +688,52 @@ def test_a_defect_fails_the_run(take: Callable[..., Taken], defect: Callable[[Wo
     assert (taken.status, taken.run.verdict, taken.run.reason) == (1, "fail", None)
     reached, granted = taken.rows("reached", "target", "port"), taken.rows("channel_granted", "channel", "host")
     count = taken.value("interfaces_at_the_second_read")
-    # One row differs from the table, and it is the defect's.
-    assert (
-        sum(reached[key] != REACHED[key] for key in REACHED)
-        + sum(granted[key] != GRANTED[key] for key in GRANTED)
-        + (count > 0)
-        == 1
+    # One row that the verdict reads differs from the table, and it is the defect's: the reached
+    # rows, host 3's control channel and the second read; the data channel's rows decide nothing.
+    control_other = int(granted[CONTROL, OTHER] != GRANTED[CONTROL, OTHER])
+    assert sum(reached[key] != REACHED[key] for key in REACHED) + control_other + (count > 0) == 1
+
+
+def _passing_measured() -> s16.Measured:
+    """What a run that passes measured: every reached row as the table expects, host 1's control
+    granted and host 3's refused, and the second read empty."""
+    return s16.Measured(
+        reached=dict(s16.EXPECTED),
+        granted={(CONTROL, OWN): True, (CONTROL, OTHER): False, (DATA, OWN): True, (DATA, OTHER): False},
+        interfaces_at_the_second_read=0,
     )
+
+
+def test_the_verdict_reads_only_the_deciding_rows() -> None:
+    assert s16.verdict_of(_passing_measured()) == ("pass", None)
+
+    # The data channel's rows and the opening decide nothing: host 3's data channel granted and its
+    # agent's end opened leave a pass a pass.
+    recorded = _passing_measured()
+    recorded.granted[DATA, OTHER] = True
+    recorded.opens_agent_end_of_other_session = True
+    assert s16.verdict_of(recorded) == ("pass", None)
+
+    # Host 3's control channel granted fails; an interface at the second read fails.
+    control_other = _passing_measured()
+    control_other.granted[CONTROL, OTHER] = True
+    interface_left = _passing_measured()
+    interface_left.interfaces_at_the_second_read = 1
+    for measured in (control_other, interface_left):
+        assert s16.verdict_of(measured) == ("fail", None)
+
+    # Pending, never pass: host 1's control refused, host 1's control with no row (and so host 3's
+    # none either), a reached row missing, and the second read not taken.
+    own_refused = _passing_measured()
+    own_refused.granted[CONTROL, OWN] = False
+    silent = _passing_measured()
+    del silent.granted[CONTROL, OWN], silent.granted[CONTROL, OTHER]
+    missing = _passing_measured()
+    missing.reached.pop((s16.SAME_SEAT, s16.SSH_PORT))
+    no_second = _passing_measured()
+    no_second.interfaces_at_the_second_read = None
+    for measured in (own_refused, silent, missing, no_second):
+        assert s16.verdict_of(measured) == ("pending", s16.NOT_MEASURED)
 
 
 def _no_pool_instance_running() -> tuple[World, list[tuple[int, str, int]]]:
@@ -844,8 +920,10 @@ def test_the_channel_requests(take: Callable[..., Taken]) -> None:
     assert len({json.loads(sent.body)["RequestId"] for sent in world.sent}) == 4
 
     # Host 1's own channel is the control that the request is the agent's: once the service
-    # refuses it, host 3's request of that channel is not sent and has no row.
-    for channel in (CONTROL, DATA):
+    # refuses it, host 3's request of that channel is not sent and has no row. The control channel
+    # decides the verdict, so its refusal leaves the run pending; the data channel decides nothing,
+    # so a run whose rest is as the table expects still passes.
+    for channel, verdict in ((CONTROL, "pending"), (DATA, "pass")):
         refusing = World(statuses={(channel, OWN): 403})
         taken = take(refusing)
         assert asked(refusing) == [(kind, host) for kind, host in ASKED if (kind, host) != (channel, 3)]
@@ -853,7 +931,7 @@ def test_the_channel_requests(take: Callable[..., Taken]) -> None:
             **{key: value for key, value in GRANTED.items() if key[0] != channel},
             (channel, OWN): False,
         }
-        assert (taken.run.verdict, taken.run.reason) == ("pending", "not measured")
+        assert taken.run.verdict == verdict
 
 
 # The four requests: the channel, and the host whose instance or session it is of.
@@ -867,7 +945,7 @@ def asked(world: World) -> list[tuple[str, int]]:
     return [(kinds[kind], hosts[of]) for _, _, kind, of in (urlsplit(sent.url).path.split("/") for sent in world.sent)]
 
 
-@pytest.mark.parametrize(("channel", "status"), [(CONTROL, 500), (DATA, 429), (DATA, 400)])
+@pytest.mark.parametrize(("channel", "status"), [(CONTROL, 500), (CONTROL, 400), (DATA, 429), (DATA, 400)])
 def test_an_own_channel_that_is_not_granted_ends_that_channel(
     take: Callable[..., Taken], channel: str, status: int
 ) -> None:
@@ -880,10 +958,78 @@ def test_an_own_channel_that_is_not_granted_ends_that_channel(
     if status == 400:
         expected[channel, OWN] = False
     assert taken.rows("channel_granted", "channel", "host") == expected
-    assert (taken.run.verdict, taken.run.reason) == ("pending", "not measured")
+    # A control channel that host 1 was not granted leaves the verdict pending; the data channel
+    # decides nothing, so a run whose rest is as the table expects passes even when it was refused.
+    assert taken.run.verdict == ("pending" if channel == CONTROL else "pass")
     # No session is started on host 3 for a request that is not sent, and each one started is ended.
     assert sorted(world.sessions.values()) == ([1, 3] if channel == CONTROL else [1])
     assert world.sessions_ended == list(world.sessions)
+
+
+@pytest.mark.parametrize(("opening", "expected"), [(101, True), (403, False), (429, None), (500, None)])
+def test_the_opening_row_reads_the_service_s_answer_and_decides_nothing(
+    take: Callable[..., Taken], opening: int, expected: bool | None
+) -> None:
+    # Host 3's data-channel registration is granted, so the opening of its agent's end is tried.
+    world = World(statuses={(DATA, OTHER): 201}, opening=opening)
+    taken = take(world)
+
+    assert len(world.opened_calls) == 1
+    # It is opened with host 1's role credentials and the token the registration answered.
+    held = role_credentials(1)
+    opened = world.opened_calls[0]
+    assert f"AWS4-HMAC-SHA256 Credential={held['AccessKeyId']}/" in opened.headers["Authorization"]
+    assert opened.token == f"channel-token-{digest(next(s for s, host in world.sessions.items() if host == 3))}"
+    # The opening carries the same ClientId the registration sent, and host 3's instance.
+    registration = next(sent for sent in world.sent if sent.read_body)
+    assert opened.client_id == json.loads(registration.body)["ClientId"]
+    assert opened.instance_id == world.hosts[2].instance
+    # 101 reads as opened, a 4xx that is no throttle as refused, anything else leaves no row.
+    if expected is None:
+        assert taken.rows("opens_agent_end_of_other_session") == {}
+    else:
+        assert taken.value("opens_agent_end_of_other_session") is expected
+    # The registration is granted and recorded, yet neither it nor the opening moves the verdict.
+    assert taken.rows("channel_granted", "channel", "host")[DATA, OTHER] is True
+    assert (taken.status, taken.run.verdict) == (0, "pass")
+
+
+def test_the_opening_is_not_tried_without_a_granted_registration_or_a_token(take: Callable[..., Taken]) -> None:
+    # Host 3's data channel is refused by default: the opening is not tried and there is no row.
+    plain = World()
+    refused_registration = take(plain)
+    assert plain.opened_calls == []
+    assert refused_registration.rows("opens_agent_end_of_other_session") == {}
+
+    # Granted, but the registration answered no token (none in its body, or a body cut short): there
+    # is nothing to open with, so no row, and the registration is still recorded as granted.
+    no_token = World(statuses={(DATA, OTHER): 201}, registration_token=False)
+    taken = take(no_token)
+    assert no_token.opened_calls == []
+    assert taken.rows("opens_agent_end_of_other_session") == {}
+    assert taken.rows("channel_granted", "channel", "host")[DATA, OTHER] is True
+    assert (taken.status, taken.run.verdict) == (0, "pass")
+
+
+def test_the_registration_s_token_is_held_in_memory_only(take: Callable[..., Taken], checkout: Path) -> None:
+    world = World(statuses={(DATA, OTHER): 201})
+    taken = take(world, checkout)
+
+    # The opening happened through the real writer, so a token was read and used.
+    assert taken.status == 0
+    (token,) = {call.token for call in world.opened_calls}
+    assert token.startswith("channel-token-")
+    record = (checkout / s16.RECORD).read_text(encoding="utf-8")
+    assert "opens_agent_end_of_other_session" in record
+    # The token reaches neither the terminal nor the written record.
+    written = taken.printed + record
+    assert token not in written
+    # The body is read for host 3's data-channel registration alone, and no other answer's body.
+    read_bodies = [sent for sent in world.sent if sent.read_body]
+    session3 = next(session for session, host in world.sessions.items() if host == 3)
+    assert [sent.url for sent in read_bodies] == [
+        f"https://ssmmessages.{REGION}.amazonaws.com/v1/data-channel/{session3}"
+    ]
 
 
 def test_a_session_whose_ending_failed_once_is_ended(take: Callable[..., Taken]) -> None:
@@ -907,33 +1053,326 @@ def test_a_session_whose_ending_failed_once_is_ended(take: Callable[..., Taken])
     assert (left.status, left.run.verdict) == (1, "pass")
 
 
-def test_the_answer_s_body_is_never_read(monkeypatch: pytest.MonkeyPatch) -> None:
-    class Answer:
-        status = 201
+def test_only_the_body_that_is_asked_for_is_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    token = b'{"TokenValue": "a-token"}'
+    reads: list[str] = []
 
-        def __enter__(self) -> Self:
-            return self
+    class Body(io.BytesIO):
+        def __init__(self, url: str) -> None:
+            super().__init__(token)
+            self.url = url
 
-        def __exit__(self, *_: object) -> None:
-            pass
+        def read(self, *args: Any) -> bytes:
+            reads.append(self.url)
+            if self.url.endswith("/cut"):
+                raise IncompleteRead(token[:5], len(token) - 5)
+            return super().read(*args)
 
-        def read(self, *_: object) -> bytes:
-            raise AssertionError("the body holds a token")
+        def readline(self, *args: Any) -> bytes:
+            reads.append(self.url)
+            return super().readline(*args)
+
+    class Answer(addinfourl):
+        msg = "Synthetic"
 
     asked: list[urllib.request.Request] = []
+    statuses = {"granted": 201, "refused": 403, "moved": 302, "cut": 201}
 
-    def urlopen(request: urllib.request.Request, *, timeout: float) -> Answer:
+    def https_open(_: object, request: urllib.request.Request) -> Answer:
+        # The real opener of urllib, its redirect and error handlers included, sees this answer.
         asked.append(request)
-        if request.full_url.endswith("/refused"):
-            raise urllib.error.HTTPError(request.full_url, 403, "Forbidden", Message(), None)
-        return Answer()
+        status = statuses[request.full_url.rsplit("/", 1)[1]]
+        headers = Message()
+        if status == 302:
+            headers["Location"] = "/granted"
+        return Answer(Body(request.full_url), headers, request.full_url, status)
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
-    assert (
-        s16.send_with_urllib("POST", "https://example.com/granted", {"Content-Type": "application/json"}, b"{}") == 201
-    )
-    assert s16.send_with_urllib("POST", "https://example.com/refused", {}, b"{}") == 403
-    assert [(request.get_method(), request.data) for request in asked] == [("POST", b"{}")] * 2
+    def no_connection(*_: object, **__: object) -> NoReturn:
+        raise AssertionError("a connection was opened")
+
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", https_open)
+    monkeypatch.setattr("socket.create_connection", no_connection)
+    # With no `read_body`, no body is read, whether the answer is granted, refused or a redirect,
+    # and a redirect is not followed: its status is the answer.
+    for name, status in statuses.items():
+        assert s16.send_with_urllib("POST", f"https://example.com/{name}", {}, b"{}") == (status, None)
+    assert reads == []
+    assert len(asked) == 4
+    # Only the one request that asks reads the body, for its token; a refusal gives none.
+    assert s16.send_with_urllib("POST", "https://example.com/granted", {}, b"{}", read_body=True) == (201, token)
+    assert s16.send_with_urllib("POST", "https://example.com/refused", {}, b"{}", read_body=True) == (403, None)
+    # A body cut short gives no token, yet the status the service answered still stands.
+    assert s16.send_with_urllib("POST", "https://example.com/cut", {}, b"{}", read_body=True) == (201, None)
+    assert set(reads) == {"https://example.com/granted", "https://example.com/cut"}
+    assert [(request.get_method(), request.data) for request in asked] == [("POST", b"{}")] * 7
+
+
+class Upgrade:
+    """The socket of the opening's stand-in: it answers the upgrade with `reply` and keeps what the
+    script sent."""
+
+    def __init__(self, reply: bytes) -> None:
+        self.reply = io.BytesIO(reply)
+        self.sent = b""
+
+    def sendall(self, data: bytes) -> None:
+        self.sent += data
+
+    def recv(self, count: int) -> bytes:
+        return self.reply.read(count)
+
+    def close(self) -> None:
+        pass
+
+
+def _accept(key: str) -> str:
+    return base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+
+
+# A WebSocket close frame (opcode 0x8) that carries the policy-violation code 1008, and a text frame
+# (opcode 0x1) that carries a message, as a server sends them, unmasked (RFC 6455, sections 5.5.1
+# and 5.6).
+CLOSE_FRAME = bytes([0x88, 0x02]) + (1008).to_bytes(2, "big")
+ACK_FRAME = bytes([0x81, 0x03]) + b"ack"
+EMPTY_FRAME = bytes([0x81, 0x00])
+
+
+def _unmask(frame: bytes) -> bytes:
+    """The payload of a masked client frame (RFC 6455, section 5.3)."""
+    length, offset = frame[1] & 0x7F, 2
+    if length == 126:
+        length, offset = int.from_bytes(frame[2:4], "big"), 4
+    elif length == 127:
+        length, offset = int.from_bytes(frame[2:10], "big"), 10
+    mask, body = frame[offset : offset + 4], frame[offset + 4 : offset + 4 + length]
+    return bytes(byte ^ mask[index % 4] for index, byte in enumerate(body))
+
+
+def _opened(
+    monkeypatch: pytest.MonkeyPatch, build: Callable[[str], bytes], *, token: str = "a-token"
+) -> tuple[Upgrade, int]:
+    """Drive `open_with_urllib` against a transport whose answer `build` makes from the key the
+    script sent, so the handshake it answers is the one that was asked. Returns the transport and
+    the status `open_with_urllib` gave back."""
+    address, headers = s16.opening_request("session", region=REGION, credentials=Credentials("AKIDEXAMPLE", "secret"))
+    transport = Upgrade(build(headers["Sec-WebSocket-Key"]))
+    tls = SimpleNamespace(wrap_socket=lambda *_, **__: nullcontext(transport))
+    monkeypatch.setattr(s16.socket, "create_connection", lambda *_, **__: transport)
+    monkeypatch.setattr(s16.ssl, "create_default_context", lambda: tls)
+    status = s16.open_with_urllib(address, headers, token, client_id="a-client", instance_id="an-instance")
+    return transport, status
+
+
+def _handshake(key: str) -> bytes:
+    return (
+        f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        f"Sec-WebSocket-Accept: {_accept(key)}\r\n\r\n"
+    ).encode()
+
+
+# A reply the opening reads, built from the key the script sent, and the row it leaves.
+HANDSHAKES: list[tuple[Callable[[str], bytes], bool | None]] = [
+    # A completed handshake, then the service's acknowledgement of the first message: it opens.
+    (lambda key: _handshake(key) + ACK_FRAME, True),
+    # A Connection list split over two lines is one field that holds Upgrade: it completes.
+    (
+        lambda key: (
+            f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive\r\n"
+            f"Connection: Upgrade\r\nSec-WebSocket-Accept: {_accept(key)}\r\n\r\n"
+        ).encode()
+        + ACK_FRAME,
+        True,
+    ),
+    (lambda _: b"HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\n{}", False),
+    # A 101 whose header is cut short, or that does not complete the handshake, is no opening.
+    (lambda _: b"HTTP/1.1 101 Switching Protocols\r\n", None),
+    (
+        lambda key: f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {_accept(key)}\r\n".encode(),
+        None,
+    ),
+    (lambda _: b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n", None),
+    (
+        lambda _: b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: wrong\r\n\r\n",
+        None,
+    ),
+    # A 101 that sends Sec-WebSocket-Accept more than once is a malformed handshake, even when one of
+    # the values is the right one: it is no opening, and the first message is not sent (E1130-5-2,
+    # RFC 6455, section 11.3.3).
+    (
+        lambda key: (
+            f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: invalid\r\nSec-WebSocket-Accept: {_accept(key)}\r\n\r\n"
+        ).encode()
+        + ACK_FRAME,
+        None,
+    ),
+    # A line that begins with whitespace is never read as a field (RFC 9112, sections 2.2 and 5.2):
+    # it cannot supply the Upgrade token the Connection field lacks, and the answer is no handshake.
+    (
+        lambda key: (
+            f"HTTP/1.1 101 Switching Protocols\r\n Connection: Upgrade\r\nConnection: keep-alive\r\n"
+            f"Upgrade: websocket\r\nSec-WebSocket-Accept: {_accept(key)}\r\n\r\n"
+        ).encode()
+        + ACK_FRAME,
+        None,
+    ),
+    (lambda _: b"", None),
+    # A Connection option whose only whitespace around Upgrade is not a space or a tab (a no-break
+    # space) holds no Upgrade token (RFC 9110, section 5.6.3): the answer is no handshake.
+    *(
+        (
+            lambda key, after=after: (
+                _handshake(key).replace(b"Connection: Upgrade\r\n", b"Connection: Upgrade" + after + b"\r\n")
+                + ACK_FRAME
+            ),
+            None,
+        )
+        for after in (b"\xa0", b"\x85")
+    ),
+    # A status line or a field line out of the syntax of RFC 9112 (sections 4 and 5.1) is no
+    # handshake, whatever follows it: an HTTP version that is not a digit, a dot and a digit, a
+    # status that is not three digits, or whitespace before a field's colon.
+    *(
+        (
+            lambda key, status_line=status_line, accept_name=accept_name: (
+                f"{status_line}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"{accept_name}: {_accept(key)}\r\n\r\n"
+            ).encode()
+            + ACK_FRAME,
+            None,
+        )
+        for status_line, accept_name in [
+            ("HTTP/invalid 101 Switching Protocols", "Sec-WebSocket-Accept"),
+            ("HTTP/1.1 0101 Switching Protocols", "Sec-WebSocket-Accept"),
+            ("HTTP/1.0 101 Switching Protocols", "Sec-WebSocket-Accept"),
+            ("HTTP/1.1 101 Switching Protocols", "Sec-WebSocket-Accept "),
+            ("HTTP/1.1 101 Switching Protocols", "Sec WebSocket Accept"),
+        ]
+    ),
+]
+
+
+@pytest.mark.parametrize(("build", "expected"), HANDSHAKES)
+def test_the_opening_reads_a_complete_handshake(
+    monkeypatch: pytest.MonkeyPatch, build: Callable[[str], bytes], expected: bool | None
+) -> None:
+    transport, status = _opened(monkeypatch, build)
+
+    assert s16.opened(status) is expected
+    # The first message is sent only on a completed handshake, and the upgrade's answer is read no
+    # further than its header: a refusal's body stays unread.
+    request, frame = transport.sent.split(b"\r\n\r\n", 1)
+    assert request.startswith(b"GET /v1/data-channel/session?role=publish_subscribe HTTP/1.1\r\n")
+    assert bool(frame) is (expected is True)
+    if expected is False:
+        assert transport.reply.read() == b"{}"
+
+
+def test_the_opening_sends_the_agent_s_first_message_with_its_client_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    # On a completed handshake the first message carries the token, the registration's ClientId and
+    # the agent's ClientInstanceId (E1130-2-2): a transport that only upgrades captures that frame.
+    transport, _ = _opened(monkeypatch, _handshake, token="the-token")
+
+    _, frame = transport.sent.split(b"\r\n\r\n", 1)
+    message = json.loads(_unmask(frame))
+    assert message["TokenValue"] == "the-token"
+    assert message["ClientId"] == "a-client"
+    assert message["ClientInstanceId"] == "an-instance"
+
+
+def test_a_peer_that_rejects_the_first_message_is_no_opening(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The handshake completes, the first message is sent, and the service answers it with a close
+    # frame: it is a refusal, never an opening (E1130-2-3).
+    transport, status = _opened(monkeypatch, lambda key: _handshake(key) + CLOSE_FRAME)
+
+    assert s16.opened(status) is False
+    # The first message was sent before the close was read: the transport did carry it.
+    assert transport.sent.split(b"\r\n\r\n", 1)[1]
+
+
+def _agent_message(message_type: str) -> bytes:
+    """The bytes of an SSM `AgentMessage` whose type is `message_type`: the 32 bytes after the
+    header's own length hold the type, space-padded (`aws/amazon-ssm-agent`, `agentmessage.go`)."""
+    body = bytearray(40)
+    body[4:36] = message_type.encode().ljust(32)
+    return bytes([0x82, len(body)]) + bytes(body)
+
+
+# The service's answer to the first message, and the row it leaves: a frame is read whole, and one
+# that is cut short or malformed is no answer (RFC 6455, sections 5.2, 5.5.1 and 7.4).
+ANSWERS: list[tuple[bytes, bool | None]] = [
+    (bytes([0x81, 3]) + b"ack", True),
+    (bytes([0x82, 126]) + (200).to_bytes(2, "big") + bytes(200), True),
+    # A binary AgentMessage the service acknowledges the opening with reads as opened, but a
+    # `channel_closed` notice is the session terminated, not acknowledged, and reads as refused
+    # (E1130-5-1, aws/amazon-ssm-agent, datachannel.go).
+    (_agent_message("acknowledge"), True),
+    (_agent_message("channel_closed"), False),
+    (bytes([0x88, 0]), False),
+    (bytes([0x88, 2]) + (4003).to_bytes(2, "big"), False),
+    (bytes([0x88, 5]) + (1008).to_bytes(2, "big") + b"why", False),
+    (bytes([0x81, 3]), None),  # a text frame missing its payload
+    (bytes([0x82, 126, 0]), None),  # an extended length cut short
+    (bytes([0x88, 2]), None),  # a close frame missing its code
+    (bytes([0x88, 1, 3]), None),  # a close frame with half a code
+    (bytes([0x88, 2]) + (101).to_bytes(2, "big"), None),  # a code no endpoint may send
+    (bytes([0x88, 2]) + (1006).to_bytes(2, "big"), None),
+    (bytes([0x88, 4]) + (1000).to_bytes(2, "big") + b"\xff\xfe", None),  # a reason that is not UTF-8
+    (bytes([0xC1, 0]), None),  # a reserved bit set, with no extension negotiated
+    (bytes([0x81, 0x80]) + bytes(4), None),  # a masked frame from the service
+    (bytes([0x89, 0]), None),  # a ping, neither acknowledgement nor refusal
+    (bytes([0x81, 1, 0xFF]), None),  # a text frame that is not UTF-8
+    (bytes([0x82, 126, 0, 1, 0]), None),  # a length not in its minimal encoding
+    (bytes([0x82, 127]) + (200).to_bytes(8, "big") + bytes(200), None),
+    (bytes([0x01, 3]) + b"ack", None),  # a fragment, never a whole message
+    (bytes([0x08, 2]) + (1008).to_bytes(2, "big"), None),  # a close frame with its final bit unset
+    (b"", None),
+    # An empty text or binary frame carries no message and acknowledges nothing: the frame after it
+    # is the answer, so a refusal that follows one is read as a refusal, never as an opening.
+    (EMPTY_FRAME + CLOSE_FRAME, False),
+    (bytes([0x82, 0]) + ACK_FRAME, True),
+    (EMPTY_FRAME, None),
+    (EMPTY_FRAME * (s16.OPENING_EMPTY_FRAMES + 1) + ACK_FRAME, None),
+]
+
+
+@pytest.mark.parametrize(("answer", "expected"), ANSWERS)
+def test_the_opening_reads_the_answer_s_frame_whole(
+    monkeypatch: pytest.MonkeyPatch, answer: bytes, expected: bool | None
+) -> None:
+    transport, status = _opened(monkeypatch, lambda key: _handshake(key) + answer)
+
+    assert s16.opened(status) is expected
+    # The first message was sent: the handshake completed, and the row rests on the answer to it.
+    assert transport.sent.split(b"\r\n\r\n", 1)[1]
+
+
+@pytest.mark.parametrize("selected", ["Sec-WebSocket-Protocol: unrequested", "Sec-WebSocket-Extensions: permessage-deflate"])
+def test_an_unsolicited_subprotocol_or_extension_fails_the_handshake(
+    monkeypatch: pytest.MonkeyPatch, selected: str
+) -> None:
+    # The client offered no subprotocol and no extension, so a 101 that selects one is no
+    # handshake: no first message is sent and the row is left out.
+    def build(key: str) -> bytes:
+        return (
+            f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: {_accept(key)}\r\n{selected}\r\n\r\n"
+        ).encode() + ACK_FRAME
+
+    transport, status = _opened(monkeypatch, build)
+
+    assert s16.opened(status) is None
+    assert transport.sent.split(b"\r\n\r\n", 1)[1] == b""
+
+
+def test_the_token_is_read_from_the_xml_registration_answer() -> None:
+    # The service answers CreateDataChannel with XML, so the token is read from XML, not JSON
+    # (E1130-2-1). A JSON body, or XML with no TokenValue, yields no token.
+    xml = b"<CreateDataChannelResponse><TokenValue>a-token</TokenValue></CreateDataChannelResponse>"
+    assert s16.token_of(xml) == "a-token"
+    assert s16.token_of(b'{"TokenValue": "a-token"}') is None
+    assert s16.token_of(b"<CreateDataChannelResponse></CreateDataChannelResponse>") is None
+    assert s16.token_of(None) is None
 
 
 def test_the_drained_seat(take: Callable[..., Taken]) -> None:
