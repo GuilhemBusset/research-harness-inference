@@ -25,7 +25,7 @@ from rhi_admin import main, privacy
 from rhi_admin import roster as admin_roster
 from rhi_common import retention
 from rhi_common.keys import generate_key, key_hash
-from rhi_common.students import RosterEntry, StudentKey
+from rhi_common.students import RosterEntry, StudentKey, generation_key
 from rhi_common.tables import KEYS, ROSTER, USAGE, Table
 from rhi_gateway.budget import DynamoDBLedger, InMemoryLedger, Ledger, Reservation
 from rhi_issuer import mint, revoke, rules
@@ -297,7 +297,10 @@ def test_every_key_row_the_admin_cli_writes_again_expires_by_the_course_end_plus
     # key may stay until the rows expire. An erase deletes the keys once its waits are over: what
     # they hold meanwhile is what counts.
     rewritten = mint.expiry(COURSE_END) if command[0:2] == ["roster", "set"] else EXPIRY
+    generation = generation_key(GITHUB_ID)[KEYS.partition_key.name]
     for keys in seen or [by_hash()]:
+        # The revocation generation a revocation raises holds the GitHub ID, and expires as a key row.
+        assert keys.pop(generation, EXPIRY) == EXPIRY
         assert keys == {later: rewritten, earlier: kept}
 
 
