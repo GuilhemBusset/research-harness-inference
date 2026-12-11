@@ -159,6 +159,7 @@ pythonpath = [
     "services/common",
     "services/gateway",
     "services/issuer",
+    "services/hosts",
     "services/scaler",
     "services/reporter",
     "services/engine/lifecycle",
