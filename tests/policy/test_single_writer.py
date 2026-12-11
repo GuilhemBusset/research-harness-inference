@@ -1,9 +1,10 @@
-"""The scaler is the only writer of a group's capacity (system design, section 5.1).
+"""Each act with one writer has one role that may do it (system design, section 5.1; agent hosts
+design, sections 5.1, 8.3 and 8.4).
 
-Section 5.1 rests on one writer: the scaler reads a group's capacity, decides and sets it, and a
-second writer would undo its decisions without its knowing. So no role of the app but the scaler
-function's own may set a group's capacity, whatever else it may do. A user or a group of the app
-never may.
+**The scaler** is the only writer of a group's capacity. Section 5.1 rests on one writer: the
+scaler reads a group's capacity, decides and sets it, and a second writer would undo its decisions
+without its knowing. So no role of the app but the scaler function's own may set a group's
+capacity, whatever else it may do. A user or a group of the app never may.
 
 What sets a group's capacity: the actions in `CAPACITY_ACTIONS`, which change the desired, minimum
 or maximum capacity, or which add or remove instances. An identity policy's `Allow` statement grants
@@ -14,20 +15,61 @@ Who holds a statement: a role, user or group holds its inline policies; an `AWS:
 the like) is held by those its `Roles`, `Users` and `Groups` name; a managed policy of the app is
 held by those it names and by those that list it in their `ManagedPolicyArns`, by `Ref` in its own
 template or by import from another. An AWS managed policy is read only when it is one of
-`READ_AWS_MANAGED`, which grant no Auto Scaling action; any other counts as a writer, since the test
-cannot read it. A holder the test cannot identify counts as well.
+`READ_AWS_MANAGED`, which grant no Auto Scaling, EC2, Systems Manager or DynamoDB action; any other
+counts as granting every action on every resource, since the test cannot read it. A holder the
+test cannot identify counts as well.
 
 The scaler's role is the role of the Lambda function that `src/rhi/pools/scaler.py` created
 (`created_by` names it `pools_scaler`), and that module also created the role.
+
+**The hosts.** The hosts API is the only role that may launch a host, the sweeper the only one that
+may terminate one, and of the hosts' roles the host issuer is the only one that may write the keys
+table. Each of the three roles is found as the scaler's is, by its module's `created_by` name in
+`HOSTS_MODULES`; a module of the three that creates more than one function has no role here, since
+a second function would share its rights, and is refused. Every rule holds when a role does not
+exist yet, and fails closed: a role that does what only a missing role may do is a second writer.
+
+- *Launching a host*: a statement that may call `ec2:RunInstances` on a resource that may name the
+  hosts' launch template, the one named `HOSTS_LAUNCH_TEMPLATE`, unless a condition requires the
+  template to carry a tag it does not carry.
+- *Terminating a host*: a statement that may call `ec2:TerminateInstances` on a resource that may
+  name an instance, unless a condition requires the instance to carry a tag a host never carries
+  (one but `HOST_TAG_KEYS` and AWS's own). Each such statement of the sweeper requires `HOST_TAG`.
+- *Writing the keys table*: a statement that may call one of `ITEM_WRITE_ACTIONS` on a resource
+  that may name the access stack's table `Keys`, whose logical ID `stateful_logical_ids.json`
+  records. The rule covers every role a module whose name starts with `hosts_` created.
+- *What each role may not do*: the actions of `MAY_NOT`, on any resource and under any condition,
+  but the hosts API's `ec2:CreateTags` in a launch (`ec2:CreateAction` equal to `RunInstances`).
+
+**How a resource is read.** Each entry of `Resource` is written out as a pattern: the partition,
+the region and the account become `*`; another pseudo parameter, a template parameter or an
+intrinsic the test cannot follow becomes any string; an import becomes the value its export gives,
+and a read of a stack's output the value of every output of that name; a reference to a resource of
+the app becomes that resource's own mark. The entry may name a target when some ARN matches both the
+entry and the target's pattern (`overlaps`), and a mark of another resource of the target's type
+(another launch template, another table, an instance the app creates) matches none of the target's
+wildcards. So a resource names the target unless the test can read it as something else: `*`, a
+pattern of every template, table or instance, a pattern of some of them, and a value the test
+cannot follow all name it. A `NotResource` may name anything.
+
+A condition requires a tag when its key is `aws:ResourceTag/<key>` or `ec2:ResourceTag/<key>` and
+its operator is `Null` with `false`, or one of `REQUIRING`: a negated operator, a form that ends in
+`IfExists` or one with a set qualifier also matches a resource without the tag.
 """
 
 from __future__ import annotations
 
 import fnmatch
+import json
+import re
+from dataclasses import dataclass
+from functools import cached_property
+from itertools import product
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterable, Iterator
 
     Templates = dict[str, dict[str, Any]]
     CreatedBy = dict[tuple[str, str], str]
@@ -49,7 +91,8 @@ CAPACITY_ACTIONS = (
     "autoscaling:ExitStandby",
 )
 
-# AWS managed policies the app attaches that grant no Auto Scaling action, by their name.
+# AWS managed policies the app attaches that grant no Auto Scaling, EC2, Systems Manager or DynamoDB
+# action, by their name.
 READ_AWS_MANAGED = frozenset(
     {"service-role/AWSLambdaBasicExecutionRole", "service-role/AWSLambdaVPCAccessExecutionRole"}
 )
@@ -63,19 +106,79 @@ POLICIES = (
     "AWS::IAM::GroupPolicy",
 )
 UNREADABLE = ("?", "a holder the test cannot identify")
+# What an AWS managed policy the test cannot read grants.
+EVERYTHING = {"Effect": "Allow", "Action": "*", "Resource": "*"}
+
+# The hosts' three single writers, by the `created_by` name of the module that creates each one's
+# function and role: `src/rhi/hosts/api.py`, `sweeper.py` and `issuer.py`.
+HOSTS_API = "hosts_api"
+SWEEPER = "hosts_sweeper"
+HOST_ISSUER = "hosts_issuer"
+HOSTS_MODULES = (HOSTS_API, SWEEPER, HOST_ISSUER)
+HOSTS_PREFIX = "hosts_"
+
+# The hosts' launch template, by its fixed name (`rhi.hosts.launch_template`, written again here).
+HOSTS_LAUNCH_TEMPLATE = "rhi-host"
+# The tags a host carries, the only ones its launch admits; the sweeper's terminate requires the first.
+HOST_TAG = "rhi-host"
+HOST_TAG_KEYS = (HOST_TAG, "rhi-seat")
+RUN = "ec2:RunInstances"
+TERMINATE = "ec2:TerminateInstances"
+CREATE_TAGS = "ec2:CreateTags"
+# The actions that write an item of a table, as `tests/synth/test_tables.py` lists them, written
+# again: no unprotected file decides what an invariant sees.
+ITEM_WRITE_ACTIONS = (
+    "dynamodb:PutItem",
+    "dynamodb:UpdateItem",
+    "dynamodb:DeleteItem",
+    "dynamodb:BatchWriteItem",
+    "dynamodb:PartiQLInsert",
+    "dynamodb:PartiQLUpdate",
+    "dynamodb:PartiQLDelete",
+)
+STATEFUL_LOGICAL_IDS = Path(__file__).resolve().parent / "stateful_logical_ids.json"
+
+# Each role's "May not" column (agent hosts design, section 8.4), as actions.
+MAY_NOT = {
+    HOSTS_API: (
+        TERMINATE,
+        "ec2:StopInstances",
+        "ec2:StartInstances",
+        "ec2:ModifyInstanceAttribute",
+        "ec2:ModifyInstanceMetadataOptions",
+        CREATE_TAGS,
+        "ec2:DeleteTags",
+        "ec2:AuthorizeSecurityGroupIngress",
+        "ec2:AuthorizeSecurityGroupEgress",
+        "ec2:RevokeSecurityGroupIngress",
+        "ec2:RevokeSecurityGroupEgress",
+        "ec2:ModifySecurityGroupRules",
+        "ec2:CreateSecurityGroup",
+        "ec2:DeleteSecurityGroup",
+        "ec2:ModifyNetworkInterfaceAttribute",
+        "ssm:SendCommand",
+    ),
+    SWEEPER: (RUN, "ec2:StartInstances", "ssm:StartSession", "ssm:SendCommand"),
+    HOST_ISSUER: (RUN, "ec2:StartInstances", TERMINATE, "ssm:StartSession"),
+}
+
+# The operators that match a tag key's value only when the resource carries the tag.
+REQUIRING = frozenset(
+    {"stringequals", "stringlike", "stringequalsignorecase", "stringlikeignorecase", "arnequals", "arnlike"}
+)
+RESOURCE_TAG = re.compile(r"(?:aws|ec2):resourcetag/(.+)", re.IGNORECASE)
 
 
 def as_list(value: Any) -> list[Any]:
     return value if isinstance(value, list) else [value]
 
 
-def sets_capacity(statement: Any) -> bool:
-    """Whether a statement allows an action that sets a group's capacity. What is not written out
-    as a statement counts."""
+def allowed(statement: Any, actions: Iterable[str]) -> list[str]:
+    """Those of `actions` a statement allows. What is not written out as a statement allows all."""
     if not isinstance(statement, dict):
-        return True
+        return list(actions)
     if statement.get("Effect") != "Allow":
-        return False
+        return []
 
     def matched(action: str, patterns: Any) -> bool:
         return any(
@@ -84,18 +187,71 @@ def sets_capacity(statement: Any) -> bool:
         )
 
     if "NotAction" in statement:
-        return not all(matched(action, statement["NotAction"]) for action in CAPACITY_ACTIONS)
+        return [action for action in actions if not matched(action, statement["NotAction"])]
     patterns = as_list(statement.get("Action", []))
-    unreadable = any(not isinstance(pattern, str) for pattern in patterns)
-    return unreadable or any(matched(action, patterns) for action in CAPACITY_ACTIONS)
+    if any(not isinstance(pattern, str) for pattern in patterns):
+        return list(actions)
+    return [action for action in actions if matched(action, patterns)]
+
+
+def sets_capacity(statement: Any) -> bool:
+    """Whether a statement allows an action that sets a group's capacity."""
+    return bool(allowed(statement, CAPACITY_ACTIONS))
+
+
+def required_tags(statement: Any) -> set[str]:
+    """The tag keys, in lower case, that a statement's conditions require its resource to carry."""
+    conditions = statement.get("Condition") if isinstance(statement, dict) else None
+    required: set[str] = set()
+    for operator, block in (conditions or {}).items() if isinstance(conditions, dict) else ():
+        operator = operator.lower()
+        if not isinstance(block, dict) or ":" in operator or operator.endswith("ifexists"):
+            continue
+        for key, value in block.items():
+            tag = RESOURCE_TAG.fullmatch(key)
+            values = as_list(value)
+            if tag and (
+                operator in REQUIRING
+                or (operator == "null" and values and all(str(v).lower() == "false" for v in values))
+            ):
+                required.add(tag[1].lower())
+    return required
+
+
+def requires_another_tag(statement: Any, carried: Iterable[str]) -> bool:
+    """Whether a statement requires a tag key that none of `carried` matches and that is not AWS's."""
+    carried = [key.lower() for key in carried]
+    return any(
+        not key.startswith("aws:") and not any(fnmatch.fnmatchcase(c, key) for c in carried)
+        for key in required_tags(statement)
+    )
+
+
+def in_a_launch(statement: Any) -> bool:
+    """Whether a statement allows its actions only while `RunInstances` creates the resource."""
+    conditions = statement.get("Condition") if isinstance(statement, dict) else None
+    if not isinstance(conditions, dict):
+        return False
+    return any(
+        operator.lower() in {"stringequals", "stringequalsignorecase"}
+        and isinstance(block, dict)
+        and any(
+            key.lower() == "ec2:createaction"
+            and as_list(value)
+            and all(str(v).lower() == "runinstances" for v in as_list(value))
+            for key, value in block.items()
+        )
+        for operator, block in conditions.items()
+    )
+
+
+def statements(document: Any) -> list[Any]:
+    """A policy document's statements; what is not a document counts as a statement."""
+    return as_list(document.get("Statement", [])) if isinstance(document, dict) else [document]
 
 
 def documents_set_capacity(documents: list[Any]) -> bool:
-    return any(
-        sets_capacity(statement)
-        for document in documents
-        for statement in (as_list(document.get("Statement", [])) if isinstance(document, dict) else [document])
-    )
+    return any(sets_capacity(statement) for document in documents for statement in statements(document))
 
 
 def exported(templates: Templates, name: Any) -> Holder | None:
@@ -117,22 +273,24 @@ def holder(templates: Templates, path: str, reference: Any) -> Holder:
     return UNREADABLE
 
 
-def writers(templates: Templates) -> Iterator[Holder]:
-    """Every role, user or group of the app that may set a group's capacity."""
-    writing_policies: set[Holder] = set()
+def held(templates: Templates) -> Iterator[tuple[Holder, str, Any]]:
+    """Every statement a role, user or group of the app holds, with its holder and the template
+    the statement is written in."""
+    policies: dict[Holder, list[Any]] = {}
     for path, template in templates.items():
         for logical_id, resource in template.get("Resources", {}).items():
             properties = resource.get("Properties", {})
             kind = resource.get("Type")
             if kind in PRINCIPALS:
-                inline = [p.get("PolicyDocument") if isinstance(p, dict) else p for p in properties.get("Policies", [])]
-                if documents_set_capacity(as_list(inline)):
-                    yield path, logical_id
-            elif kind in POLICIES and documents_set_capacity([properties.get("PolicyDocument")]):
-                writing_policies.add((path, logical_id))
+                for policy in as_list(properties.get("Policies", [])):
+                    for statement in statements(policy.get("PolicyDocument") if isinstance(policy, dict) else policy):
+                        yield (path, logical_id), path, statement
+            elif kind in POLICIES:
+                policies[path, logical_id] = statements(properties.get("PolicyDocument"))
                 for key in ("Roles", "Users", "Groups", "RoleName", "UserName", "GroupName"):
                     for reference in as_list(properties.get(key, [])):
-                        yield holder(templates, path, reference)
+                        for statement in policies[path, logical_id]:
+                            yield holder(templates, path, reference), path, statement
 
     for path, template in templates.items():
         for logical_id, resource in template.get("Resources", {}).items():
@@ -146,10 +304,15 @@ def writers(templates: Templates) -> Iterator[Holder]:
                 else:
                     policy = None
                 if policy is not None:
-                    if policy in writing_policies:
-                        yield path, logical_id
+                    for statement in policies.get(policy, []):
+                        yield (path, logical_id), policy[0], statement
                 elif not aws_managed_names(attached):
-                    yield path, logical_id
+                    yield (path, logical_id), path, EVERYTHING
+
+
+def writers(templates: Templates) -> Iterator[Holder]:
+    """Every role, user or group of the app that may set a group's capacity."""
+    return (who for who, _, statement in held(templates) if sets_capacity(statement))
 
 
 def aws_managed_names(attached: Any) -> set[str]:
@@ -164,25 +327,37 @@ def aws_managed_names(attached: Any) -> set[str]:
     return {name for name in READ_AWS_MANAGED if attached.endswith(f":iam::aws:policy/{name}")}
 
 
+def functions(templates: Templates, created_by: CreatedBy, module: str) -> list[Holder]:
+    """The Lambda functions a module created."""
+    return [
+        (path, logical_id)
+        for path, template in templates.items()
+        for logical_id, resource in template.get("Resources", {}).items()
+        if resource.get("Type") == "AWS::Lambda::Function" and created_by.get((path, logical_id)) == module
+    ]
+
+
+def function_roles(templates: Templates, created_by: CreatedBy, module: str) -> set[Holder]:
+    """The roles of the Lambda functions a module created, which it created too."""
+    roles = set()
+    for path, logical_id in functions(templates, created_by, module):
+        role = templates[path]["Resources"][logical_id].get("Properties", {}).get("Role")
+        if isinstance(role, dict) and "Fn::GetAtt" in role:
+            role_id = role["Fn::GetAtt"][0]
+            if created_by.get((path, role_id)) == module:
+                roles.add((path, role_id))
+    return roles
+
+
 def scaler_roles(templates: Templates, created_by: CreatedBy) -> set[Holder]:
     """The roles of the Lambda functions the scaler's module created, which it created too."""
-    roles = set()
-    for path, template in templates.items():
-        for logical_id, resource in template.get("Resources", {}).items():
-            if resource.get("Type") != "AWS::Lambda::Function" or created_by.get((path, logical_id)) != SCALER_MODULE:
-                continue
-            role = resource.get("Properties", {}).get("Role")
-            if isinstance(role, dict) and "Fn::GetAtt" in role:
-                role_id = role["Fn::GetAtt"][0]
-                if created_by.get((path, role_id)) == SCALER_MODULE:
-                    roles.add((path, role_id))
-    return roles
+    return function_roles(templates, created_by, SCALER_MODULE)
 
 
 def second_writers(templates: Templates, created_by: CreatedBy) -> list[Holder]:
     """Whoever may set a group's capacity and is not the scaler's role."""
-    allowed = scaler_roles(templates, created_by)
-    return sorted(set(writers(templates)) - allowed)
+    allowed_roles = scaler_roles(templates, created_by)
+    return sorted(set(writers(templates)) - allowed_roles)
 
 
 def test_only_the_scaler_may_set_a_group_s_capacity(templates: Templates, created_by: CreatedBy) -> None:
@@ -264,3 +439,476 @@ def test_reading_a_group_or_suspending_its_processes_is_not_writing_its_capacity
     other = {"Policies": [{"PolicyDocument": policy}, {"PolicyDocument": denied}], "ManagedPolicyArns": [basic]}
     templates, created_by = scaler_template(("Other", {"Type": "AWS::IAM::Role", "Properties": other}))
     assert second_writers(templates, created_by) == []
+
+
+# --- The hosts' three single writers ---------------------------------------------------------------
+
+# A mark stands for a reference to one resource of the app: a character no ARN holds.
+FIRST_MARK = 0xF0000
+# A value the test cannot read: any string, colons included. A `*` written in a full ARN stays
+# within its segment (IAM matches the first five segments one by one), as does a pseudo parameter
+# of `SEGMENTS`.
+ANY = "\x00"
+SEGMENTS = frozenset({"AWS::Partition", "AWS::Region", "AWS::AccountId", "AWS::URLSuffix"})
+# Beyond so many readings of one entry, the entry counts as a value the test cannot read.
+MOST_READINGS = 64
+
+
+@dataclass(frozen=True)
+class Target:
+    """What a resource may name: a pattern of its ARNs, and the one resource of the app among those
+    of its type that its wildcards may stand for (none for an instance: a host is no resource of
+    the app)."""
+
+    pattern: str
+    kind: str
+    resources: frozenset[Holder] = frozenset()
+
+
+INSTANCE = Target("arn:*:ec2:*:*:instance/*", "AWS::EC2::Instance")
+
+
+def keys_logical_id() -> str:
+    """The logical ID of the access stack's table `Keys` (`rhi.access.tables`), as recorded."""
+    recorded = json.loads(STATEFUL_LOGICAL_IDS.read_text(encoding="utf-8"))["Rhi-Access"]
+    (logical_id,) = [i for i in recorded if i.startswith("TablesKeys")]
+    return logical_id
+
+
+@dataclass
+class App:
+    templates: Templates
+    created_by: CreatedBy
+
+    @cached_property
+    def marks(self) -> dict[Holder, str]:
+        resources = [(p, i) for p, t in self.templates.items() for i in t.get("Resources", {})]
+        return {resource: chr(FIRST_MARK + n) for n, resource in enumerate(resources)}
+
+    @cached_property
+    def statements(self) -> list[tuple[Holder, str, Any]]:
+        return list(held(self.templates))
+
+    def kind(self, resource: Holder) -> str:
+        return self.templates[resource[0]]["Resources"][resource[1]].get("Type", "")
+
+    def roles(self) -> dict[str, Holder]:
+        """The role of each of the hosts' modules that created exactly one function."""
+        found = {}
+        for module in HOSTS_MODULES:
+            roles = function_roles(self.templates, self.created_by, module)
+            if len(functions(self.templates, self.created_by, module)) == 1 and len(roles) == 1:
+                found[module] = roles.pop()
+        return found
+
+    def launch_templates(self) -> list[Holder]:
+        """The hosts' launch templates: those named `HOSTS_LAUNCH_TEMPLATE`."""
+        return [
+            (path, logical_id)
+            for path, template in self.templates.items()
+            for logical_id, resource in template.get("Resources", {}).items()
+            if resource.get("Type") == "AWS::EC2::LaunchTemplate"
+            and resource.get("Properties", {}).get("LaunchTemplateName") == HOSTS_LAUNCH_TEMPLATE
+        ]
+
+    def keys_tables(self) -> list[Holder]:
+        """The access stack's table `Keys`, under the logical ID `stateful_logical_ids.json` records."""
+        logical_id = keys_logical_id()
+        return [
+            (path, logical_id)
+            for path, template in self.templates.items()
+            if template.get("Resources", {}).get(logical_id, {}).get("Type") == "AWS::DynamoDB::Table"
+        ]
+
+    def launch_template_tags(self) -> set[str]:
+        """The tag keys the hosts' launch template carries."""
+        return {
+            tag.get("Key", "")
+            for path, logical_id in self.launch_templates()
+            for spec in self.templates[path]["Resources"][logical_id]["Properties"].get("TagSpecifications", [])
+            if spec.get("ResourceType") == "launch-template"
+            for tag in spec.get("Tags", [])
+        }
+
+    # Reading a resource.
+
+    def reference(self, path: str, logical_id: Any) -> list[str]:
+        resources = self.templates[path].get("Resources", {})
+        if logical_id in SEGMENTS:
+            return ["*"]
+        if not isinstance(logical_id, str) or logical_id not in resources:
+            return [ANY]  # Another pseudo parameter, or a parameter of the template.
+        if self.kind((path, logical_id)).startswith(("Custom::", "AWS::CloudFormation::")):
+            return [ANY]  # What a custom resource or a nested stack gives, the test cannot read.
+        return [ANY + self.marks[path, logical_id]]
+
+    def outputs(self, name: Any, *, exported: bool) -> list[tuple[str, Any]]:
+        return [
+            (path, output.get("Value"))
+            for path, template in self.templates.items()
+            for output_name, output in template.get("Outputs", {}).items()
+            if (output.get("Export", {}).get("Name") if exported else output_name) == name
+        ]
+
+    def read(self, path: str, value: Any, depth: int = 0) -> list[str]:
+        """The patterns an entry of `Resource` may be, one for each way the test reads it."""
+        if depth > 8:
+            return [ANY]
+        if isinstance(value, str):
+            return [re.sub(r"\$\{[^}]*\}", ANY, value).lower()]  # A policy variable.
+        if not isinstance(value, dict) or len(value) != 1:
+            return [ANY]
+        ((function, argument),) = value.items()
+        if function == "Ref":
+            return self.reference(path, argument)
+        if function == "Fn::GetAtt":
+            parts = argument.split(".", 1) if isinstance(argument, str) else as_list(argument)
+            return self.reference(path, parts[0])
+        if function == "Fn::Join" and isinstance(argument, list) and len(argument) == 2:
+            separator, parts = argument
+            if isinstance(separator, str) and isinstance(parts, list):
+                return self.joined([self.read(path, part, depth + 1) for part in parts], separator.lower())
+        if function == "Fn::Sub":
+            text, variables = (argument + [{}])[:2] if isinstance(argument, list) else (argument, {})
+            if isinstance(text, str) and isinstance(variables, dict):
+                return self.substituted(path, text, variables, depth)
+        if function == "Fn::ImportValue":
+            sources = self.outputs(argument, exported=True)
+        elif function == "Fn::GetStackOutput" and isinstance(argument, dict):
+            sources = self.outputs(argument.get("OutputName"), exported=False)
+        else:
+            return [ANY]
+        readings = [pattern for source, found in sources for pattern in self.read(source, found, depth + 1)]
+        return readings or [ANY]
+
+    def joined(self, parts: list[list[str]], separator: str = "") -> list[str]:
+        readings = sorted({separator.join(choice) for choice in product(*parts)})
+        return readings if len(readings) <= MOST_READINGS else [ANY]
+
+    def substituted(self, path: str, text: str, variables: dict[str, Any], depth: int) -> list[str]:
+        parts: list[list[str]] = []
+        for n, piece in enumerate(re.split(r"\$\{([^}]*)\}", text)):
+            if n % 2 == 0:
+                parts.append([piece.lower()])
+            elif piece.startswith("!"):
+                parts.append([("${" + piece[1:] + "}").lower()])
+            elif piece in variables:
+                parts.append(self.read(path, variables[piece], depth + 1))
+            else:
+                parts.append(self.reference(path, piece.split(".", 1)[0]))
+        return self.joined(parts)
+
+    def names(self, path: str, statement: Any, target: Target) -> bool:
+        """Whether a statement's resources may name one of the target's."""
+        if not isinstance(statement, dict) or "NotResource" in statement or "Resource" not in statement:
+            return True
+        others = {
+            mark
+            for resource, mark in self.marks.items()
+            if self.kind(resource) == target.kind and resource not in target.resources
+        }
+        return any(
+            overlaps(pattern, target.pattern, others)
+            for entry in as_list(statement["Resource"])
+            for pattern in self.read(path, entry)
+        )
+
+    # The rules: each gives its offenders, and none when the app keeps it.
+
+    def crowded(self) -> list[str]:
+        """The hosts' modules that created more than one function."""
+        return [module for module in HOSTS_MODULES if len(functions(self.templates, self.created_by, module)) > 1]
+
+    def second_launchers(self) -> list[Holder]:
+        """Whoever may launch a host and is not the hosts API's role."""
+        target = Target(
+            "arn:*:ec2:*:*:launch-template/*", "AWS::EC2::LaunchTemplate", frozenset(self.launch_templates())
+        )
+        carried = self.launch_template_tags()
+        launchers = {
+            who
+            for who, path, statement in self.statements
+            if allowed(statement, [RUN])
+            and not requires_another_tag(statement, carried)
+            and self.names(path, statement, target)
+        }
+        return sorted(launchers - {self.roles().get(HOSTS_API)})
+
+    def terminators(self) -> list[Holder]:
+        """Whoever but the sweeper's role may terminate a host, and the sweeper's role when it may
+        terminate an instance without the tag `HOST_TAG`."""
+        sweeper = self.roles().get(SWEEPER)
+        return sorted(
+            {
+                who
+                for who, path, statement in self.statements
+                if allowed(statement, [TERMINATE])
+                and self.names(path, statement, INSTANCE)
+                and (
+                    HOST_TAG not in required_tags(statement)
+                    if who == sweeper
+                    else not requires_another_tag(statement, HOST_TAG_KEYS)
+                )
+            }
+        )
+
+    def keys_writers(self) -> list[Holder]:
+        """Whoever a hosts' module created, or the test cannot identify, that may write an item of
+        the keys table and is not the host issuer's role."""
+        target = Target("arn:*:dynamodb:*:*:table/*", "AWS::DynamoDB::Table", frozenset(self.keys_tables()))
+        return sorted(
+            {
+                who
+                for who, path, statement in self.statements
+                if (who == UNREADABLE or self.created_by.get(who, "").startswith(HOSTS_PREFIX))
+                and allowed(statement, ITEM_WRITE_ACTIONS)
+                and self.names(path, statement, target)
+            }
+            - {self.roles().get(HOST_ISSUER)}
+        )
+
+    def forbidden(self) -> list[tuple[str, str]]:
+        """Each hosts' role's module, with each action of its `MAY_NOT` that the role may call."""
+        found = set()
+        for module, role in self.roles().items():
+            for who, _, statement in self.statements:
+                if who == role:
+                    found |= {
+                        (module, action)
+                        for action in allowed(statement, MAY_NOT[module])
+                        if not (module == HOSTS_API and action == CREATE_TAGS and in_a_launch(statement))
+                    }
+        return sorted(found)
+
+
+def overlaps(pattern: str, target: str, others: set[str]) -> bool:
+    """Whether some ARN matches both a resource's pattern and a target's.
+
+    In the pattern, `*` and `?` are IAM's wildcards, `ANY` any string, and a mark the resource it
+    stands for. In a pattern of a full ARN (five colons), a wildcard written out stays within its
+    segment; in a shorter one, such as `*`, it may hold a colon. In the target, `*` holds neither a
+    colon (no part of a target's ARN that it stands for has one) nor one of `others`.
+    """
+    crossing = pattern.count(":") < 5
+    seen = set()
+    stack = [(0, 0)]
+    while stack:
+        i, j = stack.pop()
+        if (i, j) in seen:
+            continue
+        seen.add((i, j))
+        if i == len(pattern) and j == len(target):
+            return True
+        p = pattern[i] if i < len(pattern) else None
+        t = target[j] if j < len(target) else None
+        if p in ("*", ANY):
+            stack.append((i + 1, j))
+        if t == "*":
+            stack.append((i, j + 1))
+        if p is None or t is None:
+            continue
+        # One character, taken from both.
+        wildcard = p in ("*", "?", ANY)
+        if wildcard and t == "*":
+            fits = True
+        elif wildcard:
+            fits = t != ":" or crossing or p == ANY
+        elif t == "*":
+            fits = p != ":" and p not in others
+        else:
+            fits = p == t
+        if fits:
+            stack.append((i if p in ("*", ANY) else i + 1, j if t == "*" else j + 1))
+    return False
+
+
+def test_only_the_hosts_api_may_launch_a_host_and_only_the_sweeper_terminate_one(
+    templates: Templates, created_by: CreatedBy
+) -> None:
+    app = App(templates, created_by)
+    assert app.launch_templates(), f"the app has no launch template named {HOSTS_LAUNCH_TEMPLATE}"
+    assert app.crowded() == []
+    assert app.second_launchers() == []
+    assert app.terminators() == []
+
+
+def test_of_the_hosts_roles_only_the_host_issuer_may_write_the_keys_table(
+    templates: Templates, created_by: CreatedBy
+) -> None:
+    app = App(templates, created_by)
+    assert app.keys_tables(), "the app has no keys table"
+    assert app.keys_writers() == []
+
+
+def test_no_hosts_role_may_do_what_section_8_4_denies_it(templates: Templates, created_by: CreatedBy) -> None:
+    assert App(templates, created_by).forbidden() == []
+
+
+# Templates built in the test: the hosts' launch template and the three functions, each with its
+# role and a policy that grants what the role is for; and the access stack's keys table, exported
+# and published as an output.
+HOSTS = "Hosts.template.json"
+ACCESS = "Access.template.json"
+KEYS_EXPORT = "Rhi-Access:KeysArn"
+KEYS_OUTPUT = "KeysArn"
+ROLES = {"Api": HOSTS_API, "Sweeper": SWEEPER, "Issuer": HOST_ISSUER}
+
+
+def arn(service: str, resource: str) -> dict[str, Any]:
+    parts = ["arn:", {"Ref": "AWS::Partition"}, f":{service}:", {"Ref": "AWS::Region"}, ":", {"Ref": "AWS::AccountId"}]
+    return {"Fn::Join": ["", [*parts, f":{resource}"]]}
+
+
+def grant(action: Any, resource: Any = "*", condition: dict[str, Any] | None = None, key: str = "Action") -> Any:
+    return {"Effect": "Allow", key: action, "Resource": resource} | ({"Condition": condition} if condition else {})
+
+
+def role(*granted: Any, managed: Any = None) -> dict[str, Any]:
+    properties: dict[str, Any] = {"Policies": [{"PolicyDocument": {"Statement": list(granted)}}]}
+    return {"Type": "AWS::IAM::Role", "Properties": properties | ({"ManagedPolicyArns": managed} if managed else {})}
+
+
+LAUNCH = grant(RUN, [{"Fn::Join": ["", [arn("ec2", "launch-template/"), {"Ref": "LaunchTemplate"}]]}])
+SWEEP = grant(TERMINATE, arn("ec2", "instance/*"), {"StringEquals": {f"aws:ResourceTag/{HOST_TAG}": "true"}})
+ISSUE = grant("dynamodb:PutItem", {"Fn::ImportValue": KEYS_EXPORT})
+
+
+def hosts_app(
+    *others: tuple[str, str, dict[str, Any]], granted: dict[str, list[Any]] | None = None, without: str = ""
+) -> App:
+    """The two templates, with `granted` added to the named roles' policies, the resources of
+    `others` (logical ID, module, resource) in the hosts' template, and the function `without` left out."""
+    keys = keys_logical_id()
+    value = {"Fn::GetAtt": [keys, "Arn"]}
+    access = {
+        "Resources": {keys: {"Type": "AWS::DynamoDB::Table"}, "Roster": {"Type": "AWS::DynamoDB::Table"}},
+        "Outputs": {"Exported": {"Value": value, "Export": {"Name": KEYS_EXPORT}}, KEYS_OUTPUT: {"Value": value}},
+    }
+    created_by = {(ACCESS, logical_id): "access_tables" for logical_id in access["Resources"]}
+    resources: dict[str, Any] = {
+        "LaunchTemplate": {
+            "Type": "AWS::EC2::LaunchTemplate",
+            "Properties": {"LaunchTemplateName": HOSTS_LAUNCH_TEMPLATE},
+        }
+    }
+    created_by[HOSTS, "LaunchTemplate"] = "hosts_launch_template"
+    for name, module in ROLES.items():
+        statement = {"Api": LAUNCH, "Sweeper": SWEEP, "Issuer": ISSUE}[name]
+        document = {"Statement": [statement, *(granted or {}).get(name, [])]}
+        resources[f"{name}Role"] = {"Type": "AWS::IAM::Role", "Properties": {}}
+        resources[f"{name}Policy"] = {
+            "Type": "AWS::IAM::Policy",
+            "Properties": {"PolicyDocument": document, "Roles": [{"Ref": f"{name}Role"}]},
+        }
+        if name != without:
+            resources[f"{name}Function"] = {
+                "Type": "AWS::Lambda::Function",
+                "Properties": {"Role": {"Fn::GetAtt": [f"{name}Role", "Arn"]}},
+            }
+        created_by |= {(HOSTS, f"{name}{kind}"): module for kind in ("Role", "Policy", "Function")}
+    for logical_id, module, resource in others:
+        resources[logical_id] = resource
+        created_by[HOSTS, logical_id] = module
+    return App({ACCESS: access, HOSTS: {"Resources": resources}}, created_by)
+
+
+def other(*granted: Any, module: str = "pools_group", managed: Any = None) -> tuple[str, str, dict[str, Any]]:
+    return "Other", module, role(*granted, managed=managed)
+
+
+def test_detects_a_second_launcher_or_terminator_of_hosts() -> None:
+    alone = hosts_app()
+    assert (alone.crowded(), alone.second_launchers(), alone.terminators()) == ([], [], [])
+    other_role = [(HOSTS, "Other")]
+
+    hosts_template_by_reference = [
+        {"Fn::Join": ["", [arn("ec2", "launch-template/"), {"Ref": "LaunchTemplate"}]]},
+        {"Fn::Sub": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${LaunchTemplate}"},
+    ]
+    for resource in ["*", arn("ec2", "launch-template/*"), "arn:aws:ec2:*:*:launch-template/lt-0a*",
+                     {"Fn::Select": [0, ["a"]]}, *hosts_template_by_reference]:  # fmt: skip
+        assert hosts_app(other(grant(RUN, resource))).second_launchers() == other_role, resource
+    assert hosts_app(other(grant("EC2:Run*", "*"))).second_launchers() == other_role
+    assert hosts_app(other(grant("s3:*", "*", key="NotAction"))).second_launchers() == other_role
+
+    # A managed policy of AWS that the test cannot read grants everything: it launches and terminates.
+    full = hosts_app(other(managed=["arn:aws:iam::aws:policy/AmazonEC2FullAccess"]))
+    assert (full.second_launchers(), full.terminators()) == (other_role, other_role)
+
+    # A second function of the hosts API's module: the module has no role here, so its launch is a second.
+    sharing = {"Type": "AWS::Lambda::Function", "Properties": {"Role": {"Fn::GetAtt": ["ApiRole", "Arn"]}}}
+    second = hosts_app(("SecondFunction", HOSTS_API, sharing))
+    assert (second.crowded(), second.second_launchers()) == ([HOSTS_API], [(HOSTS, "ApiRole")])
+    # So is a role of the three's modules whose function does not exist (yet).
+    assert hosts_app(without="Api").second_launchers() == [(HOSTS, "ApiRole")]
+    assert hosts_app(without="Sweeper").terminators() == [(HOSTS, "SweeperRole")]
+
+    for terminate in [
+        grant(TERMINATE),
+        grant("s3:*", key="NotAction"),
+        grant(TERMINATE, "arn:aws:ec2:eu-west-1:*:instance/i-0*"),
+        grant(TERMINATE, arn("ec2", "instance/*"), {"StringEquals": {"aws:ResourceTag/rhi-seat": "x"}}),
+        grant(TERMINATE, "*", {"StringNotEquals": {"aws:ResourceTag/rhi-promotion": "canary"}}),
+        grant(TERMINATE, "*", {"StringEqualsIfExists": {"aws:ResourceTag/rhi-promotion": "canary"}}),
+        grant(TERMINATE, "*", {"ForAnyValue:StringEquals": {"aws:ResourceTag/rhi-promotion": "canary"}}),
+    ]:
+        assert hosts_app(other(terminate)).terminators() == other_role, terminate
+    for untagged in (grant(TERMINATE), grant(TERMINATE, "*", {"StringEquals": {"aws:ResourceTag/rhi-seat": "x"}})):
+        assert hosts_app(granted={"Sweeper": [untagged]}).terminators() == [(HOSTS, "SweeperRole")]
+
+    # What the promotion job and the image's execution role hold names no host.
+    engine = {
+        "Null": {"aws:ResourceTag/rhi-engine": "false"},
+        "StringNotEquals": {"aws:ResourceTag/rhi-engine": "mock"},
+    }
+    pool_template = ("PoolTemplate", "pools_group", {"Type": "AWS::EC2::LaunchTemplate", "Properties": {}})
+    passing = [
+        other(grant(RUN, arn("ec2", "launch-template/*"), engine)),
+        other(grant(RUN, [arn("ec2", "instance/*"), arn("ec2", "subnet/*")])),
+        other(grant(RUN, {"Fn::Join": ["", [arn("ec2", "launch-template/"), {"Ref": "PoolTemplate"}]]})),
+        other(grant(TERMINATE, arn("ec2", "instance/*"), {"StringEquals": {"aws:ResourceTag/rhi-promotion": "x"}})),
+        other(grant(TERMINATE, arn("ec2", "instance/*"), {"StringEquals": {"ec2:ResourceTag/CreatedBy": "x"}})),
+        other(grant(TERMINATE, arn("ec2", "instance/*"), {"StringEquals": {"aws:ResourceTag/CreatedBy": "x"}})),
+        other(grant(TERMINATE, arn("ec2", "volume/*"))),
+    ]
+    for case in passing:
+        app = hosts_app(case, pool_template)
+        assert (app.second_launchers(), app.terminators()) == ([], []), case
+
+
+def test_detects_a_writer_of_the_keys_table_among_the_hosts_roles() -> None:
+    by_import = {"Fn::ImportValue": KEYS_EXPORT}
+    by_output = {"Fn::GetStackOutput": {"StackName": "Rhi-Access", "OutputName": KEYS_OUTPUT}}
+    every_table = arn("dynamodb", "table/*")
+    assert hosts_app().keys_writers() == []
+
+    for resource in (by_import, by_output, every_table, {"Fn::ImportValue": "Rhi-Access:Unknown"}):
+        write = grant(["dynamodb:GetItem", "dynamodb:PutItem"], resource)
+        for name in ("Api", "Sweeper"):
+            assert hosts_app(granted={name: [write]}).keys_writers() == [(HOSTS, f"{name}Role")], (name, resource)
+        assert hosts_app(other(write, module="hosts_connect")).keys_writers() == [(HOSTS, "Other")], resource
+        assert hosts_app(granted={"Issuer": [write]}).keys_writers() == []
+        assert hosts_app(other(write, module="access_issuer")).keys_writers() == []
+
+    own_table = ("HostsTable", "hosts_table", {"Type": "AWS::DynamoDB::Table"})
+    own = grant("dynamodb:PutItem", [{"Fn::GetAtt": ["HostsTable", "Arn"]}, {"Ref": "HostsTable"}])
+    assert hosts_app(own_table, granted={"Api": [own]}).keys_writers() == []
+    reads = grant("dynamodb:GetItem", by_import)
+    assert hosts_app(own_table, granted={"Sweeper": [reads, own]}).keys_writers() == []
+
+
+def test_detects_what_each_hosts_role_may_not_do() -> None:
+    names = {module: name for name, module in ROLES.items()}
+    assert hosts_app().forbidden() == []
+    for module, actions in MAY_NOT.items():
+        for action in actions:
+            app = hosts_app(granted={names[module]: [grant(action)]})
+            assert app.forbidden() == [(module, action)]
+    not_action = grant(["ec2:*", "ssm:SendCommand"], key="NotAction")
+    assert hosts_app(granted={"Sweeper": [not_action]}).forbidden() == [(SWEEPER, "ssm:StartSession")]
+
+    in_launch = grant(CREATE_TAGS, arn("ec2", "instance/*"), {"StringEquals": {"ec2:CreateAction": "RunInstances"}})
+    assert hosts_app(granted={"Api": [in_launch]}).forbidden() == []
+    for outside in ({"StringEquals": {"ec2:CreateAction": ["RunInstances", "CreateImage"]}},
+                    {"StringEqualsIfExists": {"ec2:CreateAction": "RunInstances"}}):  # fmt: skip
+        assert hosts_app(granted={"Api": [grant(CREATE_TAGS, "*", outside)]}).forbidden() == [(HOSTS_API, CREATE_TAGS)]
