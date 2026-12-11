@@ -531,11 +531,77 @@ def test_a_write_that_fails_takes_nothing_from_what_another_program_saved_meanwh
     assert [*path.parent.iterdir()] == [path]
 
 
+def test_a_file_saved_while_its_copy_is_given_its_mode_keeps_the_name(
+    student: Path, gateway: Gateway, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No write reaches the file, so its copy is to take its name, with the file's mode. Another program saves the
+    file while the copy is given that mode: what it saved stays, whole, and the copy goes."""
+    path = student / FILES["pi"]
+    assert run(capsys, "on", "pi")[0] == 0
+    path.chmod(0o640)
+    file, saved = path.stat(), json.dumps({"providers": {"theirs": OTHER}}).encode()
+
+    def faulty_write(fd: int, data: Any, offset: int) -> int:
+        if os.path.samestat(os.fstat(fd), file):
+            raise OSError(errno.EIO, "no write reaches this file")
+        return write(fd, data, offset)
+
+    def saving(name: Any, mode: int) -> None:
+        chmod(name, mode)
+        if Path(name) != path and path.read_bytes() != saved:
+            new = path.with_name("the editor's")
+            new.write_bytes(saved)
+            new.replace(path)
+
+    write, chmod = os.pwrite, os.chmod
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "pwrite", faulty_write)
+        patch.setattr(os, "chmod", saving)
+        assert str(path) in refused(run(capsys, "off", "pi"))
+
+    assert path.read_bytes() == saved
+    assert [*path.parent.iterdir()] == [path]
+
+
+def test_off_takes_the_entry_out_of_a_file_another_program_saved_while_it_read_one_that_held_none(
+    student: Path, gateway: Gateway, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An `off` that says nothing has read the file the harness reads: one saved with the course's provider while
+    the command read a file with none is the one it takes the provider out of."""
+    path, file = student / FILES["pi"], (student / FILES["pi"]).stat()
+    saved = json.dumps({"providers": {"rhi": harness.pi_entry(ENDPOINT), "theirs": OTHER}}).encode()
+
+    def reading(fd: int, length: int) -> bytes:
+        if path.read_bytes() != saved and os.path.samestat(os.fstat(fd), file):
+            new = path.with_name("the editor's")
+            new.write_bytes(saved)
+            new.replace(path)
+        return read(fd, length)
+
+    read = os.read
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "read", reading)
+        assert run(capsys, "off", "pi") == (0, f"Wrote {path}\n", "")
+
+    assert held(student, "pi") == {"providers": {"theirs": OTHER}}
+    assert [*path.parent.iterdir()] == [path]
+
+
+@pytest.mark.parametrize("kept", ["as a file", "as a link"])
 @pytest.mark.parametrize("state", STATES)
 def test_a_command_that_says_it_wrote_has_written_the_file_another_program_saved_meanwhile(
-    state: str, student: Path, gateway: Gateway, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    state: str,
+    kept: str,
+    student: Path,
+    gateway: Gateway,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """The file the harness reads is the one at its name: where that was a link, the program's save put a file in
+    the link's place, and that file is the one written."""
     path = student / FILES["pi"]
+    if kept == "as a link":
+        path.symlink_to(path.rename(student / "models.json"))
     if state == "off":
         assert run(capsys, "on", "pi")[0] == 0
 

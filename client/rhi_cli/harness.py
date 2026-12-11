@@ -99,10 +99,15 @@ alone, and goes if it cannot be written.
 putting a new one in its place: the name is then that program's file, and the one the command holds
 is nobody's. So the command looks at the name again (`_named`) before it undoes a write, and takes
 nothing away from a name that is no longer its file's: what the other program saved stays, whole.
-It looks once more after a write that ended: if the name went meanwhile, the command starts again
-on the file that has it, and says so in a `HarnessError` when `WAIT` seconds have gone. A command
-that says it wrote a file has written the one the harness reads. No name can be held between a look
-and the step after it: a save that lands in that instant is the one case left to the other program.
+The look is the last thing before the spare takes the name: the spare is given the file's owner,
+access list and mode first. The command looks once more when it is done with a file, one it wrote
+or one it found with nothing to change: if the name went meanwhile, it starts again on the file that
+has it, and says so in a `HarnessError` when `WAIT` seconds have gone. So a command that says it
+wrote a file has written the one the harness reads, and an `off` that says nothing has read it. The
+name is the one the harness opens, and where it is a link, the file the link leads to as well: a
+link that another program replaced with a file is a name that went. No name can be held between a
+look and the step after it: a save that lands in that instant is the one case left to the other
+program.
 """
 
 from __future__ import annotations
@@ -294,24 +299,25 @@ def _like(fd: int, spare: Path) -> None:
         os.chmod(spare, stat.S_IMODE(status.st_mode))
 
 
-def _named(fd: int, target: Path) -> bool:
-    """Whether that name is still the open file's: a program that saves a file by putting a new one in its place
-    takes the name away, and what the name then holds is that program's."""
+def _named(fd: int, *names: Path) -> bool:
+    """Whether each of those names is still the open file's: a program that saves a file by putting a new one in its
+    place takes the name away, and what the name then holds is that program's."""
     try:
-        return os.path.samestat(os.fstat(fd), os.stat(target))
+        return all(os.path.samestat(os.fstat(fd), os.stat(name)) for name in names)
     except OSError:
         return False
 
 
-def _put_back(fd: int, target: Path, held: bytes, spare: Path | None, new: bool) -> str:
+def _put_back(fd: int, path: Path, target: Path, held: bytes, spare: Path | None, new: bool) -> str:
     """After a write that stopped: make the file hold what it held again, and say what is left of it.
 
     Nothing is taken from a name that is no longer the file's: what another program saved there meanwhile stays.
+    The name is looked at last, with nothing between the look and the step that takes it.
     """
     if new:
         # The command made the file, and it held nothing.
         with contextlib.suppress(OSError):
-            if _named(fd, target):
+            if _named(fd, path, target):
                 target.unlink()
         return LEFT
     if spare is None:
@@ -319,13 +325,15 @@ def _put_back(fd: int, target: Path, held: bytes, spare: Path | None, new: bool)
     try:
         _fill(fd, held)
     except OSError:
-        if _named(fd, target):
+        if _named(fd, path, target):
+            _like(fd, spare)
             try:
-                _like(fd, spare)
-                os.replace(spare, target)
+                # A file saved while the spare was made like this one has the name by now, and keeps it.
+                if _named(fd, path, target):
+                    os.replace(spare, target)
+                    return LEFT
             except OSError:
                 return f"what it held is in {spare}"
-            return LEFT
     with contextlib.suppress(OSError):
         spare.unlink()
     return LEFT
@@ -374,9 +382,9 @@ def _change(path: Path, edit: Edit) -> Path | None:
     One command at a time: the file is locked from before it is read until what is written is on the disk.
     The path when the file was written, None when `edit` gave None and it was not.
     """
-    target = Path(os.path.realpath(path))  # where a link puts the file
     until = time.monotonic() + WAIT
     while True:
+        target = Path(os.path.realpath(path))  # where a link puts the file
         opened = _open(path, target, edit)
         if opened is None:
             return None
@@ -384,10 +392,7 @@ def _change(path: Path, edit: Edit) -> Path | None:
         try:
             try:
                 _lock(fd, until)
-                try:
-                    named = os.path.samestat(os.fstat(fd), os.stat(target))
-                except FileNotFoundError:
-                    named = False
+                named = _named(fd, path, target)
                 if not named and time.monotonic() < until:
                     continue  # the name went to another file while this one was waited for
                 if not named or not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -403,24 +408,27 @@ def _change(path: Path, edit: Edit) -> Path | None:
             try:
                 edited = edit(text)
                 if edited is None:
-                    _put_back(fd, target, held, None, new)
-                    return None
-                content = edited.encode("utf-8")
-                if not new:
-                    # What the file holds is whole in a spare beside it before a byte of it is written over.
-                    spare = _spare(target, held)
-                _fill(fd, content)
+                    _put_back(fd, path, target, held, None, new)
+                    if new:
+                        return None
+                else:
+                    content = edited.encode("utf-8")
+                    if not new:
+                        # What the file holds is whole in a spare beside it before a byte of it is written over.
+                        spare = _spare(target, held)
+                    _fill(fd, content)
             except BaseException as error:
-                left = _put_back(fd, target, held, spare, new)
+                left = _put_back(fd, path, target, held, spare, new)
                 if isinstance(error, (OSError, UnicodeEncodeError)):
                     raise HarnessError(f"{path} cannot be written: {left}.") from error
                 raise
             if spare is not None:
                 with contextlib.suppress(OSError):
                     spare.unlink()
-            if _named(fd, target):
-                return path
-            # Another program put a file of its own in this one's place while it was written: that one is edited.
+            if _named(fd, path, target):
+                return None if edited is None else path
+            # Another program put a file of its own in this one's place meanwhile, while it was read or written:
+            # that one is the file the harness reads, and it is edited, or found to need nothing.
             if time.monotonic() >= until:
                 raise HarnessError(f"{path} is saved by another program again and again: {LEFT}.")
         finally:
