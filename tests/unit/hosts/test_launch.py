@@ -372,6 +372,28 @@ def test_a_repeat_is_seen_when_a_launch_commits_during_the_read(table: Any) -> N
     assert vcpus_in_use(table) == 4
 
 
+def test_a_repeat_is_seen_when_its_launch_fills_the_class_after_the_read(table: Any) -> None:
+    set_class(table, vcpus=SETTINGS.max_vcpus - 2)
+    launch_id = secrets.token_hex(16)
+    landed: list[Begun] = []
+    after_it: list[dict[str, Any]] = []
+
+    def query(**query: Any) -> dict[str, Any]:
+        answer = table.query(**query)
+        if not landed:
+            # The same launch lands once the student's partition is read, before the class record is.
+            landed.append(launch(table, launch_id=launch_id, name="web"))
+            after_it.extend(items(table))
+        return answer
+
+    interleaved = SimpleNamespace(name=table.name, query=query, get_item=table.get_item, meta=table.meta)
+
+    repeated = launch(interleaved, launch_id=launch_id, name="web")
+
+    assert repeated == Begun(landed[0].row, repeat=True)
+    assert items(table) == after_it
+
+
 def test_an_older_request_counts_a_launch_that_landed_after_it(table: Any) -> None:
     set_class(table)
     for at in range(NOW - 5, NOW):

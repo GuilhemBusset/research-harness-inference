@@ -8,7 +8,9 @@ from EC2 lags. `begin` makes the first two steps of a launch, each of which can 
 1. One consistent query reads the student's rows and record. A row with the request's launch ID
    makes the request a repeat: its row is returned, and nothing is written or charged twice.
 2. Otherwise the rules are applied to that read, to a consistent read of the class record and, at a
-   student's first launch, to a consistent read of every seat. A refusal writes nothing. A launch
+   student's first launch, to a consistent read of every seat. A refusal writes nothing, and stands
+   only if the student's partition, read again after those reads, holds no row with the request's
+   launch ID: the same launch landing in between is a repeat, not a refusal. A launch
    that passes is one `TransactWriteItems` over at most four items, whose conditions hold the same
    rules against a write that landed in between:
 
@@ -174,6 +176,11 @@ def _student(table: Any, github_id: int) -> _Student:
         if "LastEvaluatedKey" not in answer:
             return _Student(tuple(rows), record)
         query["ExclusiveStartKey"] = answer["LastEvaluatedKey"]
+
+
+def _repeated(student: _Student, launch_id: str) -> HostRow | None:
+    """The student's row with the launch ID, if the request repeats a launch already begun."""
+    return next((row for row in student.rows if row.launch_id == launch_id), None)
 
 
 def _class_record(table: Any) -> ClassRecord:
@@ -449,27 +456,36 @@ def begin(
         if attempt:
             _pause(attempt)
         student = _student(table, github_id)
-        repeated = next((row for row in student.rows if row.launch_id == launch_id), None)
+        repeated = _repeated(student, launch_id)
         if repeated is not None:
             return Begun(repeated, repeat=True)
         if (name is not None and not is_name(name)) or size not in SIZE_NAMES:
             raise HostRefusal(HostCause.REQUEST_REFUSED)
-        plan = _plan(
-            table,
-            student,
-            github_id=github_id,
-            alias=alias,
-            launch_id=launch_id,
-            name=name,
-            size=size,
-            minutes=minutes,
-            generation=generation,
-            seats=seats,
-            zones=zones,
-            settings=settings,
-            expires=expires,
-            now=now,
-        )
+        try:
+            plan = _plan(
+                table,
+                student,
+                github_id=github_id,
+                alias=alias,
+                launch_id=launch_id,
+                name=name,
+                size=size,
+                minutes=minutes,
+                generation=generation,
+                seats=seats,
+                zones=zones,
+                settings=settings,
+                expires=expires,
+                now=now,
+            )
+        except HostRefusal:
+            # The class record and the seats are read after the student's partition: the same
+            # launch may have landed in between and be what a rule now finds broken. A refusal
+            # stands only if the student's partition, read again after them, holds no such row.
+            repeated = _repeated(_student(table, github_id), launch_id)
+            if repeated is not None:
+                return Begun(repeated, repeat=True)
+            raise
         if attempt == ATTEMPTS:
             break
         try:
