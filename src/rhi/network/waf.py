@@ -1,9 +1,19 @@
-"""The web ACL of the public load balancer (system design, section 6.5).
+"""The web ACL of the public load balancer (system design, section 6.5; agent hosts, section 6.5).
 
-Four rules, in this order: the AWS IP reputation list; a rate limit on the issuer, whose routes all
-live under `/auth/` (section 6.4); one on Grafana, under `/grafana/`; and a generous one on every
-request, since a campus shares one address. Each rate limit counts the requests of one source
-address over 5 minutes, and its value is the configuration's `rate_limits` (section 17).
+Five rules, in this order: the AWS IP reputation list; a rate limit on the issuer, whose routes all
+live under `/auth/` (section 6.4); one on Grafana, under `/grafana/`; a generous one on every
+request, since a campus shares one address; and one on the NAT gateway's address. Each rate limit
+counts the requests of one source address over 5 minutes, and its value is the configuration's
+`rate_limits` (section 17).
+
+Every agent host leaves through the NAT gateway's address and reaches the endpoint by its public
+name, so a class's hosts share that address, and the general limit is sized for a campus, not for
+them. The general rule leaves that address out, and the fifth rule gives it a limit of its own,
+which every host shares: one host that floods the endpoint exhausts it for its classmates' hosts,
+not for their laptops. The issuer's and Grafana's rules count it as any other. Both rules read the
+address from one IP set of this stack, so the exclusion and the limit cannot name two addresses.
+The set holds the address as a reference to the NAT gateway's Elastic IP, followed by `/32`, which
+CloudFormation resolves at deployment: the deployed set is the only place the system copies it.
 
 Two things are left out on purpose. No rule group inspects a request's body: the managed
 cross-site-scripting rule blocks real coding prompts (evidence E18). And no rule samples requests:
@@ -57,17 +67,30 @@ def _visibility(metric_name: str) -> wafv2.CfnWebACL.VisibilityConfigProperty:
     )
 
 
-def _rate_rule(name: str, priority: int, limit: int, path_prefix: str | None) -> wafv2.CfnWebACL.RuleProperty:
-    scope_down = None
-    if path_prefix is not None:
-        scope_down = wafv2.CfnWebACL.StatementProperty(
-            byte_match_statement=wafv2.CfnWebACL.ByteMatchStatementProperty(
-                field_to_match=wafv2.CfnWebACL.FieldToMatchProperty(uri_path={}),
-                positional_constraint="STARTS_WITH",
-                search_string=path_prefix,
-                text_transformations=[wafv2.CfnWebACL.TextTransformationProperty(priority=0, type="NONE")],
-            )
+def _under(path_prefix: str) -> wafv2.CfnWebACL.StatementProperty:
+    # The requests whose path starts with the prefix.
+    return wafv2.CfnWebACL.StatementProperty(
+        byte_match_statement=wafv2.CfnWebACL.ByteMatchStatementProperty(
+            field_to_match=wafv2.CfnWebACL.FieldToMatchProperty(uri_path={}),
+            positional_constraint="STARTS_WITH",
+            search_string=path_prefix,
+            text_transformations=[wafv2.CfnWebACL.TextTransformationProperty(priority=0, type="NONE")],
         )
+    )
+
+
+def _from(ip_set: wafv2.CfnIPSet) -> wafv2.CfnWebACL.StatementProperty:
+    # The requests whose source address is in the set.
+    return wafv2.CfnWebACL.StatementProperty(
+        ip_set_reference_statement=wafv2.CfnWebACL.IPSetReferenceStatementProperty(arn=ip_set.attr_arn)
+    )
+
+
+def _rate_rule(
+    name: str, priority: int, limit: int, scope_down: wafv2.CfnWebACL.StatementProperty
+) -> wafv2.CfnWebACL.RuleProperty:
+    """A rule that blocks a source address above `limit` of the requests `scope_down` selects in
+    the window."""
     return wafv2.CfnWebACL.RuleProperty(
         name=name,
         priority=priority,
@@ -113,7 +136,8 @@ def log_group(scope: Construct) -> logs.LogGroup:
 
 class WebAcl(Construct):
     """The web ACL, as `web_acl`, attached to `load_balancer`, and its logging configuration, as
-    `logging`, to `log_group`."""
+    `logging`, to `log_group`. `nat_address` is the address of the NAT gateway's Elastic IP, as a
+    reference CloudFormation resolves: the IP set, `nat_addresses`, holds it and nothing else."""
 
     def __init__(
         self,
@@ -122,8 +146,16 @@ class WebAcl(Construct):
         *,
         load_balancer: elbv2.IApplicationLoadBalancer,
         rate_limits: RateLimits,
+        nat_address: str,
     ) -> None:
         super().__init__(scope, construct_id)
+        self.nat_addresses = wafv2.CfnIPSet(
+            self,
+            "NatAddresses",
+            scope="REGIONAL",
+            ip_address_version="IPV4",
+            addresses=[cdk.Fn.join("", [nat_address, "/32"])],
+        )
         reputation = wafv2.CfnWebACL.RuleProperty(
             name="ip-reputation",
             priority=0,
@@ -144,9 +176,18 @@ class WebAcl(Construct):
             data_protection_config=_data_protection(),
             rules=[
                 reputation,
-                _rate_rule("issuer-rate", 1, rate_limits.issuer, ISSUER_PREFIX),
-                _rate_rule("grafana-rate", 2, rate_limits.grafana, GRAFANA_PREFIX),
-                _rate_rule("per-address-rate", 3, rate_limits.per_address, None),
+                _rate_rule("issuer-rate", 1, rate_limits.issuer, _under(ISSUER_PREFIX)),
+                _rate_rule("grafana-rate", 2, rate_limits.grafana, _under(GRAFANA_PREFIX)),
+                # Every request but those from the NAT gateway's address, which the next rule counts.
+                _rate_rule(
+                    "per-address-rate",
+                    3,
+                    rate_limits.per_address,
+                    wafv2.CfnWebACL.StatementProperty(
+                        not_statement=wafv2.CfnWebACL.NotStatementProperty(statement=_from(self.nat_addresses))
+                    ),
+                ),
+                _rate_rule("nat-address-rate", 4, rate_limits.nat_address, _from(self.nat_addresses)),
             ],
         )
         wafv2.CfnWebACLAssociation(

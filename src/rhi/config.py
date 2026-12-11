@@ -100,11 +100,14 @@ class ConfigError(Exception):
 @dataclass(frozen=True)
 class RateLimits:
     """The web ACL's rate limits, in requests per 5 minutes per source address (system design,
-    sections 6.5 and 17): every request, the issuer's under `/auth/`, Grafana's under `/grafana/`."""
+    sections 6.5 and 17): every request but those from the NAT gateway's address, the issuer's
+    under `/auth/`, Grafana's under `/grafana/`, and those from the NAT gateway's address, which
+    every agent host leaves through (agent hosts, section 6.5)."""
 
     per_address: int
     issuer: int
     grafana: int
+    nat_address: int
 
 
 @dataclass(frozen=True)
@@ -400,8 +403,8 @@ def _percent(value: object) -> float:
 
 # What WAF accepts as the limit of a rate-based rule.
 RATE_LIMIT_RANGE = range(10, 2_000_000_001)
-# Section 17's rate limits.
-_RATE_LIMIT_DEFAULTS: dict[str, int] = {"per_address": 2000, "issuer": 100, "grafana": 300}
+# Section 17's rate limits, and the NAT gateway's address's (agent hosts, section 17).
+_RATE_LIMIT_DEFAULTS: dict[str, int] = {"per_address": 2000, "issuer": 100, "grafana": 300, "nat_address": 6000}
 
 
 def _rate_limits(value: object) -> RateLimits:
@@ -498,7 +501,8 @@ KEYS: dict[str, Key] = {
     "retry_after_capacity_unavailable_seconds": _WHOLE_NUMBER,
     "retry_after_concurrency_limit_seconds": _WHOLE_NUMBER,
     "rate_limits": Key(
-        "a table whose optional entries per_address, issuer and grafana are whole numbers from 10 to 2000000000",
+        "a table whose optional entries per_address, issuer, grafana and nat_address are whole numbers from 10 to"
+        " 2000000000",
         _rate_limits,
         _table_from_text,
     ),

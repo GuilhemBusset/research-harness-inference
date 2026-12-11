@@ -180,8 +180,9 @@ flowchart LR
    forward: the gateway at priority 10, the issuer at 20, Grafana at 30. Anything else gets a
    fixed 404. The issuer's invoke permission holds only for a load balancer of the same account.
 4. **WAF.** In order: the AWS IP reputation list, a rate limit on `/auth/`, one on `/grafana/`,
-   and a generous per-address one, since a campus shares one address; the values are the
-   configuration's `rate_limits`. No rule inspects bodies, because the managed cross-site
+   a generous per-address one, since a campus shares one address, and one for the NAT gateway's
+   address, which the per-address one leaves out; the values are the configuration's
+   `rate_limits`. No rule inspects bodies, because the managed cross-site
    scripting rule blocks real coding prompts. Request sampling is off and the `authorization` and
    `x-api-key` headers are redacted wherever WAF logs, so no key reaches a sample or a log.
 5. **Internal ALB.** Per pool, four rules, each `POST` with the header `X-Rhi-Pool` and exactly one

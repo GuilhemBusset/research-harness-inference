@@ -573,18 +573,36 @@ def test_the_module_names_the_private_keys() -> None:
 
 
 def test_rate_limits_read_the_defaults_of_section_17_when_left_out(tmp_path: Path) -> None:
-    defaults = config.RateLimits(per_address=2000, issuer=100, grafana=300)
+    defaults = config.RateLimits(per_address=2000, issuer=100, grafana=300, nat_address=6000)
     assert load_text(tmp_path, example_with(rate_limits=None)).rate_limits == defaults
     assert config.load({"RHI_CONFIG": "example"}).rate_limits == defaults
     # Each entry is optional on its own.
     partial = load_text(tmp_path, example_with(rate_limits="{ issuer = 50 }")).rate_limits
-    assert partial == config.RateLimits(per_address=2000, issuer=50, grafana=300)
+    assert partial == config.RateLimits(per_address=2000, issuer=50, grafana=300, nat_address=6000)
     assert load_text(tmp_path, example_with(rate_limits="{}")).rate_limits == defaults
+    # A configuration written before the NAT gateway's address had its limit names three entries.
+    before = load_text(tmp_path, example_with(rate_limits="{ per_address = 5000, issuer = 20, grafana = 150 }"))
+    assert before.rate_limits == config.RateLimits(per_address=5000, issuer=20, grafana=150, nat_address=6000)
+    given = load_text(tmp_path, example_with(rate_limits="{ nat_address = 7000 }")).rate_limits
+    assert given == dataclasses.replace(defaults, nat_address=7000)
+
+
+def test_the_ssm_text_of_the_rate_limits_writes_the_four_entries(tmp_path: Path) -> None:
+    before = load_text(tmp_path, example_with(rate_limits="{ per_address = 5000, issuer = 20, grafana = 150 }"))
+    text = config.ssm_texts(before)[config.SSM_PREFIX + "rate_limits"]
+    assert tomllib.loads(f"value = {text}")["value"] == {
+        "per_address": 5000,
+        "issuer": 20,
+        "grafana": 150,
+        "nat_address": 6000,
+    }
+    assert config.KEYS["rate_limits"].parse(config.KEYS["rate_limits"].from_text(text)) == before.rate_limits
 
 
 @pytest.mark.parametrize(
     "value",
     [f'"{MARK}"', MARK, f"{{ issuer = {MARK}.5 }}", "{ grafana = true }", "{ issuer = 9 }",
+     "{ nat_address = 9 }", "{ nat_address = 2000000001 }",
      f"{{ per_address = 2{MARK}000000 }}", f"{{ surprise{MARK} = 100 }}", f'{{ issuer = "{MARK}" }}'],
 )
 def test_rate_limits_refuse_what_waf_would_not_take(tmp_path: Path, value: str) -> None:
