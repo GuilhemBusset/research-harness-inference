@@ -122,18 +122,21 @@ address that carries a query signature is opened as it is. Like the plugin, the 
 an address whose host the pinned release trusts for the run's region (its `validateStreamUrl`:
 the stream service's label and a region's, in the suffix of the region's partition or
 `amazon.com`; `stream_host_trusted`): for any other, it dials nothing and sends nothing, and the
-case has no answer. Then:
+case has no answer. Those suffixes come from the partition data the pinned SDK ships alone, since
+the plugin's are compiled into it: a model on the machine cannot add a host. Then:
 
 - an opening is a data message from the service on that channel, any binary frame that comes after
   the request: the agent's handshake request is the first the plugin expects, and no handshake
   completes without it;
-- a refusal is the upgrade refused, an HTTP status other than 101, or a close frame from the
-  service before any data message;
+- a refusal is the upgrade refused, a final HTTP status other than 101 (an interim 1xx answer is
+  read past to the final one), or a close frame from the service before any data message, the
+  request sent or not yet: a close that comes before the request goes out is a refusal, and the
+  request is then not sent;
 - anything else within `CHANNEL_SECONDS` seconds, a timeout, a network error, a 101 that is no
   complete WebSocket upgrade (RFC 6455, section 4.1: one accept value, the key's, and no extension
-  or subprotocol the client did not offer), an answer that is no HTTP status line or an interim
-  one, anything the service wrote before the request went out, whether or not it came with the
-  upgrade's answer, a frame cut short or a frame that breaks RFC 6455, section 5 (a length not in
+  or subprotocol the client did not offer), an answer that is no HTTP status line, a data message
+  the service wrote before the request went out, whether or not it came with the upgrade's
+  answer, a frame cut short or a frame that breaks RFC 6455, section 5 (a length not in
   its fewest bytes, a text message that is no UTF-8, a close code no peer may send included), is
   no answer: the case is not tried, and has no row. A frame answers only once all of
   it has arrived, whatever its length, and the bound covers the whole attempt, the name's
@@ -988,9 +991,13 @@ def stream_suffixes(region: str) -> tuple[str, ...]:
     started as the proxy starts it, with no SSM endpoint of its own (its `trustedDnsSuffixes`):
     those of the SSM endpoint the SDK resolves for the region, with and without dual stack, which
     are the suffixes of the region's partition, and `AMAZON_SUFFIX`. A region that no partition
-    names or matches is in the first, as the SDK has it. Read from the SDK's own partition data,
-    on the machine."""
-    partitions = botocore.loaders.create_loader().load_data("partitions")["partitions"]
+    names or matches is in the first, as the SDK has it. Read from the partition data the pinned
+    SDK ships, and from nothing else: the plugin's are compiled into it, so a model in the user's
+    folder of the SDK or in `AWS_DATA_PATH`, which the SDK's default loader reads first, never
+    widens the hosts a session is sent to."""
+    bundled = os.path.join(os.path.dirname(botocore.__file__), "data")
+    loader = botocore.loaders.Loader(extra_search_paths=[bundled], include_default_search_paths=False)
+    partitions = loader.load_data("partitions")["partitions"]
     chosen = next(
         (
             partition
@@ -1114,9 +1121,13 @@ class Reader:
             return True
         self.connection.setblocking(False)
         try:
-            self.connection.recv(RELAY_BYTES)
+            more = self.connection.recv(RELAY_BYTES)
         except (ssl.SSLWantReadError, BlockingIOError):
             return False
+        if not more:
+            raise Unread
+        # What was found is kept, to be read as frames.
+        self.held += more
         return True
 
     def head(self) -> bytes:
@@ -1129,10 +1140,12 @@ class Reader:
         return head
 
 
-def upgraded(head: bytes, key: str) -> bool:
+def upgraded(head: bytes, key: str) -> bool | None:
     """Whether the answer to the upgrade, `head`, is the switch to a WebSocket for the `key` the
-    client sent (RFC 6455, section 4.1): false for an HTTP status other than 101, the upgrade
-    refused; `Unread` for a 101 the client cannot check, or an answer that is no HTTP. A 101 is the
+    client sent (RFC 6455, section 4.1): false for a final HTTP status other than 101, the upgrade
+    refused; None for an interim answer, a 1xx other than 101, which comes before the final one
+    (RFC 9110, section 15.2); `Unread` for a 101 the client cannot check, or an answer that is no
+    HTTP. A 101 is the
     switch when its field lines, each a name and a value, those of a name taken together as one
     list (RFC 9110, section 5.3), hold exactly one accept value, the key's, an upgrade to
     `websocket` alone, a connection list that names the upgrade, and no extension and no
@@ -1140,14 +1153,12 @@ def upgraded(head: bytes, key: str) -> bool:
     status, *lines = head.decode("latin-1").split("\r\n")
     words = status.split(" ", 2)
     # A status line is the version and a status of three digits (RFC 9110, section 15); an interim
-    # answer, 1xx, other than the switch refuses nothing.
+    # answer, 1xx, other than the switch refuses nothing: the final answer follows it.
     if len(words) < 2 or not re.fullmatch(r"HTTP/\d\.\d", words[0]) or not re.fullmatch(r"[1-5]\d\d", words[1]):
         raise Unread
     code = int(words[1])
     if code != SWITCHING:
-        if code < 200:
-            raise Unread
-        return False
+        return None if code < 200 else False
     fields: dict[str, list[str]] = {}
     for line in lines:
         name, colon, value = line.partition(":")
@@ -1274,16 +1285,22 @@ def open_channel(
         connection = dial(host, port, max(deadline - clock(), 0.001))
         reader = Reader(connection, deadline, clock)
         reader.send(upgrade.encode() + b"\r\n")
-        if not upgraded(reader.head(), key):
+        # Interim answers are read past, each within the bound, to the final one.
+        while (switched := upgraded(reader.head(), key)) is None:
+            pass
+        if not switched:
             return False
         # The request is made whole first, so that nothing stands between the last look at the
         # channel and its sending.
         request = masked_frame(TEXT, opening_request(token, version))
         if reader.waiting():
             # The service wrote on the channel before it was asked anything, whether or not it
-            # came in the same read as the upgrade's answer: what follows the request could not be
-            # told from it, so the channel gives no answer.
-            raise Unread
+            # came in the same read as the upgrade's answer. A close before any data message is a
+            # refusal, and the request is not sent; a data message before the request is no
+            # opening after it, and what follows could not be told from it: no answer.
+            if first_answer(reader):
+                raise Unread
+            return False
         reader.send(request)
         return first_answer(reader)
     except (OSError, ValueError, UnicodeError, struct.error, Unread):

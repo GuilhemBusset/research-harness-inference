@@ -80,6 +80,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import boto3
 import botocore.auth
+import botocore.loaders
 import botocore.session
 import pytest
 from botocore.auth import SigV4QueryAuth
@@ -656,9 +657,11 @@ class StandInChannel:
             head, _, self.sent = self.sent.partition(b"\r\n\r\n")
             self.head, *fields = head.decode().split("\r\n")
             self.headers = {name.lower(): value.strip() for name, _, value in (line.partition(":") for line in fields)}
-            if self.answer in ("refused", "bad_status"):
+            if self.answer in ("refused", "bad_status", "interim_refused"):
                 status = "40 Invalid" if self.answer == "bad_status" else "403 Forbidden"
-                self.out = f"HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n".encode()
+                # An interim answer may come before the final one (RFC 9110, section 15.2).
+                interim = "HTTP/1.1 100 Continue\r\nX-Interim: 1\r\n\r\n" if self.answer == "interim_refused" else ""
+                self.out = f"{interim}HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n".encode()
                 return
             accept = s13_hand_off.WEBSOCKET_GUID if self.answer == "wrong_accept" else ""
             key = self.headers["sec-websocket-key"] + s13_hand_off.WEBSOCKET_GUID
@@ -681,6 +684,9 @@ class StandInChannel:
             elif self.answer == "queued":
                 # The same, already arrived, but given by a read of its own after the answer's.
                 self.later = frame(s13_hand_off.BINARY, b"x")
+            elif self.answer == "early_close":
+                # A close at once after the upgrade, before the request to open went out.
+                self.later = frame(s13_hand_off.PING) + frame(s13_hand_off.CLOSE)
             return
         # A client's frame: its header, its mask, its masked payload, all of it in one `sendall`.
         first, masked, second = self.sent[0], bool(self.sent[1] & 0x80), self.sent[1] & 0x7F
@@ -1165,11 +1171,14 @@ READINGS = {
     "wide_close": None,
     "bad_text": None,
     "unassigned_close": None,
+    "interim_refused": False,
+    "early_close": False,
 }
-# The answers that leave the request to open unsent: no valid upgrade, or data before the request.
+# The answers that leave the request to open unsent: no valid upgrade, or data or a close before
+# the request.
 UNASKED = (
     "refused", "wrong_accept", "incomplete_upgrade", "early", "queued", "bad_status", "extension", "subprotocol",
-    "empty_extension", "empty_subprotocol", "two_accepts",
+    "empty_extension", "empty_subprotocol", "two_accepts", "interim_refused", "early_close",
 )
 
 
@@ -1258,6 +1267,36 @@ def test_a_session_is_sent_only_to_a_host_the_plugin_trusts(
 def test_the_stream_hosts_the_plugin_trusts(host: str, trusted: bool) -> None:
     assert s13_hand_off.stream_host_trusted(f"wss://{host}/v1/data-channel/s", REGION) is trusted
     assert s13_hand_off.stream_host_trusted(f"wss://{STREAM_HOST}/v1/data-channel/s", "") is False
+
+
+@pytest.mark.parametrize("where", ["user_folder", "data_path"])
+def test_a_local_sdk_model_cannot_choose_who_receives_a_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    # A partitions model on the machine, which the SDK's default loader reads before its own, puts
+    # the region in a partition whose suffix is `example.com`: the plugin, whose partitions are
+    # compiled in, would not open a stream address there, so the client dials nothing.
+    world = World(tmp_path, monkeypatch, channel=["data"])
+    models = tmp_path / "models"
+    models.mkdir()
+    suffixes = {"dnsSuffix": "example.com", "dualStackDnsSuffix": "example.com"}
+    (models / "partitions.json").write_text(
+        json.dumps({"partitions": [{"regionRegex": f"^{REGION}$", "regions": {REGION: {}}, "outputs": suffixes}]})
+    )
+    if where == "user_folder":
+        monkeypatch.setattr(botocore.loaders.Loader, "CUSTOMER_DATA_PATH", str(models))
+    else:
+        monkeypatch.setenv("AWS_DATA_PATH", str(models))
+    address = SESSION["StreamUrl"].replace(STREAM_HOST, f"ssmmessages.{REGION}.example.com")
+    credentials = SdkCredentials(ASSUMED["AccessKeyId"], ASSUMED["SecretAccessKey"], ASSUMED["SessionToken"])
+
+    opened = s13_hand_off.open_channel(
+        address, SESSION["TokenValue"], region=REGION, version=LABELS["plugin"], credentials=credentials
+    )
+
+    assert opened is None
+    assert not world.log("dial")
+    assert not world.log("channel")
 
 
 def test_the_channel_s_bound(monkeypatch: pytest.MonkeyPatch) -> None:
