@@ -78,8 +78,9 @@ granted, the script opens the agent's end of that session on host 3, with host 1
 as the agent opens its end (`aws/amazon-ssm-agent`, `DataChannel.Open`). First a SigV4-signed
 WebSocket upgrade on the data-channel address; the upgrade **establishes the transport, it does not
 open the channel.** When it completed the handshake of RFC 6455 (section 4.1) — its header ends,
-`Upgrade` is `websocket`, `Connection` holds `Upgrade`, `Sec-WebSocket-Accept` answers the key sent,
-no handshake header is sent more than once (RFC 6455, section 11.3.3; a repeated `Sec-WebSocket-Accept`,
+`Upgrade` is `websocket`, `Connection` holds `Upgrade` (its lines read together, as a list field
+split over several lines is one), `Sec-WebSocket-Accept` answers the key sent, no other handshake
+header is sent more than once (RFC 6455, section 11.3.3; a repeated `Sec-WebSocket-Accept`,
 conflicting or not, fails the handshake), and no subprotocol or extension the client never offered
 is selected — the agent's complete `OpenDataChannel`
 input is sent as the first message on it: the token the registration answered, the same `ClientId`
@@ -350,7 +351,9 @@ WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 UPGRADE_HEADER_LIMIT = 16384
 # The handshake headers a server must send at most once in a 101: one sent more than once is a
 # malformed handshake (RFC 6455, section 11.3.3), and the opening is not completed on it.
-HANDSHAKE_HEADERS = ("upgrade", "connection", "sec-websocket-accept", "sec-websocket-protocol", "sec-websocket-extensions")
+# `Connection` is a list field that may be split over several lines (RFC 9110, section 5.3), so it
+# is not among them: its lines are read together.
+HANDSHAKE_HEADERS = ("upgrade", "sec-websocket-accept", "sec-websocket-protocol", "sec-websocket-extensions")
 # Seconds the service may take to answer one request.
 REQUEST_TIMEOUT = 30
 OWN, OTHER = "own", "other"
@@ -719,6 +722,8 @@ def _upgrade_status(header: bytes | None, sent: Mapping[str, str]) -> int:
         return status
     names = [line.partition(":")[0].strip().lower() for line in lines if line and ":" in line]
     fields = {name.strip().lower(): value.strip() for name, _, value in (line.partition(":") for line in lines if line)}
+    # Every `Connection` line, combined as one list (RFC 9110, section 5.3).
+    connection = ",".join(value for name, _, value in (line.partition(":") for line in lines if line) if name.strip().lower() == "connection")
     key = next((value for name, value in sent.items() if name.lower() == "sec-websocket-key"), None)
     if key is None:
         return 0
@@ -728,7 +733,7 @@ def _upgrade_status(header: bytes | None, sent: Mapping[str, str]) -> int:
         # fails the handshake, and the channel is not opened (RFC 6455, section 11.3.3).
         all(names.count(name) <= 1 for name in HANDSHAKE_HEADERS)
         and fields.get("upgrade", "").lower() == "websocket"
-        and "upgrade" in (token.strip().lower() for token in fields.get("connection", "").split(","))
+        and "upgrade" in (token.strip().lower() for token in connection.split(","))
         and fields.get("sec-websocket-accept") == accept
         # The client offered no subprotocol and no extension, so a selected one is unsolicited: the
         # handshake fails and the channel is not opened (RFC 6455, section 4.1).

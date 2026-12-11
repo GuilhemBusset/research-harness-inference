@@ -1172,6 +1172,15 @@ def _handshake(key: str) -> bytes:
 HANDSHAKES: list[tuple[Callable[[str], bytes], bool | None]] = [
     # A completed handshake, then the service's acknowledgement of the first message: it opens.
     (lambda key: _handshake(key) + ACK_FRAME, True),
+    # A Connection list split over two lines is one field that holds Upgrade: it completes.
+    (
+        lambda key: (
+            f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive\r\n"
+            f"Connection: Upgrade\r\nSec-WebSocket-Accept: {_accept(key)}\r\n\r\n"
+        ).encode()
+        + ACK_FRAME,
+        True,
+    ),
     (lambda _: b"HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\n{}", False),
     # A 101 whose header is cut short, or that does not complete the handshake, is no opening.
     (lambda _: b"HTTP/1.1 101 Switching Protocols\r\n", None),
