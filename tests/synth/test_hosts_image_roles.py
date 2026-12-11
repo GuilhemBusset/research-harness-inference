@@ -14,6 +14,7 @@ The CDK is imported inside the tests, after `app_module` has started jsii (see c
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
 import re
@@ -261,9 +262,9 @@ def test_what_a_build_creates_is_named_by_pattern_here_and_acted_on_by_its_tag(
             assert ":*:" not in name, name
 
 
-# AWS's policy for Image Builder's lifecycle execution, version 1, beyond the deletion of an AMI and
-# its snapshots: the lifecycle's rules and their undoing, the removal of a tag, the images of ECR,
-# and what the policy holds on every resource beside the describing of images.
+# AWS's policy for Image Builder's lifecycle execution, version 1, beyond the deletion of an AMI,
+# its snapshots and Image Builder's image of it: the lifecycle's rules and their undoing, the
+# removal of a tag, the images of ECR, and the reading of every resource's tags.
 LEFT_OUT_OF_THE_LIFECYCLE_POLICY = {
     "ec2:EnableImage",
     "ec2:EnableImageDeprecation",
@@ -272,8 +273,84 @@ LEFT_OUT_OF_THE_LIFECYCLE_POLICY = {
     "ecr:BatchGetImage",
     "ecr:BatchDeleteImage",
     "tag:GetResources",
-    "imagebuilder:DeleteImage",
 }
+DELETE_IMAGE = "imagebuilder:DeleteImage"
+# Image Builder's images of every recipe of the hosts' image, in the deploying account and region.
+HOSTS_IMAGES = "arn:${AWS::Partition}:imagebuilder:${AWS::Region}:${AWS::AccountId}:image/rhi-hosts-image-*"
+
+
+def given(hosts: dict[str, Any], role: str) -> list[dict[str, Any]]:
+    """The statements the template gives a role: its inline policies, and every policy it attaches
+    to the role."""
+    named = json.dumps(role)
+    inline = [policy["PolicyDocument"] for policy in of_type(hosts, ROLE)[role].get("Policies", [])]
+    attached = [
+        policy["PolicyDocument"]
+        for kind, naming in ATTACHED.items()
+        for policy in of_type(hosts, kind).values()
+        if named in json.dumps(policy.get(naming))
+    ]
+    return [statement for document in inline + attached for statement in as_list(document["Statement"])]
+
+
+def deletes_an_image(statement: dict[str, Any]) -> bool:
+    return statement["Effect"] == "Allow" and any(
+        allows(written, DELETE_IMAGE) for written in as_list(statement.get("Action", "*"))
+    )
+
+
+def test_image_builder_s_image_is_deleted_for_the_hosts_recipes_alone(
+    hosts: dict[str, Any], execution_role: str
+) -> None:
+    held = held_by(hosts, execution_role)
+    # One statement of its own: the deletion alone, allowed on the hosts' images, under no condition.
+    deletes = [s for s in held if any(allows(w, DELETE_IMAGE) for w in as_list(s.get("Action", "*")))]
+    assert len(deletes) == 1, deletes
+    (statement,) = deletes
+    assert statement.keys() == {"Effect", "Action", "Resource"}
+    assert statement["Effect"] == "Allow"
+    assert as_list(statement["Action"]) == [DELETE_IMAGE]
+    assert [text(resource) for resource in as_list(statement["Resource"])] == [HOSTS_IMAGES]
+    # No other action of Image Builder, however it is written.
+    of_image_builder = [
+        written
+        for s in held
+        for written in as_list(s.get("Action", "*"))
+        if allows(written.split(":")[0], "imagebuilder")
+    ]
+    assert of_image_builder == [DELETE_IMAGE]
+    # And no other role of the hosts' template deletes an image of Image Builder.
+    others = [role for role in of_type(hosts, ROLE) if role != execution_role]
+    assert not [role for role in others if any(deletes_an_image(s) for s in given(hosts, role))]
+
+
+@pytest.mark.parametrize(
+    "widening", ["every image", "a condition", "a deny", "beside another action", "another action", "another role"]
+)
+def test_a_wider_deletion_of_image_builder_s_image_is_refused(
+    hosts: dict[str, Any], execution_role: str, build_role: str, widening: str
+) -> None:
+    widened = copy.deepcopy(hosts)
+    (statement,) = [s for s in held_by(widened, execution_role) if s["Action"] == DELETE_IMAGE]
+    one_more = {"Effect": "Allow", "Action": DELETE_IMAGE, "Resource": "*"}
+    grantee = execution_role
+    if widening == "every image":
+        statement["Resource"] = "*"
+    elif widening == "a condition":
+        statement["Condition"] = CARRIES_THE_TAG
+    elif widening == "a deny":
+        statement["Effect"] = "Deny"
+    elif widening == "beside another action":
+        statement["Action"] = [DELETE_IMAGE, "ec2:DescribeImages"]
+    elif widening == "another action":
+        one_more["Action"] = "imagebuilder:Get*"
+    else:
+        grantee = build_role
+    properties = {"Roles": [{"Ref": grantee}], "PolicyDocument": {"Statement": [one_more]}}
+    if widening in ("another action", "another role"):
+        widened["Resources"]["OneMoreGrant"] = {"Type": POLICY, "Properties": properties}
+    with pytest.raises(AssertionError):
+        test_image_builder_s_image_is_deleted_for_the_hosts_recipes_alone(widened, execution_role)
 
 
 def test_an_image_s_deletion_acts_only_on_what_carries_image_builder_s_tag(
