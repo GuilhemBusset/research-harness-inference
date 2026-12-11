@@ -149,13 +149,18 @@ def assumed(document: str = AWS_DOCUMENT) -> dict[str, str]:
     }
 
 
+# The host of a stream address the plugin trusts in the tests' region, which no partition names:
+# that of the stream service, in the first partition's suffix. No such host exists.
+STREAM_HOST = f"ssmmessages.{REGION}.amazonaws.com"
+
+
 def a_session(number: int = 0) -> dict[str, str]:
     """The session `StartSession` answers with, by how many it answered with before."""
     name = f"a session {number}" if number else "a session"
     return {
         "SessionId": "s13-" + digest(name)[:17],
         "StreamUrl": (
-            f"wss://ssmmessages.example.com/v1/data-channel/s13-{digest(name)[:17]}"
+            f"wss://{STREAM_HOST}/v1/data-channel/s13-{digest(name)[:17]}"
             f"?role=publish_subscribe&cell-number={digest(name.replace('session', 'cell'))[:24]}"
         ),
         "TokenValue": "token-" + digest(f"the token of {name}"),
@@ -664,6 +669,8 @@ class StandInChannel:
                 # split over two field lines, which is one list (RFC 9110, section 5.3).
                 "extension": "Sec-WebSocket-Extensions: permessage-deflate\r\n",
                 "subprotocol": "Sec-WebSocket-Protocol: unoffered\r\n",
+                "empty_extension": "Sec-WebSocket-Extensions:\r\n",
+                "empty_subprotocol": "Sec-WebSocket-Protocol: \r\n",
                 "two_accepts": "Sec-WebSocket-Accept: another\r\n",
                 "split_connection": "Connection: keep-alive\r\n",
             }.get(self.answer or "", "")
@@ -1150,6 +1157,8 @@ READINGS = {
     "bad_status": None,
     "extension": None,
     "subprotocol": None,
+    "empty_extension": None,
+    "empty_subprotocol": None,
     "two_accepts": None,
     "split_connection": True,
     "wide_data": None,
@@ -1158,7 +1167,10 @@ READINGS = {
     "unassigned_close": None,
 }
 # The answers that leave the request to open unsent: no valid upgrade, or data before the request.
-UNASKED = ("refused", "wrong_accept", "incomplete_upgrade", "early", "queued", "bad_status", "extension", "subprotocol", "two_accepts")
+UNASKED = (
+    "refused", "wrong_accept", "incomplete_upgrade", "early", "queued", "bad_status", "extension", "subprotocol",
+    "empty_extension", "empty_subprotocol", "two_accepts",
+)
 
 
 @pytest.mark.parametrize("name", list(OPENINGS))
@@ -1187,7 +1199,7 @@ def test_an_opening_is_read_from_the_channel(
     # upgrade was answered, the one masked request to open, with the token of the case's session,
     # the last `StartSession` answered with.
     (dialled,) = world.log("dial")
-    assert (dialled["host"], dialled["port"]) == ("ssmmessages.example.com", 443)
+    assert (dialled["host"], dialled["port"]) == (STREAM_HOST, 443)
     (closed,) = world.log("channel_closed")
     asked = answer not in UNASKED
     assert (closed["frames"], closed["unsent"]) == (int(asked), 0)
@@ -1203,6 +1215,49 @@ def test_an_opening_is_read_from_the_channel(
         assert request["signed_by"] == (digest(ASSUMED["SessionToken"]) if role else None)
         assert request["key"] == (digest(ASSUMED["AccessKeyId"]) if role else None)
         assert request["scope"] == ([REGION, s13_hand_off.SERVICE, "aws4_request"] if role else None)
+
+
+@pytest.mark.parametrize("name", list(OPENINGS))
+def test_a_session_is_sent_only_to_a_host_the_plugin_trusts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    # A stream address on a host the plugin at the pinned release would not open: the client dials
+    # nothing, so neither the session's token nor a signature leaves the machine, and the case
+    # gets no row.
+    world = World(tmp_path, monkeypatch, channel=["data"])
+    with cases_of(world) as tried:
+        start = tried.run.open_session
+
+        def elsewhere(host: hosts_fixture.Host, *, sign: bool = False) -> dict[str, str]:
+            answer = start(host, sign=sign)
+            return answer | {"StreamUrl": answer["StreamUrl"].replace(STREAM_HOST, "ssmmessages.example.com")}
+
+        monkeypatch.setattr(tried.run, "open_session", elsewhere)
+        tried.attempt(name, tried.cases()[name])
+
+    assert not world.log("dial")
+    assert not world.log("channel")
+    assert values(tried.rows, name, "form") == {}
+
+
+@pytest.mark.parametrize(
+    ("host", "trusted"),
+    [
+        (STREAM_HOST, True),
+        (f"ssmmessages-fips.{REGION}.amazonaws.com", True),
+        (f"ssmmessages.{REGION}.api.aws", True),
+        ("ssmmessages.iad.amazon.com", True),
+        (f"vpce-1234567890abcdef0.ssmmessages.{REGION}.vpce.amazonaws.com", True),
+        ("ssmmessages.example.com", False),
+        (f"ssmmessages.{REGION}.amazonaws.com.example.com", False),
+        (f"ssm.{REGION}.amazonaws.com", False),
+        (f"a.ssmmessages.{REGION}.amazonaws.com", False),
+        (f"user@{STREAM_HOST}", False),
+    ],
+)
+def test_the_stream_hosts_the_plugin_trusts(host: str, trusted: bool) -> None:
+    assert s13_hand_off.stream_host_trusted(f"wss://{host}/v1/data-channel/s", REGION) is trusted
+    assert s13_hand_off.stream_host_trusted(f"wss://{STREAM_HOST}/v1/data-channel/s", "") is False
 
 
 def test_the_channel_s_bound(monkeypatch: pytest.MonkeyPatch) -> None:

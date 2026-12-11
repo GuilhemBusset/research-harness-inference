@@ -118,7 +118,11 @@ as the plugin does, the one text message that asks to open the data channel, the
 `OpenDataChannelInput` with the case's token (`opening_request`). An address with no query
 signature, the session of form 2, is opened with the upgrade's headers signed for `SERVICE` with
 the connect role's credentials, as the plugin started with them signs it (`signed_headers`); an
-address that carries a query signature is opened as it is. Then:
+address that carries a query signature is opened as it is. Like the plugin, the client opens only
+an address whose host the pinned release trusts for the run's region (its `validateStreamUrl`:
+the stream service's label and a region's, in the suffix of the region's partition or
+`amazon.com`; `stream_host_trusted`): for any other, it dials nothing and sends nothing, and the
+case has no answer. Then:
 
 - an opening is a data message from the service on that channel, any binary frame that comes after
   the request: the agent's handshake request is the first the plugin expects, and no handshake
@@ -330,6 +334,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import parse_qs, urlsplit
 
+import botocore.loaders
 from botocore.auth import SigV4Auth, SigV4QueryAuth
 from botocore.awsrequest import AWSRequest
 from botocore.credentials import Credentials as SdkCredentials
@@ -420,6 +425,12 @@ CHANNEL_SECONDS = 30
 # The scheme and the port of a stream address, and the query parameter of a SigV4 query signature.
 WSS, TLS_PORT = "wss", 443
 QUERY_SIGNATURE = "X-Amz-Signature"
+# What the plugin at the pinned release asks of a stream address's host (E37, its `session.go`):
+# the suffix it trusts in every region, the words one of which its service label holds, and the
+# shape of its region label, a region's name or a code of three letters.
+AMAZON_SUFFIX = "amazon.com"
+STREAM_SERVICES = ("ssmmessages", "fips", "mgs", "gamma", "beta")
+STREAM_REGION = re.compile(r"[a-z]{2,4}(-[a-z]+)+-[0-9]+|[a-z]{3}")
 # The upgrade's answer (RFC 6455, section 4): the status of a switch, the GUID of its accept value,
 # the end of its head and the most bytes the client reads of a head.
 SWITCHING = 101
@@ -972,6 +983,51 @@ def presigned(address: str) -> bool:
     return QUERY_SIGNATURE in parse_qs(urlsplit(address).query)
 
 
+def stream_suffixes(region: str) -> tuple[str, ...]:
+    """The DNS suffixes the plugin at the pinned release trusts for a stream address in `region`,
+    started as the proxy starts it, with no SSM endpoint of its own (its `trustedDnsSuffixes`):
+    those of the SSM endpoint the SDK resolves for the region, with and without dual stack, which
+    are the suffixes of the region's partition, and `AMAZON_SUFFIX`. A region that no partition
+    names or matches is in the first, as the SDK has it. Read from the SDK's own partition data,
+    on the machine."""
+    partitions = botocore.loaders.create_loader().load_data("partitions")["partitions"]
+    chosen = next(
+        (
+            partition
+            for partition in partitions
+            if region in partition.get("regions", {}) or re.match(partition["regionRegex"], region)
+        ),
+        partitions[0],
+    )
+    outputs = chosen["outputs"]
+    return (outputs["dnsSuffix"], outputs["dualStackDnsSuffix"], AMAZON_SUFFIX)
+
+
+def stream_host_trusted(address: str, region: str) -> bool:
+    """Whether the plugin at the pinned release, started as the proxy starts it, would connect to
+    the stream address `address` in `region` (its `validateStreamUrl`, E37): a host with no user
+    information that ends with one of `stream_suffixes` and whose labels before it are a stream
+    service and a region, directly or through an endpoint of a VPC. The proxy passes the plugin no
+    list of further hosts, so the client trusts none either."""
+    parts = urlsplit(address)
+    host = (parts.hostname or "").lower().removesuffix(".")
+    if not region.strip() or not host or "@" in parts.netloc:
+        return False
+    for suffix in stream_suffixes(region.lower()):
+        if not host.endswith(f".{suffix}"):
+            continue
+        labels = host.removesuffix(f".{suffix}").split(".")
+        if len(labels) == 2:
+            service, named = labels
+        elif len(labels) == 4 and labels[0].startswith("vpce-") and labels[3] == "vpce":
+            service, named = labels[1], labels[2]
+        else:
+            continue
+        if STREAM_REGION.fullmatch(named) and any(word in service for word in STREAM_SERVICES):
+            return True
+    return False
+
+
 def signed_headers(address: str, credentials: SdkCredentials, region: str) -> dict[str, str]:
     """The headers of a GET of `address` signed for the service `SERVICE` and `region` with
     `credentials`, as the plugin started with those credentials signs its opening of an address
@@ -1108,8 +1164,10 @@ def upgraded(head: bytes, key: str) -> bool:
         fields.get("sec-websocket-accept") != [expected]
         or listed("upgrade") != ["websocket"]
         or "upgrade" not in listed("connection")
-        or listed("sec-websocket-extensions")
-        or listed("sec-websocket-protocol")
+        # An extension or a subprotocol field, even an empty one, answers an offer the client did
+        # not make.
+        or "sec-websocket-extensions" in fields
+        or "sec-websocket-protocol" in fields
     ):
         raise Unread
     return True
@@ -1195,7 +1253,8 @@ def open_channel(
     nothing of what either side wrote is kept."""
     deadline = clock() + CHANNEL_SECONDS
     parts = urlsplit(address)
-    if parts.scheme != WSS or not parts.hostname:
+    if parts.scheme != WSS or not parts.hostname or not stream_host_trusted(address, region):
+        # An address the plugin would not open: nothing of the session or of a credential is sent.
         return None
     host, port = parts.hostname, parts.port or TLS_PORT
     target = parts.path + (f"?{parts.query}" if parts.query else "")
