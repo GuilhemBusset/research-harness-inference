@@ -147,7 +147,11 @@ def test_a_login_replaces_another_compact_window(home: Path) -> None:
     path.write_text(json.dumps(before), encoding="utf-8")
     assert str(path) in log_in(Endpoint())
     settings = claude_code(home)
-    assert settings["env"] == {"EDITOR": "vi", "CLAUDE_CODE_AUTO_COMPACT_WINDOW": WINDOW, "ANTHROPIC_BASE_URL": ENDPOINT}
+    assert settings["env"] == {
+        "EDITOR": "vi",
+        "CLAUDE_CODE_AUTO_COMPACT_WINDOW": WINDOW,
+        "ANTHROPIC_BASE_URL": ENDPOINT,
+    }
 
 
 def test_claude_code_settings_that_hold_every_owned_setting_are_not_written(home: Path) -> None:
@@ -229,6 +233,17 @@ def test_the_key_is_in_no_file(home: Path) -> None:
     files = [path for path in home.rglob("*") if path.is_file()]
     assert {home / ".claude" / "settings.json", home / ".codex" / "rhi.config.toml"} <= set(files)
     assert [path for path in files if key.encode() in path.read_bytes()] == []
+
+
+def test_a_login_writes_the_files_of_claude_code_and_codex_and_of_no_other_harness(home: Path) -> None:
+    log_in(Endpoint())
+    # With the two, Codex's own configuration, which the home held, and the CLI's stored endpoint.
+    assert {str(path.relative_to(home)) for path in home.rglob("*") if path.is_file()} == {
+        ".claude/settings.json",
+        ".codex/rhi.config.toml",
+        ".codex/config.toml",
+        ".config/rhi/config.json",
+    }
 
 
 def test_a_second_login_changes_no_setting(home: Path) -> None:
