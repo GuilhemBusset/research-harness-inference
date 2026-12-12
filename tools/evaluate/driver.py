@@ -846,13 +846,8 @@ def call(socket_path: Path, message: Mapping[str, Any], *, timeout: float = 120.
         connection.settimeout(timeout)
         try:
             connection.connect(str(socket_path))
-            try:
-                connection.sendall(json.dumps(message).encode() + b"\n")
-                connection.shutdown(socket.SHUT_WR)
-            except (BrokenPipeError, ConnectionResetError):
-                # The driver answers a refusal (another user) without reading the request, and
-                # closes: its answer is already queued here, and is read as any other.
-                pass
+            connection.sendall(json.dumps(message).encode() + b"\n")
+            connection.shutdown(socket.SHUT_WR)
             answer = b""
             while not answer.endswith(b"\n"):
                 chunk = connection.recv(4096)
