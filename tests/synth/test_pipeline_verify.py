@@ -3,15 +3,17 @@
 execution verifies on the coursework pool before the verification script, and builds no image; a
 post-build phase that copies the script's reason, when there is one, to the key
 verification/<execution ID>/not-run of the artifact bucket, the IDs of the smoke tests that failed
-to failed-smoke-tests beside it, the last lifecycle stage each instance reached to last-stages, and
-the reason the GPU tests did not run to gpu-not-run; inputs that are outputs of the stage's stacks
+to failed-smoke-tests beside it, the last lifecycle stage each instance reached to last-stages, the
+reason the GPU tests did not run to gpu-not-run, and the reason the hosts test did not run to
+hosts-not-run; inputs that are outputs of the stage's stacks
 and the execution's ID; and a role that reads the canary's secret, queries the stage's workspace,
 reads the stage's pools' release parameters, queries the stage's heartbeats table, and that one
 table, writes under verification/, and lists its own pipeline's executions, with no action of Auto
 Scaling. For the sessions the script books, on the mock pool and on the coursework pool, the step is
 given the pools stack's name, the pool-state table's logical ID and the configuration's two numbers,
 its role may describe that one stack's resources and read and write the items of those two pools of
-that one table, and its timeout grows with the wait for each of them.
+that one table, and its timeout grows with the wait for each of them. For the hosts test, the step
+is given the hosts' two settings, and its timeout grows by the test's three waits.
 
 The tests read the app's own pipeline, the one that is deployed. Two of them also build the app
 from a changed configuration, with no listener and with no pool.
@@ -22,9 +24,11 @@ from __future__ import annotations
 import fnmatch
 import json
 import re
+import runpy
 import shutil
 import subprocess
 import tomllib
+import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -193,9 +197,10 @@ def test_the_post_build_phase_copies_what_the_script_left(verification: Verifica
     (bucket,) = [name for name, value in by_project.items() if value == store]
     reason_file, failed_file = script.REASON_FILE_VARIABLE, script.FAILED_TESTS_FILE_VARIABLE
     stages_file, gpu_file = script.LAST_STAGES_FILE_VARIABLE, script.GPU_REASON_FILE_VARIABLE
-    files = (reason_file, failed_file, stages_file, gpu_file)
-    # The files the step names are four, outside the checkout, which CodeBuild places under its own folder.
-    assert len({by_project[file] for file in files}) == 4
+    hosts_file = script.HOSTS_REASON_FILE_VARIABLE
+    files = (reason_file, failed_file, stages_file, gpu_file, hosts_file)
+    # The files the step names are five, outside the checkout, which CodeBuild places under its own folder.
+    assert len({by_project[file] for file in files}) == 5
     for file in files:
         assert Path(by_project[file]).is_absolute() and not by_project[file].startswith("/codebuild")
 
@@ -207,15 +212,18 @@ def test_the_post_build_phase_copies_what_the_script_left(verification: Verifica
         failed: str | None = None,
         stages: str | None = None,
         gpu: str | None = None,
+        hosts: str | None = None,
         refuses: bool = False,
     ) -> tuple[int, dict[str, str]]:
         """Runs the phase for the execution `an-execution`, after a script that left `reason`,
-        the failed tests `failed`, the instances' last stages `stages` and `gpu` as the reason its
-        GPU tests did not run: its exit, and the objects of the buckets."""
+        the failed tests `failed`, the instances' last stages `stages`, `gpu` as the reason its
+        GPU tests did not run and `hosts` as the reason its hosts test did not run: its exit, and
+        the objects of the buckets."""
         shutil.rmtree(buckets, ignore_errors=True)
         folder = tmp_path / "left"
         folder.mkdir(exist_ok=True)
-        for name, held in (("reason", reason), ("failed", failed), ("stages", stages), ("gpu", gpu)):
+        held_by = (("reason", reason), ("failed", failed), ("stages", stages), ("gpu", gpu), ("hosts", hosts))
+        for name, held in held_by:
             (folder / name).unlink(missing_ok=True)
             if held is not None:
                 (folder / name).write_text(held, encoding="utf-8")
@@ -229,6 +237,7 @@ def test_the_post_build_phase_copies_what_the_script_left(verification: Verifica
             failed_file: str(folder / "failed"),
             stages_file: str(folder / "stages"),
             gpu_file: str(folder / "gpu"),
+            hosts_file: str(folder / "hosts"),
             bucket: "artifacts",
             execution: "an-execution",
         }
@@ -274,6 +283,15 @@ def test_the_post_build_phase_copies_what_the_script_left(verification: Verifica
     assert post_build(None, failed="hello\n", stages="weights\nboot\n", gpu="no-capacity\n") == (
         0,
         failed | {"artifacts/verification/an-execution/gpu-not-run": "no-capacity\n"},
+    )
+    # And the reason the hosts test did not run, to the mark hosts-not-run, from a build that passes
+    # and from one that fails, beside the GPU's; a copy of it that fails fails the build.
+    hosts_mark = {"artifacts/verification/an-execution/hosts-not-run": "hosts-closed\n"}
+    assert post_build(None, hosts="hosts-closed\n") == (0, hosts_mark)
+    assert post_build(None, hosts="hosts-closed\n", refuses=True)[0] != 0
+    assert post_build(None, failed="hello\n", stages="weights\nboot\n", gpu="no-capacity\n", hosts="hosts-closed\n") == (
+        0,
+        failed | hosts_mark | {"artifacts/verification/an-execution/gpu-not-run": "no-capacity\n"},
     )
 
 
@@ -460,6 +478,20 @@ def test_the_heartbeat_grant_names_one_table(verification: Verification) -> None
     assert {name for name, _ in tables} > {stack} and len([name for name, _ in tables if name == stack]) > 1
 
 
+def test_the_step_is_given_what_the_hosts_test_reads(verification: Verification) -> None:
+    # The hosts' two settings of the configuration, as text, under the names the hosts test reads,
+    # and where to leave its reason, beside the others.
+    example, given = config.load({"RHI_CONFIG": "example"}), verification.given_by_the_project()
+    hosts = hosts_test()
+    settings = hosts["settings_of"](given)
+    assert settings.ready_timeout_minutes == example.hosts.ready_timeout_minutes
+    assert settings.lifetime_min_minutes == example.hosts.lifetime_min_minutes
+    assert given[script.READY_TIMEOUT_MINUTES_VARIABLE] == str(example.hosts.ready_timeout_minutes)
+    assert given[script.LIFETIME_MIN_MINUTES_VARIABLE] == str(example.hosts.lifetime_min_minutes)
+    assert str(settings.reason_file) == given[script.HOSTS_REASON_FILE_VARIABLE]
+    assert hosts["HOSTS_REASON_FILE_VARIABLE"] == script.HOSTS_REASON_FILE_VARIABLE
+
+
 def test_the_step_is_given_what_the_booking_of_its_two_pools_needs(verification: Verification) -> None:
     example, given = config.load({"RHI_CONFIG": "example"}), verification.given_by_the_project()
     # The pools stack and the pool-state table's logical ID in it, as text: the stack the pipeline
@@ -494,18 +526,44 @@ def test_the_step_is_given_what_the_booking_of_its_two_pools_needs(verification:
     assert set(booked) <= {pool.name for pool in example.pools}
 
 
-def test_the_step_s_timeout_covers_the_wait_for_the_session_s_instance(
+def hosts_test() -> dict[str, Any]:
+    """The hosts smoke test's module (tests/smoke/deployed/test_hosts.py), as its globals."""
+    with warnings.catch_warnings():  # the smoke tests' mark is registered by their own conftest
+        warnings.simplefilter("ignore", pytest.PytestUnknownMarkWarning)
+        return runpy.run_path(str(REPO / "tests/smoke/deployed/test_hosts.py"))
+
+
+def hosts_waits_minutes(ready_timeout_minutes: int) -> float:
+    """The hosts test's three waits, as the test itself bounds them, in minutes: `busy` asked again,
+    the wait for `ready`, `ready_timeout_minutes` and its grace, and the wait for the host's absence."""
+    hosts = hosts_test()
+    seconds = hosts["BUSY_SECONDS"] + ready_timeout_minutes * 60 + hosts["READY_GRACE_SECONDS"] + hosts["GONE_SECONDS"]
+    return seconds / 60
+
+
+def test_the_step_s_timeout_covers_the_wait_for_the_session_s_instance_and_the_hosts_test(
     verification: Verification, app_module: ModuleType, tmp_path: Path
 ) -> None:
-    # The build outlasts the wait for each of the two pools the script books, the tests and the
-    # stop of each session: a longer wait is a longer timeout, by twice as much, and beside the
-    # waits there are hours for the rest.
+    # The build outlasts the wait for each of the two pools the script books, the tests, the hosts
+    # test's three waits and its final removal, and the stop of each session: a longer wait is a
+    # longer timeout, by twice as much, and beside the waits there are hours for the rest.
     example = config.load({"RHI_CONFIG": "example"})
-    beside_the_waits = verification.project["TimeoutInMinutes"] - 2 * example.check_wait_minutes
-    assert beside_the_waits >= 120
+    # The test's waits: two minutes of busy, ready_timeout_minutes and two more, and five minutes.
+    assert hosts_waits_minutes(example.hosts.ready_timeout_minutes) == 2 + example.hosts.ready_timeout_minutes + 2 + 5
+    waits = 2 * example.check_wait_minutes + hosts_waits_minutes(example.hosts.ready_timeout_minutes)
+    beside_the_waits = verification.project["TimeoutInMinutes"] - waits
+    # The old timeout, of the sessions' waits alone, and the hosts test's three waits on top of it.
+    assert beside_the_waits == 180
     longer = build(app_module, tmp_path / "longer", lambda data: data.update(check_wait_minutes=180))
-    assert longer.project["TimeoutInMinutes"] == 2 * 180 + beside_the_waits
+    assert longer.project["TimeoutInMinutes"] == verification.project["TimeoutInMinutes"] + 2 * (
+        180 - example.check_wait_minutes
+    )
     assert longer.given_by_the_project()[script.CHECK_WAIT_MINUTES_VARIABLE] == "180"
+    # A longer wait for ready is a longer timeout, by as much.
+    slower = build(app_module, tmp_path / "slower", lambda data: data.setdefault("hosts", {}).update(ready_timeout_minutes=25))
+    grown = 25 - example.hosts.ready_timeout_minutes
+    assert slower.project["TimeoutInMinutes"] == verification.project["TimeoutInMinutes"] + grown
+    assert slower.given_by_the_project()[script.READY_TIMEOUT_MINUTES_VARIABLE] == "25"
     # A wait CodeBuild's limit for one build cannot hold is refused when the app is built.
     with pytest.raises(ValueError, match="check_wait_minutes"):
         build(app_module, tmp_path / "too long", lambda data: data.update(check_wait_minutes=36 * 60))

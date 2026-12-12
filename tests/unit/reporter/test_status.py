@@ -2,8 +2,9 @@
 
 The status is the factory's only view of a deployment and it is public: these tests hold the
 contexts and states the implement loop waits on, the two descriptions it reads by value, that
-nothing of an event but five fields can reach GitHub, and that a verification that ran no test, or
-whose GPU tests did not run for lack of capacity, is described as one, never as verified.
+nothing of an event but five fields can reach GitHub, and that a verification that ran no test,
+whose GPU tests did not run for lack of capacity, or whose hosts test did not run, is described as
+one, never as verified.
 """
 
 import dataclasses
@@ -25,6 +26,7 @@ from rhi_reporter.status import (
     status_for,
     superseded_description,
     without_gpu_tests,
+    without_hosts_test,
 )
 
 SHA = "1a2b3c4d" * 5
@@ -209,3 +211,29 @@ def test_an_approval_has_descriptions_of_its_own() -> None:
 def test_a_status_needs_a_stage_name_and_a_full_commit(wrong: dict[str, object]) -> None:
     with pytest.raises(ValueError, match="^the event's (stage|commit) is not a "):
         status_for(event("action", "STARTED", **wrong))
+
+
+def test_a_verification_whose_hosts_test_did_not_run_is_described_by_its_reason_and_never_as_verified() -> None:
+    # Each listed reason and an unknown one, without the GPU's mark and with it: eight members, each
+    # its own, which no event gives, none the loop reads as verified, none of another kind of
+    # verification, and each within GitHub's limit.
+    reasons = ("hosts-closed", "class-limit", "no-capacity", "dormant")
+    verified = status_for(event("verify", "SUCCEEDED"))
+    described = [
+        without_hosts_test(verified, reason, gpu_not_run=gpu).description for gpu in (False, True) for reason in reasons
+    ]
+    assert len(set(described)) == 8 and set(described) <= set(Description)
+    assert VERIFIED_DESCRIPTION not in described and Description.VERIFIED_WITHOUT_GPU not in described
+    assert not set(described) & {not_run_description(reason) for reason in ("canary-missing", "parked", "dormant")}
+    assert all(given_by(description) == [] and len(description) <= DESCRIPTION_LIMIT for description in described)
+    # With the GPU's mark, each says that the GPU tests did not run, for lack of capacity, too.
+    assert all("GPU tests did not run, for lack of capacity" in description for description in described[4:])
+    # A reason is compared and never written: whatever else it is, it gets the member of an unknown one.
+    for reason in ("", "Hosts-Closed", "hosts-closed\n", "parked", 7, None):
+        assert without_hosts_test(verified, reason, gpu_not_run=False).description == described[3]
+    # Only a verification's success is told otherwise, and one that ran no test stays told so.
+    for kind, state in SWEEP:
+        status = status_for(event(kind, state))
+        assert status == verified or without_hosts_test(status, "hosts-closed", gpu_not_run=True) == status
+    not_run = as_it_ran(verified, "listener-off")
+    assert without_hosts_test(not_run, "hosts-closed", gpu_not_run=False) == not_run

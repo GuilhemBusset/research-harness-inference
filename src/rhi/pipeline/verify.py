@@ -43,11 +43,24 @@ reporter takes the mark for a verification's success only when it was written si
 action that succeeded started (`rhi_reporter.handler`). A retry that finds no capacity again writes
 the mark again.
 
+**The hosts test.** In the run on the mock pool, the smoke test `host-lifecycle` launches one small
+host for the configuration's `lifetime_min_minutes`, waits for it to read `ready`, removes it and
+waits until it is no longer listed (`tests/smoke/deployed/test_hosts.py`; agent hosts design,
+section 8.2). A launch refused because launches are closed, the class is at its cap or AWS had no
+capacity leaves its reason in the file `RHI_VERIFY_HOSTS_REASON_FILE` names, and the test is
+skipped. The post-build phase copies that file, when there is one, to the object
+`verification/<execution ID>/hosts-not-run`, from any build, as it copies `gpu-not-run`, and the
+reporter gives the verification's success the description of that reason (`rhi_reporter.status`)
+when the mark was written since the run of the action that succeeded started. The step never opens
+launches and never changes the cap: its role is unchanged.
+
 **How long the step runs.** Its timeout is `timeout`: `TIMEOUT`, which covers the set-up, the
-decision and two runs of the tests, and `check_wait_minutes` more for each pool of `BOOKED_POOLS`, the
-longest the script waits for the instance of each session. So the build is not cut before the waits
-are over, the tests have run and the sessions are stopped. A wait that would take the timeout beyond
-CodeBuild's limit for one build is refused at synthesis.
+decision and two runs of the tests, `check_wait_minutes` more for each pool of `BOOKED_POOLS`, the
+longest the script waits for the instance of each session, and the hosts test's three waits
+(`hosts_wait_minutes`): two minutes of `busy`, `ready_timeout_minutes` and two minutes more for
+`ready`, and five minutes for the host's absence. So the build is not cut before the waits are over,
+the tests have run, the hosts test's final removal is made and the sessions are stopped. A wait that
+would take the timeout beyond CodeBuild's limit for one build is refused at synthesis.
 
 **The action is named `ACTION`.** The reporter maps an action of that name to the context
 `verify/<stage>`, so the step's name is its contract: `tests/policy/test_pipeline.py` lists it.
@@ -71,6 +84,8 @@ of the stage itself, read at synthesis as text, as the hold's step reads them:
 - `RHI_VERIFY_CHECK_WAIT_MINUTES`: the configuration's `check_wait_minutes`;
 - `RHI_VERIFY_SESSION_MAX_HOURS`: the configuration's `session_max_hours`, the bound a session is
   written and read under (`rhi_common.sessions`);
+- `RHI_VERIFY_READY_TIMEOUT_MINUTES` and `RHI_VERIFY_LIFETIME_MIN_MINUTES`: the hosts'
+  `ready_timeout_minutes` and `lifetime_min_minutes` of the configuration, which the hosts test reads;
 - `PYTHONPATH`: the folders of pytest's import path, as in the hold's step: the booking imports
   `rhi_common`.
 
@@ -82,7 +97,8 @@ and of the execution:
 - `RHI_VERIFY_FAILED_TESTS_FILE`: where the script leaves the IDs of the tests that fail;
 - `RHI_VERIFY_LAST_STAGES_FILE`: where the script leaves the last stage each instance reached;
 - `RHI_VERIFY_GPU_POOLS_FILE`: where the decision leaves the pools the smoke tests also run on;
-- `RHI_VERIFY_GPU_REASON_FILE`: where the script leaves the reason the GPU tests did not run.
+- `RHI_VERIFY_GPU_REASON_FILE`: where the script leaves the reason the GPU tests did not run;
+- `RHI_VERIFY_HOSTS_REASON_FILE`: where the hosts test leaves the reason it did not run.
 
 The decision learns the pipeline's name from CodeBuild's own `CODEBUILD_INITIATOR`: the pipeline
 refers to the step's project, so the project's environment may not refer to the pipeline.
@@ -189,6 +205,8 @@ FAILED_TESTS = "failed-smoke-tests"
 LAST_STAGES = "last-stages"
 # The mark of a verification whose GPU tests did not run, for the reason the mark holds.
 GPU_NOT_RUN = "gpu-not-run"
+# The mark of a verification whose hosts test did not run, for the reason the mark holds.
+HOSTS_NOT_RUN = "hosts-not-run"
 # The files the script leaves its reason, the IDs of the failed tests, the instances' last stages
 # and the reason its GPU tests did not run in, outside the checkout.
 REASON_FILE = "/tmp/rhi-verification-not-run"
@@ -196,6 +214,7 @@ FAILED_TESTS_FILE = "/tmp/rhi-verification-failed-smoke-tests"
 LAST_STAGES_FILE = "/tmp/rhi-verification-last-stages"
 GPU_POOLS_FILE = "/tmp/rhi-verification-gpu-pools"
 GPU_REASON_FILE = "/tmp/rhi-verification-gpu-not-run"
+HOSTS_REASON_FILE = "/tmp/rhi-verification-hosts-not-run"
 
 ENDPOINT_VARIABLE = "RHI_SMOKE_ENDPOINT"
 WORKSPACE_URL_VARIABLE = "RHI_SMOKE_WORKSPACE_URL"
@@ -208,6 +227,11 @@ FAILED_TESTS_FILE_VARIABLE = "RHI_VERIFY_FAILED_TESTS_FILE"
 LAST_STAGES_FILE_VARIABLE = "RHI_VERIFY_LAST_STAGES_FILE"
 GPU_POOLS_FILE_VARIABLE = "RHI_VERIFY_GPU_POOLS_FILE"
 GPU_REASON_FILE_VARIABLE = "RHI_VERIFY_GPU_REASON_FILE"
+HOSTS_REASON_FILE_VARIABLE = "RHI_VERIFY_HOSTS_REASON_FILE"
+# The hosts' two settings the hosts test reads: the configuration's `ready_timeout_minutes` and
+# `lifetime_min_minutes`.
+READY_TIMEOUT_MINUTES_VARIABLE = "RHI_VERIFY_READY_TIMEOUT_MINUTES"
+LIFETIME_MIN_MINUTES_VARIABLE = "RHI_VERIFY_LIFETIME_MIN_MINUTES"
 # What the script books a pool with: the pools stack's name and the pool-state table's
 # logical ID in it, and the configuration's `check_wait_minutes` and `session_max_hours`.
 POOLS_STACK_VARIABLE = "RHI_VERIFY_POOLS_STACK"
@@ -230,17 +254,32 @@ COMMANDS = ["uv sync --locked", f"uv run --locked python {DECISION}", f"uv run -
 # set-up, the decision, and the smoke tests on the mock pool and on the coursework pool, each with
 # the workspace's lag.
 TIMEOUT = cdk.Duration.hours(3)
+# The hosts test's waits (`tests/smoke/deployed/test_hosts.py`): `busy` asked again for at most two
+# minutes, the wait for `ready` for `ready_timeout_minutes` and two minutes more, and the wait for
+# the host's absence for at most five minutes.
+HOSTS_BUSY_MINUTES = 2
+HOSTS_READY_GRACE_MINUTES = 2
+HOSTS_GONE_MINUTES = 5
 
 
-def timeout(check_wait_minutes: int) -> cdk.Duration:
-    """The step's timeout: `TIMEOUT` and the wait for a session's instance, `check_wait_minutes`,
-    once for each pool of `BOOKED_POOLS`, so that the build outlasts the waits, the tests and the
-    stop of each session. A `ValueError` when that is longer than CodeBuild lets one build run."""
-    minutes = TIMEOUT.to_minutes() + len(BOOKED_POOLS) * check_wait_minutes
+def hosts_wait_minutes(ready_timeout_minutes: int) -> int:
+    """The longest the hosts test waits, in minutes, for a configuration's `ready_timeout_minutes`."""
+    return HOSTS_BUSY_MINUTES + ready_timeout_minutes + HOSTS_READY_GRACE_MINUTES + HOSTS_GONE_MINUTES
+
+
+def timeout(check_wait_minutes: int, ready_timeout_minutes: int | None = None) -> cdk.Duration:
+    """The step's timeout: `TIMEOUT`, the wait for a session's instance, `check_wait_minutes`,
+    once for each pool of `BOOKED_POOLS`, and, with `ready_timeout_minutes`, the hosts test's
+    waits (`hosts_wait_minutes`), so that the build outlasts the waits, the tests, the hosts test's
+    final removal and the stop of each session. A `ValueError` when that is longer than CodeBuild
+    lets one build run."""
+    hosts = 0 if ready_timeout_minutes is None else hosts_wait_minutes(ready_timeout_minutes)
+    minutes = TIMEOUT.to_minutes() + len(BOOKED_POOLS) * check_wait_minutes + hosts
     if minutes > MAX_TIMEOUT_HOURS * 60:
         raise ValueError(
-            f"check_wait_minutes is {check_wait_minutes}: with the {TIMEOUT.to_minutes()} minutes of the "
-            f"verification's other work, the step would run longer than CodeBuild's {MAX_TIMEOUT_HOURS} hours"
+            f"check_wait_minutes is {check_wait_minutes} and ready_timeout_minutes {ready_timeout_minutes}: with "
+            f"the {TIMEOUT.to_minutes()} minutes of the verification's other work, the step would run longer "
+            f"than CodeBuild's {MAX_TIMEOUT_HOURS} hours"
         )
     return cdk.Duration.minutes(minutes)
 
@@ -253,13 +292,14 @@ def _copy(file_variable: str, key: str) -> str:
 
 
 # What the script left, as the objects the reporter reads: its reason, the tests that failed, the
-# last stage each instance reached, and the reason its GPU tests did not run. Each is copied from a
-# build that passes and from one that fails.
+# last stage each instance reached, the reason its GPU tests did not run, and the reason its hosts
+# test did not run. Each is copied from a build that passes and from one that fails.
 POST_BUILD_COMMANDS = [
     _copy(REASON_FILE_VARIABLE, NOT_RUN),
     _copy(FAILED_TESTS_FILE_VARIABLE, FAILED_TESTS),
     _copy(LAST_STAGES_FILE_VARIABLE, LAST_STAGES),
     _copy(GPU_REASON_FILE_VARIABLE, GPU_NOT_RUN),
+    _copy(HOSTS_REASON_FILE_VARIABLE, HOSTS_NOT_RUN),
 ]
 
 
@@ -303,6 +343,7 @@ def verify_step(
         LAST_STAGES_FILE_VARIABLE: LAST_STAGES_FILE,
         GPU_POOLS_FILE_VARIABLE: GPU_POOLS_FILE,
         GPU_REASON_FILE_VARIABLE: GPU_REASON_FILE,
+        HOSTS_REASON_FILE_VARIABLE: HOSTS_REASON_FILE,
     }
     outputs: dict[str, cdk.CfnOutput] = {}
     # Secrets Manager adds six random characters to a secret's name in its ARN.
@@ -347,9 +388,12 @@ def verify_step(
             POOL_STATE_LOGICAL_ID_VARIABLE: pool_state_logical_id(stage),
             CHECK_WAIT_MINUTES_VARIABLE: str(stage.config.check_wait_minutes),
             SESSION_MAX_HOURS_VARIABLE: str(stage.config.session_max_hours),
+            # The hosts test's two settings, as text.
+            READY_TIMEOUT_MINUTES_VARIABLE: str(stage.config.hosts.ready_timeout_minutes),
+            LIFETIME_MIN_MINUTES_VARIABLE: str(stage.config.hosts.lifetime_min_minutes),
             "PYTHONPATH": ":".join(import_path()),
         }
-        wait_minutes = stage.config.check_wait_minutes
+        wait_minutes, ready_timeout_minutes = stage.config.check_wait_minutes, stage.config.hosts.ready_timeout_minutes
         # The table's name, by its logical ID in the pools stack: that one stack's resources.
         pools_stack = scope.format_arn(
             service="cloudformation", resource="stack", resource_name=f"{stage.pools.stack_name}/*"
@@ -369,7 +413,7 @@ def verify_step(
     else:
         # A stage that is not the endpoint's has no endpoint to verify: the step says so, as not run.
         environment[ENDPOINT_VARIABLE] = NO_ENDPOINT
-        wait_minutes = 0
+        wait_minutes, ready_timeout_minutes = 0, None
     return pipelines.CodeBuildStep(
         ACTION,
         input=source,
@@ -381,7 +425,7 @@ def verify_step(
         env=environment,
         env_from_cfn_outputs=outputs,
         role_policy_statements=statements,
-        timeout=timeout(wait_minutes),
+        timeout=timeout(wait_minutes, ready_timeout_minutes),
     )
 
 
