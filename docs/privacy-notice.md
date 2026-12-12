@@ -25,6 +25,17 @@ the endpoint for the course. Contact: `[[contact address, to be filled in by the
   (firewall) and gateway logs.
 - **Per-student series.** Usage counters for dashboards, labelled with your roster alias, not
   your GitHub ID.
+- **Your hosts.** Each time a host of yours is launched, enrolled, given a new end or ended, one
+  line is logged: your alias, the host's name, its size, the instance's ID and private address,
+  and the time. While a host runs there is a record of it, deleted when it ends, and a record of
+  how many hosts of each size you have and of your seat (your own network for the course). Each
+  host has an API key of its own, stored only as a hash and revoked when the host ends. A
+  per-student series counts your running hosts by size. When a host is enrolled, its key's hash
+  and its public SSH key stay in AWS Systems Manager's command history for as long as that
+  service keeps it.
+- **Your hosts' address.** All hosts reach the internet from one address shared by the course. A
+  report of abuse from that address at a given time can be narrowed to the students who had hosts
+  running then, not to one host.
 
 ## What the class sees
 
@@ -36,6 +47,9 @@ served from the cache, and generated). It shows no prompt, response, address, er
 
 Your prompts and the model's responses are not stored. Neither is your GitHub token: it is used
 once, at login, to read your user ID, and then discarded.
+
+Nothing you type on a host, and nothing it shows you, is kept. A host's disk is encrypted and
+deleted with the host. What a host connects to is not recorded, and a host sends no metrics.
 
 ## Where it is kept
 
@@ -55,6 +69,10 @@ Everything else stays with the course's administrators, through the course's AWS
 monitoring dashboards, which sit behind a sign-in. No student has access to the dashboards. AWS
 and GitHub process the data as service providers.
 
+The administrators can list every student's hosts by alias. The owner of the course's AWS account
+can connect to a running host and read its disk while it runs. The projected dashboard shows
+nothing about hosts.
+
 ## Whether it counts toward grading
 
 `[[The owner states whether usage of the endpoint counts toward grading, and how.]]`
@@ -62,9 +80,10 @@ and GitHub process the data as service providers.
 ## How to ask for a copy or for deletion
 
 Write to the contact above. The administrators can export the data held about you, and erase it.
-An erasure removes your roster entry first and revokes your keys. It then waits for the logins in
-progress and for the gateway's cache; a successful erase then deletes your keys and your usage
-rows. The logs and per-student series already written, which carry your alias, are not edited:
+The export includes your hosts' log lines. An erasure removes your roster entry and revokes your
+keys, then waits for the logins in progress and for the gateway's cache. An erasure first ends
+your hosts and frees your seat, then does the rest: a successful erase deletes your keys and your
+usage rows. The logs and per-student series already written, which carry your alias, are not edited:
 they expire with their retention, at the latest at the end of the course plus 90 days. Since your
 alias is your GitHub handle, or close to it, those records may still identify you until then.
 
