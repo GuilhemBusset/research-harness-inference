@@ -691,11 +691,15 @@ def test_a_correction_of_the_time_of_day_moves_no_round(
 
 
 def test_the_record_holds_every_size_or_none(checkout: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # The record as the repository holds it, pending, and a state whose rounds are done: small
-    # passes and large fails.
+    # The record's prose with a pending front matter, whatever the repository's record holds, and a
+    # state whose rounds are done: small passes and large fails.
     path = checkout / RECORD
     path.parent.mkdir(parents=True)
     shutil.copyfile(REPO / RECORD, path)
+    lines = path.read_text().splitlines(keepends=True)
+    fences = [number for number, line in enumerate(lines) if line.rstrip("\r\n") == "+++"]
+    front = f'+++\nid = "S12"\npass_condition = "{s12.PASS_CONDITION}"\nverdict = "pending"\n+++\n'
+    path.write_text(front + "".join(lines[fences[1] + 1 :]))
     pending = path.read_bytes()
     commit = git(checkout, "rev-parse", "HEAD").strip()
     state = s12.new_state(commit, ("small", "large"))
