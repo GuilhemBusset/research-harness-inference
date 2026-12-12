@@ -18,6 +18,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import posixpath
 import re
 import signal
 import subprocess
@@ -27,7 +28,7 @@ import tomllib
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from . import sandbox, schemas
+from . import issue_parser, sandbox, schemas
 from .agents import (
     AgentFailure,
     AgentStopped,
@@ -391,8 +392,10 @@ class LiveAgents:
         A model that refuses the call (`claude_refused`, `codex_refused`: its usage limit is
         reached, or it is rate limited) did no work: the attempt is an outage, charged to nothing.
         When the role has a fallback model for that vendor (`claude_fallback_model`,
-        `codex_fallback_model`), the same attempt is made again at once on that model, and the role
-        keeps using it for `REFUSED_RETRY_S` before it asks its own model again.
+        `codex_fallback_model`) other than the model that refused, the same attempt is made again at
+        once on that model, and the role keeps using it for `REFUSED_RETRY_S` before it asks its own
+        model again. A refused model that is its own fallback (an ordinary build on Opus) is tried
+        again after the backoff, as an outage.
 
         `escalate`: the call runs on the role's escalated model for its vendor
         (`claude_escalated_model`, `codex_escalated_model`; ADR 0001, amendments 13 and 15), with
@@ -505,9 +508,15 @@ class LiveAgents:
         bound, examined = facts.get("examiner_bound"), facts.get("examinations")
         if isinstance(bound, int) and isinstance(examined, int) and examined >= bound:
             return True
-        # A deliverable may name a protected directory without its slash, as the planner reads it.
-        named = [p.rstrip("/") for p in req.spec.declared_paths]
-        if any(check(q) for p in named for q in (p, p + "/") for check in (is_protected, is_safety_surface)):
+        # Every backticked token of the Deliverables, normalized, with and without a trailing slash:
+        # wider than the planner's `declared_paths` (which drops `.github` without its slash), so a
+        # protected path the issue names in any spelling escalates.
+        tokens = [t for line in issue_parser.sections(req.issue.body).get("deliverables", [])
+                  for t in issue_parser.TOKEN.findall(line)]
+        named = ({posixpath.normpath(t.strip()).rstrip("/") for t in tokens}
+                 | {p.rstrip("/") for p in req.spec.declared_paths})
+        if any(check(q) for p in named if p not in ("", ".") for q in (p, p + "/")
+               for check in (is_protected, is_safety_surface)):
             return True
         ref = facts.get("base_ref")
         if not ref:

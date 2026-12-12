@@ -86,9 +86,11 @@ class ClaudeEscalationTests(unittest.TestCase):
         self.assertEqual(self.models(), [FABLE] * 3)
 
     def test_a_protected_directory_named_without_its_slash_runs_on_fable(self):
-        for directory in ("tests/policy", "tools/hygiene", "src/rhi/pipeline/", "setup/bootstrap"):
+        named = ("tests/policy", "tools/hygiene", "src/rhi/pipeline/", "setup/bootstrap", ".github", ".githooks",
+                 ".claude", ".agents", ".codex", "scripts/./check.sh")
+        for directory in named:
             self.build("docs/notes.md", directory)
-        self.assertEqual(self.models(), [FABLE] * 4)
+        self.assertEqual(self.models(), [FABLE] * len(named))
 
     def test_a_directory_above_a_protected_one_is_not_a_protected_path(self):
         self.build("tools/", "scripts/")
