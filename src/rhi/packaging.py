@@ -60,6 +60,7 @@ SERVICES = {
     "reporter": "services/reporter/rhi_reporter",
     "issuer": "services/issuer/rhi_issuer",
     "lifecycle": "services/engine/lifecycle/rhi_lifecycle",
+    "hosts": "services/hosts/rhi_hosts",
 }
 # Each group that is bundled but is no service, and the packages it carries beside `rhi_common`:
 # the contract suite of tests/contract imports `rhi_gateway.sse` and the mock engine.

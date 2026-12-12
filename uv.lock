@@ -1821,6 +1821,9 @@ gateway = [
     { name = "starlette" },
     { name = "uvicorn" },
 ]
+hosts = [
+    { name = "boto3" },
+]
 issuer = [
     { name = "boto3" },
 ]
@@ -1899,6 +1902,7 @@ gateway = [
     { name = "starlette", specifier = "==1.10.0" },
     { name = "uvicorn", specifier = "==0.54.0" },
 ]
+hosts = [{ name = "boto3", specifier = "==1.44.3" }]
 issuer = [{ name = "boto3", specifier = "==1.44.3" }]
 lifecycle = [
     { name = "boto3", specifier = "==1.44.3" },
