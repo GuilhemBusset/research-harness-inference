@@ -1,0 +1,29 @@
+# What the role of `src/rhi/hosts/sweeper.py` may do, each action on each resource, with its
+# reason. The file's tables hold only what cdk-nag and the wildcard check read, so the inventory
+# is written here as comments. `tests/synth/test_hosts_sweeper.py` holds the role to it.
+#
+# The sweeper's function's own role, trusted by Lambda alone, with no AWS managed policy. In its
+# one policy, seven statements:
+# - ec2:TerminateInstances on instance/* of the deploying account and region, under one condition:
+#   the instance carries the tag rhi-host, whatever its value (Null on aws:ResourceTag/rhi-host is
+#   false). The sweeper ends a host's instance, and may touch no instance without the tag.
+# - ec2:DescribeInstances and ec2:DescribeNetworkInterfaces on every resource, the only way AWS
+#   grants them: a run reads the hosts' instances, and what is still attached to a seat's group.
+# - the item reads and writes of DynamoDB on the hosts table, by its ARN: a run reads every row and
+#   seat, and marks, ends and deletes them.
+# - the item reads of DynamoDB on the keys table, by its ARN, and no write: a run reads which hosts'
+#   keys are still live, and the host issuer revokes them.
+# - lambda:InvokeFunction on the host issuer's function, by its ARN, and no other function: a run
+#   asks for an enrolment or a revocation.
+# - logs:CreateLogStream and logs:PutLogEvents on its own log group, /rhi/hosts/sweeper.
+# - aps:RemoteWrite on the metrics workspace only, by its ARN.
+# Nothing else: no launch, no session, no command, no write to the keys table, no other table.
+
+[nag]
+"AwsSolutions-L1" = "The sweeper runs on the Lambda runtime of the Python that .python-version names, the one its tests and its bundle's libraries are built for, which packaging.RUNTIME holds for every function of the app."
+"AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ec2:<AWS::Region>:<AWS::AccountId>:instance/*]" = "A host's instance ID is chosen by EC2 when a student launches it, so the statement that terminates a host names the instances of the deploying account and region by pattern, and holds only for an instance that carries the tag rhi-host."
+"AwsSolutions-IAM5[Resource::*]" = "AWS grants DescribeInstances and DescribeNetworkInterfaces only on every resource: one statement holds those two reads alone, of the hosts' instances and of the network interfaces in the seats' groups."
+
+[wildcard_actions]
+"ec2:DescribeInstances" = "AWS grants this action only on every resource, and the sweeper reads with it the state, the launch time and the tags of every instance that carries the tag rhi-host."
+"ec2:DescribeNetworkInterfaces" = "AWS grants this action only on every resource, and the sweeper reads with it whether a seat's security group still has a network interface attached before it frees the seat."

@@ -382,15 +382,20 @@ def test_no_route_and_no_permission_names_the_function(unparked: Stage) -> None:
         if function in json.dumps(r)
     ]
     assert named == []
-    assert of_type(hosts, "AWS::Lambda::Permission") == of_type(hosts, "AWS::Lambda::Url") == {}
-    # No role of the stack is granted to invoke it.
-    assert invocation_grants(hosts, function) == []
+    assert of_type(hosts, "AWS::Lambda::Url") == {}
+    # Of the stack's roles, the sweeper's alone is granted to invoke it, by its own construct.
+    sweeper = unparked.stage.hosts.sweeper
+    policy = hosts["Resources"][unparked.logical_id(sweeper.role.node.find_child("DefaultPolicy"))]["Properties"]
+    (grant,) = invocation_grants(hosts, function)
+    assert grant in policy["PolicyDocument"]["Statement"]
 
 
 def test_a_grant_counts_when_it_allows_invoking_the_function_in_any_policy(unparked: Stage) -> None:
     hosts = copy.deepcopy(unparked.templates[HOSTS])
     resources = hosts["Resources"]
     function = unparked.logical_id(unparked.stage.hosts.issuer.function)
+    # The sweeper's own grant, which the stack holds.
+    granted = invocation_grants(hosts, function)
     statements = resources[unparked.logical_id(unparked.stage.hosts.issuer.role.node.find_child("DefaultPolicy"))][
         "Properties"
     ]["PolicyDocument"]["Statement"]
@@ -418,7 +423,7 @@ def test_a_grant_counts_when_it_allows_invoking_the_function_in_any_policy(unpar
         invoke | {"NotResource": [arn, {"Fn::Join": ["", [arn, ":*"]]}]},
         invoke | {"NotResource": {"Fn::Sub": ["arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:*", {}]}},
     ]
-    assert invocation_grants(hosts, function) == []
+    assert invocation_grants(hosts, function) == granted
     # An allowance that reaches the function or a version of it, from a policy of any kind: by
     # reference, its own or a version's or an alias's that names it, by a pattern in any partition,
     # by a name written as text, which may be the one CloudFormation gives it, or by an exclusion of
@@ -446,7 +451,7 @@ def test_a_grant_counts_when_it_allows_invoking_the_function_in_any_policy(unpar
         "Type": "AWS::IAM::RolePolicy",
         "Properties": {"RoleName": "example", "PolicyName": "example", "PolicyDocument": {"Statement": allowed}},
     }
-    assert invocation_grants(hosts, function) == allowed
+    assert invocation_grants(hosts, function) == granted + allowed
 
 
 def test_parked_keeps_the_log_group_alone_and_neither_stack_imports(stages: dict[bool, Stage]) -> None:
