@@ -134,39 +134,69 @@ def _refused(what: str, answer: httpx.Response) -> str:
 
 def launch(api: Api, *, name: str, launch_id: str, minutes: int) -> Mapping[str, Any]:
     """Launches a small host of `name` for `minutes`, under `launch_id`; the host the API answers.
-    `busy` is asked again with the same body after its `Retry-After`, for at most `BUSY_SECONDS`.
-    A cause of `REASONS` raises `NotRun`; any other answer fails."""
+    `busy` is asked again with the same body after its `Retry-After`, for at most `BUSY_SECONDS`
+    from the first request, counted again after each wait. A cause of `REASONS` raises `NotRun`;
+    any other answer fails."""
     body = {"launch_id": launch_id, "name": name, "size": SIZE, "lifetime_minutes": minutes}
     until = api.clock() + BUSY_SECONDS
+    late = f"the launch was still answered busy after {BUSY_SECONDS:.0f} seconds"
     while True:
         answer = api.request("POST", "/hosts", json=body)
         if answer.status_code == 200:
             host = answer.json()
-            assert host.get("name") == name and host.get("launch_id") == launch_id, "the launch answered another host"
+            assert _is_launch(host, name, launch_id), "the launch answered another host"
             return host
         cause = cause_of(answer)
         if cause in REASONS:
             raise NotRun(REASONS[cause])
         assert cause == HostCause.BUSY, _refused("the launch", answer)
         wait = _retry_after(answer)
-        assert api.clock() + wait <= until, f"the launch was still answered busy after {BUSY_SECONDS:.0f} seconds"
+        assert api.clock() + wait <= until, late
         api.sleep(wait)
+        assert api.clock() <= until, late
 
 
-def wait_until_ready(api: Api, *, name: str, ready_timeout_minutes: int) -> None:
-    """Reads the host every `POLL_SECONDS` until it reads `ready`, for at most `ready_timeout_minutes`
-    and `READY_GRACE_SECONDS` more. A host that reads `ending` or is gone before that fails."""
-    until = api.clock() + ready_timeout_minutes * MINUTE_SECONDS + READY_GRACE_SECONDS
+def _is_launch(host: object, name: str, launch_id: str) -> bool:
+    """Whether `host` is the API's answer for the host of `name` launched under `launch_id`."""
+    return isinstance(host, dict) and host.get("name") == name and host.get("launch_id") == launch_id
+
+
+def _poll(api: Api, *, path: str, seconds: float, late: str, done: Callable[[httpx.Response], bool]) -> None:
+    """Reads `path` every `POLL_SECONDS`, counted from the start of the read before, until `done`
+    takes an answer, for at most `seconds`: an answer received after that, or a wait that wakes
+    after it, fails with `late`, as `done` fails an answer it refuses."""
+    until = api.clock() + seconds
     while True:
-        answer = api.request("GET", f"/hosts/{name}")
+        asked = api.clock()
+        answer = api.request("GET", path)
+        assert api.clock() <= until, late
+        if done(answer):
+            return
+        assert asked + POLL_SECONDS <= until, late
+        api.sleep(max(0.0, asked + POLL_SECONDS - api.clock()))
+        assert api.clock() <= until, late
+
+
+def wait_until_ready(api: Api, *, name: str, launch_id: str, ready_timeout_minutes: int) -> None:
+    """Reads the host every `POLL_SECONDS` until it reads `ready`, for at most `ready_timeout_minutes`
+    and `READY_GRACE_SECONDS` more. A host that reads `ending` or is gone before that fails, and so
+    does an answer for a host of another launch."""
+
+    def ready(answer: httpx.Response) -> bool:
         assert cause_of(answer) != HostCause.NOT_FOUND, "the host was gone before it read ready"
         assert answer.status_code == 200, _refused("a read of the host", answer)
-        state = answer.json().get("state")
-        if state == READY:
-            return
-        assert state != ENDING, "the host read ending before it read ready"
-        assert api.clock() + POLL_SECONDS <= until, f"the host did not read ready in {ready_timeout_minutes} minutes"
-        api.sleep(POLL_SECONDS)
+        host = answer.json()
+        assert _is_launch(host, name, launch_id), "a read of the host answered another host"
+        assert host.get("state") != ENDING, "the host read ending before it read ready"
+        return host.get("state") == READY
+
+    _poll(
+        api,
+        path=f"/hosts/{name}",
+        seconds=ready_timeout_minutes * MINUTE_SECONDS + READY_GRACE_SECONDS,
+        late=f"the host did not read ready in {ready_timeout_minutes} minutes",
+        done=ready,
+    )
 
 
 def remove(api: Api, *, name: str, launch_id: str) -> None:
@@ -176,15 +206,25 @@ def remove(api: Api, *, name: str, launch_id: str) -> None:
 
 
 def wait_until_gone(api: Api, *, name: str) -> None:
-    """Lists the hosts every `POLL_SECONDS` until `name` is no longer listed, for at most `GONE_SECONDS`."""
-    until = api.clock() + GONE_SECONDS
-    while True:
-        answer = api.request("GET", "/hosts")
+    """Lists the hosts every `POLL_SECONDS` until `name` is no longer listed, for at most `GONE_SECONDS`.
+    Only an answer that holds the list of hosts can show the host absent."""
+
+    def gone(answer: httpx.Response) -> bool:
         assert answer.status_code == 200, _refused("the list of hosts", answer)
-        if name not in {host.get("name") for host in answer.json().get("hosts", [])}:
-            return
-        assert api.clock() + POLL_SECONDS <= until, f"the host was still listed {GONE_SECONDS:.0f} seconds after its removal"
-        api.sleep(POLL_SECONDS)
+        body = answer.json()
+        hosts = body.get("hosts") if isinstance(body, dict) else None
+        assert isinstance(hosts, list) and all(isinstance(host, dict) for host in hosts), (
+            "the list of hosts was answered with no list"
+        )
+        return name not in {host.get("name") for host in hosts}
+
+    _poll(
+        api,
+        path="/hosts",
+        seconds=GONE_SECONDS,
+        late=f"the host was still listed {GONE_SECONDS:.0f} seconds after its removal",
+        done=gone,
+    )
 
 
 def remove_at_last(api: Api, *, name: str, launch_id: str) -> None:
@@ -203,7 +243,7 @@ def lifecycle(api: Api, settings: Settings, *, name: str, launch_id: str) -> Non
             settings.reason_file.parent.mkdir(parents=True, exist_ok=True)
             settings.reason_file.write_text(not_run.reason + "\n", encoding="utf-8")
             raise pytest.skip.Exception(f"the hosts test did not run: {not_run.reason}") from None
-        wait_until_ready(api, name=name, ready_timeout_minutes=settings.ready_timeout_minutes)
+        wait_until_ready(api, name=name, launch_id=launch_id, ready_timeout_minutes=settings.ready_timeout_minutes)
         remove(api, name=name, launch_id=launch_id)
         wait_until_gone(api, name=name)
     finally:

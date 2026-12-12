@@ -31,8 +31,8 @@ with warnings.catch_warnings():  # the smoke tests' mark is registered by their 
     HOSTS = runpy.run_path(str(SMOKE))
 
 
-def host(state: str) -> httpx.Response:
-    return httpx.Response(200, json={"name": NAME, "size": "small", "state": state, "launch_id": LAUNCH_ID})
+def host(state: str, launch_id: str = LAUNCH_ID) -> httpx.Response:
+    return httpx.Response(200, json={"name": NAME, "size": "small", "state": state, "launch_id": launch_id})
 
 
 def listed(*names: str) -> httpx.Response:
@@ -46,8 +46,8 @@ def error(cause: HostCause) -> httpx.Response:
 
 class Api:
     """The hosts API as the test reaches it: each route answers from its own list, in order, the
-    last answer again once the list is used up. It records each request: the time, the method, the
-    path and the body."""
+    last answer again once the list is used up, `took` seconds after it was asked. It records each
+    request: the time it was asked, the method, the path and the body."""
 
     def __init__(
         self,
@@ -56,7 +56,9 @@ class Api:
         read: Sequence[httpx.Response] = (host("launching"), host("ready")),
         rm: Sequence[httpx.Response] = (host("ending"), error(HostCause.NOT_FOUND)),
         hosts: Sequence[httpx.Response] = (listed(NAME), listed()),
+        took: float = 0.0,
     ) -> None:
+        self.took = took
         self.answers = {"launch": list(launch), "read": list(read), "rm": list(rm), "list": list(hosts)}
         self.now = START
         self.calls: list[tuple[float, str, str, Any]] = []
@@ -78,6 +80,7 @@ class Api:
             ("POST", f"/hosts/{NAME}/rm"): "rm",
         }[(method, path)]
         queue = self.answers[route]
+        self.now += self.took
         return queue.pop(0) if len(queue) > 1 else queue[0]
 
     def made(self, method: str, path: str) -> list[tuple[float, Any]]:
@@ -182,25 +185,27 @@ def test_any_other_answer_to_the_launch_fails_the_test(tmp_path: Path, answer: h
 
 
 @pytest.mark.parametrize(
-    ("read", "match"),
+    ("read", "match", "waits_out"),
     [
-        ([host("launching")], "did not read ready in 10 minutes"),
-        ([host("launching"), host("ending")], "ending before it read ready"),
-        ([host("launching"), error(HostCause.NOT_FOUND)], "gone before it read ready"),
-        ([error(HostCause.BUSY)], "a read of the host was answered 503 busy"),
+        ([host("launching")], "did not read ready in 10 minutes", True),
+        ([host("launching"), host("ending")], "ending before it read ready", False),
+        ([host("launching"), error(HostCause.NOT_FOUND)], "gone before it read ready", False),
+        ([error(HostCause.BUSY)], "a read of the host was answered 503 busy", False),
+        ([host("launching"), host("ready", "f" * 32)], "answered another host", False),
     ],
-    ids=["never ready", "ending first", "gone first", "a read refused"],
+    ids=["never ready", "ending first", "gone first", "a read refused", "another launch ready"],
 )
 def test_a_host_that_does_not_read_ready_fails_the_test_and_is_removed(
-    tmp_path: Path, read: list[httpx.Response], match: str
+    tmp_path: Path, read: list[httpx.Response], match: str, waits_out: bool
 ) -> None:
     api = Api(read=read)
     fails(api, tmp_path, match)
     assert api.order() == ["POST /hosts", f"GET /hosts/{NAME}", f"POST /hosts/{NAME}/rm"]
-    # No read after the configuration's ready_timeout_minutes and two minutes more.
+    # No read after the configuration's ready_timeout_minutes and two minutes more, and, for a host
+    # that never reads ready, reads until the last poll that bound allows.
     reads = [at for at, _ in api.made("GET", f"/hosts/{NAME}")]
     assert reads[-1] - reads[0] <= (READY_TIMEOUT + 2) * 60
-    if read == [host("launching")]:
+    if waits_out:
         assert reads[-1] - reads[0] > (READY_TIMEOUT + 2) * 60 - 3
 
 
@@ -212,20 +217,62 @@ def test_a_removal_refused_fails_the_test_and_the_final_step_removes_the_host(tm
 
 
 @pytest.mark.parametrize(
-    ("hosts", "match"),
-    [([listed(NAME)], "still listed 300 seconds"), ([error(HostCause.BUSY)], "the list of hosts was answered")],
-    ids=["listed for good", "a list refused"],
+    ("hosts", "match", "waits_out"),
+    [
+        ([listed(NAME)], "still listed 300 seconds", True),
+        ([error(HostCause.BUSY)], "the list of hosts was answered 503", False),
+        # A host alone, or a body with no list, does not show the host absent.
+        ([host("ending")], "the list of hosts was answered with no list", False),
+        ([httpx.Response(200, json={"hosts": None})], "the list of hosts was answered with no list", False),
+    ],
+    ids=["listed for good", "a list refused", "a host for a list", "no list"],
 )
-def test_a_host_still_listed_after_five_minutes_fails_the_test_and_is_removed(
-    tmp_path: Path, hosts: list[httpx.Response], match: str
+def test_a_host_not_shown_gone_within_five_minutes_fails_the_test_and_is_removed(
+    tmp_path: Path, hosts: list[httpx.Response], match: str, waits_out: bool
 ) -> None:
     api = Api(hosts=hosts)
     fails(api, tmp_path, match)
     assert api.order() == LAUNCHED
+    assert len(api.made("POST", f"/hosts/{NAME}/rm")) == 2
     lists = [at for at, _ in api.made("GET", "/hosts")]
     assert lists[-1] - lists[0] <= 300
-    if hosts == [listed(NAME)]:
+    if waits_out:
         assert lists[-1] - lists[0] > 300 - 3
+
+
+@pytest.mark.parametrize(
+    ("read", "hosts"),
+    [
+        # Reads every 3 seconds up to the bound of 12 minutes: the last is asked at 720 seconds.
+        ([host("launching")] * 240 + [host("ready")], (listed(),)),
+        # Lists every 3 seconds up to the bound of 300 seconds: the last is asked at 300 seconds.
+        ((host("ready"),), [listed(NAME)] * 100 + [listed()]),
+    ],
+    ids=["ready", "gone"],
+)
+def test_a_poll_counts_the_time_its_requests_take(
+    tmp_path: Path, read: Sequence[httpx.Response], hosts: Sequence[httpx.Response]
+) -> None:
+    # Answered at once, the last answer, asked on the bound, passes.
+    lifecycle(Api(read=read, hosts=hosts), tmp_path)
+
+    # Answered a second after it was asked, each poll still starts 3 seconds after the one before,
+    # and the same last answer, received past the bound, fails the test.
+    api = Api(read=read, hosts=hosts, took=1.0)
+    fails(api, tmp_path, "did not read ready|still listed")
+    for polled in (api.made("GET", f"/hosts/{NAME}"), api.made("GET", "/hosts")):
+        times = [at for at, _ in polled]
+        assert {after - before for before, after in itertools.pairwise(times)} <= {3.0}
+
+
+def test_busy_is_not_asked_again_after_a_wait_that_woke_past_two_minutes(tmp_path: Path) -> None:
+    class Late(Api):
+        def sleep(self, seconds: float) -> None:
+            super().sleep(seconds + (0.1 if self.now + seconds - START == 120 else 0))
+
+    api = Late(launch=[error(HostCause.BUSY)])
+    fails(api, tmp_path, "busy after 120 seconds")
+    assert [at - START for at, _ in api.made("POST", "/hosts")] == [10.0 * n for n in range(12)]
 
 
 def test_the_final_removal_ignores_only_that_the_host_is_not_found(tmp_path: Path) -> None:
