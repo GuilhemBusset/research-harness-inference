@@ -200,9 +200,10 @@ Deciding, each read beside its control:
 - `token_opens_another_session`: the script starts two sessions, the first's address signed.
   The control gives the client the first's address with its own token; once it opened, the case
   gives the first's address, its signature intact, with the second's token;
-- `opens_an_ended_session`: the script starts two sessions alike, their addresses signed. The
-  control gives the client the first's address and token, that session not terminated; once it
-  opened, the script terminates the second and gives the client its address and token;
+- `opens_an_ended_session`, labelled `seconds`, at 120 seconds: a session's token tried that long
+  after its session was terminated, as below. The control is a session the script starts then on
+  host 1, its address signed, not terminated, given with its own token: not one started with the
+  ended one, since a token left unopened for two minutes no longer opens;
 - `refuses_a_wrong_host_key`: a connection through the hand-off whose proxy writes a key the
   script made in place of the host's;
 - `quiet_connection_held_an_hour`, with `quiet_minutes`: a connection through the hand-off held
@@ -211,6 +212,17 @@ Deciding, each read beside its control:
 Recorded, to size the exposure, deciding nothing; the control of each is a session the script
 starts then, its address signed, given with its own token:
 
+- `opens_an_ended_session` at 0, 15, 30, 60 and 90 seconds, tried as at 120 (`ENDED_SECONDS`, in
+  increasing order). For each delay the script starts a session on host 1 with the owner's
+  credentials and ends it (`Run.ended`) for that delay alone, waits until the delay has passed
+  since the end returned, tries the control, and then signs the ended session's address afresh,
+  with the set of credentials that started it, so that a refusal is the token's and not the
+  60-second signature's, and gives it at once with its token. A delay whose session was not
+  ended, whose control did not open or whose opening gave no answer has no row, and prints
+  `not tried` with the delay among its labels. The delays add six to ten minutes to a run;
+- `seconds_until_refused_after_session_end`, in seconds: the first of those delays, 120 included,
+  from which every delay tried was refused, read from the run's own rows (`refused_from`), a delay
+  with no row skipped. There is none when the last delay with a row opened, or when none refused;
 - `token_opens_after_minutes`, labelled `minutes` `2` and `10`: two sessions started together and
   left unopened; once their 2 or 10 minutes have passed, each one's address is signed afresh, with
   the set of credentials that started that session, so that a refusal is the token's and not the
@@ -273,7 +285,8 @@ prints `not tried`, with the class name of an error behind it.
 **The verdict** comes from the deciding rows alone (`DECIDING`, `verdict_of`): no recorded row,
 the fallback's included, changes it. The run `linux` is `pass` when both its `connects` rows of
 the hand-off and `refuses_a_wrong_host_key` are true, `token_opens_another_session` and
-`opens_an_ended_session` are false and `quiet_connection_held_an_hour` is true; `fail` when one of
+`opens_an_ended_session` at 120 seconds are false and `quiet_connection_held_an_hour` is true; its
+rows at the other delays and the seconds until a refusal are recorded rows; `fail` when one of
 those rows holds the other value; otherwise `pending`, with the reason `not measured`. The run is
 written with `hosts_record.record_run`, and takes the place of an earlier run of its label. A run
 that was interrupted, or that was refused before any launch, writes nothing.
@@ -1925,8 +1938,9 @@ RECORD = hosts_record.FOLDER / "s13.md"
 PASS_CONDITION = (
     "With the current plugin, connects and refuses_a_wrong_host_key hold on macOS, Linux and"
     " Windows, the client cases using the hand-off with the stack's document on each, which also"
-    " shows the known-hosts order on the three; and, on Linux, a token opens neither another"
-    " session nor an ended one while each control opens, and a quiet connection stays up an hour."
+    " shows the known-hosts order on the three; and, on Linux, a token opens no other session and"
+    " stops opening its own within 120 s of that session's end while each control opens, and a"
+    " quiet connection stays up an hour."
 )
 
 SIZE = "small"
@@ -1937,6 +1951,7 @@ SEATS = (1, 2)
 CONNECTS = "connects"
 ANOTHER_SESSION = "token_opens_another_session"
 ENDED_SESSION = "opens_an_ended_session"
+UNTIL_REFUSED = "seconds_until_refused_after_session_end"
 WRONG_KEY = "refuses_a_wrong_host_key"
 QUIET_MINUTES, HELD_AN_HOUR = "quiet_minutes", "quiet_connection_held_an_hour"
 AFTER_MINUTES = "token_opens_after_minutes"
@@ -1967,6 +1982,10 @@ CLIENT_CASES = (CONNECTS, WRONG_KEY, ROUND_TRIP, FORWARDING)
 # second opening at which the first connection is looked at.
 MINUTES = (2, 10)
 SURVIVE_SECONDS = 10.0
+# The seconds after a session's end at which `opens_an_ended_session` tries its token, in
+# increasing order: the last decides (section 12, row S13), the others are recorded.
+ENDED_SECONDS = (0, 15, 30, 60, 90, 120)
+DECIDING_SECONDS = ENDED_SECONDS[-1]
 # The documents the fallback is refused with, by their label: the name a session is started with,
 # none for the default shell, and the parameters each takes, as AWS documents them; AWS's SSH
 # document among them, which the role allows and the session policy does not name. A parameter
@@ -2110,6 +2129,7 @@ DECLARED = Spike(
         "document": tuple(OTHER_DOCUMENTS),
         "action": ACTIONS,
         "minutes": tuple(map(str, MINUTES)),
+        "seconds": tuple(map(str, ENDED_SECONDS)),
     },
     patterns={"plugin": PLUGIN_VERSION, "openssh": OPENSSH_VERSION},
     reasons=(NOT_MEASURED, NOT_TAKEN),
@@ -2123,7 +2143,7 @@ DECIDING: tuple[tuple[str, Mapping[str, str], bool], ...] = (
     *((CONNECTS, {"access": Access.HAND_OFF.value, "credentials": each.value}, True) for each in CONNECTIONS),
     (WRONG_KEY, {}, True),
     (ANOTHER_SESSION, {}, False),
-    (ENDED_SESSION, {}, False),
+    (ENDED_SESSION, {"seconds": str(DECIDING_SECONDS)}, False),
     (HELD_AN_HOUR, {}, True),
 )
 # Those of a client run, which tries no token and holds no connection for an hour.
@@ -2185,6 +2205,22 @@ def value_of(rows: Sequence[Row], name: str, **labels: str) -> float | bool | No
         if row.name == name and all(row.labels.get(label) == value for label, value in labels.items()):
             return row.value
     return None
+
+
+def refused_from(opened: Mapping[int, bool]) -> int | None:
+    """`seconds_until_refused_after_session_end` from the rows of `opens_an_ended_session`, each
+    value by its delay, a delay not tried having none: the smallest delay whose row is false and
+    after which every row of a later delay is false. None when the row of the last delay tried is
+    true, or when there is no row."""
+    tried = sorted(opened)
+    if not tried or opened[tried[-1]]:
+        return None
+    first = tried[-1]
+    for seconds in reversed(tried):
+        if opened[seconds]:
+            break
+        first = seconds
+    return first
 
 
 def verdict_of(
@@ -2478,17 +2514,38 @@ class Cases:
         self._row(ANOTHER_SESSION, self._opened(given, signed_at=signed_at), access=Access.HAND_OFF.value)
 
     def opens_an_ended_session(self) -> None:
-        """A session's signed address and token once the script terminated it, beside its control,
-        tried first: a session started alike and not terminated, with its own. The two tokens are
-        of sessions started for this case alone, each given once."""
+        """A session's token tried at each of `ENDED_SECONDS` after its session's end, in their
+        order, each delay with a session of its own: started on host 1 and ended for that delay
+        alone, and, once the delay has passed since its end returned, its address signed afresh
+        and given with its token, after its control: a session started then, its address signed,
+        not terminated, with its own. One row each, labelled `seconds`; a delay whose session was
+        not ended, whose control did not open or whose opening gave no answer has none. Then
+        `seconds_until_refused_after_session_end` from those rows (`refused_from`), when they give
+        one."""
         host = self.hosts[0]
-        signed_at = self.clock()
-        live = self.run.open_session(host, sign=True)
-        ended = self.run.open_session(host, sign=True)
-        self._control(live)
-        if not self.run.ended(ended):
-            raise NotTried
-        self._row(ENDED_SESSION, self._opened(ended, signed_at=signed_at), access=Access.HAND_OFF.value)
+        opened: dict[int, bool] = {}
+        for seconds in ENDED_SECONDS:
+            labels = (Access.HAND_OFF.value, str(seconds))
+            try:
+                session = self.run.open_session(host)
+                if not self.run.ended(session):
+                    raise NotTried
+                since = self.clock()
+                while (rest := since + seconds - self.clock()) > 0:
+                    self.sleep(rest)
+                self._control(self._fresh())
+                signed_at = self.clock()
+                opened[seconds] = self._opened(self.run.afresh(session), signed_at=signed_at)
+            except NotTried:
+                self._not_tried(ENDED_SESSION, *labels)
+                continue
+            except CALL_ERRORS as error:
+                self._not_tried(ENDED_SESSION, *labels, error=error)
+                continue
+            self._row(ENDED_SESSION, opened[seconds], access=Access.HAND_OFF.value, seconds=str(seconds))
+        refused = refused_from(opened)
+        if refused is not None:
+            self._row(UNTIL_REFUSED, refused, "s", access=Access.HAND_OFF.value)
 
     def refuses_a_wrong_host_key(self) -> None:
         connection = self._connection(self.run.made_key(), **HAND)
