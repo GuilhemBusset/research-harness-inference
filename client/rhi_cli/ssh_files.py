@@ -16,7 +16,8 @@ read. Nothing here touches the network: the proxy (`rhi host proxy`) and `rhi ho
   the same launch and another key. The write is a new file of the same folder, for its owner
   alone, renamed over the old, and the read and the rename are made under the CLI's own lock, so
   two proxies writing at once each keep the other's entry. Lines the module did not write are kept
-  byte for byte. Windows refuses a rename over a file another program holds open, as `ssh` does
+  byte for byte: its own are the alias, one ed25519 key and a launch ID with nothing else, and any
+  other line, even under the same alias, is the student's. Windows refuses a rename over a file another program holds open, as `ssh` does
   while it reads it: there the rename is tried again, as S13's proxy does.
 """
 
@@ -141,16 +142,15 @@ def program(name: str, platform: str = sys.platform) -> str:
 def _public_half(path: Path) -> str:
     """The public half of the pair, `ssh-ed25519` and its base64, without the comment that may follow."""
     try:
-        text = path.read_text(encoding="ascii")
-    except UnicodeDecodeError as error:
-        raise SshFilesError(NOT_ED25519) from error
+        content = path.read_bytes()
     except OSError as error:
         raise SshFilesError(UNREADABLE) from error
-    fields = text.split()
-    public = " ".join(fields[:2])
-    if len(text.splitlines()) != 1 or not is_host_key(public):
+    # The comment, in whatever encoding the student wrote it, is neither decoded nor kept.
+    lines = content.splitlines()
+    public = b" ".join(lines[0].split(None, 2)[:2]) if len(lines) == 1 else b""
+    if not public.isascii() or not is_host_key(public.decode("ascii")):
         raise SshFilesError(NOT_ED25519)
-    return public
+    return public.decode("ascii")
 
 
 def key_pair(
@@ -240,14 +240,14 @@ def write_host_entry(
         except OSError as error:
             raise SshFilesError(UNREADABLE) from error
         lines = old.splitlines(keepends=True)
-        entries = [line for line in lines if line.split()[:1] == [mine]]
-        if any(fields[3:4] == [launch] and fields[1:3] != key.split() for fields in map(bytes.split, entries)):
+        entries = [line.split() for line in lines if _is_entry(line, mine)]
+        if any(fields[3] == launch and fields[1:3] != key.split() for fields in entries):
             raise SshFilesError(CHANGED_KEY)
-        if entries == [wanted]:
+        if entries == [wanted.split()]:
             return False
-        kept: list[bytes] = []  # the other lines as they are, the alias's first line replaced, any other dropped
+        kept: list[bytes] = []  # the other lines as they are, the alias's first entry replaced, any other dropped
         for line in lines:
-            if line.split()[:1] != [mine]:
+            if not _is_entry(line, mine):
                 kept.append(line)
             elif wanted not in kept:
                 kept.append(wanted)
@@ -257,6 +257,15 @@ def write_host_entry(
             kept.append(wanted)
         _replace(path, b"".join(kept), platform, replace, sleep)
     return True
+
+
+def _is_entry(line: bytes, mine: bytes) -> bool:
+    """Whether a line is an entry this module writes for the alias: the alias, one ed25519 key and a
+    launch ID, with nothing else. Any other line, even one under the same alias, is the student's."""
+    fields = line.split()
+    if len(fields) != 4 or fields[0] != mine or not all(field.isascii() for field in fields):
+        return False
+    return is_host_key(b" ".join(fields[1:3]).decode("ascii")) and _LAUNCH_ID.fullmatch(fields[3].decode()) is not None
 
 
 def _replace(

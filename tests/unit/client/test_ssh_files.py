@@ -58,7 +58,7 @@ def test_the_public_half_is_the_type_and_the_base64_alone(folder: Path) -> None:
     found = re.fullmatch(r"ssh-ed25519 ([A-Za-z0-9+/]+={0,2})", public)
     assert found is not None
     assert base64.b64decode(found[1]).startswith(START)
-    (folder / "id_ed25519.pub").write_text(f"{public} student@example.com\n", encoding="ascii")
+    (folder / "id_ed25519.pub").write_text(f"{public} étudiant@example.com\n", encoding="utf-8")
     assert ssh_files.key_pair().public == public
 
 
@@ -125,11 +125,16 @@ def test_an_entry_is_added_replaced_kept_or_refused(folder: Path) -> None:
         ssh_files.write_host_entry("web", LAUNCH_B, key, replace=never)
     assert (known.read_bytes(), known.stat().st_ino) == (before, inode)
 
+    known.write_bytes(before.rstrip(b"\n"))  # the same entry, with no line end after it
+    assert not ssh_files.write_host_entry("db", LAUNCH_A, other, replace=never)
+    assert known.read_bytes() == before.rstrip(b"\n")
+
 
 def test_lines_it_did_not_write_are_kept_and_the_file_is_private(folder: Path) -> None:
     folder.mkdir(parents=True, mode=0o755)
     known = folder / "known_hosts"
     theirs = b"# the student's own\nexample.com ssh-ed25519 AAAA kept\n"
+    theirs += b"rhi-web " + made_up_key(4).encode() + b" personal entry\n"
     known.write_bytes(theirs + b"rhi-web " + made_up_key(1).encode() + b" " + LAUNCH_A.encode())
     ssh_files.write_host_entry("web", LAUNCH_B, made_up_key(2))
     ssh_files.write_host_entry("db", LAUNCH_A, made_up_key(3))
