@@ -174,7 +174,10 @@ class Deployed:
                 "invoke", "TooManyRequestsException", http_status_code=429, modeled_fields={"Reason": reasons[invoke]}, expected_params=expected
             )
             return
-        answer: dict[str, Any] = {"StatusCode": 200, "Payload": StreamingBody(io.BytesIO(b"{}"), 2)}
+        # The sweeper answers with its run's summary (`rhi_hosts.sweeper.SweeperRun.summary`).
+        summary = {"completed": invoke != "incomplete", "read_errors": {"hosts_table": "TimeoutError"} if invoke == "incomplete" else {}}
+        payload = json.dumps(summary).encode()
+        answer: dict[str, Any] = {"StatusCode": 200, "Payload": StreamingBody(io.BytesIO(payload), len(payload))}
         if invoke == "failed":
             answer["FunctionError"] = "Unhandled"
         self.functions.add_response("invoke", answer, expected)
@@ -252,6 +255,11 @@ def test_ls(deployed: Deployed) -> None:
     assert status == 0
     assert out.splitlines()[-3:] == ["vCPUs in use: 0 of 64", "seats: 1 held, 1 draining", "launches: closed"]
 
+    # A host created before the cutoff has ended, whatever its row's end says: no time left.
+    deployed.table.put_item(Item={**CLASS_KEY, "vcpus_in_use": 6, "launches": "closed", "cutoff": NOW - 1000})
+    _, out, _ = deployed.run("ls")
+    assert [line.rsplit("\t", 1)[1] for line in out.splitlines()[1:4]] == ["0", "0", "50"]
+
 
 def _seed(deployed: Deployed) -> list[dict[str, Any]]:
     deployed.clear()
@@ -316,6 +324,18 @@ def test_rm(deployed: Deployed) -> None:
     stored = deployed.item(key)
     assert stored is not None and (stored["ends_at"], stored["version"]) == (NOW, 6)
 
+    # Another launch, of another alias, takes the row's key between the read and the write: it was
+    # not chosen, and is left as it is.
+    before = _seed(deployed)
+    replacement = row(1, "h1", "bea", launch_id="b" * 32, created=NOW + 1, ends=NOW + 3601)
+
+    def replaced() -> None:
+        deployed.table.delete_item(Key=key)
+        deployed.put(replacement)
+
+    assert deployed.run("rm", "ann", wrap=lambda table: _Wrapped(table, before_update=replaced))[0] == 0
+    assert deployed.item(key) == replacement.to_item()
+
 
 def _class(deployed: Deployed) -> dict[str, Any]:
     item = deployed.item(CLASS_KEY)
@@ -368,6 +388,10 @@ def test_each_write_asks_the_sweeper_for_a_run(deployed: Deployed) -> None:
     assert status == 0 and "within a minute" in out.splitlines()[-1]
 
     status, _, err = deployed.run("open", invoke="failed")
+    assert status == 1 and "/rhi/hosts/sweeper" in err
+
+    # A run that could not read the hosts table answers, with no function error, that it did not complete.
+    status, _, err = deployed.run("close", invoke="incomplete")
     assert status == 1 and "/rhi/hosts/sweeper" in err
 
     status, _, err = deployed.run("close", invoke="throttled")

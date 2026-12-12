@@ -17,7 +17,8 @@ run: the sweeper is the only role that terminates a host (section 5.1), and noth
 **Every write is conditional.** A row is written on the launch ID, the state and the version that
 `removed` names; the class record on the setting of launches and the cutoff that were read, or on
 its absence. A write that meets a changed item reads it again and decides again, so it never writes
-over a change it did not see. `close` and `open` never write the vCPUs in use, which every launch
+over a change it did not see; a row is only ever ended for the launch that was read, never for one
+that took its key since. `close` and `open` never write the vCPUs in use, which every launch
 and every end move: an absent record is written with 0 vCPUs only when it holds none. A cutoff never
 moves back, so a clock behind the one that wrote it writes none, and `open` leaves it where it is,
 so reopening brings no host back.
@@ -143,10 +144,13 @@ def listing(hosts: Hosts, *, now: int) -> list[str]:
     """What `ls` prints: a header, one line per row sorted by alias and name, then the vCPUs in use
     against the cap, the seats held and draining, and the setting of launches."""
     contents = read(hosts)
+    cutoff = contents.class_record.cutoff
     lines = ["alias\tname\tsize\tstate\tage_minutes\tminutes_left"]
     for row in contents.rows:
         age = max(0, now - row.created_at) // 60
-        left = max(0, min(row.ends_at, row.latest_end) - now) // 60
+        # A host created before the cutoff has ended (section 5.1), whatever its row's end says.
+        ended = cutoff is not None and row.created_at < cutoff
+        left = 0 if ended else max(0, min(row.ends_at, row.latest_end) - now) // 60
         lines.append(f"{row.alias}\t{row.name}\t{row.size}\t{row.state.value}\t{age}\t{left}")
     cap = max_vcpus(hosts)
     in_use = contents.class_record.vcpus_in_use
@@ -189,7 +193,9 @@ def _write_end(hosts: Hosts, change: Change) -> bool:
 
 def _end(hosts: Hosts, row: HostRow, now: int) -> HostRow | None:
     """The row as written with its end at `now`, or `None` when there was nothing to write: it is
-    ending, its end has passed, or it is gone."""
+    ending, its end has passed, or the launch that was read is gone. The row's key can hold another
+    launch after it, of another alias even: that one was not chosen, and is left as it is."""
+    launch_id = row.launch_id
     for _ in range(ATTEMPTS):
         change = removed(row, now)
         if change is None:
@@ -197,7 +203,7 @@ def _end(hosts: Hosts, row: HostRow, now: int) -> HostRow | None:
         if _write_end(hosts, change):
             return change.row
         item = hosts.table.get_item(Key=row.key(), ConsistentRead=True).get("Item")
-        if item is None:
+        if item is None or item.get("launch_id") != launch_id:
             return None
         row = HostRow.from_item(item)
     raise AdminError(f"the host {row.alias}/{row.name} kept changing while it was being ended; try again")
@@ -280,6 +286,14 @@ def run_sweeper(*, hosts: Hosts) -> None:
         raise AdminError("Lambda throttled the request for a run of the sweeper, which did not run for it; its next run is within a minute") from None
     if answer.get("FunctionError"):
         raise AdminError(f"the sweeper's run failed; its log group {SWEEPER_LOG_GROUP} says why")
+    # The run's summary (`rhi_hosts.sweeper.SweeperRun.summary`) says whether it completed: a read that
+    # failed, the hosts table's among them, or an act that failed, is a run that did not apply the change.
+    try:
+        summary = json.loads(answer["Payload"].read())
+    except (KeyError, ValueError):
+        summary = None
+    if not isinstance(summary, dict) or summary.get("completed") is not True:
+        raise AdminError(f"the sweeper's run did not complete; its log group {SWEEPER_LOG_GROUP} says why")
 
 
 def swept(hosts: Hosts) -> bool:

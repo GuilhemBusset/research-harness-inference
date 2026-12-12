@@ -441,7 +441,7 @@ def _host_command(command: str, arguments: argparse.Namespace, hosts: admin_host
                     written = True
                     print(f"The host {row.alias}/{row.name} ends now.", file=out)
                 else:
-                    print(f"The host {row.alias}/{row.name} is ending or past its end: nothing to write.", file=out)
+                    print(f"The host {row.alias}/{row.name} is ending, past its end or gone: nothing to write.", file=out)
             if not written:
                 print("No host to end: nothing written.", file=out)
         finally:
