@@ -24,6 +24,13 @@ in that order with `rhi_reporter.github`.
   run for lack of capacity (`status.without_gpu_tests`), never `VERIFIED_DESCRIPTION`. It is read
   with the mark `not-run`, for the same statuses, and a mark that cannot be read, or whose run
   cannot be, posts no success in the same way.
+- A verification that ended in success and ran its tests is also asked whether its hosts test ran:
+  the hosts test leaves its reason, and the step copies it to the mark `hosts-not-run`, when a
+  launch was refused because launches are closed, the class is at its cap or AWS had no capacity.
+  With the mark of the run that succeeded, taken as the GPU's is, the status is a success whose
+  description says that the other tests passed and why the hosts test did not run, with the GPU's
+  mark beside it when there is one (`status.without_hosts_test`), never `VERIFIED_DESCRIPTION`. A
+  mark that cannot be read posts no success in the same way.
 - An action of a step that runs before those stages (source, synthesis, self-update, assets)
   reports under each of them, as one of their actions, so that a failure there ends the stage's
   `deploy/<stage>` status as a failure, and its success never reads as a deployment's. The own
@@ -188,6 +195,7 @@ from rhi_reporter.status import (
     as_it_ran,
     status_for,
     without_gpu_tests,
+    without_hosts_test,
 )
 
 if TYPE_CHECKING:
@@ -235,6 +243,7 @@ FAILED_TESTS_MARK = "failed-smoke-tests"
 LAST_STAGES_MARK = "last-stages"
 NOT_RUN_MARK = "not-run"
 GPU_NOT_RUN_MARK = "gpu-not-run"
+HOSTS_NOT_RUN_MARK = "hosts-not-run"
 # At most this much of a mark is read: every smoke test's ID fits in it many times over, and so
 # does a stage for each instance of a fleet at its cap.
 MARK_BYTES = 65536
@@ -620,17 +629,36 @@ def _mark(s3: Any, bucket: str | None, execution: object, name: str) -> list[str
     return [line.strip() for line in text.splitlines() if line.strip()]
 
 
+def _of_the_run(
+    aws: Aws, artifacts: str | None, execution: object, name: str, started: Callable[[], object]
+) -> Mapping[str, Any] | None:
+    """The mark `name` that the run of the verification of `execution` that started at `started()`
+    left, as the listing gives it: the mark is there, and was not written before that run started.
+    A mark written before is an earlier attempt's, which a retry of the stage does not remove.
+    `started` is asked only when the mark is there; while it gives None, no run in the records, or
+    the listing gives no time, the mark counts. What S3 or `started` raises is raised."""
+    entry = _listed(aws.s3, artifacts, execution, name)
+    if entry is None:
+        return None
+    written, start = entry.get("LastModified"), started()
+    return entry if written is None or start is None or written >= start else None
+
+
 def _gpu_not_run(aws: Aws, artifacts: str | None, execution: object, started: Callable[[], object]) -> bool:
     """Whether the run of the verification of `execution` that started at `started()` left the
-    mark `gpu-not-run`: the mark is there, and was not written before that run started. A mark
-    written before is an earlier attempt's, which a retry of the stage does not remove. `started`
-    is asked only when the mark is there; while it gives None, no run in the records, or the
-    listing gives no time, the mark counts. What S3 or `started` raises is raised."""
-    entry = _listed(aws.s3, artifacts, execution, GPU_NOT_RUN_MARK)
+    mark `gpu-not-run` (`_of_the_run`)."""
+    return _of_the_run(aws, artifacts, execution, GPU_NOT_RUN_MARK, started) is not None
+
+
+def _hosts_not_run(aws: Aws, artifacts: str | None, execution: object, started: Callable[[], object]) -> str | None:
+    """The reason the run of the verification of `execution` that started at `started()` left in
+    its mark `hosts-not-run` (`_of_the_run`): the mark's first line, empty for a mark that holds
+    none. None when that run left no such mark. What S3 or `started` raises is raised."""
+    entry = _of_the_run(aws, artifacts, execution, HOSTS_NOT_RUN_MARK, started)
     if entry is None:
-        return False
-    written, start = entry.get("LastModified"), started()
-    return written is None or start is None or written >= start
+        return None
+    text = aws.s3.get_object(Bucket=artifacts, Key=entry["Key"])["Body"].read(MARK_BYTES).decode("utf-8", "replace")
+    return next((line.strip() for line in text.splitlines() if line.strip()), "")
 
 
 def _failed_tests(aws: Aws, artifacts: str | None, execution: object) -> list[str]:
@@ -667,17 +695,22 @@ def _as_they_ran(
     with it that status says instead that no test ran, and why. Without it, the mark `gpu-not-run`
     is looked for, and with the one of the verification's latest run, which `started` gives the
     start of (`_gpu_not_run`), that status says instead that the mock pool's tests passed and that
-    the GPU tests did not run for lack of capacity. Raises, after logging `NO_NOT_RUN`, when the
-    marks or that start cannot be read: no status then claims a verification that may have run
-    less than its tests."""
+    the GPU tests did not run for lack of capacity. The mark `hosts-not-run` of that same run is
+    looked for too (`_hosts_not_run`): with it, that status says instead that the other tests
+    passed, that the hosts test did not run and why, and, with the GPU's mark, that the GPU tests did
+    not run either. Raises, after logging `NO_NOT_RUN`, when the marks or that start cannot be read:
+    no status then claims a verification that may have run less than its tests."""
     if not any(status.description == VERIFIED_DESCRIPTION for status in statuses):
         return list(statuses)
     try:
         lines = _mark(aws.s3, artifacts, execution, NOT_RUN_MARK)
         gpu_not_run = lines is None and _gpu_not_run(aws, artifacts, execution, started)
+        hosts_reason = None if lines is not None else _hosts_not_run(aws, artifacts, execution, started)
     except Exception:
         logger.warning(NO_NOT_RUN)
         raise
+    if hosts_reason is not None:
+        return [without_hosts_test(status, hosts_reason, gpu_not_run=gpu_not_run) for status in statuses]
     if gpu_not_run:
         # The mark alone says that the GPU tests did not run, whatever it holds.
         return [without_gpu_tests(status) for status in statuses]

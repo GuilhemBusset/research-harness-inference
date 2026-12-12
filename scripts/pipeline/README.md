@@ -71,7 +71,13 @@ deployment, with the folders of pytest's import path in `PYTHONPATH` for the boo
   phase copies that file as the mark `gpu-not-run`, from a build that fails too; the reporter takes
   the mark for a success only when the run that succeeded wrote it, so that a retry's success says
   only what the retry ran. With such a row, or when the table's answers cannot tell, a read that
-  failed among them, the tests run and their failure is the script's.
+  failed among them, the tests run and their failure is the script's. The mock pool's run in its
+  session, and no other, keeps the hosts test, `host-lifecycle`, which launches one small host,
+  sees it ready, removes it and sees it gone. A launch refused because launches are closed, the
+  class is at its cap or AWS had no capacity leaves `hosts-closed`, `class-limit` or `no-capacity`
+  in the file `RHI_VERIFY_HOSTS_REASON_FILE` names, and the test is skipped; a skip of it that left
+  no such reason fails the run. The post-build phase copies that file as the mark `hosts-not-run`,
+  from any build, and the reporter takes it as it takes `gpu-not-run`.
 - `booking.py` is what a check books a pool through: `book` writes a session of one instance, for
   the minutes and under the name it is given, with the rules of `rhi_common.sessions`, only on a
   pool that has no session booked or active; `stop` ends that session only while the item still

@@ -26,7 +26,7 @@ from rhi_lifecycle import serving
 from rhi_lifecycle.stages import Stage
 from rhi_reporter import handler, measure
 from rhi_reporter.github import SECRET_VARIABLE, CredentialError, RefusedError
-from rhi_reporter.status import VERIFIED_DESCRIPTION, CommitStatus, Description, State
+from rhi_reporter.status import VERIFIED_DESCRIPTION, CommitStatus, Description, State, hosts_not_run_description
 
 ACCOUNT = "123456789012"
 REGION = "us-east-1"
@@ -647,6 +647,59 @@ def test_the_gpu_mark_of_a_failed_attempt_says_nothing_of_the_retry_that_passes(
         run(verification(stub.execution, "SUCCEEDED")[1:], stub, client)
     assert client.posted == [] and MARKER not in caplog.text
     assert [record.getMessage() for record in caplog.records] == [handler.NO_NOT_RUN]
+
+
+def test_a_verification_whose_hosts_test_did_not_run_says_why_with_the_gpu_s_mark_and_without_it(
+    stub: Stub, commit: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    def described(by: Stub | None = None) -> str:
+        client = Client()
+        run(verification(stub.execution, "SUCCEEDED")[1:], by or stub, client)
+        ((posted_on, state, context, description),) = client.posted
+        assert (posted_on, state, context) == (commit, "success", VERIFY)
+        return description
+
+    # The retry of a failed attempt passed: a mark is that run's only when written since it started.
+    retried = STARTED + datetime.timedelta(hours=2)
+    stub.verifications = [("Failed", STARTED), ("Succeeded", retried)]
+    seen: set[str] = set()
+    for reason in ("hosts-closed", "class-limit", "no-capacity", "dormant", ""):
+        for gpu in (False, True):
+            stub.marks.clear()
+            if gpu:
+                stub.mark("gpu-not-run", "no-capacity\n", written=retried + HOUR)
+            stub.mark("hosts-not-run", f"{reason}\n", written=retried + HOUR)
+            description = described()
+            assert description == hosts_not_run_description(reason, gpu_not_run=gpu)
+            assert description not in (VERIFIED_DESCRIPTION, Description.VERIFIED_WITHOUT_GPU)
+            seen.add(description)
+    # Three reasons and one unknown, an empty mark among the unknown ones, each with and without the GPU's mark.
+    assert len(seen) == 8
+
+    # The mark of the attempt that failed says nothing of the retry: its hosts test ran.
+    stub.marks.clear()
+    stub.mark("hosts-not-run", "hosts-closed\n", written=STARTED + HOUR)
+    assert described() == VERIFIED_DESCRIPTION
+    stub.mark("gpu-not-run", "no-capacity\n", written=retried + HOUR)
+    assert described() == Description.VERIFIED_WITHOUT_GPU
+    # A verification that ran no test is told so, whatever the hosts' mark says.
+    stub.mark("not-run", "listener-off\n")
+    stub.mark("hosts-not-run", "hosts-closed\n", written=retried + HOUR)
+    assert described() == Description.NOT_RUN_LISTENER_OFF
+
+    class RefusesTheMark(Stub):
+        """The artifact bucket, which refuses to list `hosts-not-run`."""
+
+        def list_objects_v2(self, Bucket: str, Prefix: str) -> dict[str, Any]:
+            if Prefix.endswith("/hosts-not-run"):
+                raise ClientError({"Error": {"Code": "AccessDenied", "Message": MARKER}}, "ListObjectsV2")
+            return super().list_objects_v2(Bucket, Prefix)
+
+    # While that mark cannot be read, no success is posted: the hosts test may not have run.
+    with caplog.at_level(logging.DEBUG), pytest.raises(ClientError):
+        described(RefusesTheMark(stub.execution, commit))
+    assert [record.getMessage() for record in caplog.records] == [handler.NO_NOT_RUN]
+    assert MARKER not in caplog.text
 
 
 def test_a_superseded_commit_is_not_verified_by_a_verification_that_ran_nothing(stub: Stub, commit: str) -> None:

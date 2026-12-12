@@ -32,6 +32,7 @@ SMOKE_TEST_IDS: tuple[str, ...] = (
     "release-served",
     "gpu-release-served",
     "release-heartbeat",
+    "host-lifecycle",
     # tests/smoke/test_smoke.py: the tests of the smoke tests themselves, which reach no stack.
     "ids-listed",
     "deployed-need-endpoint",
