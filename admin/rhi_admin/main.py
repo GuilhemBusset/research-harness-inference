@@ -1,5 +1,6 @@
 """The admin CLI: the roster, direct keys, revocation, the canary, the spikes' students, the pools'
-suspended launches and the pools' sessions (system design, sections 5.4, 5.6, 6.4 and 11.3).
+suspended launches, the pools' sessions (system design, sections 5.4, 5.6, 6.4 and 11.3) and the
+agent hosts (agent hosts, section 9).
 
 There is no public admin API: the admin runs this with their own AWS credentials, from the
 repository, and it reaches the tables directly.
@@ -24,6 +25,10 @@ repository, and it reaches the tables directly.
     session status                                              each pool's session and its instances
     privacy export <github-id>                                  everything kept of a student, as one JSON document
     privacy erase <github-id>                                   a student's entry, keys and usage rows deleted
+    host ls                                                     every host, the vCPUs against the cap, the seats, the launches
+    host rm <alias> [<name>] | --all                            a student's hosts ended, one of them, or every host
+    host close [--now]                                          launches refused; with --now, every host ended by a cutoff
+    host open [--canary]                                        launches accepted again, from the class or the canary only
 
 The account and the region are the caller's, from the AWS SDK's own configuration. Each table is
 found in the deployed access stack by its logical ID, which `tests/policy/stateful_logical_ids.json`
@@ -59,6 +64,16 @@ logical ID, the gateway's log group by its logical ID in the gateway stack, and 
 workspace by its logical ID in the observability stack, whose query address Managed Prometheus
 gives. `tests/policy/stateful_logical_ids.json` pins the table's and the workspace's logical IDs,
 and `tests/synth/test_gateway_service.py` holds the log group's to the synthesized one.
+
+The commands `host` (`rhi_admin.hosts`) reach, once one of them runs, the hosts stack: the hosts
+table by its logical ID, which `tests/policy/stateful_logical_ids.json` pins, and the sweeper's
+function by the logical ID of the construct `Sweeper` and its child `Function`
+(`tests/synth/test_hosts_sweeper.py` holds it to the synthesized one), whose settings give the class
+cap. `close` and `open` write the class record and `rm` writes rows, each on the condition that the
+item still reads what the command read; each then asks the sweeper for a run and says whether it
+ran or one was under way. None calls EC2: the sweeper alone ends a host. While the endpoint is
+parked the hosts stack keeps its table and holds no sweeper: `host ls` lists what the table holds,
+and `rm`, `close` and `open` are refused, having written nothing.
 """
 
 from __future__ import annotations
@@ -77,6 +92,7 @@ import boto3
 from botocore.exceptions import ClientError
 
 from rhi.config import Config, ConfigError, read_ssm
+from rhi_admin import hosts as admin_hosts
 from rhi_admin import keys as admin_keys
 from rhi_admin import pools as admin_pools
 from rhi_admin import privacy as admin_privacy
@@ -85,6 +101,7 @@ from rhi_admin import session as admin_session
 from rhi_admin.canary import CANARY_SECRET, run_canary
 from rhi_admin.roster import AdminError
 from rhi_admin.spikes import run_spike_keys
+from rhi_common.host_records import Launches
 from rhi_common.records import Session
 from rhi_common.spike_keys import SPIKE_KEYS_SECRET
 
@@ -103,12 +120,17 @@ WORKSPACE_LOGICAL_ID = "PrometheusWorkspaceF3098DB6"
 POOLS_STACK_NAME = "Rhi-Pools"
 POOL_STATE_LOGICAL_ID = "TablesPoolState68A872F7"
 SCALER_FUNCTION_LOGICAL_ID = "ScalerFunction8891241E"
+# The deployed stack that holds the agent hosts, the logical ID of the hosts table in it, and that
+# of the sweeper's function.
+HOSTS_STACK_NAME = "Rhi-Hosts"
+HOSTS_TABLE_LOGICAL_ID = "TablesHosts450B60D0"
+SWEEPER_FUNCTION_LOGICAL_ID = "SweeperFunction15FDF226"
 
 
 @dataclass(frozen=True)
 class Admin:
     """What the commands act on: the two tables, a Secrets Manager client, the course end, and
-    what the commands `pool`, `privacy` and `session` act on, each made when one of them runs."""
+    what the commands `pool`, `privacy`, `session` and `host` act on, each made when one of them runs."""
 
     roster: Any
     keys: Any
@@ -117,6 +139,7 @@ class Admin:
     pools: Callable[[], admin_pools.Pools]
     privacy: Callable[[], admin_privacy.Stores]
     sessions: Callable[[], admin_session.Sessions]
+    hosts: Callable[[], admin_hosts.Hosts]
 
 
 def physical_id(cloudformation: Any, logical_id: str, stack: str = STACK_NAME) -> str:
@@ -144,6 +167,22 @@ def pool_access(session: Any) -> admin_pools.Pools:
         scaler=scaler,
         caller=lambda: admin_pools.identity_name(sts.get_caller_identity()["Arn"]),
     )
+
+
+def host_access(session: Any) -> admin_hosts.Hosts:
+    """The deployed hosts alone, reached with the session: the hosts table and the sweeper's
+    function of the hosts stack. No other stack is looked up, no configuration is read, and no EC2
+    client is made."""
+    cloudformation = session.client("cloudformation")
+    table = session.resource("dynamodb").Table(physical_id(cloudformation, HOSTS_TABLE_LOGICAL_ID, HOSTS_STACK_NAME))
+    try:
+        sweeper = physical_id(cloudformation, SWEEPER_FUNCTION_LOGICAL_ID, HOSTS_STACK_NAME)
+    except ClientError as error:
+        # The stack is there, since its table was found: it holds no sweeper, as a parked stage's.
+        if error.response.get("Error", {}).get("Code") != "ValidationError":
+            raise
+        sweeper = None
+    return admin_hosts.Hosts(table=table, functions=session.client("lambda"), sweeper=sweeper)
 
 
 def connect(session: Any = None, *, urlopen: Callable[..., Any] = urllib.request.urlopen) -> Admin:
@@ -177,6 +216,9 @@ def connect(session: Any = None, *, urlopen: Callable[..., Any] = urllib.request
             default_pool=read.default_pool,
         )
 
+    def hosts() -> admin_hosts.Hosts:
+        return host_access(session)
+
     def privacy() -> admin_privacy.Stores:
         # A workspace's physical ID is its ARN, which ends with its ID.
         workspace = physical_id(cloudformation, WORKSPACE_LOGICAL_ID, OBSERVABILITY_STACK_NAME).rsplit("/", 1)[-1]
@@ -196,6 +238,7 @@ def connect(session: Any = None, *, urlopen: Callable[..., Any] = urllib.request
         pools=pools,
         privacy=privacy,
         sessions=sessions,
+        hosts=hosts,
     )
 
 
@@ -259,6 +302,19 @@ def parser() -> argparse.ArgumentParser:
     privacy.add_parser(
         "erase", help="delete a student's entry, keys and usage rows, and say what only retention removes"
     ).add_argument("github_id", type=int)
+
+    host = commands.add_parser("host", help="the agent hosts, and the sweeper").add_subparsers(dest="command", required=True)
+    host.add_parser("ls", help="every host, the vCPUs in use against the cap, the seats and the launches")
+    remove = host.add_parser("rm", help="end a student's hosts, one of them, or every host")
+    remove.add_argument("alias", nargs="?", help="the student's alias")
+    remove.add_argument("name", nargs="?", help="the host's name: that host alone")
+    remove.add_argument("--all", action="store_true", help="every host of every student")
+    host.add_parser("close", help="refuse new launches").add_argument(
+        "--now", action="store_true", help="also end every host, by a cutoff that reopening does not undo"
+    )
+    host.add_parser("open", help="accept launches again").add_argument(
+        "--canary", action="store_true", help="from the canary only"
+    )
     return cli
 
 
@@ -369,12 +425,62 @@ def _pool_session_command(
     _apply(sessions, out)
 
 
+def _host_command(command: str, arguments: argparse.Namespace, hosts: admin_hosts.Hosts, now: int, out: TextIO) -> None:
+    """The commands on the agent hosts: `ls`, `rm`, `close` and `open`."""
+    if command == "ls":
+        for line in admin_hosts.listing(hosts, now=now):
+            print(line, file=out)
+        return
+    if command == "rm":
+        if arguments.all == (arguments.alias is not None):
+            raise AdminError("give a student's alias, and a host's name or none, or --all")
+        written = False
+        try:
+            for row, ended in admin_hosts.remove(hosts, now=now, alias=arguments.alias, name=arguments.name):
+                if ended:
+                    written = True
+                    print(f"The host {row.alias}/{row.name} ends now.", file=out)
+                else:
+                    print(f"The host {row.alias}/{row.name} is ending, past its end or gone: nothing to write.", file=out)
+            if not written:
+                print("No host to end: nothing written.", file=out)
+        finally:
+            # An end that was written is applied, also when a later row's failed: that failure is
+            # still the command's.
+            if written:
+                _sweep(hosts, out)
+        return
+    if command == "close":
+        record = admin_hosts.set_launches(hosts, Launches.CLOSED, cutoff_at=now if arguments.now else None)
+        print("Launches are closed.", file=out)
+        if arguments.now and record.cutoff is not None and record.cutoff > now:
+            print(f"A later cutoff stays: {admin_hosts.show_time(record.cutoff)}.", file=out)
+        elif arguments.now:
+            print(f"Every host created before {admin_hosts.show_time(now)} ends.", file=out)
+    else:
+        record = admin_hosts.set_launches(hosts, Launches.CANARY if arguments.canary else Launches.OPEN)
+        print("Launches are open to the canary only." if arguments.canary else "Launches are open.", file=out)
+        if record.cutoff is not None:
+            print(f"The cutoff stays: {admin_hosts.show_time(record.cutoff)}.", file=out)
+    _sweep(hosts, out)
+
+
+def _sweep(hosts: admin_hosts.Hosts, out: TextIO) -> None:
+    """After a write: asks the sweeper for a run, and says whether it ran or one was under way."""
+    if admin_hosts.swept(hosts):
+        print("The sweeper has run: the change applies now.", file=out)
+    else:
+        print("The sweeper is already running: its next run, within a minute, applies the change.", file=out)
+
+
 def _dispatch(arguments: argparse.Namespace, admin: Admin, now: int, out: TextIO) -> None:
     command = (arguments.group, getattr(arguments, "command", None))
     if arguments.group == "pool":
         _pool_command(arguments.command, arguments, admin.pools(), now, out)
     elif arguments.group == "session":
         _pool_session_command(arguments.command, arguments, admin.sessions(), now, out)
+    elif arguments.group == "host":
+        _host_command(arguments.command, arguments, admin.hosts(), now, out)
     elif command == ("privacy", "export"):
         document = admin_privacy.export(
             arguments.github_id, roster=admin.roster, keys=admin.keys, stores=admin.privacy(), now=now
