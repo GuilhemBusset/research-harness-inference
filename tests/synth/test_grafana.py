@@ -90,7 +90,18 @@ def held(templates: Templates, reference: Any, path: str) -> tuple[str, str]:
             if output.get("Export", {}).get("Name") == argument
         ]
         return held(templates, value, exporter)
+    if function == "Fn::GetStackOutput":
+        # A weak read of another stack's output, as the hosts stack reads the listener.
+        (producer,) = [other for other in templates if stack_name(other) == argument["StackName"]]
+        return held(templates, templates[producer]["Outputs"][argument["OutputName"]]["Value"], producer)
     return path, argument if function == "Ref" else argument[0]
+
+
+def stack_name(path: str) -> str:
+    """The name of the stack whose template is at `path`: the stage's stack `Rhi-<id>` is written to
+    `Rhi<id>` and eight hexadecimal digits."""
+    found = re.fullmatch(r"Rhi([A-Za-z0-9]+)[0-9A-F]{8}\.template\.json", Path(path).name)
+    return f"Rhi-{found[1]}" if found else Path(path).name
 
 
 def kind(templates: Templates, resource: tuple[str, str]) -> str:
@@ -334,7 +345,7 @@ def test_one_rule_at_priority_30_authenticates_against_the_user_pool_then_forwar
         assert templates[access]["Resources"][resource[1]]["Properties"]["UserPoolId"] == {"Ref": pool_id}
 
     # The listener is the public load balancer's, on 443, and each of its rules has its own
-    # priority: the gateway's 10, the issuer's 20 and this one.
+    # priority: the gateway's 10, the issuer's 20, this one and the hosts API's 40.
     listener = held(templates, rule["ListenerArn"], path)
     properties = templates[listener[0]]["Resources"][listener[1]]["Properties"]
     assert properties["Port"] == 443
@@ -345,7 +356,7 @@ def test_one_rule_at_priority_30_authenticates_against_the_user_pool_then_forwar
         for other_path, _, other in everywhere(templates, ELB + "ListenerRule")
         if held(templates, other["ListenerArn"], other_path) == listener
     )
-    assert priorities == [10, 20, 30]
+    assert priorities == [10, 20, 30, 40]
 
 
 def test_the_environment_gives_the_workspace_s_address_and_the_region(templates: Templates) -> None:

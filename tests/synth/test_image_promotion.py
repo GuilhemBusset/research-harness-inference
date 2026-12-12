@@ -206,5 +206,16 @@ def test_the_role_alone_writes_the_images_and_starts_an_instance(templates: Temp
                 and "imagebuilder.amazonaws.com" in json.dumps(resource["Properties"]["AssumeRolePolicyDocument"])
             ]
             assert len(builders) == 1
-            holders = [holder for holder in holders if holder not in builders]
+            # The hosts API's role launches a host, from the hosts' template alone, which the same
+            # file admits only under the conditions of that launch (`tests/synth/test_hosts_api.py`):
+            # it is the role of the one function that runs the hosts API's handler.
+            hosts_api = [
+                (path, resource["Properties"]["Role"]["Fn::GetAtt"][0])
+                for path, template in templates.items()
+                for resource in template.get("Resources", {}).values()
+                if resource["Type"] == "AWS::Lambda::Function"
+                and resource["Properties"].get("Handler") == "rhi_hosts.handler.handler"
+            ]
+            assert len(hosts_api) == 1
+            holders = [holder for holder in holders if holder not in builders + hosts_api]
         assert holders == [(PIPELINE_TEMPLATE, job["role"])], wanted

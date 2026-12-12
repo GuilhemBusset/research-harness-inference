@@ -1,0 +1,45 @@
+# What the role of `src/rhi/hosts/api.py` may do, each action on each resource, with its reason.
+# The file's tables hold only what cdk-nag and the wildcard check read, so the inventory is written
+# here as comments. `tests/synth/test_hosts_api.py` holds the role to it.
+#
+# The hosts API's function's own role, trusted by Lambda alone, with no AWS managed policy. In its
+# one policy, twelve statements:
+# - ec2:RunInstances on the launch template rhi-host alone, by its ARN around a reference to it,
+#   with no condition: the API launches a host from the hosts' template and from no other.
+# - ec2:RunInstances on instance/* of the deploying account and region, only in a call that names
+#   that template (ArnEquals on ec2:LaunchTemplate), of one of the four instance types of the
+#   hosts' sizes (ec2:InstanceType), with the tags rhi-host and rhi-seat in the request (Null on
+#   aws:RequestTag/rhi-host and aws:RequestTag/rhi-seat is false) and no other tag key
+#   (ForAllValues:StringEquals on aws:TagKeys): the host's instance, whose ID EC2 chooses.
+# - ec2:RunInstances on volume/* and network-interface/* of the deploying account and region, and
+#   on each of the VPC's private subnets by its ARN around its ID, read through the network
+#   stack's output, only in a call that names that template: the host's root volume and its
+#   network interface, which the launch creates, in a private subnet of a zone the API chooses.
+# - ec2:RunInstances on security-group/* of the deploying account and region, only in a call that
+#   names that template, and only for a group that carries the tag rhi-seat (Null on
+#   aws:ResourceTag/rhi-seat is false): the seat's group the host is put in.
+# - ec2:RunInstances on image/* of the deploying region, only in a call that names that template,
+#   and only as the template's own image (ec2:IsLaunchTemplateResource is true).
+# - ec2:CreateTags on instance/* of the deploying account and region, only within the launch
+#   (ec2:CreateAction is RunInstances), with the keys rhi-host and rhi-seat and no other: the tags
+#   the launch gives the host. No tag is changed outside a launch.
+# - iam:PassRole on the hosts' instance role alone, by its ARN, to EC2 alone (iam:PassedToService
+#   is ec2.amazonaws.com): the launch template's instance profile holds it.
+# - the item reads and writes of DynamoDB on the hosts table, by its ARN: the class record, the
+#   seats and the hosts' rows, in the transaction that books a launch.
+# - the item reads of DynamoDB on the keys table, by its ARN around its name, and no write: the
+#   API checks a student's key, and the host issuer alone writes the table.
+# - lambda:InvokeFunction on the host issuer's function and on the sweeper's, by their ARNs, and on
+#   no other function.
+# - logs:CreateLogStream and logs:PutLogEvents on its own log group, /rhi/hosts/api.
+# - aps:RemoteWrite on the metrics workspace only, by its ARN.
+# Nothing else: no terminate, stop, start or modify of an instance, no tag change outside a launch,
+# no security group change, no key pair, no write to the keys table, no command, no session.
+
+[nag]
+"AwsSolutions-L1" = "The hosts API runs on the Lambda runtime of the Python that .python-version names, the one its tests and its bundle's libraries are built for, which packaging.RUNTIME holds for every function of the app."
+"AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ec2:<AWS::Region>:<AWS::AccountId>:instance/*]" = "A host's instance ID is chosen by EC2 when the API launches it, so the launch and the tags it gives name the instances of the deploying account and region by pattern, the launch only from the hosts' template with both tags in the request, the tags only within that launch."
+"AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ec2:<AWS::Region>:<AWS::AccountId>:volume/*]" = "A host's root volume is created by the launch, with an ID EC2 chooses, so the launch names the volumes of the deploying account and region by pattern, only in a call that names the hosts' template."
+"AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ec2:<AWS::Region>:<AWS::AccountId>:network-interface/*]" = "A host's network interface is created by the launch, with an ID EC2 chooses, so the launch names the network interfaces of the deploying account and region by pattern, only in a call that names the hosts' template."
+"AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ec2:<AWS::Region>:<AWS::AccountId>:security-group/*]" = "The seats' groups are many and their number is configured, so the launch names the groups of the deploying account and region by pattern, only in a call that names the hosts' template and only for a group that carries the tag rhi-seat."
+"AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ec2:<AWS::Region>::image/*]" = "The image is the one the hosts' template names, so the launch names the images of the deploying region by pattern, only in a call that names that template and only as the template's own image."
