@@ -576,6 +576,45 @@ def test_the_socket_is_its_owner_s_alone_and_another_user_is_refused_before_anyt
     assert host.services.scopes == [] and host.admitted() == [] and host.counts() == (0, 0, 0)
 
 
+REFUSAL = {"ok": False, "refused": served.Refusal.ACCESS_DENIED.value}
+PADDED = {"op": "submit", "padding": "x" * 8_000_000}  # far larger than a Unix socket's buffers
+
+
+def cut_short(answer: bytes) -> Any:
+    """call() with PADDED against a listener that accepts one connection, sends `answer` and
+    closes without reading: the client is still writing when the connection closes."""
+    folder = Path(tempfile.mkdtemp(prefix="rhi-"))
+    path = folder / "listener.sock"
+
+    def serve(listener: socket.socket) -> None:
+        connection, _ = listener.accept()
+        with connection:
+            connection.sendall(answer)
+
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(path))
+            listener.listen(1)
+            listener.settimeout(30)
+            server = threading.Thread(target=serve, args=(listener,))
+            server.start()
+            try:
+                return served.call(path, PADDED, timeout=30)
+            finally:
+                server.join(30)
+    finally:
+        shutil.rmtree(folder)
+
+
+def test_a_client_whose_write_is_cut_short_still_reads_the_refusal_sent_before() -> None:
+    assert cut_short(json.dumps(REFUSAL).encode() + b"\n") == REFUSAL
+
+
+def test_a_client_whose_write_is_cut_short_with_no_answer_raises_unanswered() -> None:
+    with pytest.raises(served.Unanswered):
+        cut_short(b"")
+
+
 AWS_KEY = "AKIA" + "ABCDEFGHIJKLMNOP"  # built here, so that the file holds no key's shape
 
 
