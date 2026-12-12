@@ -9,8 +9,9 @@ written.
 The limit travels with the keys: the issuer copies the entry's limit into each key it mints, and
 the gateway reads the key item alone. `change` therefore writes the new limit to the entry and to
 each of the student's active key items; the gateway applies them within its
-60-second cache. `remove` deletes the entry, so no login can be issued a key any more, and then
-revokes every key of the student.
+60-second cache. `remove` deletes the entry, so no login can be issued a key any more, then
+revokes every key of the student, marks the seat of their agent hosts draining and asks the
+sweeper for a run (agent hosts, section 6.5).
 
 An alias taken off the roster, by `remove` or by an erase (`rhi_admin.privacy`), stays out of reach
 while what was written under it is kept: the series and the log records under an alias cannot tell
@@ -43,7 +44,8 @@ from __future__ import annotations
 import datetime
 import hashlib
 import re
-from typing import Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 from botocore.exceptions import ClientError
 
@@ -53,6 +55,9 @@ from rhi_common.tables import BY_ALIAS, BY_STUDENT, EXPIRES_AT, KEYS, ROSTER
 from rhi_issuer.mint import held_to_validity
 from rhi_issuer.revoke import revoke_all
 from rhi_issuer.rules import every_key
+
+if TYPE_CHECKING:
+    from rhi_admin.hosts import Drain, Hosts
 
 DEFAULT_CONCURRENCY_LIMIT = 4
 # Every store is kept until the course end plus 90 days (section 6.6); a key stops at the course end.
@@ -271,19 +276,41 @@ def alias_held_until(now: int, course_end: datetime.date) -> int:
     return retention.no_later(now + ALIAS_HELD_DAYS * 86_400, course_end)
 
 
-def remove(github_id: int, *, roster: Any, keys: Any, course_end: datetime.date, now: int) -> int:
-    """Removes the student's entry and revokes every key they hold; how many keys this revoked.
+@dataclass(frozen=True)
+class Removed:
+    """What a removal did: how many keys it revoked, what it did to the student's seat, and the one
+    line that says what came of the sweeper's run it asked for."""
+
+    revoked: int
+    seat: Drain
+    sweeper: str
+
+
+def remove(github_id: int, *, roster: Any, keys: Any, hosts: Hosts, course_end: datetime.date, now: int) -> Removed:
+    """Removes the student's entry, revokes every key they hold, then marks their seat draining and
+    asks the sweeper for a run (agent hosts, section 6.5).
 
     The entry goes first, so that no login is issued a key while the keys are revoked. It is
     replaced, in the same write, by the item that holds its alias back until `alias_held_until`
     (`hold_alias`): what was written under the alias stays the student's alone. Refused when the
     student is not on the roster; `rhi_admin.keys.revoke` revokes keys without an entry.
+
+    The revocation raises the student's revocation generation, so the sweeper ends every host of
+    theirs (section 6.3). The seat the student holds is moved to draining
+    (`rhi_admin.hosts.drain_seat`), and the sweeper frees it once nothing can be in it: the removal
+    does not wait for the hosts. A run under way or failed fails no removal, and a stage with no
+    sweeper is asked for no run (`rhi_admin.hosts.sweep_after_removal`).
     """
+    # Here, as `rhi_admin.hosts` imports this module for `AdminError`.
+    from rhi_admin.hosts import drain_seat, sweep_after_removal
+
     entry = get(github_id, roster=roster)
     if entry is None:
         raise AdminError("that GitHub ID is not on the roster")
     hold_alias(entry, roster=roster, until=alias_held_until(now, course_end))
-    return revoke_all(github_id, keys=keys, now=now, course_end=course_end)
+    revoked = revoke_all(github_id, keys=keys, now=now, course_end=course_end)
+    seat = drain_seat(hosts, github_id)
+    return Removed(revoked=revoked, seat=seat, sweeper=sweep_after_removal(hosts))
 
 
 def change(

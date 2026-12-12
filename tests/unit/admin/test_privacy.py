@@ -1,8 +1,10 @@
 """The admin's export and erase of one student's data (`rhi_admin.privacy`), through the CLI.
 
-The roster, keys and usage tables are moto's. CloudFormation, CloudWatch Logs and Managed
-Prometheus are stubbed, and a stand-in answers the workspace's signed queries. Every key is
-issued while the tests run: none is written in this file.
+The roster, keys, usage and hosts tables are moto's. CloudFormation, CloudWatch Logs, Managed
+Prometheus and the sweeper's Lambda function are stubbed, and a stand-in answers the workspace's
+signed queries. The erase's waits take no time: a clock advances by each. Unless a test gives it
+the sweeper, the hosts stack holds none, as a parked one. Every key is issued while the tests run:
+none is written in this file.
 """
 
 from __future__ import annotations
@@ -22,12 +24,23 @@ import pytest
 from botocore.stub import Stubber
 from moto import mock_aws
 
+from rhi_admin import hosts as admin_hosts
 from rhi_admin import keys as admin_keys
 from rhi_admin import main, privacy
 from rhi_admin import roster as admin_roster
+from rhi_common.host_records import (
+    HostRow,
+    HostState,
+    Seat,
+    SeatState,
+    StudentRecord,
+    seat_from_item,
+    seat_key,
+    student_key,
+)
 from rhi_common.keys import key_hash
 from rhi_common.students import UsageDay, generation_key, generation_of
-from rhi_common.tables import KEYS, ROSTER, USAGE, Table
+from rhi_common.tables import HOSTS, KEYS, ROSTER, USAGE, Table
 from rhi_gateway.auth import CACHE_SECONDS
 from rhi_gateway.budget import DynamoDBLedger
 from rhi_gateway.errors import GatewayError
@@ -123,6 +136,29 @@ class Deployed:
     stubs: dict[str, Stubber]
     sleeps: list[float]
     during_sleep: list[Any]
+    hosts: Any
+    sweeper: Any
+    clock: list[float]
+
+    def with_sweeper(self) -> None:
+        """The hosts stack with its sweeper, whose runs the test queues."""
+        self.admin = dataclasses.replace(self.admin, hosts=lambda: self.sweeper.hosts(self.hosts))
+
+    def host_lines(self, lines: dict[str, list[dict[str, Any]]] | None = None, *, missing: str | None = None) -> None:
+        """What the three hosts functions' log groups answer an export of otter: the records given, by
+        group, none otherwise, and an error for a group that does not exist."""
+        for _, group in privacy.HOSTS_LOG_GROUPS:
+            expected = {
+                "logGroupName": group,
+                "filterPattern": '{ $.alias = "otter" }',
+                "startTime": ADDED * 1000,
+                "endTime": (NOW + 1) * 1000,
+            }
+            if group == missing:
+                self.stubs["logs"].add_client_error("filter_log_events", "ResourceNotFoundException", expected_params=expected)
+                continue
+            events = [{"timestamp": NOW * 1000, "message": json.dumps(line)} for line in (lines or {}).get(group, [])]
+            self.stubs["logs"].add_response("filter_log_events", {"events": events}, expected)
 
     def run(self, *argv: str) -> tuple[int, str]:
         cloudformation, amp = self.stubs["cloudformation"], self.stubs["amp"]
@@ -170,14 +206,14 @@ class Deployed:
 
 
 @pytest.fixture
-def deployed(monkeypatch: pytest.MonkeyPatch) -> Iterator[Deployed]:
+def deployed(monkeypatch: pytest.MonkeyPatch, sweeper: Any) -> Iterator[Deployed]:
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
     with mock_aws():
         real = boto3.session.Session()
         dynamodb = real.resource("dynamodb")
-        roster, keys, usage = (_create(dynamodb, table) for table in (ROSTER, KEYS, USAGE))
+        roster, keys, usage, hosts = (_create(dynamodb, table) for table in (ROSTER, KEYS, USAGE, HOSTS))
         clients = {name: real.client(name) for name in ("cloudformation", "logs", "amp")}
         stubs = {name: Stubber(client) for name, client in clients.items()}
         for stub in stubs.values():
@@ -188,20 +224,25 @@ def deployed(monkeypatch: pytest.MonkeyPatch) -> Iterator[Deployed]:
         admin = main.connect(_Session(real, clients), urlopen=workspace)
         sleeps: list[float] = []
         during_sleep: list[Any] = []
+        clock = [0.0]
 
         def sleep(seconds: float) -> None:
             sleeps.append(seconds)
+            clock[0] += seconds
             if during_sleep:
                 during_sleep.pop(0)()
 
         made = admin.privacy
-        # The course end the configuration in SSM would give.
+        # The course end the configuration in SSM would give, and the hosts stack with no sweeper.
         admin = dataclasses.replace(
-            admin, privacy=lambda: dataclasses.replace(made(), sleep=sleep), course_end=lambda: COURSE_END
+            admin,
+            privacy=lambda: dataclasses.replace(made(), sleep=sleep, clock=lambda: clock[0]),
+            course_end=lambda: COURSE_END,
+            hosts=lambda: sweeper.hosts(hosts, parked=True),
         )
         for github_id, alias in ((OTTER, "otter"), (HERON, "heron")):
             admin_roster.add(github_id, alias, roster=roster, course_end=COURSE_END, now=ADDED)
-        yield Deployed(admin, usage, stubs, sleeps, during_sleep)
+        yield Deployed(admin, usage, stubs, sleeps, during_sleep, hosts, sweeper, clock)
         for stub in stubs.values():
             stub.deactivate()
 
@@ -233,6 +274,7 @@ def test_the_export_holds_the_student_s_data_and_no_key_and_no_hash(deployed: De
     }
     deployed.stubs["logs"].add_response("filter_log_events", {"events": events[:1], "nextToken": "more"}, expected)
     deployed.stubs["logs"].add_response("filter_log_events", {"events": events[1:]}, {**expected, "nextToken": "more"})
+    deployed.host_lines()
 
     status, printed = deployed.run("export", str(OTTER))
 
@@ -243,12 +285,42 @@ def test_the_export_holds_the_student_s_data_and_no_key_and_no_hash(deployed: De
     assert sorted(key["revoked_at"] is None for key in document["keys"]) == [False, False, True]
     assert [(row["github_id"], row["day"]) for row in document["usage"]] == [(OTTER, "2027-01-14"), (OTTER, "2027-01-15")]
     assert document["usage"][0]["affinity_cookies"] == {"mock": "AWSALB=cookie-of-otter"}
-    assert [entry["record"] for entry in document["logs"]] == RECORDS[:1]
+    assert [(entry["source"], entry["record"]) for entry in document["logs"]] == [("gateway", RECORDS[0])]
     ((labels, samples),) = [(s["labels"], s["values"]) for s in document["series"]]
     assert labels == SERIES[0][0] and samples == [[NOW - 864_000, "1"], [NOW - 3600, "4"]]
     for key in keys:
         assert key not in printed and key_hash(key) not in printed
     assert re.search(r"rhi_[0-9A-Za-z]{20,}|[0-9a-f]{64}", printed) is None
+
+
+def test_the_export_reads_the_hosts_lines(deployed: Deployed) -> None:
+    api, sweeper, issuer = (group for _, group in privacy.HOSTS_LOG_GROUPS)
+    otter = {"alias": "otter", "host": "h1", "size": "small"}
+    lines = {
+        api: [{**otter, "event": "launch"}, {"alias": "heron", "host": "h1", "event": "launch"}],
+        sweeper: [{**otter, "event": "end"}],
+        issuer: [{**otter, "event": "enrolment"}, {"alias": "heron", "event": "enrolment"}],
+    }
+    exported = {
+        ("gateway", "launch"): RECORDS[0],
+        ("hosts_api", "launch"): lines[api][0],
+        ("sweeper", "end"): lines[sweeper][0],
+        ("host_issuer", "enrolment"): lines[issuer][0],
+    }
+
+    def export(missing: str | None = None) -> list[tuple[str, dict[str, Any]]]:
+        events = [{"timestamp": NOW * 1000, "message": json.dumps(record)} for record in RECORDS]
+        deployed.stubs["logs"].add_response("filter_log_events", {"events": events})
+        deployed.host_lines(lines, missing=missing)
+        status, printed = deployed.run("export", str(OTTER))
+        assert status == 0, printed
+        return [(entry["source"], entry["record"]) for entry in json.loads(printed)["logs"]]
+
+    # Each of the four log groups' records of the student, with its source, and none of another's.
+    assert export() == [(source, record) for (source, _), record in exported.items()]
+    assert {source for source, _ in export()} == set(privacy.LOG_SOURCES)
+    # A log group that does not exist yet gives no record and no error.
+    assert export(missing=issuer) == [(source, record) for (source, _), record in exported.items() if source != "host_issuer"]
 
 
 @pytest.mark.parametrize("earlier_release", [True, False], ids=["with-the-budget", "without-it"])
@@ -261,6 +333,7 @@ def test_the_export_keeps_every_attribute_of_a_row_but_the_budget_s(deployed: De
     stored = {**row, "leases": {"request": {**lease, **budget}}} | ({"tokens": 0} if earlier_release else {})
     deployed.usage.put_item(Item=stored)
     deployed.stubs["logs"].add_response("filter_log_events", {"events": []})
+    deployed.host_lines()
 
     status, printed = deployed.run("export", str(OTTER))
 
@@ -300,7 +373,8 @@ def test_after_an_erase_no_table_holds_a_row_of_the_student_and_no_key_verifies(
     assert deployed.sleeps == [privacy.ISSUER_SECONDS, privacy.GATEWAY_SECONDS]
     assert privacy.GATEWAY_SECONDS > CACHE_SECONDS
     retention = printed.split("Removed by retention only")[1]
-    for named in ("workspace's series", "gateway's log records", "load balancers' access logs", "WAF's logs"):
+    hosts = "the hosts API's, the sweeper's and the host issuer's log records"
+    for named in ("workspace's series", "gateway's log records", hosts, "load balancers' access logs", "WAF's logs"):
         assert named in retention
     assert "3 key(s)" in printed and "2 usage row(s)" in printed
     assert f"No new roster entry is given the alias otter for {privacy.ALIAS_HELD_DAYS} days" in printed
@@ -530,6 +604,140 @@ def test_an_erase_run_again_removes_a_generation_left_alone(deployed: Deployed) 
 
     assert status == 0, printed
     assert deployed.rows(OTTER) == []
+
+
+def host_row(github_id: int, name: str, alias: str, seat: int) -> HostRow:
+    return HostRow(
+        github_id=github_id,
+        name=name,
+        alias=alias,
+        launch_id=f"{github_id:016x}{len(name):016x}",
+        size="small",
+        state=HostState.LAUNCHING,
+        version=1,
+        created_at=NOW - 600,
+        ends_at=NOW + 3600,
+        latest_end=NOW + 8 * 3600,
+        seat=seat,
+        attempt=1,
+        attempt_subnet="subnet-a",
+        instance_id=None,
+        private_address=None,
+        zone=None,
+        generation=0,
+        enrolment_command=None,
+        enrolment_asked_at=None,
+        key_hash=None,
+        ssh_host_key=None,
+        ending_since=None,
+        unseen_since=None,
+        expires_at=NOW + 10**7,
+    )
+
+
+@pytest.mark.parametrize("hosts_end", ["within-the-wait", "not-within-it", "after-another-erase-took-over"])
+def test_an_erase_waits_for_the_hosts(deployed: Deployed, hosts_end: str) -> None:
+    deployed.with_sweeper()
+    issue(deployed, OTTER)
+    use(deployed, OTTER, "otter", "2027-01-15")
+    deployed.admin.keys.put_item(Item={**rules.lock_key(OTTER), "locked_at": NOW, "holder": "a-login"})
+    rows = [host_row(OTTER, "h1", "otter", 1), host_row(OTTER, "h2", "otter", 1), host_row(HERON, "h1", "heron", 2)]
+    for github_id, seat in ((OTTER, 1), (HERON, 2)):
+        deployed.hosts.put_item(Item=StudentRecord(github_id, {"small": 1}, seat, (), NOW + 10**7).to_item())
+        deployed.hosts.put_item(Item=Seat(seat, SeatState.HELD, github_id, None, NOW + 10**7).to_item())
+    for row in rows:
+        deployed.hosts.put_item(Item=row.to_item())
+
+    def hosts_ended() -> None:
+        for row in rows[:2]:
+            deployed.hosts.delete_item(Key=row.key())
+
+    def seat(number: int) -> Seat:
+        return seat_from_item(number, deployed.hosts.get_item(Key=seat_key(number), ConsistentRead=True).get("Item"))
+
+    # What happens, in order: the sweeper asked for a run, each read of the host rows (which takes
+    # a second of the clock) and each of the erase's guarded writes, the seat's or a deletion.
+    order: list[str] = []
+    reads: list[float] = []
+    counter = {KEYS.partition_key.name: {"S": generation_key(OTTER)[KEYS.partition_key.name]}}
+
+    def read(params: dict[str, Any], **_: Any) -> None:
+        if json.loads(params["body"])["TableName"] == deployed.hosts.name:
+            order.append("read")
+            reads.append(deployed.clock[0])
+            deployed.clock[0] += 1
+
+    def written(params: dict[str, Any], **_: Any) -> None:
+        (guard, *writes) = [next(iter(item.items())) for item in json.loads(params["body"])["TransactItems"]]
+        for op, request in writes if guard[0] == "ConditionCheck" else []:
+            if request["TableName"] == deployed.hosts.name:
+                order.append("seat")
+            elif op == "Delete":
+                order.append("counter" if request["Key"] == counter else "delete")
+
+    deployed.hosts.meta.client.meta.events.register("before-call.dynamodb.Query", read)
+    # The keys table's client, which the guarded deletions go through, and the hosts table's.
+    for client in {id(table.meta.client): table.meta.client for table in (deployed.admin.keys, deployed.hosts)}.values():
+        client.meta.events.register("before-call.dynamodb.TransactWriteItems", written)
+    deployed.sweeper.stub.client.meta.events.register("before-parameter-build.lambda.Invoke", lambda **_: order.append("run"))
+    deployed.sweeper.answer()
+    waits = [privacy.ISSUER_SECONDS, privacy.GATEWAY_SECONDS]
+    if hosts_end == "within-the-wait":
+        deployed.during_sleep.extend([lambda: None, lambda: None, lambda: None, hosts_ended])
+    elif hosts_end == "after-another-erase-took-over":
+
+        def taken_over() -> None:
+            admin_roster.begin_erase(OTTER, roster=deployed.admin.roster, token="another-erase", until=NOW + 3600)
+            hosts_ended()
+
+        deployed.during_sleep.extend([lambda: None, lambda: None, taken_over])
+
+    status, printed = deployed.run("erase", str(OTTER))
+
+    if hosts_end == "within-the-wait":
+        assert status == 0, printed
+        # The run asked for first, then a read every 15 seconds until no row is left, then the seat
+        # marked draining, before the sweep, whose last deletion is the counter.
+        assert deployed.sleeps == [*waits, privacy.HOSTS_POLL_SECONDS, privacy.HOSTS_POLL_SECONDS]
+        assert order[: order.index("seat") + 1] == ["run", "read", "read", "read", "seat"]
+        deletions = [event for event in order[order.index("seat") + 1 :] if event != "read"]
+        assert deletions == ["delete"] * 3 + ["counter"]
+        assert admin_hosts.SWEEPER_RAN in printed
+        assert seat(1) == Seat(1, SeatState.DRAINING, OTTER, None, NOW + 10**7) and deployed.rows(OTTER) == []
+        # The record stays for the sweeper to delete as it frees the seat; heron's hosts and seat stay.
+        assert deployed.hosts.get_item(Key=student_key(OTTER)).get("Item") is not None
+        assert seat(2).state is SeatState.HELD and deployed.hosts.get_item(Key=rows[2].key()).get("Item") is not None
+        retention = printed.split("Removed by retention only")[1]
+        assert "the hosts API's, the sweeper's and the host issuer's log records under the alias" in retention
+        return
+    if hosts_end == "after-another-erase-took-over":
+        assert status == 1 and admin_roster.ERASE_TAKEN_OVER in printed
+        # Its seat's write, in one transaction with its guard, is cancelled with it.
+        assert order.count("seat") == 1 and seat(1).state is SeatState.HELD
+        assert "delete" not in order and len(rules.every_key(OTTER, deployed.admin.keys)) == 1
+        return
+
+    # Rows still there after 10 minutes, reading every 15 seconds: the erase stops, with nothing deleted.
+    assert status == 1 and privacy.HOSTS_LEFT in printed and "Erased" not in printed
+    polls = deployed.sleeps[2:]
+    assert polls[:-1] == [privacy.HOSTS_POLL_SECONDS] * (len(polls) - 1)
+    # The reads' own time counts: the last read is at the 10 minutes, none later.
+    assert reads[-1] - reads[0] == privacy.HOSTS_WAIT_SECONDS
+    assert "seat" not in order and "delete" not in order and seat(1).state is SeatState.HELD
+    assert len(rules.every_key(OTTER, deployed.admin.keys)) == 1 and deployed.generation(OTTER) == 2
+    assert {item.get("key_hash") for item in deployed.rows(OTTER)} >= {rules.lock_key(OTTER)["key_hash"], None}
+    assert [row["day"] for row in deployed.usage.scan()["Items"] if row["github_id"] == OTTER] == ["2027-01-15"]
+    # The GitHub ID stays held; run again once the hosts have ended, the erase takes it over and goes on.
+    refused = "being erased"
+    with pytest.raises(admin_roster.AdminError, match=refused):
+        admin_roster.add(OTTER, "kestrel", roster=deployed.admin.roster, course_end=COURSE_END, now=NOW)
+    hosts_ended()
+    deployed.sweeper.answer()
+
+    status, printed = deployed.run("erase", str(OTTER))
+
+    assert status == 0, printed
+    assert deployed.rows(OTTER) == [] and seat(1).state is SeatState.DRAINING
 
 
 def test_the_usage_table_and_the_workspace_are_found_by_their_pinned_logical_ids() -> None:
