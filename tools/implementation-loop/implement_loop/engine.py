@@ -1552,8 +1552,13 @@ class Engine:
             self.store.event("conflict", issue=n, phase=Phase.BUILD.value, files=files)
             self.store.put(st)
             feedback.append(conflict_feedback(files))
+        req = self._req(n, feedback)
+        # What the live adapter escalates a build on (ADR 0001, amendment 15): the examinations
+        # since the latest plan, the bound, and the ref the branch's own change is read from.
+        req.facts |= {"examinations": self._examinations(n, st), "examiner_bound": self.caps.examiner_bound,
+                      "base_ref": self.ws.base_ref()}
         with self.ws.agent_call(wt) as call:
-            result = self.agents.build(self.op, self._req(n, feedback), st.plan, wt, feedback)
+            result = self.agents.build(self.op, req, st.plan, wt, feedback)
         self._absorb_agent_commits(n, wt, call, merge_head=sync.main if files else None)
         unresolved = []
         if files:

@@ -144,8 +144,9 @@ class Caps:
     merge_refusals: int = 3
     # From this examination of an issue since its latest plan on, only a finding that names a safety
     # invariant blocks: one that names only an item becomes a follow-up issue, and a withheld
-    # certificate no longer holds a head whose items are met (ADR 0001, amendment 12).
-    examiner_bound: int = 4
+    # certificate no longer holds a head whose items are met (ADR 0001, amendments 12 and 15). From
+    # it on, a build also runs on the escalated Claude model (`live.LiveAgents._escalate_build`).
+    examiner_bound: int = 3
     run_ceiling_factor: float = 1.2
     max_parallel_writers: int = 2     # two issues built at a time; three at once ran the host out of memory (2026-11-15)
     max_parallel_agents: int = 6
