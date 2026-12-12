@@ -115,7 +115,9 @@ def test_without_the_flag_there_is_no_anomaly_monitor(templates: Templates) -> N
     assert not [kind for kind in everything if kind.startswith("AWS::CE::")]
 
 
-def test_the_stack_creates_no_resource_of_its_own_and_nothing_reads_it(app: cdk.App, templates: Templates) -> None:
+def test_the_stack_creates_no_resource_of_its_own_and_the_hosts_stack_alone_reads_it(
+    app: cdk.App, templates: Templates
+) -> None:
     # Imported once the app has started jsii (`conftest.app_module`).
     import aws_cdk as cdk
 
@@ -135,7 +137,10 @@ def test_the_stack_creates_no_resource_of_its_own_and_nothing_reads_it(app: cdk.
         "guardrails_alarms_fleet",
         "guardrails_alarms_gateway",
     }
-    assert "Outputs" not in guardrails(templates)
+    # One output, the alerts topic's ARN, which the hosts' alarms read; no export.
+    alerts = guardrails(templates)
+    (topic,) = [name for name, r in alerts["Resources"].items() if r["Type"] == "AWS::SNS::Topic"]
+    assert [output for output in alerts["Outputs"].values()] == [{"Value": {"Ref": topic}}]
 
 
 def test_anomaly_detection_behind_its_flag(app_module: ModuleType, tmp_path_factory: pytest.TempPathFactory) -> None:

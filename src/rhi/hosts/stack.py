@@ -13,7 +13,9 @@ added beside them. Beside the fixture, the host issuer, its function and its rol
 minute (`rhi.hosts.sweeper`), the one role that may terminate a host and which invokes the host
 issuer, and the hosts API, its function and its role, the one role that may launch a host, behind
 the public HTTPS listener under `/hosts` while the configuration's `https_listener` is true
-(`rhi.hosts.api`). No deployment opens launches (below), so the API refuses every one.
+(`rhi.hosts.api`). No deployment opens launches (below), so the API refuses every one. Beside
+them, the four alarms of section 7 on the sweeper's numbers and the hosts API's errors
+(`rhi.hosts.alarms`), which act on the guardrails stack's alerts topic.
 
 **The image is built in the stack's deployment.** The deployment that creates the image, or
 replaces it because a file of `services/hosts/image/` or of the CLI changed, starts a build and
@@ -26,7 +28,9 @@ that changes a file of `services/hosts/image/` changes nothing else.
 stack's VPC, by its ID, and, for the image's builds, the ID of the first zone's private subnet; for
 the hosts API, the IDs of every private subnet and the ARN of the HTTPS listener; for the host
 issuer, the sweeper and the hosts API, the names of the roster and keys tables of the access stack,
-and the metrics workspace's ID and address of the observability stack. It declares no output and
+and the metrics workspace's ID and address of the observability stack; for the alarms, the ARN of
+the guardrails stack's alerts topic, the one topic every alarm of the stage acts on, whose
+subscription the owner confirmed: a second topic would need a second. It declares no output and
 exports nothing, so no stack reads from it, and the stage deploys it last (`rhi.stage`).
 
 Every such read is weak: an `Fn::GetStackOutput` of the other stack's output, never an import of
@@ -58,7 +62,8 @@ a parked stage holds no launch template. The host issuer's function and its role
 requires of the hosts' three functions, and its log group stays under its logical ID: it has a fixed
 name. So do the sweeper's function, its role and its schedule, and so does its log group stay. So
 do the hosts API's function, its role, its target group, its permission and its rule, and so does
-its log group stay. Parking removes the listener as well, and the network stack deploys first, so
+its log group stay. The four alarms go too (section 8.5): nothing runs to watch, and the stack then
+reads nothing of the guardrails stack. Parking removes the listener as well, and the network stack deploys first, so
 the listener goes before the rule: the stage is parked then and nothing launches. The rule reads
 the listener through an output, so that update deletes no export in use, and the stage's parked
 order gains no entry.
@@ -71,6 +76,7 @@ from typing import TYPE_CHECKING
 import aws_cdk as cdk
 from constructs import Construct
 
+from rhi.hosts.alarms import HostsAlarms
 from rhi.hosts.api import HostsApi
 from rhi.hosts.api import log_group as api_log_group
 from rhi.hosts.connect import Connect
@@ -87,6 +93,8 @@ from rhi.hosts.sweeper import log_group as sweeper_log_group
 from rhi.hosts.table import HostsTable
 
 if TYPE_CHECKING:
+    from aws_cdk import aws_sns as sns
+
     from rhi.access.stack import AccessStack
     from rhi.config import Config
     from rhi.network.stack import NetworkStack
@@ -102,11 +110,12 @@ class HostsStack(cdk.Stack):
     `image_recipe`, the image with where its build runs, as `image`, and the launch template of a host,
     as `launch_template`, the host issuer, as `issuer`, the sweeper, as `sweeper`, and the hosts API,
     as `api`, on the HTTPS listener of `network` when it has one, which read the tables of `access`
-    and the workspace of `observability`. Of `config`, `parked`, `domain`, `course_end` and `hosts`
+    and the workspace of `observability`, and the four alarms, as `alarms`, which act on
+    `alerts_topic`, the guardrails stack's, None when parked. Of `config`, `parked`, `domain`, `course_end` and `hosts`
     are read, the domain for the address the enrolment document carries: parked, the table, the
     seats, the build's log group and the host issuer's, the sweeper's and the hosts API's log groups
     are the same, `host_role`, `connect`, `enrolment`, `image_recipe`, `image`, `launch_template`,
-    `issuer`, `sweeper` and `api` are None and `image_roles` holds no role."""
+    `issuer`, `sweeper`, `api` and `alarms` are None and `image_roles` holds no role."""
 
     def __init__(
         self,
@@ -117,6 +126,7 @@ class HostsStack(cdk.Stack):
         network: NetworkStack,
         access: AccessStack,
         observability: ObservabilityStack,
+        alerts_topic: sns.ITopic | None,
     ) -> None:
         super().__init__(scope, construct_id)
         # Every read of another stack goes through its outputs, never its exports: this stack cannot
@@ -199,4 +209,14 @@ class HostsStack(cdk.Stack):
                 sweeper=self.sweeper,
                 workspace=observability.prometheus,
                 listener=network.https_listener,
+            )
+        # The four alarms, unless parked, on the guardrails stack's topic, read through its output.
+        self.alarms: HostsAlarms | None = None
+        if self.api is not None and alerts_topic is not None:
+            self.alarms = HostsAlarms(
+                self,
+                "Alarms",
+                hosts_settings=config.hosts,
+                api_function_name=self.api.function.function_name,
+                topic_arn=alerts_topic.topic_arn,
             )
