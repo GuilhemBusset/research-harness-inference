@@ -846,8 +846,12 @@ def call(socket_path: Path, message: Mapping[str, Any], *, timeout: float = 120.
         connection.settimeout(timeout)
         try:
             connection.connect(str(socket_path))
-            connection.sendall(json.dumps(message).encode() + b"\n")
-            connection.shutdown(socket.SHUT_WR)
+            # The driver may answer and close before the request is all written (another user's
+            # is refused unread): the write then fails, and the answer already sent is read below.
+            # A driver that closed with no answer still leaves the read empty, and Unanswered.
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                connection.sendall(json.dumps(message).encode() + b"\n")
+                connection.shutdown(socket.SHUT_WR)
             answer = b""
             while not answer.endswith(b"\n"):
                 chunk = connection.recv(4096)
