@@ -576,6 +576,30 @@ def test_the_socket_is_its_owner_s_alone_and_another_user_is_refused_before_anyt
     assert host.services.scopes == [] and host.admitted() == [] and host.counts() == (0, 0, 0)
 
 
+def test_an_answer_sent_before_the_request_was_read_reaches_the_client_whose_write_was_refused() -> None:
+    folder = Path(tempfile.mkdtemp(prefix="rhi-"))
+    path = folder / "driver.sock"
+    refusal = {"ok": False, "refused": served.Refusal.ACCESS_DENIED.value}
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(path))
+            listener.listen(1)
+
+            def refuse() -> None:  # the driver's refusal: answered and closed, nothing read
+                connection, _ = listener.accept()
+                with connection:
+                    connection.sendall(json.dumps(refusal).encode() + b"\n")
+
+            server = threading.Thread(target=refuse)
+            server.start()
+            # Larger than the socket's buffers, so that the client is still writing when it closes.
+            answer = served.call(path, {"op": "inspect", "padding": "x" * 8_000_000}, timeout=30)
+            server.join()
+        assert answer == refusal
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 AWS_KEY = "AKIA" + "ABCDEFGHIJKLMNOP"  # built here, so that the file holds no key's shape
 
 
