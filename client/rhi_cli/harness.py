@@ -423,6 +423,13 @@ def _change(path: Path, edit: Edit) -> Path | None:
                 raise HarnessError(f"{path} is held by another program: {LEFT}.") from error
             except (OSError, UnicodeDecodeError) as error:
                 raise HarnessError(f"{path} cannot be read: {LEFT}.") from error
+            except BaseException:
+                # Stopped before the file was read, by an interruption among others: a file this command made and
+                # that still holds nothing is not left, for the next command would take it for one written.
+                with contextlib.suppress(OSError):
+                    if new and not os.fstat(fd).st_size:
+                        _put_back(fd, target, b"", None, new)
+                raise
             new = new and not held
             spare = None
             try:

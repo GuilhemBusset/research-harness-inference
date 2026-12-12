@@ -274,6 +274,10 @@ install --owner root --group root --mode 0644 "$here/sshd_config" /etc/ssh/sshd_
 install --owner root --group root --mode 0644 "$here/rhi-host-login.sh" /etc/profile.d/rhi-host-login.sh
 login_line='if [ -r /etc/profile.d/rhi-host-login.sh ]; then . /etc/profile.d/rhi-host-login.sh; fi'
 if ! grep --quiet --line-regexp --fixed-strings -- "$login_line" /etc/bash.bashrc; then
+  # A last line with no line end is ended first, so that the line stands on its own.
+  if [[ -s /etc/bash.bashrc && -n "$(tail --bytes=1 /etc/bash.bashrc)" ]]; then
+    printf '\n' >>/etc/bash.bashrc
+  fi
   printf '%s\n' "$login_line" >>/etc/bash.bashrc
 fi
 

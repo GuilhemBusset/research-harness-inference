@@ -282,6 +282,23 @@ def test_a_new_file_that_cannot_be_written_whole_is_not_left(
     assert [*path.parent.iterdir()] == []
 
 
+@pytest.mark.parametrize("name", HARNESSES)
+def test_a_command_interrupted_before_it_reads_a_file_it_made_does_not_leave_it(
+    name: str, home: Path, gateway: Gateway, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = home / FILES[name]
+
+    def interrupted(fd: int, until: float) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(harness, "_lock", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        main.main(["harness", "on", name])
+    capsys.readouterr()
+    assert not path.exists()
+    assert not path.is_symlink()
+
+
 # The attribute that holds a file's access list, and a list for a file of mode 640 that lets this user and one
 # other read it, and its group nothing: the mode's middle digit is then what the list allows at most.
 ACCESS_LIST = "system.posix_acl_access"

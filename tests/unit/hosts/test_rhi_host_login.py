@@ -94,9 +94,16 @@ class Host:
         return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
 
     def run(
-        self, shell: str, script: str, *, interactive: bool = True, with_file: bool = True, env: dict[str, str] | None = None
+        self,
+        shell: str,
+        script: str,
+        *,
+        interactive: bool = True,
+        with_file: bool = True,
+        env: dict[str, str] | None = None,
+        before: str = "",
     ) -> subprocess.CompletedProcess[str]:
-        """One shell that sources the file (or an empty one in its place) and then runs `script`.
+        """One shell that runs `before`, sources the file (or an empty one in its place) and then runs `script`.
 
         The shell stops at the first command that fails, and its standard input is a pipe, so a
         command of the file that does not read /dev/null shows.
@@ -104,7 +111,7 @@ class Host:
         self.sourced.write_bytes(SCRIPT.read_bytes() if with_file else b"")
         base = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin"} | (env or {})
         options = ["-i"] if interactive else []
-        command = [*SHELLS[shell], *options, "-c", f"set -eu; . {self.sourced}; {script}"]
+        command = [*SHELLS[shell], *options, "-c", f"set -eu; {before} . {self.sourced}; {script}"]
         return subprocess.run(command, input="", env=base, cwd=self.root, capture_output=True, text=True, timeout=60, check=False)
 
 
@@ -159,7 +166,11 @@ def test_an_interactive_shell_exports_the_key_rhi_token_printed_and_nothing_else
     assert with_file.pop("RHI_API_KEY") == host.key + "1"
     assert with_file == without
     # Each command reads /dev/null, under timeout's SIGINT after 5 seconds and nothing else.
-    assert host.calls() == [f"timeout --signal=INT 5 rhi {TOKEN}", TOKEN, f"timeout --signal=INT 5 rhi {CODEX}", CODEX]
+    # The switch runs in a shell started to look at the profile's path, as the CLI sees it.
+    asked = host.calls()
+    assert asked[:2] == [f"timeout --signal=INT 5 rhi {TOKEN}", TOKEN]
+    assert asked[2].startswith("timeout --signal=INT 5 /bin/sh -c ")
+    assert asked[3:] == [CODEX]
     inputs = (host.bin / "inputs").read_text(encoding="utf-8").splitlines()
     assert inputs == [f"{TOKEN} stdin=/dev/null", f"{CODEX} stdin=/dev/null"]
 
@@ -176,10 +187,22 @@ def test_a_token_that_fails_or_prints_nothing_leaves_the_variable_as_it_was(
 
 
 @pytest.mark.parametrize("shell", SHELLS)
-def test_sourced_twice_it_runs_once_and_a_shell_started_from_it_runs_again(host: Host, shell: str) -> None:
+def test_a_traced_shell_does_not_print_the_key_and_keeps_its_options(host: Host, shell: str) -> None:
+    ran = host.run(shell, AFTER.format("with"), before="set -a -x;")
+    alone = host.run(shell, AFTER.format("without"), with_file=False, before="set -a -x;")
+    assert ran.returncode == alone.returncode == 0
+    assert host.key not in ran.stdout + ran.stderr
+    assert environment(host, "env-with")["RHI_API_KEY"] == host.key + "1"
+    assert (host.root / "opts-with").read_bytes() == (host.root / "opts-without").read_bytes()
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize("before", ["", "set -a;"])
+def test_sourced_twice_it_runs_once_and_a_shell_started_from_it_runs_again(host: Host, shell: str, before: str) -> None:
+    # A shell that exports every variable it sets (`set -a`) does not export the mark either.
     child = " ".join([*SHELLS[shell], "-i", "-c", f"'. {host.sourced}; printenv RHI_API_KEY'"])
-    ran = host.run(shell, f". {host.sourced}; env >env-with; echo child >>bin/calls; {child}")
-    host.run(shell, "env >env-without", with_file=False)
+    ran = host.run(shell, f". {host.sourced}; env >env-with; echo child >>bin/calls; {child}", before=before)
+    host.run(shell, "env >env-without", with_file=False, before=before)
     asked = host.calls()
     parent, children = asked[: asked.index("child")], asked[asked.index("child") + 1 :]
     assert parent.count(TOKEN) == 1
@@ -243,6 +266,19 @@ def test_anything_at_the_profiles_path_is_left_alone(
 
 
 @pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize("held", ["default", "unexported"])
+def test_the_profile_looked_at_is_the_one_the_cli_sees_through_an_exported_codex_home_alone(
+    host: Host, shell: str, held: str
+) -> None:
+    # CODEX_HOME set in the shell and not exported is not the CLI's: the profile is the one in .codex.
+    profile = (host.home / ".codex" if held == "default" else host.root / "unexported") / "rhi.config.toml"
+    profile.parent.mkdir()
+    profile.write_text("", encoding="utf-8")
+    host.run(shell, "true", before=f"CODEX_HOME={host.root / 'unexported'};")
+    assert (CODEX in host.calls()) == (held == "unexported")
+
+
+@pytest.mark.parametrize("shell", SHELLS)
 @pytest.mark.parametrize("hangs", ["token", "codex"])
 def test_a_command_that_never_ends_is_interrupted_and_the_shell_goes_on(host: Host, shell: str, hangs: str) -> None:
     host.answer(token="hang" if hangs == "token" else "key", codex="hang" if hangs == "codex" else "fail")
@@ -270,9 +306,11 @@ install() {{ echo "install ${{*:1:$#-2}} ${{*: -1}}"; cp "${{@: -2:1}}" "$work/$
     )
 
 
-def test_install_puts_the_file_in_profile_d_and_sources_it_once_from_bash_bashrc(tmp_path: Path) -> None:
+@pytest.mark.parametrize("ended", [True, False])
+def test_install_puts_the_file_in_profile_d_and_sources_it_once_from_bash_bashrc(tmp_path: Path, ended: bool) -> None:
+    # A bash.bashrc whose last line has no line end keeps that line whole, and the sourcing line stands alone.
     bashrc = tmp_path / "bash.bashrc"
-    others = '[ -z "$PS1" ] && return\nshopt -s checkwinsize\n'
+    others = '[ -z "$PS1" ] && return\n# shopt -s checkwinsize' + ("\n" if ended else "")
     bashrc.write_text(others, encoding="utf-8")
 
     first = install_step(tmp_path, bashrc)
@@ -280,7 +318,7 @@ def test_install_puts_the_file_in_profile_d_and_sources_it_once_from_bash_bashrc
     assert first.stdout.splitlines() == [f"install --owner root --group root --mode 0644 {INSTALLED}"]
     assert (tmp_path / Path(INSTALLED).name).read_bytes() == SCRIPT.read_bytes()
     after_first = bashrc.read_text(encoding="utf-8")
-    assert after_first == others + SOURCING + "\n"
+    assert after_first == others + ("" if ended else "\n") + SOURCING + "\n"
 
     second = install_step(tmp_path, bashrc)
     assert second.returncode == 0, second.stderr
