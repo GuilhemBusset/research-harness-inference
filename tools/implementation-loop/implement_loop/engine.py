@@ -837,12 +837,8 @@ class Engine:
     # ------------------------------------------------------------------ helpers
     def _req(self, n: int, feedback: list[str] | None = None) -> IssueRequest:
         st = self.store.issue(n)
-        # The examinations since the latest plan, the bound and the base ref: what the live adapter
-        # reads to escalate a build (ADR 0001, amendment 15).
         facts = {"lacks": self.lacks, "invariants": list(self.invariants), "repair": self.repair,
-                 "decisions": st.decisions[-20:], "operator": self.op, "other": self.other,
-                 "examinations": self._examinations(n, st), "examiner_bound": self.caps.examiner_bound,
-                 "base_ref": self.ws.base_ref()}
+                 "decisions": st.decisions[-20:], "operator": self.op, "other": self.other}
         return IssueRequest(issue=self.plan.issues[n], spec=self.plan.specs[n],
                             context=self.store.state.get("context") or "", feedback=list(feedback or []), facts=facts)
 
@@ -1556,8 +1552,13 @@ class Engine:
             self.store.event("conflict", issue=n, phase=Phase.BUILD.value, files=files)
             self.store.put(st)
             feedback.append(conflict_feedback(files))
+        req = self._req(n, feedback)
+        # What the live adapter escalates a build on (ADR 0001, amendment 15): the examinations
+        # since the latest plan, the bound, and the ref the branch's own change is read from.
+        req.facts |= {"examinations": self._examinations(n, st), "examiner_bound": self.caps.examiner_bound,
+                      "base_ref": self.ws.base_ref()}
         with self.ws.agent_call(wt) as call:
-            result = self.agents.build(self.op, self._req(n, feedback), st.plan, wt, feedback)
+            result = self.agents.build(self.op, req, st.plan, wt, feedback)
         self._absorb_agent_commits(n, wt, call, merge_head=sync.main if files else None)
         unresolved = []
         if files:

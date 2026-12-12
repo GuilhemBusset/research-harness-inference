@@ -505,7 +505,9 @@ class LiveAgents:
         bound, examined = facts.get("examiner_bound"), facts.get("examinations")
         if isinstance(bound, int) and isinstance(examined, int) and examined >= bound:
             return True
-        if any(is_protected(p) or is_safety_surface(p) for p in req.spec.declared_paths):
+        # A deliverable may name a protected directory without its slash, as the planner reads it.
+        named = [p.rstrip("/") for p in req.spec.declared_paths]
+        if any(check(q) for p in named for q in (p, p + "/") for check in (is_protected, is_safety_surface)):
             return True
         ref = facts.get("base_ref")
         if not ref:

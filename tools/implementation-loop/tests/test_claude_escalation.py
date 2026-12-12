@@ -85,6 +85,15 @@ class ClaudeEscalationTests(unittest.TestCase):
         self.build("tools/implementation-loop/loop.toml")   # the safety surface too
         self.assertEqual(self.models(), [FABLE] * 3)
 
+    def test_a_protected_directory_named_without_its_slash_runs_on_fable(self):
+        for directory in ("tests/policy", "tools/hygiene", "src/rhi/pipeline/", "setup/bootstrap"):
+            self.build("docs/notes.md", directory)
+        self.assertEqual(self.models(), [FABLE] * 4)
+
+    def test_a_directory_above_a_protected_one_is_not_a_protected_path(self):
+        self.build("tools/", "scripts/")
+        self.assertEqual(self.models(), [OPUS])
+
     def test_a_build_on_a_branch_that_already_changes_a_protected_path_runs_on_fable(self):
         self.commit({"tools/hygiene/hygiene.toml": "rules = ['x']\n"})   # a granted protected change
         self.build("docs/notes.md")
@@ -96,8 +105,11 @@ class ClaudeEscalationTests(unittest.TestCase):
         self.commit({"tools/hygiene/hygiene.toml": "rules = ['from another issue']\n"})
         git("checkout", "-q", "work", cwd=self.repo)
         git("merge", "-q", "--no-edit", "main", cwd=self.repo)   # the round's update from main
+        git("checkout", "-q", "main", cwd=self.repo)
+        self.commit({"tools/hygiene/hygiene.toml": "rules = ['and a later one']\n"})   # main moves on
+        git("checkout", "-q", "work", cwd=self.repo)
         self.build("docs/notes.md")
-        self.assertEqual(self.models(), [OPUS])
+        self.assertEqual(self.models(), [OPUS], "read from the merge base, not from main's tip")
 
     def test_without_a_base_ref_only_the_deliverables_and_the_count_decide(self):
         self.commit({"tools/hygiene/hygiene.toml": "rules = ['x']\n"})
@@ -127,7 +139,7 @@ class ClaudeEscalationTests(unittest.TestCase):
         self.assertEqual(self.build("tools/hygiene/scan.py").status, "done")
         self.assertEqual(self.models(), [FABLE, OPUS])
         self.build("tools/hygiene/scan.py")
-        self.assertEqual(self.models()[-1], OPUS, "the role keeps the fallback while the window lasts")
+        self.assertEqual(self.models(), [FABLE, OPUS, OPUS], "the role keeps the fallback while the window lasts")
 
     def test_an_ordinary_build_refused_by_opus_waits_as_an_outage(self):
         os.environ["REFUSED_BUILD_MODELS"] = OPUS

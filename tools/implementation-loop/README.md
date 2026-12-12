@@ -86,8 +86,10 @@ path is escalated to `codex_escalated_model` (`gpt-6.3-astra`): a `decide` call 
 head whose change against its base adds, changes or removes a protected path (ADR 0001,
 amendment 13). A model that refuses a call (`claude_refused`, `codex_refused`: a usage limit or
 quota, a rate limit, a model the account may not use) is an outage charged to nothing; with a
-fallback model for that vendor (`claude_fallback_model`, `codex_fallback_model`) the same attempt
-is made again at once on it, and the fallback is kept for 30 minutes.
+fallback model for that vendor (`claude_fallback_model`, `codex_fallback_model`) other than the
+model that refused, the same attempt is made again at once on it, and the fallback is kept for 30
+minutes. An ordinary build has Opus as both its model and its fallback: a refused Opus build is
+tried again after the usual backoff, and the issue waits as an outage if it is still refused.
 
 | Role | Vendor | Access |
 | --- | --- | --- |
