@@ -102,7 +102,9 @@ class Sweeper:
 @pytest.fixture
 def sweeper(monkeypatch: pytest.MonkeyPatch) -> Iterator[Sweeper]:
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
-    with Stubber(boto3.client("lambda", region_name="us-east-1")) as stub:
+    # Under moto, whose fake credentials the client takes: no credential search, no network. A
+    # fixture that uses moto too nests in this one and resets nothing.
+    with mock_aws(), Stubber(boto3.client("lambda", region_name="us-east-1")) as stub:
         yield Sweeper(stub)
         stub.assert_no_pending_responses()
 
