@@ -11,7 +11,9 @@ the hosts' instance profile (`rhi.hosts.launch_template`). Each later construct 
 added beside them. Beside the fixture, the host issuer, its function and its role, behind no route
 (`rhi.hosts.issuer`), and the sweeper, its function, its role and the rule that invokes it every
 minute (`rhi.hosts.sweeper`), the one role that may terminate a host and which invokes the host
-issuer. Nothing in the stack launches a host.
+issuer, and the hosts API, its function and its role, the one role that may launch a host, behind
+the public HTTPS listener under `/hosts` while the configuration's `https_listener` is true
+(`rhi.hosts.api`). No deployment opens launches (below), so the API refuses every one.
 
 **The image is built in the stack's deployment.** The deployment that creates the image, or
 replaces it because a file of `services/hosts/image/` or of the CLI changed, starts a build and
@@ -22,8 +24,9 @@ that changes a file of `services/hosts/image/` changes nothing else.
 
 **It reads other stacks through their outputs, and nothing reads it.** The stack takes the network
 stack's VPC, by its ID, and, for the image's builds, the ID of the first zone's private subnet; for
-the host issuer and the sweeper, the names of the roster and keys tables of the access stack, and
-the metrics workspace's ID and address of the observability stack. It declares no output and
+the hosts API, the IDs of every private subnet and the ARN of the HTTPS listener; for the host
+issuer, the sweeper and the hosts API, the names of the roster and keys tables of the access stack,
+and the metrics workspace's ID and address of the observability stack. It declares no output and
 exports nothing, so no stack reads from it, and the stage deploys it last (`rhi.stage`).
 
 Every such read is weak: an `Fn::GetStackOutput` of the other stack's output, never an import of
@@ -53,7 +56,12 @@ no component and no recipe, and no infrastructure configuration, build's securit
 Unparking builds the image again. The launch template goes with the image and the profile it names:
 a parked stage holds no launch template. The host issuer's function and its role go, as section 8.5
 requires of the hosts' three functions, and its log group stays under its logical ID: it has a fixed
-name. So do the sweeper's function, its role and its schedule, and so does its log group stay.
+name. So do the sweeper's function, its role and its schedule, and so does its log group stay. So
+do the hosts API's function, its role, its target group, its permission and its rule, and so does
+its log group stay. Parking removes the listener as well, and the network stack deploys first, so
+the listener goes before the rule: the stage is parked then and nothing launches. The rule reads
+the listener through an output, so that update deletes no export in use, and the stage's parked
+order gains no entry.
 """
 
 from __future__ import annotations
@@ -63,6 +71,8 @@ from typing import TYPE_CHECKING
 import aws_cdk as cdk
 from constructs import Construct
 
+from rhi.hosts.api import HostsApi
+from rhi.hosts.api import log_group as api_log_group
 from rhi.hosts.connect import Connect
 from rhi.hosts.enrolment import HostEnrolment
 from rhi.hosts.image import Image, ImageRecipe
@@ -90,12 +100,13 @@ class HostsStack(cdk.Stack):
     build, as `image_roles`, the connect role with the SSH document, as `connect`, the enrolment
     document, as `enrolment`, the image's recipe with its two components and its archive, as
     `image_recipe`, the image with where its build runs, as `image`, and the launch template of a host,
-    as `launch_template`, the host issuer, as `issuer`, and the sweeper, as `sweeper`, which read the
-    tables of `access` and the workspace of `observability`. Of `config`, `parked`, `domain`,
-    `course_end` and `hosts` are read, the domain for the address the enrolment document carries:
-    parked, the table, the seats, the build's log group and the host issuer's and the sweeper's log
-    groups are the same, `host_role`, `connect`, `enrolment`, `image_recipe`, `image`,
-    `launch_template`, `issuer` and `sweeper` are None and `image_roles` holds no role."""
+    as `launch_template`, the host issuer, as `issuer`, the sweeper, as `sweeper`, and the hosts API,
+    as `api`, on the HTTPS listener of `network` when it has one, which read the tables of `access`
+    and the workspace of `observability`. Of `config`, `parked`, `domain`, `course_end` and `hosts`
+    are read, the domain for the address the enrolment document carries: parked, the table, the
+    seats, the build's log group and the host issuer's, the sweeper's and the hosts API's log groups
+    are the same, `host_role`, `connect`, `enrolment`, `image_recipe`, `image`, `launch_template`,
+    `issuer`, `sweeper` and `api` are None and `image_roles` holds no role."""
 
     def __init__(
         self,
@@ -167,4 +178,25 @@ class HostsStack(cdk.Stack):
                 seats=self.seats,
                 issuer=self.issuer,
                 workspace=observability.prometheus,
+            )
+        # The hosts API, its role and its route, unless parked; its log group both ways, at one path.
+        # Its rule reads the network stack's listener through that stack's output, as every read here.
+        self.api: HostsApi | None = None
+        if self.sweeper is None or self.issuer is None or self.launch_template is None or self.host_role is None:
+            api_log_group(Construct(self, "Api"))
+        else:
+            self.api = HostsApi(
+                self,
+                "Api",
+                config=config,
+                vpc=network.vpc,
+                hosts=self.tables.hosts,
+                keys=access.tables.keys,
+                seats=self.seats,
+                launch_template=self.launch_template,
+                host_role=self.host_role,
+                issuer=self.issuer,
+                sweeper=self.sweeper,
+                workspace=observability.prometheus,
+                listener=network.https_listener,
             )

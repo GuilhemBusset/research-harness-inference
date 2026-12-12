@@ -500,3 +500,31 @@ def test_a_placement_whose_reply_is_lost(
     assert (status, host["private_address"], outcome) == (200, row.private_address, LaunchOutcome("small", None))
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert [(line["act"], line["instance_id"]) for line in lines] == [("launch", row.instance_id)]
+
+
+def test_the_keys_table_is_only_read_item_by_item(world: Any) -> None:
+    """The API reads a key and its student's generation from the keys table with GetItem, and
+    every transaction it writes, a launch's and its way back, names the hosts table alone: the
+    role's inventory (tests/policy/acknowledged/hosts_api.toml) gives it no more on the keys."""
+    calls: list[tuple[str, dict[str, Any]]] = []
+    client = world.hosts.meta.client
+    assert client is world.keys.meta.client
+
+    def record(params: dict[str, Any], model: Any, **_: Any) -> None:
+        calls.append((model.name, params))
+
+    api, key = world.api(SETTINGS), world.key()
+    client.meta.events.register("before-parameter-build.dynamodb", record)
+    for name in ("web", "worker"):
+        assert launch(world, api, key, name=name)[0]["statusCode"] == 200
+    world.ec2.refuse = "InsufficientInstanceCapacity"
+    assert launch(world, api, key, name="lost")[0]["statusCode"] != 200
+    world.ec2.refuse = None
+    assert api.serve(world.event("GET", "/hosts", key))[0]["statusCode"] == 200
+
+    on_keys = {operation for operation, params in calls if params.get("TableName") == world.keys.name}
+    assert on_keys == {"GetItem"}
+    items = [item for operation, params in calls if operation == "TransactWriteItems" for item in params["TransactItems"]]
+    kinds = {kind for item in items for kind in item}
+    assert {"Put", "Update", "Delete", "ConditionCheck"} <= kinds
+    assert {body["TableName"] for item in items for body in item.values()} == {world.hosts.name}

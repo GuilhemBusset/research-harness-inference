@@ -155,12 +155,20 @@ def test_the_stack_reads_the_vpc_id_and_the_builds_subnet_through_the_network_st
         assert vpc_read["StackName"] == NETWORK, name
         assert outputs[NETWORK][vpc_read["OutputName"]]["Value"] == {"Ref": vpc}, name
     # Beside the VPC's ID, the one subnet the image's infrastructure configuration names
-    # (`test_hosts_image.py`): nothing else of the network stack.
+    # (`test_hosts_image.py`), the private subnets the hosts API launches in and the HTTPS listener
+    # its rule is on (`test_hosts_api.py`): nothing else of the network stack.
     (configuration,) = of_type(hosts, "AWS::ImageBuilder::InfrastructureConfiguration").values()
     subnet = configuration["SubnetId"]["Fn::GetStackOutput"]
     assert subnet["StackName"] == NETWORK
-    of_network = {r["OutputName"] for r in reads if r["StackName"] == NETWORK}
-    assert of_network == {r["OutputName"] for r in vpc_reads.values()} | {subnet["OutputName"]}
+    private = {
+        name
+        for name, properties in of_type(network, "AWS::EC2::Subnet").items()
+        if {"Key": "aws-cdk:subnet-name", "Value": "Private"} in properties["Tags"]
+    }
+    (listener,) = [name for name, p in of_type(network, "AWS::ElasticLoadBalancingV2::Listener").items() if p["Port"] == 443]
+    assert outputs[NETWORK][subnet["OutputName"]]["Value"]["Ref"] in private
+    of_network = {outputs[NETWORK][r["OutputName"]]["Value"]["Ref"] for r in reads if r["StackName"] == NETWORK}
+    assert of_network == {vpc, listener} | private
     # The one parameter is the CDK's, the version of the bootstrap: no value is passed in.
     assert set(hosts.get("Parameters", {})) == {"BootstrapVersion"}
     assert "Outputs" not in hosts

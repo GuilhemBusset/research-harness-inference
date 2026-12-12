@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -77,6 +78,14 @@ class Stage:
                 if output.get("Export", {}).get("Name") == argument
             ]
             return self.held(value, exporter)
+        if function == "Fn::GetStackOutput":
+            # A weak read of another stack's output, as the hosts stack reads the listener.
+            (producer,) = [
+                other
+                for other in self.templates
+                if re.fullmatch(argument["StackName"].replace("-", "") + r"[0-9A-F]{8}\.template\.json", Path(other).name)
+            ]
+            return self.held(self.templates[producer]["Outputs"][argument["OutputName"]]["Value"], producer)
         return path, argument if function == "Ref" else argument[0]
 
     def public_listeners(self) -> list[tuple[str, str]]:

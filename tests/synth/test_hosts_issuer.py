@@ -383,11 +383,15 @@ def test_no_route_and_no_permission_names_the_function(unparked: Stage) -> None:
     ]
     assert named == []
     assert of_type(hosts, "AWS::Lambda::Url") == {}
-    # Of the stack's roles, the sweeper's alone is granted to invoke it, by its own construct.
-    sweeper = unparked.stage.hosts.sweeper
-    policy = hosts["Resources"][unparked.logical_id(sweeper.role.node.find_child("DefaultPolicy"))]["Properties"]
-    (grant,) = invocation_grants(hosts, function)
-    assert grant in policy["PolicyDocument"]["Statement"]
+    # Of the stack's roles, the sweeper's and the hosts API's alone are granted to invoke it, each by
+    # its own construct.
+    granted = [
+        hosts["Resources"][unparked.logical_id(role.node.find_child("DefaultPolicy"))]["Properties"]
+        for role in (unparked.stage.hosts.sweeper.role, unparked.stage.hosts.api.role)
+    ]
+    grants = invocation_grants(hosts, function)
+    assert len(grants) == len(granted)
+    assert [sum(grant in policy["PolicyDocument"]["Statement"] for grant in grants) for policy in granted] == [1, 1]
 
 
 def test_a_grant_counts_when_it_allows_invoking_the_function_in_any_policy(unparked: Stage) -> None:
