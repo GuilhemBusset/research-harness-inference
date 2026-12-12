@@ -25,14 +25,27 @@
 #   the launch gives the host. No tag is changed outside a launch.
 # - iam:PassRole on the hosts' instance role alone, by its ARN, to EC2 alone (iam:PassedToService
 #   is ec2.amazonaws.com): the launch template's instance profile holds it.
-# - the item reads and writes of DynamoDB on the hosts table, by its ARN: the class record, the
-#   seats and the hosts' rows, in the transaction that books a launch.
-# - the item reads of DynamoDB on the keys table, by its ARN around its name, and no write: the
-#   API checks a student's key, and the host issuer alone writes the table.
+# - dynamodb:BatchGetItem, dynamodb:ConditionCheckItem, dynamodb:GetItem, dynamodb:Query,
+#   dynamodb:Scan, dynamodb:BatchWriteItem, dynamodb:DeleteItem, dynamodb:PutItem and
+#   dynamodb:UpdateItem on the hosts table, by its ARN, the item reads and writes of
+#   `rhi.access.issuer` (READ_ACTIONS and WRITE_ACTIONS): the API reads the class record, the
+#   seats and a student's rows (GetItem, Query) to answer and to choose a seat, books a launch in
+#   one transaction that checks the class record and the student's maximums (ConditionCheckItem)
+#   and writes the host's row and its seat (PutItem, UpdateItem, DeleteItem), and records what a
+#   launch gave back (UpdateItem); a transaction is authorized by the actions of its items, so no
+#   Transact* action is listed. No table description, no stream, no change to the table itself.
+# - dynamodb:BatchGetItem, dynamodb:ConditionCheckItem, dynamodb:GetItem, dynamodb:Query and
+#   dynamodb:Scan on the keys table, by its ARN around its name, and no write: the API reads a
+#   student's key to authenticate the request, and checks it within a transaction; the host
+#   issuer alone writes the table.
 # - lambda:InvokeFunction on the host issuer's function and on the sweeper's, by their ARNs, and on
-#   no other function.
-# - logs:CreateLogStream and logs:PutLogEvents on its own log group, /rhi/hosts/api.
-# - aps:RemoteWrite on the metrics workspace only, by its ARN.
+#   no other function: the API asks the host issuer to enrol a host it launched, and the sweeper
+#   for a run, each asynchronously, so that each keeps its own privileges and the API holds
+#   neither.
+# - logs:CreateLogStream and logs:PutLogEvents on its own log group, /rhi/hosts/api, by its ARN:
+#   the function writes its own logs, and the log group is created by the stack, not by it.
+# - aps:RemoteWrite on the metrics workspace only, by its ARN: the API's metrics of launches and
+#   refusals go to the workspace's remote-write address, RHI_REMOTE_WRITE_URL.
 # Nothing else: no terminate, stop, start or modify of an instance, no tag change outside a launch,
 # no security group change, no key pair, no write to the keys table, no command, no session.
 

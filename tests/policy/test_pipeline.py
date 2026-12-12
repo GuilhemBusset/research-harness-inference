@@ -2747,9 +2747,9 @@ def built(
     }
 
 
-def refused(templates: Templates) -> set[str]:
-    """What the rules refuse in the templates, without where."""
-    return {what for _, _, what in breaches(templates)}
+def refused(templates: Templates, created_by: Mapping[tuple[str, str], str] | None = None) -> set[str]:
+    """What the rules refuse in the templates, without where, `created_by` taken on to `breaches`."""
+    return {what for _, _, what in breaches(templates, created_by)}
 
 
 def test_detects_an_unlisted_action(cdk: ModuleType, tmp_path: Path) -> None:
@@ -4738,9 +4738,16 @@ def test_admits_the_hosts_api_only_under_the_launch_conditions(change: HostsChan
 TWO_SPIKES = (("first_spike", "first_spike.py"), ("second_spike", "second_spike.py"))
 
 
-def spike_app(cdk: ModuleType, outdir: Path, settings: Any, jobs: list[Any] | None = None) -> dict[str, dict[str, Any]]:
+def spike_app(
+    cdk: ModuleType,
+    read_app: Callable[[Any, Path], tuple[Templates, dict[tuple[str, str], str]]],
+    outdir: Path,
+    settings: Any,
+    jobs: list[Any] | None = None,
+) -> tuple[Templates, dict[tuple[str, str], str]]:
     """The templates of the app of `app.py` for the configuration `settings`, with the spike jobs
-    of `jobs` in place of the app's list unless it is None, synthesized under cdk-nag."""
+    of `jobs` in place of the app's list unless it is None, synthesized under cdk-nag, and the
+    module that created each resource, as conftest's `read` gives them."""
     import importlib.util
 
     from rhi.pipeline.stack import PipelineStack
@@ -4757,23 +4764,24 @@ def spike_app(cdk: ModuleType, outdir: Path, settings: Any, jobs: list[Any] | No
     app_module.add_nag(app)
     given = {} if jobs is None else {"spike_jobs": jobs}
     PipelineStack(app, "RhiPipeline", config=settings, stage=stage, **given)
-    out = Path(app.synth().directory)
-    return {
-        path.relative_to(out).as_posix(): json.loads(path.read_text(encoding="utf-8"))
-        for path in sorted(out.rglob("*.template.json"))
-    }
+    return read_app(app, repo / "src" / "rhi")
 
 
 @pytest.fixture(scope="module")
-def two_spikes(cdk: ModuleType, tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict[str, Any]]:
+def two_spikes(
+    cdk: ModuleType,
+    read_app: Callable[[Any, Path], tuple[Templates, dict[tuple[str, str], str]]],
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[Templates, dict[tuple[str, str], str]]:
     """The templates of the app of `app.py`, from the example configuration, with the two spike
-    jobs of `TWO_SPIKES` in place of the app's list, synthesized under cdk-nag."""
+    jobs of `TWO_SPIKES` in place of the app's list, synthesized under cdk-nag, and the module
+    that created each resource."""
     from rhi import config
     from rhi.pipeline.spikes import SpikeJob
 
     example = config.load({"RHI_CONFIG": "example"})
     jobs = [SpikeJob(name, script) for name, script in TWO_SPIKES]
-    return spike_app(cdk, tmp_path_factory.mktemp("spikes"), example, jobs)
+    return spike_app(cdk, read_app, tmp_path_factory.mktemp("spikes"), example, jobs)
 
 
 def found_spikes(templates: Templates) -> list[tuple[str, str, str | None, str | None]]:
@@ -4789,21 +4797,27 @@ def test_the_spike_jobs_are_those_of_the_list(templates: dict[str, dict[str, Any
     assert all(role is not None for _, _, _, role in found)
 
 
-def test_two_spike_jobs_keep_the_rules(two_spikes: dict[str, dict[str, Any]]) -> None:
-    found = found_spikes(two_spikes)
+def test_two_spike_jobs_keep_the_rules(two_spikes: tuple[Templates, dict[tuple[str, str], str]]) -> None:
+    spikes, created_by = two_spikes
+    found = found_spikes(spikes)
     assert sorted(str(name) for _, _, name, _ in found) == [f"rhi-spike-{name}" for name, _ in TWO_SPIKES]
     ((path, role),) = {(path, role) for path, _, _, role in found}
     assert role is not None
     # The rules found what the role may read: the stage's pool-state table and its workspace's tag.
-    assert pool_state_tables(two_spikes) and stage_tags(two_spikes) == {"Rhi"}
-    assert all(spike_resources(two_spikes, two_spikes[path], project)["logs"] for _, project, _, _ in found)
+    assert pool_state_tables(spikes) and stage_tags(spikes) == {"Rhi"}
+    assert all(spike_resources(spikes, spikes[path], project)["logs"] for _, project, _, _ in found)
     # And the pools whose instances it may send the contract check to, by the tag they launch with.
-    assert pool_tags(two_spikes) == {"coursework", "mock"}
-    assert breaches(two_spikes) == []
+    assert pool_tags(spikes) == {"coursework", "mock"}
+    assert breaches(spikes, created_by) == []
 
 
 @pytest.mark.parametrize("stage", ["parked", "no pool"])
-def test_a_stage_that_launches_no_instance_keeps_the_rules(stage: str, cdk: ModuleType, tmp_path: Path) -> None:
+def test_a_stage_that_launches_no_instance_keeps_the_rules(
+    stage: str,
+    cdk: ModuleType,
+    read_app: Callable[[Any, Path], tuple[Templates, dict[tuple[str, str], str]]],
+    tmp_path: Path,
+) -> None:
     # Parked, the stage keeps its pools in the configuration and holds no launch template; with no
     # pool, there is none to name. Either way the role names no instance, and keeps the rules.
     import tomllib
@@ -4816,7 +4830,7 @@ def test_a_stage_that_launches_no_instance_keeps_the_rules(stage: str, cdk: Modu
     else:
         raw["pools"] = {}
         raw.pop("default_pool", None)
-    built = spike_app(cdk, tmp_path, config.parse(raw, "example"))
+    built, _ = spike_app(cdk, read_app, tmp_path, config.parse(raw, "example"))
     assert pool_tags(built) == set()
     assert spike_breaches(built) == []
 
@@ -5004,17 +5018,21 @@ POOL_STATE_TABLE = here("dynamodb", "table/Rhi-Pools-TablesPoolState68A872F7-*")
     ],
 )
 def test_each_rule_on_the_spike_jobs_refuses_its_breach(
-    two_spikes: dict[str, dict[str, Any]], change: Callable[[Templates], None], expected: set[str]
+    two_spikes: tuple[Templates, dict[tuple[str, str], str]], change: Callable[[Templates], None], expected: set[str]
 ) -> None:
-    changed = json.loads(json.dumps(two_spikes))
+    spikes, created_by = two_spikes
+    changed = json.loads(json.dumps(spikes))
     change(changed)
-    assert refused(changed) == expected
+    assert refused(changed, created_by) == expected
 
 
-def test_a_spike_role_with_a_managed_policy_may_do_more(two_spikes: dict[str, dict[str, Any]]) -> None:
-    changed = json.loads(json.dumps(two_spikes))
+def test_a_spike_role_with_a_managed_policy_may_do_more(
+    two_spikes: tuple[Templates, dict[tuple[str, str], str]],
+) -> None:
+    spikes, created_by = two_spikes
+    changed = json.loads(json.dumps(spikes))
     a_managed_policy(changed)
-    assert SPIKES_MORE in refused(changed)
+    assert SPIKES_MORE in refused(changed, created_by)
 
 
 def the_canary(templates: Templates) -> tuple[Mapping[str, Any], str, str | None, str, dict[str, Any]]:
@@ -5246,14 +5264,19 @@ EVERY_PIPELINE = {"Fn::Sub": here("codepipeline", "*")}
     ],
 )
 def test_each_rule_on_the_canary_refuses_its_breach(
-    templates: dict[str, dict[str, Any]], change: Callable[[Templates], None], expected: set[str]
+    templates: dict[str, dict[str, Any]],
+    created_by: dict[tuple[str, str], str],
+    change: Callable[[Templates], None],
+    expected: set[str],
 ) -> None:
     changed = json.loads(json.dumps(templates))
     change(changed)
-    assert refused(changed) == expected
+    assert refused(changed, created_by) == expected
 
 
-def test_a_canary_role_with_a_managed_policy_may_start_a_pipeline(templates: dict[str, dict[str, Any]]) -> None:
+def test_a_canary_role_with_a_managed_policy_may_start_a_pipeline(
+    templates: dict[str, dict[str, Any]], created_by: dict[tuple[str, str], str]
+) -> None:
     changed = json.loads(json.dumps(templates))
     a_managed_job_policy(changed)
-    assert {CANARY_STARTS_PIPELINES, CANARY_MORE} <= refused(changed)
+    assert {CANARY_STARTS_PIPELINES, CANARY_MORE} <= refused(changed, created_by)
