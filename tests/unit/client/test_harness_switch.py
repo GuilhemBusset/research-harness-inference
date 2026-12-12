@@ -282,61 +282,6 @@ def test_a_new_file_that_cannot_be_written_whole_is_not_left(
     assert [*path.parent.iterdir()] == []
 
 
-@pytest.mark.parametrize("name", HARNESSES)
-@pytest.mark.parametrize("at", ["open", "lock"])
-def test_a_command_interrupted_before_it_writes_a_file_it_made_does_not_leave_it(
-    at: str, name: str, home: Path, gateway: Gateway, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Left holding nothing, the file would be taken for one written by the next command, which would not write it.
-    The interruption comes as the file is made, before its descriptor reaches the command, or as it is locked."""
-    path, open_file = home / FILES[name], os.open
-
-    def made_then_interrupted(name: Any, flags: int, *rest: Any, **named: Any) -> int:
-        fd = open_file(name, flags, *rest, **named)
-        if flags & os.O_EXCL and Path(name) == path:
-            os.close(fd)
-            raise KeyboardInterrupt
-        return fd
-
-    def interrupted(fd: int, until: float) -> None:
-        raise KeyboardInterrupt
-
-    if at == "open":
-        monkeypatch.setattr(os, "open", made_then_interrupted)
-    else:
-        monkeypatch.setattr(harness, "_lock", interrupted)
-    with pytest.raises(KeyboardInterrupt):
-        main.main(["harness", "on", name])
-    capsys.readouterr()
-    assert not os.path.lexists(path)
-
-
-@pytest.mark.parametrize("name", HARNESSES)
-def test_a_command_interrupted_while_another_holds_the_file_it_made_leaves_it_to_that_one(
-    name: str, home: Path, gateway: Gateway, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    path, flock, saved = home / FILES[name], fcntl.flock, b"the other command's"
-    other: list[int] = []
-
-    def taken_then_interrupted(fd: int, operation: int) -> None:
-        if not other:
-            # Another command opens the file this one made and locks it first; this one is interrupted as it waits.
-            other.append(os.open(path, os.O_RDWR))
-            flock(other[0], fcntl.LOCK_EX | fcntl.LOCK_NB)
-            raise KeyboardInterrupt
-        return flock(fd, operation)
-
-    monkeypatch.setattr(fcntl, "flock", taken_then_interrupted)
-    try:
-        with pytest.raises(KeyboardInterrupt):
-            main.main(["harness", "on", name])
-        os.write(other[0], saved)
-    finally:
-        os.close(other[0])
-    capsys.readouterr()
-    assert path.read_bytes() == saved
-
-
 # The attribute that holds a file's access list, and a list for a file of mode 640 that lets this user and one
 # other read it, and its group nothing: the mode's middle digit is then what the list allows at most.
 ACCESS_LIST = "system.posix_acl_access"

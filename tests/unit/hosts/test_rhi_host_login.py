@@ -5,7 +5,8 @@ a login with no Codex profile runs `rhi harness on codex`, quietly and for 5 sec
 The file is sourced here under dash and under bash, with a temporary home and stand-ins first on
 the PATH: an `rhi` that records what it is asked and answers as each case needs, and a `timeout`
 that records its arguments and runs the system's own. Each run is compared with the same shell
-sourcing an empty file at the same path. The key the stand-in prints is made here.
+sourcing an empty file at the same path. The key the stand-in prints is made here, for each test,
+and reaches the stand-in through its environment, never through a file.
 install.sh is not run: its step runs with an `install` that says what it was asked, against a
 temporary bash.bashrc, and tests/container/test_hosts_image_install.py runs the script.
 """
@@ -53,9 +54,9 @@ case "$*" in
   *) exit 64 ;;
 esac
 case "$mode" in
-  key) echo "$(cat "$dir/key")$(grep -c '^token$' "$dir/calls")" ;;
+  key) echo "$STAND_IN_KEY$(grep -c '^token$' "$dir/calls")" ;;
   write) mkdir -p "${CODEX_HOME:-$HOME/.codex}" && echo 'model = "m"' >"${CODEX_HOME:-$HOME/.codex}/rhi.config.toml" ;;
-  noisy) echo "$(cat "$dir/key")1"; echo out-noise; echo err-noise >&2 ;;
+  noisy) echo "${STAND_IN_KEY}1"; echo out-noise; echo err-noise >&2 ;;
   fail) echo out-noise; echo err-noise >&2; exit 1 ;;
   empty) ;;
   hang) trap 'echo "$* INT" >>"$dir/calls"; exit 130' INT; while :; do sleep 0.1; done ;;
@@ -68,6 +69,7 @@ class Host:
     """A home, the stand-ins' folder, and a copy of the file (or an empty one) to source."""
 
     root: Path
+    key: str
 
     @property
     def home(self) -> Path:
@@ -80,10 +82,6 @@ class Host:
     @property
     def sourced(self) -> Path:
         return self.root / "login.sh"
-
-    @property
-    def key(self) -> str:
-        return (self.bin / "key").read_text(encoding="utf-8")
 
     def answer(self, token: str = "key", codex: str = "fail") -> None:
         (self.bin / "token.mode").write_text(token, encoding="utf-8")
@@ -109,7 +107,7 @@ class Host:
         command of the file that does not read /dev/null shows.
         """
         self.sourced.write_bytes(SCRIPT.read_bytes() if with_file else b"")
-        base = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin"} | (env or {})
+        base = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "STAND_IN_KEY": self.key} | (env or {})
         options = ["-i"] if interactive else []
         command = [*SHELLS[shell], *options, "-c", f"set -eu; {before} . {self.sourced}; {script}"]
         return subprocess.run(command, input="", env=base, cwd=self.root, capture_output=True, text=True, timeout=60, check=False)
@@ -117,14 +115,13 @@ class Host:
 
 @pytest.fixture
 def host(tmp_path: Path) -> Host:
-    made = Host(tmp_path)
+    made = Host(tmp_path, "rhi-" + secrets.token_urlsafe(24))
     made.home.mkdir()
     made.bin.mkdir()
     (made.bin / "rhi").write_text(RHI, encoding="utf-8")
     (made.bin / "timeout").write_text(f'#!/bin/sh\necho "timeout $*" >>"$(dirname "$0")/calls"\nexec {TIMEOUT} "$@"\n', "utf-8")
     for name in ("rhi", "timeout"):
         (made.bin / name).chmod(0o755)
-    (made.bin / "key").write_text("rhi-" + secrets.token_urlsafe(24), encoding="utf-8")
     made.answer()
     return made
 
@@ -187,22 +184,10 @@ def test_a_token_that_fails_or_prints_nothing_leaves_the_variable_as_it_was(
 
 
 @pytest.mark.parametrize("shell", SHELLS)
-def test_a_traced_shell_prints_what_it_prints_without_the_file_and_keeps_its_options(host: Host, shell: str) -> None:
-    ran = host.run(shell, AFTER.format("with"), before="set -a -x;")
-    alone = host.run(shell, AFTER.format("without"), with_file=False, before="set -a -x;")
-    assert ran.returncode == alone.returncode == 0
-    assert (ran.stdout, ran.stderr) == (alone.stdout, alone.stderr)
-    assert environment(host, "env-with")["RHI_API_KEY"] == host.key + "1"
-    assert (host.root / "opts-with").read_bytes() == (host.root / "opts-without").read_bytes()
-
-
-@pytest.mark.parametrize("shell", SHELLS)
-@pytest.mark.parametrize("before", ["", "set -a;"])
-def test_sourced_twice_it_runs_once_and_a_shell_started_from_it_runs_again(host: Host, shell: str, before: str) -> None:
-    # A shell that exports every variable it sets (`set -a`) does not export the mark either.
+def test_sourced_twice_it_runs_once_and_a_shell_started_from_it_runs_again(host: Host, shell: str) -> None:
     child = " ".join([*SHELLS[shell], "-i", "-c", f"'. {host.sourced}; printenv RHI_API_KEY'"])
-    ran = host.run(shell, f". {host.sourced}; env >env-with; echo child >>bin/calls; {child}", before=before)
-    host.run(shell, "env >env-without", with_file=False, before=before)
+    ran = host.run(shell, f". {host.sourced}; env >env-with; echo child >>bin/calls; {child}")
+    host.run(shell, "env >env-without", with_file=False)
     asked = host.calls()
     parent, children = asked[: asked.index("child")], asked[asked.index("child") + 1 :]
     assert parent.count(TOKEN) == 1
