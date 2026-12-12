@@ -20,12 +20,14 @@
 # only when it is exported.
 # While it runs, the shell's tracing (-x), which would print the key, and its exporting of every
 # variable it sets (-a), which would hand the mark to the shells started from it, are off; they
-# are back as they were when it ends.
+# are back as they were when it ends. Its commands all write their errors, and the shell its
+# trace, to /dev/null: what traces the first of them, before -x is off, is not seen either.
 # A login bash sources this file twice (/etc/profile sources /etc/bash.bashrc first): the shell
 # variable rhi_host_login_done, never exported, makes the second time do nothing, and a shell
 # started from this one, which does not inherit it, runs the commands again. A shell that is not
 # interactive runs nothing here.
 
+{
 case $- in
 *i*)
   if [ -z "${rhi_host_login_done+set}" ]; then
@@ -46,3 +48,4 @@ case $- in
   fi
   ;;
 esac
+} 2>/dev/null

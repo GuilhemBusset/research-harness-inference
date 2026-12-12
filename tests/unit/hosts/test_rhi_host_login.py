@@ -187,11 +187,11 @@ def test_a_token_that_fails_or_prints_nothing_leaves_the_variable_as_it_was(
 
 
 @pytest.mark.parametrize("shell", SHELLS)
-def test_a_traced_shell_does_not_print_the_key_and_keeps_its_options(host: Host, shell: str) -> None:
+def test_a_traced_shell_prints_what_it_prints_without_the_file_and_keeps_its_options(host: Host, shell: str) -> None:
     ran = host.run(shell, AFTER.format("with"), before="set -a -x;")
     alone = host.run(shell, AFTER.format("without"), with_file=False, before="set -a -x;")
     assert ran.returncode == alone.returncode == 0
-    assert host.key not in ran.stdout + ran.stderr
+    assert (ran.stdout, ran.stderr) == (alone.stdout, alone.stderr)
     assert environment(host, "env-with")["RHI_API_KEY"] == host.key + "1"
     assert (host.root / "opts-with").read_bytes() == (host.root / "opts-without").read_bytes()
 

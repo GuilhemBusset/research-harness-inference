@@ -93,7 +93,8 @@ file's name, with the file's owner, access list and mode where they can be given
 alone where not: a list the spare got from its folder goes first, so that the file's mode opens it
 to nobody the file was closed to. A write that ends removes the spare. Either way a file that could
 not be changed holds what it held, byte for byte. A file that did not exist is made for the command
-alone, and goes if it cannot be written.
+alone, and goes if it cannot be written, or if the command is stopped before it writes it (`_drop`),
+unless another command holds it by then, which writes it.
 
 **A file saved meanwhile.** A lock holds off another `rhi`, not an editor, which saves a file by
 putting a new one in its place: the name is then that program's file, and the one the command holds
@@ -389,11 +390,38 @@ def _open(path: Path, target: Path, edit: Edit) -> tuple[int, bool] | None:
             raise unwritable from error
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            with contextlib.suppress(FileExistsError):  # another command made it first: it is opened as it is
-                return os.open(target, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o666), True
         except OSError as error:
             raise unwritable from error
+        try:
+            return os.open(target, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o666), True
+        except FileExistsError:
+            continue  # another command made it first: it is opened as it is
+        except OSError as error:
+            raise unwritable from error
+        except BaseException:
+            # Stopped, by an interruption, as the file was made and before its descriptor was had.
+            _drop(target)
+            raise
     raise unwritable
+
+
+def _drop(target: Path, fd: int | None = None) -> None:
+    """Remove the file this command made, opened as `fd` or not opened yet, when the command stops before it writes it.
+
+    A file left holding nothing would be taken for one written by the next command, which would leave it as it is.
+    It goes only while it holds nothing, under its lock and under its name: another command that holds the lock
+    may be writing it, and keeps it; one that waits for the lock finds the name gone, and makes the file again.
+    """
+    with contextlib.suppress(OSError):
+        opened = os.open(target, os.O_RDWR | os.O_NOFOLLOW) if fd is None else fd
+        try:
+            fcntl.flock(opened, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            status = os.fstat(opened)
+            if stat.S_ISREG(status.st_mode) and not status.st_size and _named(opened, target):
+                target.unlink()
+        finally:
+            if fd is None:
+                os.close(opened)
 
 
 def _change(path: Path, edit: Edit) -> Path | None:
@@ -424,11 +452,9 @@ def _change(path: Path, edit: Edit) -> Path | None:
             except (OSError, UnicodeDecodeError) as error:
                 raise HarnessError(f"{path} cannot be read: {LEFT}.") from error
             except BaseException:
-                # Stopped before the file was read, by an interruption among others: a file this command made and
-                # that still holds nothing is not left, for the next command would take it for one written.
-                with contextlib.suppress(OSError):
-                    if new and not os.fstat(fd).st_size:
-                        _put_back(fd, target, b"", None, new)
+                # Stopped before the file was read, by an interruption among others: not left if this command made it.
+                if new:
+                    _drop(target, fd)
                 raise
             new = new and not held
             spare = None
