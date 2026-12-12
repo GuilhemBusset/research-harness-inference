@@ -29,6 +29,7 @@ repository, and it reaches the tables directly.
     host rm <alias> [<name>] | --all                            a student's hosts ended, one of them, or every host
     host close [--now]                                          launches refused; with --now, every host ended by a cutoff
     host open [--canary]                                        launches accepted again, from the class or the canary only
+    host check                                                  the rows, counts, seats, keys and instances compared; nothing changed
 
 The account and the region are the caller's, from the AWS SDK's own configuration. Each table is
 found in the deployed access stack by its logical ID, which `tests/policy/stateful_logical_ids.json`
@@ -71,9 +72,15 @@ function by the logical ID of the construct `Sweeper` and its child `Function`
 (`tests/synth/test_hosts_sweeper.py` holds it to the synthesized one), whose settings give the class
 cap. `close` and `open` write the class record and `rm` writes rows, each on the condition that the
 item still reads what the command read; each then asks the sweeper for a run and says whether it
-ran or one was under way. None calls EC2: the sweeper alone ends a host. While the endpoint is
-parked the hosts stack keeps its table and holds no sweeper: `host ls` lists what the table holds,
-and `rm`, `close` and `open` are refused, having written nothing.
+ran or one was under way. None calls EC2: the sweeper alone ends a host. `check`
+(`rhi_admin.host_check`) only reads: the hosts table, the keys table and EC2's descriptions of the
+instances and the seats' security groups; it writes nothing, asks the sweeper for no run, and exits
+1 when it prints a difference. While the endpoint is parked the hosts stack keeps its table and
+holds no sweeper: `host ls` lists what the table holds, `host check` compares it, and `rm`, `close`
+and `open` are refused, having written nothing.
+
+A lookup of a deployed resource that CloudFormation does not answer ends the command with a fixed
+sentence that names the stack, and nothing of AWS's error.
 """
 
 from __future__ import annotations
@@ -89,9 +96,11 @@ from dataclasses import dataclass
 from typing import Any, TextIO
 
 import boto3
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
+from botocore.parsers import ResponseParserError
 
 from rhi.config import Config, ConfigError, read_ssm
+from rhi_admin import host_check
 from rhi_admin import hosts as admin_hosts
 from rhi_admin import keys as admin_keys
 from rhi_admin import pools as admin_pools
@@ -125,12 +134,22 @@ SCALER_FUNCTION_LOGICAL_ID = "ScalerFunction8891241E"
 HOSTS_STACK_NAME = "Rhi-Hosts"
 HOSTS_TABLE_LOGICAL_ID = "TablesHosts450B60D0"
 SWEEPER_FUNCTION_LOGICAL_ID = "SweeperFunction15FDF226"
+# What refuses a command when the access stack's tables cannot be looked up.
+ACCESS_STACK_UNREAD = "the access stack's tables could not be found: CloudFormation did not answer"
+# What CloudFormation's description of a stack's resource fails with: the SDK's errors, and a
+# response it could not parse.
+_LOOKUP_ERRORS = (BotoCoreError, ClientError, ResponseParserError)
+
+
+class Unnamed(AdminError):
+    """A stack's resource that CloudFormation describes with no deployed name, as one still being created."""
 
 
 @dataclass(frozen=True)
 class Admin:
     """What the commands act on: the two tables, a Secrets Manager client, the course end, and
-    what the commands `pool`, `privacy`, `session` and `host` act on, each made when one of them runs."""
+    what the commands `pool`, `privacy`, `session` and `host` act on, and the EC2 client `host check`
+    reads, each made when one of them runs."""
 
     roster: Any
     keys: Any
@@ -140,12 +159,16 @@ class Admin:
     privacy: Callable[[], admin_privacy.Stores]
     sessions: Callable[[], admin_session.Sessions]
     hosts: Callable[[], admin_hosts.Hosts]
+    ec2: Callable[[], Any]
 
 
 def physical_id(cloudformation: Any, logical_id: str, stack: str = STACK_NAME) -> str:
     """The name of the deployed resource with that logical ID in the stack, the access stack unless given."""
     answer = cloudformation.describe_stack_resource(StackName=stack, LogicalResourceId=logical_id)
-    return answer["StackResourceDetail"]["PhysicalResourceId"]
+    name = (answer.get("StackResourceDetail") or {}).get("PhysicalResourceId")
+    if not isinstance(name, str) or not name:
+        raise Unnamed(f"the stack {stack} names no deployed {logical_id}")
+    return name
 
 
 def pool_access(session: Any) -> admin_pools.Pools:
@@ -239,6 +262,7 @@ def connect(session: Any = None, *, urlopen: Callable[..., Any] = urllib.request
         privacy=privacy,
         sessions=sessions,
         hosts=hosts,
+        ec2=lambda: session.client("ec2"),
     )
 
 
@@ -315,6 +339,7 @@ def parser() -> argparse.ArgumentParser:
     host.add_parser("open", help="accept launches again").add_argument(
         "--canary", action="store_true", help="from the canary only"
     )
+    host.add_parser("check", help="compare the rows, the counts, the seats, the keys and the instances; change nothing")
     return cli
 
 
@@ -465,6 +490,23 @@ def _host_command(command: str, arguments: argparse.Namespace, hosts: admin_host
     _sweep(hosts, out)
 
 
+def _host_check(admin: Admin, now: int, out: TextIO) -> int:
+    """`host check`: each difference on one line, or the line that says there is none, then the line
+    on the differences the sweeper resolves; 1 when there is a difference. A read that failed is
+    refused with its fixed sentence, before anything is printed."""
+    try:
+        hosts = admin.hosts()
+    except (*_LOOKUP_ERRORS, Unnamed):
+        raise AdminError(host_check.unread(host_check.HOSTS_STACK)) from None
+    differences = host_check.check(hosts=hosts, keys=admin.keys, ec2=admin.ec2, now=now)
+    for difference in differences:
+        print(difference.line, file=out)
+    if not differences:
+        print(host_check.NO_DIFFERENCE, file=out)
+    print(host_check.RESOLVED_BY_SWEEPER, file=out)
+    return 1 if differences else 0
+
+
 def _sweep(hosts: admin_hosts.Hosts, out: TextIO) -> None:
     """After a write: asks the sweeper for a run, and says whether it ran or one was under way."""
     if admin_hosts.swept(hosts):
@@ -473,8 +515,11 @@ def _sweep(hosts: admin_hosts.Hosts, out: TextIO) -> None:
         print("The sweeper is already running: its next run, within a minute, applies the change.", file=out)
 
 
-def _dispatch(arguments: argparse.Namespace, admin: Admin, now: int, out: TextIO) -> None:
+def _dispatch(arguments: argparse.Namespace, admin: Admin, now: int, out: TextIO) -> int:
+    """Runs the command; its exit status when it did not fail."""
     command = (arguments.group, getattr(arguments, "command", None))
+    if command == ("host", "check"):
+        return _host_check(admin, now, out)
     if arguments.group == "pool":
         _pool_command(arguments.command, arguments, admin.pools(), now, out)
     elif arguments.group == "session":
@@ -553,6 +598,7 @@ def _dispatch(arguments: argparse.Namespace, admin: Admin, now: int, out: TextIO
     else:
         run_canary(roster=admin.roster, keys=admin.keys, secrets=admin.secrets, course_end=admin.course_end(), now=now)
         print(f"The canary has a new key, in the secret {CANARY_SECRET}.", file=out)
+    return 0
 
 
 def run(
@@ -565,13 +611,15 @@ def run(
 ) -> int:
     """Runs one command; its exit status. `admin` is what it acts on, or what makes it once the arguments parse."""
     arguments = parser().parse_args(list(argv))
-    target = admin if isinstance(admin, Admin) else admin()
     try:
-        _dispatch(arguments, target, int(time.time()) if now is None else now, out or sys.stdout)
+        try:
+            target = admin if isinstance(admin, Admin) else admin()
+        except _LOOKUP_ERRORS:
+            raise AdminError(ACCESS_STACK_UNREAD) from None
+        return _dispatch(arguments, target, int(time.time()) if now is None else now, out or sys.stdout)
     except AdminError as error:
         print(f"Refused: {error}.", file=err or sys.stderr)
         return 1
-    return 0
 
 
 def main() -> int:
