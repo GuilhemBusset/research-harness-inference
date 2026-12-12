@@ -2,18 +2,23 @@
 
 What the system keeps of a student: the roster entry, the keys (their SHA-256, never the key, and
 their times), the usage rows of each day, which also hold the student's affinity cookies, the
-gateway's log records under the student's alias, and the series in the Prometheus workspace
-labelled with that alias.
+gateway's log records under the student's alias, those of the three functions of the agent hosts
+(the hosts API, the sweeper and the host issuer), and the series in the Prometheus workspace
+labelled with that alias. The hosts table's items of a student, their host rows and their record,
+live no longer than their hosts and their seat, and are not exported (agent hosts, section 6.6).
 
 `export` gathers all of it as one JSON document: the entry, each key's issue, expiry and
 revocation times (no key and no SHA-256), the usage rows as stored, less the budget's attributes a
 row of an earlier release still holds (`rhi_common.students.without_budget`), the log records whose `alias` is the
-student's, and the samples of every series labelled with the alias, read day by day over the
+student's, from the gateway's log group and the three hosts functions', each with its source, one of
+the fixed words of `LOG_SOURCES` (a log group not created yet, as before hosts are first deployed,
+gives none), and the samples of every series labelled with the alias, read day by day over the
 workspace's 90 days, from the entry's addition on. An alias taken off the roster, by an erase or
 by `roster remove`, is held back from any new entry while what was written under it is kept
 (`rhi_admin.roster.hold_alias`), so what an export reads under the alias is the student's own.
 
-`erase` deletes what can be deleted: the keys, revoked first, the usage rows and the roster entry.
+`erase` deletes what can be deleted: the keys, revoked first, the usage rows and the roster entry; the
+student's agent hosts are ended through the revocation generation, and their seat drained.
 Logins, a `key issue` and the gateway's requests may still be at work when it starts, and its
 order leaves none of them a row behind:
 
@@ -31,9 +36,15 @@ order leaves none of them a row behind:
    guard (agent-hosts design, section 6.3). A login that read the entry a moment before can still
    store a key until the issuer's function times out, so after `ISSUER_SECONDS` the generation is
    raised and every key revoked again. `GATEWAY_SECONDS` then outwaits the gateway's 60-second cache.
+   The raised generation makes the sweeper end every host of the student (agent hosts, section 6.3):
+   the erase asks it for a run, then reads the student's host rows with a consistent query every
+   `HOSTS_POLL_SECONDS` until none is left, for at most `HOSTS_WAIT_SECONDS`. If rows are left then,
+   it stops with `HOSTS_LEFT`, having deleted nothing more, and the GitHub ID stays held until it is
+   run again. Then it marks the student's seat draining, under its guard, and the sweeper deletes the
+   student's record when it frees the seat (section 6.5); the erase does not wait for that.
 3. Then every key item, the issuer's lock of the student, every usage row and, last, the item of
    the revocation generation are deleted, each read with a consistent read, and a last read
-   confirms that none is left; only then is the GitHub ID given back to `roster add`, in one
+   confirms that none is left, and no host row either; only then is the GitHub ID given back to `roster add`, in one
    transaction that deletes the revocation generation again, which a revocation made meanwhile
    may have raised.
 4. A request accepted before the erase reads its key again, past its cache, right after it writes
@@ -76,6 +87,7 @@ from botocore.auth import SigV4Auth
 from botocore.awsrequest import AWSRequest
 from botocore.exceptions import ClientError
 
+from rhi_admin.hosts import Hosts, drain_seat, host_rows, sweep_after_removal
 from rhi_admin.roster import (
     ALIAS_HELD_DAYS,
     ERASE_TAKEN_OVER,
@@ -108,6 +120,12 @@ ISSUER_SECONDS = 40
 GATEWAY_SECONDS = 70
 # How long the GitHub ID of an erase that stopped short stays held back, unless it is run again.
 ERASE_HELD_SECONDS = 86_400
+# How often the erase reads the student's host rows, and for how long at most: the hosts end within
+# about two minutes of the generation's raise, and the sweeper runs every minute.
+HOSTS_POLL_SECONDS = 15
+HOSTS_WAIT_SECONDS = 600
+# What an erase that found host rows of the student left after `HOSTS_WAIT_SECONDS` says, as it stops.
+HOSTS_LEFT = "the student's hosts have not all ended: run the erase again"
 SIGNING_SERVICE = "aps"
 QUERY_TIMEOUT_SECONDS = 30
 
@@ -115,8 +133,23 @@ QUERY_TIMEOUT_SECONDS = 30
 RETENTION_ONLY = (
     "the workspace's series labelled with the alias, in Managed Prometheus, which deletes no series",
     "the gateway's log records under the alias, in its log group, from which CloudWatch Logs deletes no record",
+    (
+        "the hosts API's, the sweeper's and the host issuer's log records under the alias, in their log groups, "
+        "from which CloudWatch Logs deletes no record"
+    ),
     "the load balancers' access logs and the WAF's logs, whose source addresses the system cannot tie to a student",
 )
+
+# The fixed words that say which log group an exported record came from: the gateway's, then the
+# three hosts functions', whose log groups have fixed names (`rhi.hosts.api`, `rhi.hosts.sweeper`,
+# `rhi.hosts.issuer`; `tests/synth/test_hosts_export.py` holds them to the synthesized stack).
+GATEWAY_SOURCE = "gateway"
+HOSTS_LOG_GROUPS = (
+    ("hosts_api", "/rhi/hosts/api"),
+    ("sweeper", "/rhi/hosts/sweeper"),
+    ("host_issuer", "/rhi/hosts/issuer"),
+)
+LOG_SOURCES = (GATEWAY_SOURCE, *(source for source, _ in HOSTS_LOG_GROUPS))
 
 # One instant query of the workspace: the PromQL and the time it is evaluated at; the result list.
 Query = Callable[[str, float], list[dict[str, Any]]]
@@ -125,13 +158,16 @@ Query = Callable[[str, float], list[dict[str, Any]]]
 @dataclass(frozen=True)
 class Stores:
     """What an export or an erase reaches beyond the roster and the keys: the usage table, a
-    CloudWatch Logs client and the gateway's log group, and the workspace's query."""
+    CloudWatch Logs client, the gateway's log group and the hosts functions' (each by its source),
+    the workspace's query, and the erase's sleep and the clock its waits are measured by."""
 
     usage: Any
     logs: Any
     log_group: str
     query: Query
     sleep: Callable[[float], None] = field(default=time.sleep)
+    host_log_groups: tuple[tuple[str, str], ...] = HOSTS_LOG_GROUPS
+    clock: Callable[[], float] = field(default=time.monotonic)
 
 
 @dataclass(frozen=True)
@@ -201,16 +237,29 @@ def _since(entry: RosterEntry, now: int) -> int:
 
 
 def _log_records(alias: str, stores: Stores, since: int, now: int) -> list[dict[str, Any]]:
-    """The gateway's log records whose `alias` is that one, written from `since` on."""
+    """The records whose `alias` is that one, written from `since` on, of the gateway's log group
+    and the hosts functions', each with the word of its source."""
+    groups = ((GATEWAY_SOURCE, stores.log_group), *stores.host_log_groups)
+    return [record for source, group in groups for record in _group_records(alias, stores.logs, source, group, since, now)]
+
+
+def _group_records(alias: str, logs: Any, source: str, group: str, since: int, now: int) -> list[dict[str, Any]]:
+    """The records of one log group whose `alias` is that one; none when the group does not exist."""
     request: dict[str, Any] = {
-        "logGroupName": stores.log_group,
+        "logGroupName": group,
         "filterPattern": f"{{ $.alias = {json.dumps(alias)} }}",
         "startTime": since * 1000,
         "endTime": (now + 1) * 1000,
     }
     records: list[dict[str, Any]] = []
     while True:
-        answer = stores.logs.filter_log_events(**request)
+        try:
+            answer = logs.filter_log_events(**request)
+        except ClientError as error:
+            # Not created yet, as a hosts function's before the hosts' first deployment.
+            if error.response.get("Error", {}).get("Code") != "ResourceNotFoundException":
+                raise
+            return records
         for event in answer.get("events") or []:
             try:
                 record = json.loads(event.get("message", ""))
@@ -218,7 +267,7 @@ def _log_records(alias: str, stores: Stores, since: int, now: int) -> list[dict[
                 continue
             # The pattern selects them; a record that names another student is never exported.
             if isinstance(record, dict) and record.get("alias") == alias:
-                records.append({"timestamp": event.get("timestamp"), "record": record})
+                records.append({"timestamp": event.get("timestamp"), "source": source, "record": record})
         token = answer.get("nextToken")
         if not token or token == request.get("nextToken"):
             return records
@@ -342,13 +391,28 @@ class _Guarded:
         return deleted_keys, rows
 
 
-def _any_left(github_id: int, keys: Any, usage: Any) -> bool:
-    """Whether a key item, the issuer's lock, a usage row or the revocation generation of the student is still there."""
+def _any_left(github_id: int, keys: Any, usage: Any, hosts: Hosts) -> bool:
+    """Whether a key item, the issuer's lock, a usage row, a host row or the revocation generation of
+    the student is still there. Not their hosts record or their seat: the sweeper removes the record
+    when it frees the seat, ten minutes or more after the hosts end, and the erase does not wait."""
     if every_key(github_id, keys) or next(_usage_rows(github_id, usage), None) is not None:
+        return True
+    if host_rows(hosts, github_id):
         return True
     return any(
         "Item" in keys.get_item(Key=key, ConsistentRead=True) for key in (lock_key(github_id), generation_key(github_id))
     )
+
+
+def _wait_for_hosts(github_id: int, hosts: Hosts, stores: Stores) -> None:
+    """Reads the student's host rows every `HOSTS_POLL_SECONDS` until none is left, for at most
+    `HOSTS_WAIT_SECONDS` by the clock, the reads' own time included; `HOSTS_LEFT` when rows are left then."""
+    deadline = stores.clock() + HOSTS_WAIT_SECONDS
+    while host_rows(hosts, github_id):
+        remaining = deadline - stores.clock()
+        if remaining <= 0:
+            raise AdminError(HOSTS_LEFT)
+        stores.sleep(min(HOSTS_POLL_SECONDS, remaining))
 
 
 def _give_back(github_id: int, *, roster: Any, keys: Any, token: str) -> None:
@@ -386,6 +450,7 @@ def erase(
     roster: Any,
     keys: Any,
     stores: Stores,
+    hosts: Hosts,
     course_end: datetime.date,
     now: int,
     say: Callable[[str], None] = lambda _: None,
@@ -398,7 +463,9 @@ def erase(
 
     An erase that was interrupted can be run again: it takes the GitHub ID over and, without the
     entry, deletes what is left. Refused, before anything is written, when the GitHub ID is none,
-    or when there is no row of it at all: no entry, no key, no lock, no usage row, no revocation generation.
+    or when there is no row of it at all: no entry, no key, no lock, no usage row, no host row, no
+    revocation generation. Stopped with `HOSTS_LEFT`, before its sweep, when host rows of the student
+    are left after `HOSTS_WAIT_SECONDS`: it can be run again.
     """
     check_github_id(github_id)
     token = uuid.uuid4().hex
@@ -406,7 +473,7 @@ def erase(
     guarded = _Guarded(github_id, roster, token)
     try:
         entry = get(github_id, roster=roster)
-        if entry is None and not _any_left(github_id, keys, stores.usage):
+        if entry is None and not _any_left(github_id, keys, stores.usage, hosts):
             raise AdminError("that GitHub ID has no roster entry, no key and no usage row")
         if entry is not None:
             guard = erasing(github_id, roster=roster, token=token)
@@ -424,8 +491,13 @@ def erase(
     stores.sleep(ISSUER_SECONDS)
     guarded.revoke_all(github_id, keys, now + ISSUER_SECONDS, course_end)
     stores.sleep(GATEWAY_SECONDS)
+    # The raised generation ends the student's hosts (agent hosts, section 6.3); the sweeper is asked
+    # for a run so that they end now rather than at its next, and the sweep waits for them.
+    say(sweep_after_removal(hosts))
+    _wait_for_hosts(github_id, hosts, stores)
+    drain_seat(hosts, github_id, guard=erasing(github_id, roster=roster, token=token))
     deleted_keys, rows = guarded.sweep(github_id, keys, stores.usage)
-    if _any_left(github_id, keys, stores.usage):
+    if _any_left(github_id, keys, stores.usage, hosts):
         raise AdminError("rows of the student were written during the erase: run it again")
     _give_back(github_id, roster=roster, keys=keys, token=token)
     return Erased(

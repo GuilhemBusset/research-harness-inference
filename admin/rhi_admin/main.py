@@ -10,7 +10,7 @@ repository, and it reaches the tables directly.
     roster add <github-id> <alias> [--limit N]                a student, 4 concurrent requests unless given
     roster list                                                 every entry
     roster set <github-id> --limit N                            a new limit, on the entry and the keys
-    roster remove <github-id>                                   the entry, and every key of the student revoked
+    roster remove <github-id>                                   the entry, every key revoked, the hosts' seat drained
     key issue <github-id>                                       a key without a login, printed once
     key revoke <github-id>                                      every key of the student revoked
     canary                                                      the canary's entry, and a new key in rhi/canary-key
@@ -24,7 +24,7 @@ repository, and it reaches the tables directly.
     session stop [--all]                                        the pool's session ended now, or every pool's
     session status                                              each pool's session and its instances
     privacy export <github-id>                                  everything kept of a student, as one JSON document
-    privacy erase <github-id>                                   a student's entry, keys and usage rows deleted
+    privacy erase <github-id>                                   a student's entry, keys, usage rows and hosts gone
     host ls                                                     every host, the vCPUs against the cap, the seats, the launches
     host rm <alias> [<name>] | --all                            a student's hosts ended, one of them, or every host
     host close [--now]                                          launches refused; with --now, every host ended by a cutoff
@@ -64,7 +64,17 @@ The commands `privacy` (`rhi_admin.privacy`) reach, once one of them runs, the u
 logical ID, the gateway's log group by its logical ID in the gateway stack, and the Prometheus
 workspace by its logical ID in the observability stack, whose query address Managed Prometheus
 gives. `tests/policy/stateful_logical_ids.json` pins the table's and the workspace's logical IDs,
-and `tests/synth/test_gateway_service.py` holds the log group's to the synthesized one.
+and `tests/synth/test_gateway_service.py` holds the log group's to the synthesized one. The export
+also reads the log groups of the hosts API, the sweeper and the host issuer, by their fixed names
+(`rhi_admin.privacy.HOSTS_LOG_GROUPS`, which `tests/synth/test_hosts_export.py` holds to the
+synthesized hosts stack).
+
+`roster remove` and `privacy erase` also reach the hosts stack, as the commands `host` do, before
+they write anything: once the keys are revoked, the student's seat is marked draining, and the
+sweeper, which ends every host of theirs, is asked for a run. A run under way or failed is said in
+one line and fails neither command; a stage with no sweeper, as a parked one, still has the seat
+marked, and is asked for no run. The erase also waits until no host row of the student is left
+(`rhi_admin.privacy`).
 
 The commands `host` (`rhi_admin.hosts`) reach, once one of them runs, the hosts stack: the hosts
 table by its logical ID, which `tests/policy/stateful_logical_ids.json` pins, and the sweeper's
@@ -136,6 +146,8 @@ HOSTS_TABLE_LOGICAL_ID = "TablesHosts450B60D0"
 SWEEPER_FUNCTION_LOGICAL_ID = "SweeperFunction15FDF226"
 # What refuses a command when the access stack's tables cannot be looked up.
 ACCESS_STACK_UNREAD = "the access stack's tables could not be found: CloudFormation did not answer"
+# What refuses a removal or an erase, before it writes anything, when the hosts stack cannot be looked up.
+HOSTS_STACK_UNREAD = "the hosts stack's table could not be found: CloudFormation did not answer; nothing was written"
 # What CloudFormation's description of a stack's resource fails with: the SDK's errors, and a
 # response it could not parse.
 _LOOKUP_ERRORS = (BotoCoreError, ClientError, ResponseParserError)
@@ -250,6 +262,7 @@ def connect(session: Any = None, *, urlopen: Callable[..., Any] = urllib.request
             usage=dynamodb.Table(physical_id(cloudformation, USAGE_LOGICAL_ID)),
             logs=session.client("logs"),
             log_group=physical_id(cloudformation, GATEWAY_LOG_GROUP_LOGICAL_ID, GATEWAY_STACK_NAME),
+            host_log_groups=admin_privacy.HOSTS_LOG_GROUPS,
             query=admin_privacy.workspace_query(session, endpoint, urlopen=urlopen),
         )
 
@@ -507,6 +520,22 @@ def _host_check(admin: Admin, now: int, out: TextIO) -> int:
     return 1 if differences else 0
 
 
+def _hosts_of(admin: Admin) -> admin_hosts.Hosts:
+    """The hosts stack, for a removal or an erase; refused, before anything is written, when it cannot be looked up."""
+    try:
+        return admin.hosts()
+    except (*_LOOKUP_ERRORS, Unnamed):
+        raise AdminError(HOSTS_STACK_UNREAD) from None
+
+
+# What a removal says of the student's seat.
+SEAT_LINES = {
+    admin_hosts.Drain.DRAINED: "The student's seat is draining: the sweeper frees it once nothing can be in it.",
+    admin_hosts.Drain.LEFT: "The student's seat is already draining, or no longer theirs: nothing to write.",
+    admin_hosts.Drain.NO_SEAT: "The student holds no seat: nothing to write.",
+}
+
+
 def _sweep(hosts: admin_hosts.Hosts, out: TextIO) -> None:
     """After a write: asks the sweeper for a run, and says whether it ran or one was under way."""
     if admin_hosts.swept(hosts):
@@ -532,11 +561,13 @@ def _dispatch(arguments: argparse.Namespace, admin: Admin, now: int, out: TextIO
         )
         print(json.dumps(document, indent=2, sort_keys=True), file=out)
     elif command == ("privacy", "erase"):
+        hosts = _hosts_of(admin)
         erased = admin_privacy.erase(
             arguments.github_id,
             roster=admin.roster,
             keys=admin.keys,
             stores=admin.privacy(),
+            hosts=hosts,
             course_end=admin.course_end(),
             now=now,
             say=lambda line: print(line, file=out, flush=True),
@@ -568,10 +599,18 @@ def _dispatch(arguments: argparse.Namespace, admin: Admin, now: int, out: TextIO
         )
         print(f"Changed the entry and {changed} active key(s); the gateway applies it within 60 seconds.", file=out)
     elif command == ("roster", "remove"):
-        revoked = admin_roster.remove(
-            arguments.github_id, roster=admin.roster, keys=admin.keys, course_end=admin.course_end(), now=now
+        hosts = _hosts_of(admin)
+        removed = admin_roster.remove(
+            arguments.github_id,
+            roster=admin.roster,
+            keys=admin.keys,
+            hosts=hosts,
+            course_end=admin.course_end(),
+            now=now,
         )
-        print(f"Removed the entry and revoked {revoked} key(s).", file=out)
+        print(f"Removed the entry and revoked {removed.revoked} key(s).", file=out)
+        print(SEAT_LINES[removed.seat], file=out)
+        print(removed.sweeper, file=out)
     elif command == ("key", "issue"):
         key = admin_keys.issue(
             arguments.github_id, roster=admin.roster, keys=admin.keys, course_end=admin.course_end(), now=now
