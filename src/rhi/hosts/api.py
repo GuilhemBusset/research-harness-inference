@@ -309,9 +309,17 @@ class HostsApi(Construct):
             principal=LOAD_BALANCER_PRINCIPAL,
             source_account=stack.account,
         )
-        # Multi-value headers stay off, as the handler expects.
+        # Multi-value headers on, as `rhi_hosts.handler` expects: only then does its event show a
+        # request that sent two `Authorization` headers, which it refuses; with them off the load
+        # balancer would pass the last one alone.
         target = _AccountScopedTarget(self.function, permission)
-        self.target_group = elbv2.ApplicationTargetGroup(self, "Target", targets=[target])
+        self.target_group = elbv2.ApplicationTargetGroup(
+            self,
+            "Target",
+            targets=[target],
+            target_type=elbv2.TargetType.LAMBDA,
+            multi_value_headers_enabled=True,
+        )
         self.rule = elbv2.ApplicationListenerRule(
             self,
             "Rule",

@@ -28,16 +28,24 @@
 # - dynamodb:BatchGetItem, dynamodb:ConditionCheckItem, dynamodb:GetItem, dynamodb:Query,
 #   dynamodb:Scan, dynamodb:BatchWriteItem, dynamodb:DeleteItem, dynamodb:PutItem and
 #   dynamodb:UpdateItem on the hosts table, by its ARN, the item reads and writes of
-#   `rhi.access.issuer` (READ_ACTIONS and WRITE_ACTIONS): the API reads the class record, the
-#   seats and a student's rows (GetItem, Query) to answer and to choose a seat, books a launch in
-#   one transaction that checks the class record and the student's maximums (ConditionCheckItem)
-#   and writes the host's row and its seat (PutItem, UpdateItem, DeleteItem), and records what a
-#   launch gave back (UpdateItem); a transaction is authorized by the actions of its items, so no
-#   Transact* action is listed. No table description, no stream, no change to the table itself.
+#   `rhi.access.issuer` (READ_ACTIONS and WRITE_ACTIONS). The API reads the class record, a seat
+#   and a host's row with GetItem, and a student's rows and record, and the seats, with Query. It
+#   books a launch in one transaction on this table alone: the host's row put, the student's
+#   record put or updated, the class's vCPUs updated under the conditions that launches are open
+#   and the class cap holds, and the seat put, or, for a student who holds one, a condition check
+#   that the seat is still theirs (PutItem, UpdateItem, ConditionCheckItem). When EC2 refuses a
+#   launch, one transaction takes it back: the row deleted and the counts lowered (DeleteItem,
+#   UpdateItem). It records what a launch gave back, and a change a student asks for, with
+#   UpdateItem. A transaction is authorized by the actions of its items, so no Transact* action is
+#   listed. BatchGetItem, Scan and BatchWriteItem come with the shared lists and the API calls
+#   none of them. No table description, no stream, no change to the table itself.
 # - dynamodb:BatchGetItem, dynamodb:ConditionCheckItem, dynamodb:GetItem, dynamodb:Query and
-#   dynamodb:Scan on the keys table, by its ARN around its name, and no write: the API reads a
-#   student's key to authenticate the request, and checks it within a transaction; the host
-#   issuer alone writes the table.
+#   dynamodb:Scan on the keys table, by its ARN around its name, the item reads of
+#   `rhi.access.issuer` (READ_ACTIONS), and no write: the API reads the request's key and the
+#   student's revocation generation with GetItem, each on its own, before a launch's transaction,
+#   which names the hosts table alone (`tests/unit/hosts/test_api.py`). BatchGetItem,
+#   ConditionCheckItem, Query and Scan come with the shared list and the API calls none of them.
+#   The host issuer alone writes the table.
 # - lambda:InvokeFunction on the host issuer's function and on the sweeper's, by their ARNs, and on
 #   no other function: the API asks the host issuer to enrol a host it launched, and the sweeper
 #   for a run, each asynchronously, so that each keeps its own privileges and the API holds

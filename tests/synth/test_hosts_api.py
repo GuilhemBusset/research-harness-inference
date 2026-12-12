@@ -375,6 +375,8 @@ def test_the_route(stages: dict[str, Stage]) -> None:
     found = route(on)
     ((group_id, group),) = found[ELB + "TargetGroup"]
     assert (group["TargetType"], group["Targets"]) == ("lambda", [{"Id": {"Fn::GetAtt": [function, "Arn"]}}])
+    # Multi-value headers on, so that the handler sees, and refuses, two Authorization headers.
+    assert {"Key": "lambda.multi_value_headers.enabled", "Value": "true"} in group["TargetGroupAttributes"]
     ((_, rule),) = found[ELB + "ListenerRule"]
     assert rule["Priority"] == 40
     ((condition),) = rule["Conditions"]
