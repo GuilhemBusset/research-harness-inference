@@ -22,7 +22,7 @@ else, the health route included, are asserted on the synthesized template
 6.5), and this step runs outside the private network. So the only tests left out are those of
 `GPU_PASS_ONLY`, in the run on the mock pool, the one that names no pool: they belong to the run
 on the coursework pool. A run that names a pool leaves none out but the test of the unbooked pool,
-below.
+below, and the hosts test, which the run on the mock pool makes, below.
 
 **The pool nobody has booked.** A request starts no machine, and a pool without a session answers
 `no_session` (section 5.3). The tests of `UNBOOKED_ONLY`, the one with the ID `no-session`, assert
@@ -110,6 +110,20 @@ step's post-build phase copies it from a build that fails as from one that passe
 retry of the stage keeps the execution's ID, so it takes the mark only of the run that succeeded
 (`rhi_reporter.handler`).
 
+**The hosts test.** The test `host-lifecycle`, of `MOCK_POOL_ONLY`, launches one small host through
+the hosts API, sees it ready, removes it and sees it gone (`tests/smoke/deployed/test_hosts.py`,
+agent hosts design, section 8.2). It is run once per verification, in the run on the mock pool,
+inside the session the script books: a run that names a pool leaves it out, and the run on the
+unbooked mock pool keeps only its own test. The tests read the file `RHI_VERIFY_HOSTS_REASON_FILE`
+names and the two settings of the configuration the step gives, from the environment every run is
+given, and which run they are in from `RHI_SMOKE_POOL` and `RHI_VERIFY_UNBOOKED_RUN`. A launch
+refused because launches are closed, the class is at its cap or AWS had no capacity leaves one line
+of `HOSTS_REASONS` in that file, and the test is skipped: neither passed nor failed. As the run's
+plugin, this file fails the run when that test was skipped and the file holds no reason of the
+list, and leaves its ID with those of the failed tests: a test skipped for any other cause is never
+taken for one that passed. The step's post-build phase copies the file, from any build, to where
+the reporter reads it (`src/rhi/pipeline/verify.py`).
+
 **When no test runs.** Two states of a correct deployment leave nothing to test: the endpoint has
 no HTTPS listener yet, which its address reading `none` says, or the canary's secret does not
 exist or holds no key, because the owner has not run the canary command yet. The script then runs
@@ -156,6 +170,9 @@ What the step gives, in the environment:
 | `RHI_VERIFY_POOL_STATE_LOGICAL_ID` | The logical ID of the pool-state table in that stack |
 | `RHI_VERIFY_CHECK_WAIT_MINUTES` | The configuration's `check_wait_minutes`, a whole number above zero |
 | `RHI_VERIFY_SESSION_MAX_HOURS` | The configuration's `session_max_hours`, a whole number above zero |
+| `RHI_VERIFY_HOSTS_REASON_FILE` | The file the reason the hosts test did not run is left in |
+| `RHI_VERIFY_READY_TIMEOUT_MINUTES` | The configuration's `ready_timeout_minutes` of the hosts, which the hosts test reads |
+| `RHI_VERIFY_LIFETIME_MIN_MINUTES` | The configuration's `lifetime_min_minutes` of the hosts, which the hosts test reads |
 
 The pools' parameters come from a stack's output through the pipeline, which puts the value into
 JSON as it is, so they arrive without a quote; the smoke tests read them as JSON, in
@@ -167,7 +184,8 @@ Run by the verification step, from the checkout, with PYTHONPATH holding the imp
     uv run --locked python scripts/pipeline/verify.py
 
 The file is also the pytest plugin of the run it starts (`-p verify`): `pytest_collection_modifyitems`,
-below, is what deselects, and `pytest_runtest_logreport` what leaves the IDs of the failed tests.
+below, is what deselects, `pytest_runtest_logreport` what leaves the IDs of the failed tests, and
+`pytest_sessionfinish` what fails a run whose hosts test was skipped without a reason.
 """
 
 from __future__ import annotations
@@ -212,6 +230,9 @@ POOLS_STACK_VARIABLE = "RHI_VERIFY_POOLS_STACK"
 POOL_STATE_LOGICAL_ID_VARIABLE = "RHI_VERIFY_POOL_STATE_LOGICAL_ID"
 CHECK_WAIT_MINUTES_VARIABLE = "RHI_VERIFY_CHECK_WAIT_MINUTES"
 SESSION_MAX_HOURS_VARIABLE = "RHI_VERIFY_SESSION_MAX_HOURS"
+HOSTS_REASON_FILE_VARIABLE = "RHI_VERIFY_HOSTS_REASON_FILE"
+READY_TIMEOUT_MINUTES_VARIABLE = "RHI_VERIFY_READY_TIMEOUT_MINUTES"
+LIFETIME_MIN_MINUTES_VARIABLE = "RHI_VERIFY_LIFETIME_MIN_MINUTES"
 
 # The pool the run that names no pool tests (`tests/smoke/conftest.py`), and the name the script
 # books a pool under, that one and each pool of the decision's file.
@@ -261,6 +282,13 @@ GPU_PASS_ONLY: tuple[str, ...] = ("gpu-release-served",)
 # The tests that can only be made on a pool nobody has booked, by their IDs: the script runs them
 # alone, on the mock pool before it books it, and every other run leaves them out.
 UNBOOKED_ONLY: tuple[str, ...] = ("no-session",)
+# The hosts test, which launches one host per verification: only the run on the mock pool, in its
+# session, keeps it, and a run that names a pool leaves it out.
+HOSTS_TEST = "host-lifecycle"
+MOCK_POOL_ONLY: tuple[str, ...] = (HOSTS_TEST,)
+# The reasons the hosts test leaves when a launch is refused for a cause that says it did not run
+# (`tests/smoke/deployed/test_hosts.py`): a skip of that test with no reason of this list fails the run.
+HOSTS_REASONS: tuple[str, ...] = ("hosts-closed", "class-limit", "no-capacity")
 # Set, to `UNBOOKED_RUN`, in the environment of that run alone: it tells the plugin which run it is in.
 UNBOOKED_VARIABLE = "RHI_VERIFY_UNBOOKED_RUN"
 UNBOOKED_RUN = "1"
@@ -272,16 +300,19 @@ REDACTED = "[canary key]"
 PIECE = 8
 
 # As a plugin, in the process that runs the tests: the IDs of each test that is run, by the name
-# pytest reports the test under, and the IDs already left as failed.
+# pytest reports the test under, the IDs already left as failed, and the tests skipped without a
+# reason that says they did not run.
 _ids: dict[str, tuple[str, ...]] = {}
 _left: set[str] = set()
+_unexplained: set[str] = set()
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """As a plugin of the run of the smoke tests: in the run on the unbooked mock pool, keeps the
     tests whose ID is one of `UNBOOKED_ONLY` and deselects every other; in any other run, deselects
-    those, and in one that names no pool the tests whose ID is one of `GPU_PASS_ONLY` too; keeps
-    the IDs of the tests left for `pytest_runtest_logreport`."""
+    those, in one that names no pool the tests whose ID is one of `GPU_PASS_ONLY` too, and in one
+    that names a pool those of `MOCK_POOL_ONLY`; keeps the IDs of the tests left for
+    `pytest_runtest_logreport`."""
 
     def carries(item: pytest.Item, ids: tuple[str, ...]) -> bool:
         return any(set(marker.args) & set(ids) for marker in item.iter_markers(ID_MARKER))
@@ -289,7 +320,7 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     if os.environ.get(UNBOOKED_VARIABLE):
         left_out = [item for item in items if not carries(item, UNBOOKED_ONLY)]
     else:
-        deselected = UNBOOKED_ONLY + (() if os.environ.get(POOL_VARIABLE) else GPU_PASS_ONLY)
+        deselected = UNBOOKED_ONLY + (MOCK_POOL_ONLY if os.environ.get(POOL_VARIABLE) else GPU_PASS_ONLY)
         left_out = [item for item in items if carries(item, deselected)]
     if left_out:
         config.hook.pytest_deselected(items=left_out)
@@ -300,13 +331,29 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         )
 
 
+def hosts_reason(env: Mapping[str, str]) -> str | None:
+    """The reason the hosts test left in the file `RHI_VERIFY_HOSTS_REASON_FILE` names: its one
+    line, when it is one of `HOSTS_REASONS`. None without the variable or the file, and for a file
+    that holds anything else."""
+    named = env.get(HOSTS_REASON_FILE_VARIABLE)
+    if not named or not Path(named).is_file():
+        return None
+    lines = [line.strip() for line in Path(named).read_text(encoding="utf-8").splitlines() if line.strip()]
+    return lines[0] if len(lines) == 1 and lines[0] in HOSTS_REASONS else None
+
+
 def pytest_runtest_logreport(report: pytest.TestReport) -> None:
     """As a plugin of the run of the smoke tests: when a test fails, in its set-up, its call or its
     teardown, adds its ID as a line of the file `RHI_VERIFY_FAILED_TESTS_FILE` names, once, even
     across the runs of one verification. Only the ID is written: nothing of what the test held or
-    printed. Without the variable, nothing is."""
+    printed. Without the variable, nothing is. The hosts test skipped without a reason of
+    `HOSTS_REASONS` counts as failed: here, and in the run's exit (`pytest_sessionfinish`)."""
+    ids = _ids.get(report.nodeid, ())
+    unexplained = report.skipped and HOSTS_TEST in ids and hosts_reason(os.environ) is None
+    if unexplained:
+        _unexplained.add(report.nodeid)
     named = os.environ.get(FAILED_TESTS_FILE_VARIABLE)
-    failed = [test_id for test_id in _ids.get(report.nodeid, ()) if test_id not in _left] if report.failed else []
+    failed = [test_id for test_id in ids if test_id not in _left] if report.failed or unexplained else []
     if not named or not failed:
         return
     path = Path(named)
@@ -317,6 +364,20 @@ def pytest_runtest_logreport(report: pytest.TestReport) -> None:
     with path.open("a", encoding="utf-8") as file:
         file.writelines(f"{test_id}\n" for test_id in failed)
     _left.update(failed)
+
+
+def pytest_sessionfinish(session: pytest.Session) -> None:
+    """As a plugin of the run of the smoke tests: a run in which the hosts test was skipped without
+    a reason of `HOSTS_REASONS` fails, whatever the other tests gave. A test skipped for any other
+    cause is never taken for one that passed."""
+    if not _unexplained:
+        return
+    problem = f"the test {HOSTS_TEST} was skipped and left no reason of {', '.join(HOSTS_REASONS)}"
+    print(f"{NAME}: {problem}: the run fails", file=sys.stderr)
+    import pytest
+
+    if session.exitstatus in (pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED):
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 def canary_key(client: Any) -> str | None:
