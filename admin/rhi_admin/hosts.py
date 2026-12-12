@@ -54,6 +54,7 @@ from rhi_common.host_records import (
     Launches,
     Seat,
     SeatState,
+    StudentRecord,
     class_record_from_item,
     item_kind,
 )
@@ -88,16 +89,20 @@ class SweeperBusy(AdminError):
 
 @dataclass(frozen=True)
 class Contents:
-    """What the hosts table holds: its rows, its seats and the class record (as an absent one reads)."""
+    """What the hosts table holds: its rows, its students' records, its seats and the class record
+    (as an absent one reads)."""
 
     rows: list[HostRow] = field(default_factory=list)
     seats: list[Seat] = field(default_factory=list)
     class_record: ClassRecord = field(default_factory=lambda: class_record_from_item(None))
+    students: list[StudentRecord] = field(default_factory=list)
 
 
 def read(hosts: Hosts) -> Contents:
-    """Every item of the hosts table, every page, with consistent reads."""
+    """Every item of the hosts table, every page, with consistent reads. An item that is not its
+    record is a `RecordError`, and a failed call the SDK's error."""
     rows: list[HostRow] = []
+    students: list[StudentRecord] = []
     seats: list[Seat] = []
     class_item = None
     page: dict[str, Any] = {}
@@ -107,6 +112,8 @@ def read(hosts: Hosts) -> Contents:
             kind = item_kind(item)
             if kind is ItemKind.HOST_ROW:
                 rows.append(HostRow.from_item(item))
+            elif kind is ItemKind.STUDENT:
+                students.append(StudentRecord.from_item(item))
             elif kind is ItemKind.SEAT:
                 seats.append(Seat.from_item(item))
             elif kind is ItemKind.CLASS:
@@ -115,7 +122,7 @@ def read(hosts: Hosts) -> Contents:
             break
         page = {"ExclusiveStartKey": answer["LastEvaluatedKey"]}
     rows.sort(key=lambda row: (row.alias, row.name))
-    return Contents(rows=rows, seats=seats, class_record=class_record_from_item(class_item))
+    return Contents(rows=rows, seats=seats, class_record=class_record_from_item(class_item), students=students)
 
 
 def max_vcpus(hosts: Hosts) -> int | None:
