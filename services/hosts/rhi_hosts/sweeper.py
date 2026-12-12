@@ -7,7 +7,9 @@ invokes it, a run does the same thing, and the event is never read:
 2. decide (`rhi_hosts.decide.decide`), from the inputs alone;
 3. apply each act of the decision, below; an act that fails is logged by its error's class and left
    to the next run, which reads the world again, and stops no other act;
-4. log one line per act and one for the run, and return what the run read and decided (`SweeperRun`).
+4. log one line per act and one for the run;
+5. publish to CloudWatch, when the run completed, the three numbers the alarms read
+   (`rhi_hosts.cloudwatch`), and return what the run read and decided (`SweeperRun`).
 
 **The acts**, each a write with the conditions the decision gives, in this order: a row's marks
 before its end, as a mark carries the state the run read.
@@ -28,7 +30,10 @@ not an error of the run. Any other error, of the SDK or of a response it cannot 
 act, by its kind in `failed_acts`, and is logged by its class.
 
 **A run completed** when every read was complete and every act was tried: the alarm on completed
-runs (section 7) then also catches a sweeper whose reads keep failing.
+runs (section 7) then also catches a sweeper whose reads keep failing. Only a completed run
+publishes its numbers: those of an incomplete run would rest on a partial read. A publication that
+fails is logged with one fixed line, `PUBLICATION_FAILED` and the error's class, and changes nothing
+else of the run: its writes are made and its answer is the same.
 
 **The comparison** of the counts with the rows (`rhi_common.host_counts`) is made from a complete
 read of the hosts table only, and kept as its three numbers, which name no student.
@@ -73,6 +78,7 @@ from rhi_common.host_counts import compare
 from rhi_common.host_records import HostRow, HostState, SeatState, seat_key, student_key
 from rhi_common.host_requests import HostRequest, to_event
 from rhi_common.host_settings import HostSettings
+from rhi_hosts import cloudwatch
 from rhi_hosts import handler as api_handler
 from rhi_hosts.decide import (
     Decision,
@@ -94,6 +100,8 @@ LOGGER.setLevel(logging.INFO)
 
 _CONDITION_FAILED = "ConditionalCheckFailedException"
 _CANCELLED = "TransactionCanceledException"
+# The line of a completed run whose numbers CloudWatch did not take.
+PUBLICATION_FAILED = "The sweeper's run completed and its numbers were not published to CloudWatch."
 
 
 class ActKind(StrEnum):
@@ -129,11 +137,12 @@ class DeletionReason(StrEnum):
 
 @dataclass(frozen=True)
 class Clients:
-    """The EC2 and Lambda clients of the AWS SDK, and the host issuer's function name."""
+    """The EC2, Lambda and CloudWatch clients of the AWS SDK, and the host issuer's function name."""
 
     ec2: Any
     functions: Any
     host_issuer_function: str
+    cloudwatch: Any
 
 
 @dataclass(frozen=True)
@@ -483,6 +492,11 @@ def run_once(
         read_errors=reads.errors,
     )
     _log(result.summary())
+    if result.completed:
+        try:
+            cloudwatch.publish(clients.cloudwatch, inputs)
+        except Exception as error:  # noqa: BLE001 - a lost publication changes nothing of the run; the alarm on completed runs sees it
+            _log({"event": "sweeper_publication", "message": PUBLICATION_FAILED, "error": type(error).__name__})
     return result
 
 
@@ -531,6 +545,7 @@ def connect(environment: Environment) -> tuple[Clients, Tables]:
         ec2=api_handler.client("ec2"),
         functions=api_handler.client("lambda"),
         host_issuer_function=environment.host_issuer_function,
+        cloudwatch=api_handler.client("cloudwatch"),
     )
     return clients, Tables(hosts=dynamodb.Table(environment.hosts_table), keys=dynamodb.Table(environment.keys_table))
 

@@ -77,8 +77,8 @@ def test_one_policy_allows_the_five_actions_on_every_resource(
     # carry no policy (`rhi.hosts.image`), the host issuer's function with its invocation settings
     # (`rhi.hosts.issuer`), the sweeper's, with its schedule and the permission that lets
     # EventBridge alone invoke it (`rhi.hosts.sweeper`), and the hosts API's, with its target group,
-    # its listener rule and the permission that lets the load balancer invoke it (`rhi.hosts.api`):
-    # no resource of another kind grants the role more, and each policy names one role by
+    # its listener rule and the permission that lets the load balancer invoke it (`rhi.hosts.api`),
+    # and the four alarms, which hold no role (`rhi.hosts.alarms`): no resource of another kind grants the role more, and each policy names one role by
     # reference, the hosts' role in one of them only.
     others = {r["Type"] for r in hosts["Resources"].values() if not r["Type"].startswith("AWS::EC2::")}
     image = {
@@ -88,7 +88,8 @@ def test_one_policy_allows_the_five_actions_on_every_resource(
     functions = {"AWS::Lambda::Function", "AWS::Lambda::EventInvokeConfig"}
     schedule = {"AWS::Events::Rule", "AWS::Lambda::Permission"}
     route = {"AWS::ElasticLoadBalancingV2::TargetGroup", "AWS::ElasticLoadBalancingV2::ListenerRule"}
-    assert others == held | image | functions | schedule | route
+    alarms = {"AWS::CloudWatch::Alarm"}
+    assert others == held | image | functions | schedule | route | alarms
     policies = of_type(hosts, POLICY).values()
     assert all(len(p["Roles"]) == 1 and list(p["Roles"][0]) == ["Ref"] for p in policies)
     (policy,) = [p for p in policies if p["Roles"] == [{"Ref": name}]]

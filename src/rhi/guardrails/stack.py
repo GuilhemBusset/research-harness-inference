@@ -1,10 +1,13 @@
 """The guardrails stack: the alerts topic, the cost budget, Cost Anomaly Detection behind its flag,
 the fleet's alarms and the gateway's error-rate alarm (system design, sections 5.1, 7.3 and 11.3).
 
-**It reads, and nothing reads it.** Its alarms read resources of the other stacks of the stage,
-so no other stack may read a resource of this one: that would be a cycle between two stacks. A
-topic that a construct of another stack publishes to lives in that stack. The stack declares no
-output and exports nothing.
+**It reads, and one stack reads it, through an output.** Its alarms read resources of the other
+stacks of the stage, so none of those stacks may read a resource of this one: that would be a cycle
+between two stacks. A topic that a construct of another stack publishes to lives in that stack. The
+one stack that reads it is the hosts stack (`rhi.hosts.stack`), which deploys after it and which
+nothing here reads: its alarms (`rhi.hosts.alarms`) act on the alerts topic, read through the one
+output the CDK declares here for it, never an export. Parked, the hosts stack has no alarm and reads
+nothing of this one, which then declares no output. The stack exports nothing.
 
 Each module of the stack defines a construct class, so that a cdk-nag finding on one of its
 resources belongs to that module's acknowledgement file: `rhi.guardrails.alerts`,

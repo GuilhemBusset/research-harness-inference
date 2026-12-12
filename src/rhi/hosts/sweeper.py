@@ -28,7 +28,10 @@ under its logical ID (`log_group`).
 - the hosts table's items read and written, and the keys table's items read only, as the scaler's
   role holds its own tables (`rhi.access.issuer`, `READ_ACTIONS` and `WRITE_ACTIONS`);
 - `lambda:InvokeFunction` on the host issuer's function alone, by its ARN;
-- writing to its own log group, and `aps:RemoteWrite` on the metrics workspace alone.
+- writing to its own log group, and `aps:RemoteWrite` on the metrics workspace alone;
+- `cloudwatch:PutMetricData` on every resource, the only way AWS grants it, under the condition that
+  the namespace is `rhi/hosts` and no other, as the scaler's role holds it (`rhi.pools.scaler`): a
+  completed run publishes the three numbers the hosts' alarms read (`rhi_hosts.cloudwatch`).
 
 It may not launch, open a session, send a command, or write the keys table. The keys table and the
 workspace are another stack's, read through their outputs (`rhi.hosts.stack`); each statement names
@@ -67,6 +70,7 @@ from rhi.observability import prometheus
 from rhi.pools.scaler import REMOTE_WRITE_PATH
 from rhi_common.host_settings import settings_table
 from rhi_hosts import handler as api_handler
+from rhi_hosts.cloudwatch import NAMESPACE as METRICS_NAMESPACE
 
 if TYPE_CHECKING:
     from aws_cdk import aws_dynamodb as dynamodb
@@ -94,6 +98,8 @@ TERMINATE = ("ec2:TerminateInstances",)
 DESCRIBE = ("ec2:DescribeInstances", "ec2:DescribeNetworkInterfaces")
 INVOKE = ("lambda:InvokeFunction",)
 LOG_ACTIONS = ("logs:CreateLogStream", "logs:PutLogEvents")
+# Granted on every resource only, and narrowed by its condition to the sweeper's namespace.
+PUBLISH_ACTIONS = ("cloudwatch:PutMetricData",)
 
 
 def log_group(scope: Construct) -> logs.LogGroup:
@@ -148,6 +154,11 @@ def statements(
         iam.PolicyStatement(actions=list(INVOKE), resources=[issuer_arn]),
         iam.PolicyStatement(actions=list(LOG_ACTIONS), resources=[logs_arn]),
         iam.PolicyStatement(actions=list(prometheus.WRITE_ACTIONS), resources=[workspace_arn]),
+        iam.PolicyStatement(
+            actions=list(PUBLISH_ACTIONS),
+            resources=["*"],
+            conditions={"StringEquals": {"cloudwatch:namespace": METRICS_NAMESPACE}},
+        ),
     ]
 
 

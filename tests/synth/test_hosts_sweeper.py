@@ -190,17 +190,21 @@ def test_the_role_holds_section_8_4_s_row_and_nothing_else(unparked: Stage) -> N
     issuer = f"<{HOSTS}/{unparked.logical_id(unparked.stage.hosts.issuer.function)}.Arn>"
     assert granted == {
         instances: {"ec2:TerminateInstances"},
-        "*": {"ec2:DescribeInstances", "ec2:DescribeNetworkInterfaces"},
+        "*": {"ec2:DescribeInstances", "ec2:DescribeNetworkInterfaces", "cloudwatch:PutMetricData"},
         f"<{HOSTS}/{unparked.logical_id(unparked.stage.hosts.tables.hosts)}.Arn>": READS | WRITES,
         keys: READS,
         issuer: {"lambda:InvokeFunction"},
         f"<{HOSTS}/{unparked.logical_id(sweeper.log_group)}.Arn>": {"logs:CreateLogStream", "logs:PutLogEvents"},
         HERE.format(service="aps") + f":workspace/<Rhi-Observability/{workspace}.WorkspaceId>": {"aps:RemoteWrite"},
     }
-    # Terminating requires the tag rhi-host, and no other statement has a condition.
+    # Terminating requires the tag rhi-host, publishing the namespace rhi/hosts, and no other
+    # statement has a condition.
     (terminate,) = [s for s in statements if "ec2:TerminateInstances" in as_list(s["Action"])]
     assert terminate["Condition"] == {"Null": {"aws:ResourceTag/rhi-host": "false"}}
-    assert [s for s in statements if "Condition" in s and s is not terminate] == []
+    (publish,) = [s for s in statements if "cloudwatch:PutMetricData" in as_list(s["Action"])]
+    assert as_list(publish["Action"]) == ["cloudwatch:PutMetricData"]
+    assert publish["Condition"] == {"StringEquals": {"cloudwatch:namespace": "rhi/hosts"}}
+    assert [s for s in statements if "Condition" in s and s not in (terminate, publish)] == []
     actions = set().union(*granted.values())
     assert {a for a in actions if a.startswith("ec2:")} == {
         "ec2:TerminateInstances",

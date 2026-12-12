@@ -243,8 +243,35 @@ class Scene:
         self.ec2.interfaces.append({"NetworkInterfaceId": f"eni-{seat:08x}", "Groups": [{"GroupId": GROUPS[seat]}]})
 
 
-def sweep(world: Any, ec2: Ec2, *, at: int | None = None, hosts: Any = None, functions: Any = None) -> SweeperRun:
-    clients = Clients(ec2=ec2, functions=functions or world.functions, host_issuer_function=world.host_issuer)
+class CloudWatch:
+    """A CloudWatch client that records each publication, or raises at each with `refuse`."""
+
+    def __init__(self, *, refuse: bool = False) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.refuse = refuse
+
+    def put_metric_data(self, **call: Any) -> dict[str, Any]:
+        self.calls.append(call)
+        if self.refuse:
+            raise ClientError({"Error": {"Code": "InternalFailure", "Message": "text-from-aws"}}, "PutMetricData")
+        return {}
+
+
+def sweep(
+    world: Any,
+    ec2: Ec2,
+    *,
+    at: int | None = None,
+    hosts: Any = None,
+    functions: Any = None,
+    cloudwatch: CloudWatch | None = None,
+) -> SweeperRun:
+    clients = Clients(
+        ec2=ec2,
+        functions=functions or world.functions,
+        host_issuer_function=world.host_issuer,
+        cloudwatch=cloudwatch or CloudWatch(),
+    )
     tables = Tables(hosts=world.hosts if hosts is None else hosts, keys=world.keys)
     return run_once(clients, tables, HostSettings(), world.now if at is None else at, seat_groups=GROUPS)
 
@@ -320,7 +347,8 @@ def test_an_incomplete_read(world: Any, failing: str) -> None:
     else:
         hosts = Hosts(world.hosts)
         ec2.fail = ("DescribeInstances", 2)
-    run = sweep(world, ec2, hosts=hosts)
+    published = CloudWatch()
+    run = sweep(world, ec2, hosts=hosts, cloudwatch=published)
 
     assert getattr(run.inputs.reads, failing) is False
     assert run.decision.incomplete
@@ -334,6 +362,8 @@ def test_an_incomplete_read(world: Any, failing: str) -> None:
     assert all(each.reason is not TerminationReason.NO_ROW for each in run.decision.terminations)
     # No item deleted.
     assert len(world.hosts.scan(ConsistentRead=True)["Items"]) == len(before)
+    # Its numbers would rest on a partial read: nothing is published.
+    assert published.calls == []
 
 
 # test_each_act
@@ -828,6 +858,58 @@ def test_the_comparison(world: Any, caplog: pytest.LogCaptureFixture) -> None:
     assert summary["comparison"] is None
 
 
+# test_what_a_completed_run_publishes
+
+
+def test_what_a_completed_run_publishes(world: Any) -> None:
+    """One call: that it completed, the age of the oldest instance not terminated, the class's vCPUs."""
+    now = world.now
+    ec2 = Ec2(world)
+    scene = Scene(world, ec2)
+    launch = world.launch_id()
+    scene.row("one", HostState.LAUNCHING, created=now - 400, instance_id=scene.instance(launch, now - 390), launch=launch)
+    scene.instance(world.launch_id(), now - 9 * 3600, state="terminated")
+    scene.counts(world.student, 1)
+    world.open(vcpus=SMALL)
+    published = CloudWatch()
+
+    assert sweep(world, ec2, cloudwatch=published).completed is True
+    assert published.calls == [
+        {
+            "Namespace": "rhi/hosts",
+            "MetricData": [
+                {"MetricName": "RunCompleted", "Value": 1.0, "Unit": "Count"},
+                {"MetricName": "OldestInstanceAgeSeconds", "Value": 390.0, "Unit": "Seconds"},
+                {"MetricName": "VcpusInUse", "Value": float(SMALL), "Unit": "Count"},
+            ],
+        }
+    ]
+
+
+@pytest.mark.parametrize("refuse", [False, True], ids=["published", "refused"])
+def test_a_publication_that_fails_changes_nothing_of_the_run(
+    world: Any, caplog: pytest.LogCaptureFixture, refuse: bool
+) -> None:
+    """Every act's write lands and the run's answer is the same whether CloudWatch takes the numbers
+    or not; a refusal is one fixed line, with the error's class and no text of AWS's."""
+    caplog.set_level(logging.INFO, logger="rhi_hosts.sweeper")
+    ec2 = Ec2(world)
+    acts = each_act(world, ec2)
+    published = CloudWatch(refuse=refuse)
+
+    run = sweep(world, ec2, cloudwatch=published)
+
+    assert effects(world, ec2, acts) == {name: True for name in effects(world, ec2, acts)}
+    assert vcpus(world) == acts.small * SMALL - 2 * SMALL
+    assert (run.completed, run.failed_acts) == (True, {})
+    assert len(published.calls) == 1
+    (summary,) = [line for line in lines(caplog) if line["event"] == "sweeper_run"]
+    assert summary == run.summary()
+    failures = [line for line in lines(caplog) if line["event"] == "sweeper_publication"]
+    assert failures == ([{"event": "sweeper_publication", "message": sweeper.PUBLICATION_FAILED, "error": "ClientError"}] if refuse else [])
+    assert all("text-from-aws" not in record.getMessage() for record in caplog.records)
+
+
 # test_the_handler
 
 
@@ -854,7 +936,7 @@ def test_the_handler(world: Any, monkeypatch: pytest.MonkeyPatch) -> None:
 
     def connector(found: Environment) -> tuple[Clients, Tables]:
         connected.append(found)
-        return Clients(ec2, world.functions, found.host_issuer_function), Tables(hosts, world.keys)
+        return Clients(ec2, world.functions, found.host_issuer_function, CloudWatch()), Tables(hosts, world.keys)
 
     seen: list[Inputs] = []
     decide = sweeper.decide
