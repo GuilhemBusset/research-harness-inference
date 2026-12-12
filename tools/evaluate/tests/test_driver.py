@@ -615,7 +615,7 @@ def test_a_client_whose_write_is_cut_short_with_no_answer_raises_unanswered() ->
         cut_short(b"")
 
 
-AWS_KEY ="AKIA" + "ABCDEFGHIJKLMNOP"  # built here, so that the file holds no key's shape
+AWS_KEY = "AKIA" + "ABCDEFGHIJKLMNOP"  # built here, so that the file holds no key's shape
 
 
 @pytest.mark.parametrize(
