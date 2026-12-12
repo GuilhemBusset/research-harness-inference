@@ -148,6 +148,10 @@ The key stays in that shell's memory and is never written into a file. Do not pu
 in a shell startup file: it would keep the key beyond your shell. After a new login, the old key
 stops working: set the variable again from `rhi token` and restart OpenCode.
 
+An agent host of the course sets `RHI_API_KEY` in its interactive shells for you, from the host's
+own key, which stops working when the host ends; on your own machine you still set the variable
+by hand, as above.
+
 The course tests OpenCode 1.19.5 (section 7). Check yours with `opencode --version`.
 
 ### Pi

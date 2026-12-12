@@ -13,9 +13,9 @@ host. The script:
   on` does, the student guide's, which need the address alone (section 6.3). OpenCode's entry reads
   the key from the variable `RHI_API_KEY` of the shell that starts it, which this script does not
   set; Pi's asks `rhi token`. It writes no Codex profile: the profile names a model that only the
-  gateway can tell, and the host's key is not recorded yet. How a host's Codex learns the model,
-  and whether a host sets OpenCode's variable, are the owner's to decide: until then a student runs
-  `rhi harness on codex` on a `ready` host, and sets the variable;
+  gateway can tell, and the host's key is not recorded yet. The image's login script,
+  rhi-host-login.sh, sets the variable in the student's interactive shells and runs `rhi harness
+  on codex` at a login that finds no profile;
 - then prints two lines on standard output and nothing else: the SHA-256 of the stored key, and
   the type and base64 body of the host's ed25519 SSH public host key, without the file's comment,
   which names the host.

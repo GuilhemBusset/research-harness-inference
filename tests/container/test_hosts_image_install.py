@@ -16,7 +16,9 @@ running it enables a unit by writing the unit's link, and can start nothing.
 A host makes its SSH host keys at its first boot, and the enrolment command then runs
 `rhi-host-enrol` as `ubuntu`. Here `ssh-keygen` makes the container's host keys for that one
 check, which removes them and what the script wrote when it ends, so the image is as install.sh
-left it for the checks around it. The key the script makes is no host's: no gateway knows it.
+left it for the checks around it. The key the script makes is no host's: no gateway knows it. The
+login script's check enrols the same way, with an address on the container's loopback at which
+nothing answers, and leaves the image as it found it too.
 
 The script runs once, for every check: it downloads for some minutes. It needs a container
 runtime and the network, so CI's job `container-tests` runs it and the local gate does not
@@ -74,6 +76,15 @@ ADDRESS = "https://example.com"
 # Where OpenCode's and Pi's entries are, in the home of the hosts' user.
 OPENCODE = "/home/ubuntu/.config/opencode/opencode.json"
 PI = "/home/ubuntu/.pi/agent/models.json"
+
+# The login script, and the line of /etc/bash.bashrc that sources it in a bash that is no login shell.
+LOGIN = "/etc/profile.d/rhi-host-login.sh"
+SOURCING = f"if [ -r {LOGIN} ]; then . {LOGIN}; fi"
+# An https:// address on the container's loopback at which nothing listens: a call to it is refused.
+NOWHERE = "https://127.0.0.1:9"
+CODEX_PROFILE = "/home/ubuntu/.codex/rhi.config.toml"
+# An interactive login shell of ubuntu, and an interactive bash of ubuntu that is no login shell.
+SHELLS = {"login": ("bash", "--login", "-i", "-c"), "interactive": ("bash", "-i", "-c")}
 
 START_SECONDS = 300
 INSTALL_SECONDS = 900
@@ -238,6 +249,46 @@ def test_rhi_host_enrol_makes_the_hosts_key_and_prints_its_hash_and_the_host_key
         # The image as install.sh left it: no host key, and none of the files the script wrote.
         written = f"/home/ubuntu/.config/rhi /home/ubuntu/.claude/settings.json {OPENCODE} {PI}"
         run(host, "sh", "-c", f"rm -rf /etc/ssh/ssh_host_* {written}")
+
+
+def test_every_interactive_shell_of_ubuntu_gets_the_hosts_key_and_no_codex_profile_is_written(host: str) -> None:
+    counted = run(host, "grep", "--count", "--line-regexp", "--fixed-strings", SOURCING, "/etc/bash.bashrc")
+    assert counted.stdout.strip() == "1", counted.stdout + counted.stderr
+    try:
+        # Before the enrolment there is no key, and the variable is not set.
+        unset = run(host, *SHELLS["login"], "printenv RHI_API_KEY", user="ubuntu")
+        assert (unset.returncode, unset.stdout) == (1, "")
+        # As a host's first boot and its enrolment do: the host keys as root, then the script as ubuntu.
+        made = run(host, "ssh-keygen", "-A")
+        assert made.returncode == 0, made.stderr
+        ended = run(host, "rhi-host-enrol", NOWHERE, user="ubuntu")
+        assert ended.returncode == 0, ended.stderr
+        digest = ended.stdout.splitlines()[0]
+
+        for name, shell in SHELLS.items():
+            printed = run(host, *shell, "printenv RHI_API_KEY", user="ubuntu")
+            assert printed.returncode == 0, f"{name}: {printed.stderr}"
+            # Compared as a hash, and judged before the assertion: a failure's report shows no key.
+            key = printed.stdout.removesuffix("\n")
+            well_formed, hashed = is_valid_key(key), key_hash(key)
+            assert well_formed, name
+            assert hashed == digest, name
+
+        # What each shell prints, with the file and with the file moved aside: the same.
+        said = {name: run(host, *shell, "echo went-on", user="ubuntu") for name, shell in SHELLS.items()}
+        assert run(host, "mv", LOGIN, f"{LOGIN}.aside").returncode == 0
+        alone = {name: run(host, *shell, "echo went-on", user="ubuntu") for name, shell in SHELLS.items()}
+        for name in SHELLS:
+            assert (said[name].stdout, said[name].stderr) == (alone[name].stdout, alone[name].stderr), name
+            assert "went-on" in said[name].stdout.splitlines(), name
+
+        # The switch found no gateway at the address: it wrote nothing, and each login tries again.
+        assert run(host, "sh", "-c", f"test -e {CODEX_PROFILE} || test -L {CODEX_PROFILE}").returncode == 1
+    finally:
+        # The image as install.sh left it: the login script in place, no host key, and none of the
+        # files the enrolment and the logins wrote.
+        written = f"/home/ubuntu/.config/rhi /home/ubuntu/.claude/settings.json {OPENCODE} {PI} /home/ubuntu/.codex"
+        run(host, "sh", "-c", f"if [ -e {LOGIN}.aside ]; then mv {LOGIN}.aside {LOGIN}; fi; rm -rf /etc/ssh/ssh_host_* {written}")
 
 
 def test_the_hosts_power_off_is_enabled_and_has_not_run(host: str) -> None:
