@@ -38,6 +38,7 @@ GROUPS = {
     "reporter": {"boto3", "pyjwt", "cryptography"},
     "issuer": {"boto3"},
     "lifecycle": {"boto3", "prometheus-client"},
+    "hosts": {"boto3"},
     "admin": {"boto3"},
     "cli": {"keyring"},
     # Not a service: what the spikes under spikes/ import, the two SDKs their scripts call the endpoint
@@ -64,6 +65,7 @@ PACKAGES = {
     "gateway": "services/gateway/rhi_gateway",
     "scaler": "services/scaler/rhi_scaler",
     "reporter": "services/reporter/rhi_reporter",
+    "hosts": "services/hosts/rhi_hosts",
 }
 
 
@@ -257,6 +259,18 @@ def test_a_function_on_each_architecture_gets_its_bundle(tmp_path: Path) -> None
         asked = {name: version for name, (version, _) in parse_requirements(installs[platform]["requirements"]).items()}
         assert asked == wanted
         assert {normalized(name) for name in GROUPS[service]} <= set(asked)
+
+
+def test_the_hosts_bundle_holds_rhi_common_and_rhi_hosts_alone(tmp_path: Path) -> None:
+    outdir, report = synthesize(tmp_path, functions=[("hosts", "ARM_64")])
+
+    (function,) = lambda_functions(outdir)
+    bundle = outdir / ("asset." + function["Code"]["S3Key"].removesuffix(".zip"))
+    assert files_under(bundle) == source_files(PACKAGES["common"], PACKAGES["hosts"]) | {STAND_IN}
+    (install,) = report["installs"]
+    asked = {name: version for name, (version, _) in parse_requirements(install["requirements"]).items()}
+    assert asked == {name: version for name, (version, _) in locked("hosts").items()}
+    assert "boto3" in asked
 
 
 def test_the_image_context_holds_the_service_only(tmp_path: Path) -> None:

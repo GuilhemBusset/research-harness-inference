@@ -55,6 +55,7 @@ dev = [
     { include-group = "reporter" },
     { include-group = "issuer" },
     { include-group = "lifecycle" },
+    { include-group = "hosts" },
     { include-group = "admin" },
     { include-group = "cli" },
     # And the spikes' group, for the same reason.
@@ -96,6 +97,8 @@ lifecycle = [
     "boto3==1.44.3",
     "prometheus-client==0.26.0",
 ]
+# The hosts' functions (services/hosts/rhi_hosts): the sweeper first.
+hosts = ["boto3==1.44.3"]
 admin = ["boto3==1.44.3"]
 # Not a service: the libraries of the contract suite of tests/contract, which the release carries
 # to every instance (src/rhi/pools/release.py), where it runs against the node's own engine

@@ -9,7 +9,9 @@ its archive, its two Image Builder components and its recipe, and the infrastruc
 its build runs in (`rhi.hosts.image`), and the launch template of a host, which names that image and
 the hosts' instance profile (`rhi.hosts.launch_template`). Each later construct of the fixture is
 added beside them. Beside the fixture, the host issuer, its function and its role, behind no route
-(`rhi.hosts.issuer`), which nothing invokes yet. Nothing in the stack launches a host.
+(`rhi.hosts.issuer`), and the sweeper, its function, its role and the rule that invokes it every
+minute (`rhi.hosts.sweeper`), the one role that may terminate a host and which invokes the host
+issuer. Nothing in the stack launches a host.
 
 **The image is built in the stack's deployment.** The deployment that creates the image, or
 replaces it because a file of `services/hosts/image/` or of the CLI changed, starts a build and
@@ -20,9 +22,9 @@ that changes a file of `services/hosts/image/` changes nothing else.
 
 **It reads other stacks through their outputs, and nothing reads it.** The stack takes the network
 stack's VPC, by its ID, and, for the image's builds, the ID of the first zone's private subnet; for
-the host issuer, the names of the roster and keys tables of the access stack, and the metrics
-workspace's ID and address of the observability stack. It declares no output and exports nothing,
-so no stack reads from it, and the stage deploys it last (`rhi.stage`).
+the host issuer and the sweeper, the names of the roster and keys tables of the access stack, and
+the metrics workspace's ID and address of the observability stack. It declares no output and
+exports nothing, so no stack reads from it, and the stage deploys it last (`rhi.stage`).
 
 Every such read is weak: an `Fn::GetStackOutput` of the other stack's output, never an import of
 its export (agent hosts design, section 8.2). The stack cannot deploy, parked, before the stacks it
@@ -51,7 +53,7 @@ no component and no recipe, and no infrastructure configuration, build's securit
 Unparking builds the image again. The launch template goes with the image and the profile it names:
 a parked stage holds no launch template. The host issuer's function and its role go, as section 8.5
 requires of the hosts' three functions, and its log group stays under its logical ID: it has a fixed
-name.
+name. So do the sweeper's function, its role and its schedule, and so does its log group stay.
 """
 
 from __future__ import annotations
@@ -70,6 +72,8 @@ from rhi.hosts.issuer import log_group as issuer_log_group
 from rhi.hosts.launch_template import HostLaunchTemplate
 from rhi.hosts.role import HostRole
 from rhi.hosts.seats import Seats
+from rhi.hosts.sweeper import Sweeper
+from rhi.hosts.sweeper import log_group as sweeper_log_group
 from rhi.hosts.table import HostsTable
 
 if TYPE_CHECKING:
@@ -86,12 +90,12 @@ class HostsStack(cdk.Stack):
     build, as `image_roles`, the connect role with the SSH document, as `connect`, the enrolment
     document, as `enrolment`, the image's recipe with its two components and its archive, as
     `image_recipe`, the image with where its build runs, as `image`, and the launch template of a host,
-    as `launch_template`, and the host issuer, as `issuer`, which reads the tables of `access` and the
-    workspace of `observability`. Of `config`, `parked`, `domain`, `course_end` and `hosts.seats` are
-    read, the domain for the address the enrolment document carries: parked, the table, the seats,
-    the build's log group and the host issuer's log group are the same, `host_role`, `connect`,
-    `enrolment`, `image_recipe`, `image`, `launch_template` and `issuer` are None and `image_roles`
-    holds no role."""
+    as `launch_template`, the host issuer, as `issuer`, and the sweeper, as `sweeper`, which read the
+    tables of `access` and the workspace of `observability`. Of `config`, `parked`, `domain`,
+    `course_end` and `hosts` are read, the domain for the address the enrolment document carries:
+    parked, the table, the seats, the build's log group and the host issuer's and the sweeper's log
+    groups are the same, `host_role`, `connect`, `enrolment`, `image_recipe`, `image`,
+    `launch_template`, `issuer` and `sweeper` are None and `image_roles` holds no role."""
 
     def __init__(
         self,
@@ -147,5 +151,20 @@ class HostsStack(cdk.Stack):
                 hosts=self.tables.hosts,
                 roster=access.tables.roster,
                 keys=access.tables.keys,
+                workspace=observability.prometheus,
+            )
+        # The sweeper, its role and its schedule, unless parked; its log group both ways, at one path.
+        self.sweeper: Sweeper | None = None
+        if self.issuer is None:
+            sweeper_log_group(Construct(self, "Sweeper"))
+        else:
+            self.sweeper = Sweeper(
+                self,
+                "Sweeper",
+                hosts_settings=config.hosts,
+                hosts=self.tables.hosts,
+                keys=access.tables.keys,
+                seats=self.seats,
+                issuer=self.issuer,
                 workspace=observability.prometheus,
             )
