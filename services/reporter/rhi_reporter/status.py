@@ -47,6 +47,14 @@ leaves a mark of its own (`scripts/pipeline/verify.py`): no capacity is not a fa
 gives a verification's success the member `VERIFIED_WITHOUT_GPU` in place of
 `VERIFIED_DESCRIPTION`. The implement loop discharges on `VERIFIED_DESCRIPTION` alone, so such a
 success discharges nothing.
+
+**A verification whose hosts test did not run says why.** The hosts test leaves its reason when a
+launch is refused because launches are closed, the class is at its cap or AWS had no capacity
+(`tests/smoke/deployed/test_hosts.py`), and the step copies it to a mark of its own. Whoever holds
+that reason passes the status through `without_hosts_test`, which gives a verification's success
+one member for each reason of `HOSTS_NOT_RUN_REASONS` and one for any other, and four more when the
+GPU's mark is there too, each saying beside it that the GPU tests did not run for lack of capacity:
+every reason stays distinct (agent hosts design, section 8.2), and none is `VERIFIED_DESCRIPTION`.
 """
 
 import re
@@ -93,6 +101,26 @@ class Description(StrEnum):
     VERIFYING = "The verification is running."
     VERIFIED = "The verification's tests ran and passed."
     VERIFIED_WITHOUT_GPU = "The mock pool's tests passed. The GPU tests did not run, for lack of capacity."
+    HOSTS_NOT_RUN_CLOSED = "The other tests passed. The hosts test did not run: launches are closed."
+    HOSTS_NOT_RUN_CLASS_LIMIT = "The other tests passed. The hosts test did not run: the class is at its cap."
+    HOSTS_NOT_RUN_NO_CAPACITY = "The other tests passed. The hosts test did not run: AWS had no capacity."
+    HOSTS_NOT_RUN_OTHER = "The other tests passed. The hosts test did not run, for a reason the reporter does not know."
+    HOSTS_AND_GPU_NOT_RUN_CLOSED = (
+        "The other tests passed. The GPU tests did not run, for lack of capacity. "
+        "The hosts test did not run: launches are closed."
+    )
+    HOSTS_AND_GPU_NOT_RUN_CLASS_LIMIT = (
+        "The other tests passed. The GPU tests did not run, for lack of capacity. "
+        "The hosts test did not run: the class is at its cap."
+    )
+    HOSTS_AND_GPU_NOT_RUN_NO_CAPACITY = (
+        "The other tests passed. The GPU tests did not run, for lack of capacity. "
+        "The hosts test did not run: AWS had no capacity."
+    )
+    HOSTS_AND_GPU_NOT_RUN_OTHER = (
+        "The other tests passed. The GPU tests did not run, for lack of capacity. "
+        "The hosts test did not run, for an unknown reason."
+    )
     VERIFICATION_FAILED = "The verification failed."
     NOT_RUN_CANARY_MISSING = "No test ran: the canary's key is missing. The deployment is not verified."
     NOT_RUN_LISTENER_OFF = "No test ran: the endpoint has no HTTPS listener. The deployment is not verified."
@@ -119,6 +147,16 @@ NOT_RUN_REASONS = {
     "listener-off": Description.NOT_RUN_LISTENER_OFF,
     "parked": Description.NOT_RUN_PARKED,
 }
+
+# The reasons the hosts test leaves when it does not run (`tests/smoke/deployed/test_hosts.py`),
+# each with the description of a verification that ended in success so: without the GPU's mark,
+# and with it.
+HOSTS_NOT_RUN_REASONS = {
+    "hosts-closed": (Description.HOSTS_NOT_RUN_CLOSED, Description.HOSTS_AND_GPU_NOT_RUN_CLOSED),
+    "class-limit": (Description.HOSTS_NOT_RUN_CLASS_LIMIT, Description.HOSTS_AND_GPU_NOT_RUN_CLASS_LIMIT),
+    "no-capacity": (Description.HOSTS_NOT_RUN_NO_CAPACITY, Description.HOSTS_AND_GPU_NOT_RUN_NO_CAPACITY),
+}
+_HOSTS_NOT_RUN_OTHER = (Description.HOSTS_NOT_RUN_OTHER, Description.HOSTS_AND_GPU_NOT_RUN_OTHER)
 
 
 @dataclass(frozen=True)
@@ -207,6 +245,25 @@ def without_gpu_tests(status: CommitStatus) -> CommitStatus:
     if status.description != VERIFIED_DESCRIPTION:
         return status
     return replace(status, description=Description.VERIFIED_WITHOUT_GPU)
+
+
+def hosts_not_run_description(reason: object, *, gpu_not_run: bool) -> Description:
+    """The description of a verification that ended in success while its hosts test did not run,
+    for the reason the test left, and with or without the mark that its GPU tests did not run: the
+    member of `HOSTS_NOT_RUN_REASONS` for a reason it lists, and one member for anything else. None
+    of them is `VERIFIED_DESCRIPTION`."""
+    alone, with_gpu = (HOSTS_NOT_RUN_REASONS.get(reason) if isinstance(reason, str) else None) or _HOSTS_NOT_RUN_OTHER
+    return with_gpu if gpu_not_run else alone
+
+
+def without_hosts_test(status: CommitStatus, reason: object, *, gpu_not_run: bool) -> CommitStatus:
+    """`status` of a verification that left the mark that its hosts test did not run, for `reason`,
+    and, when `gpu_not_run`, the mark that its GPU tests did not run for lack of capacity: when it
+    says the verification's tests ran and passed, the same status with the description of
+    `hosts_not_run_description`. Any other status is returned as it is."""
+    if status.description != VERIFIED_DESCRIPTION:
+        return status
+    return replace(status, description=hosts_not_run_description(reason, gpu_not_run=gpu_not_run))
 
 
 def superseded_description(covering_commit: str) -> str:

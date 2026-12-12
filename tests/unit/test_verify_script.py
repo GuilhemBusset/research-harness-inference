@@ -4,7 +4,8 @@ those of the coursework pool's run, a failed test is a non-zero exit and leaves 
 what the tests print reaches the log without the key. After a failed run it leaves the last
 lifecycle stage each instance of the tested pools reached, and nothing else of a heartbeat's row.
 When the decision on the coursework pool left that pool, the smoke tests run again on it, with the
-tests of that run only.
+tests of that run only. The hosts test runs in the mock pool's run in its session alone, and a run
+in which it was skipped without a reason of its list fails.
 
 Before it books the mock pool, when that pool has no session, the script runs the one test of a
 pool nobody has booked, alone, and leaves it out of every other run, whatever the environment it
@@ -1088,17 +1089,87 @@ def test_each_run_keeps_its_own_tests(tmp_path: Path, unbooked: bool, pool: str 
 
     found = json.loads(recorded.read_text(encoding="utf-8"))
     assert verify.UNBOOKED_ONLY == ("no-session",) and "gpu-release-served" in verify.GPU_PASS_ONLY
+    assert verify.MOCK_POOL_ONLY == ("host-lifecycle",)
     if unbooked:
         # The run before the booking keeps the test of a pool nobody has booked, and nothing else.
         kept = set(verify.UNBOOKED_ONLY)
     else:
-        # A run in a session leaves that test out, and the mock pool's run the tests of the
-        # coursework pool's run too. Every other smoke test is kept, the deployed-only ones and the
-        # forbidden routes at the gateway's hop among them.
-        kept = set(SMOKE_TEST_IDS) - set(verify.UNBOOKED_ONLY) - (set() if pool else set(verify.GPU_PASS_ONLY))
+        # A run in a session leaves that test out, the mock pool's run the tests of the coursework
+        # pool's run too, and the coursework pool's run the hosts test: one host per verification,
+        # in the mock pool's run alone. Every other smoke test is kept, the deployed-only ones and
+        # the forbidden routes at the gateway's hop among them.
+        only_elsewhere = set(verify.MOCK_POOL_ONLY) if pool else set(verify.GPU_PASS_ONLY)
+        kept = set(SMOKE_TEST_IDS) - set(verify.UNBOOKED_ONLY) - only_elsewhere
         assert {"forbidden-invocations", "stream-messages", "metrics-pool", "release-served"} <= kept
+        assert ("host-lifecycle" in kept) is (pool is None)
     assert sorted(found["kept"]) == sorted(kept)
     assert sorted(found["deselected"]) == sorted(set(SMOKE_TEST_IDS) - kept)
+
+
+@pytest.mark.parametrize(
+    ("left", "exit_code"),
+    [
+        *[(f"{reason}\n", 0) for reason in ("hosts-closed", "class-limit", "no-capacity")],
+        (None, 1),
+        ("", 1),
+        ("parked\n", 1),
+        ("hosts-closed\nclass-limit\n", 1),
+    ],
+    ids=["hosts-closed", "class-limit", "no-capacity", "no file", "an empty file", "another reason", "two reasons"],
+)
+def test_a_skip_of_the_hosts_test_without_a_listed_reason_fails_the_run(
+    tmp_path: Path, left: str | None, exit_code: int
+) -> None:
+    # A test that carries the hosts test's ID, left its reason as the test does, and was skipped,
+    # beside one that passes.
+    reason, failed = tmp_path / "build" / "hosts-not-run", tmp_path / "build" / "failed"
+    tests = tmp_path / "tests" / "test_it.py"
+    tests.parent.mkdir()
+    tests.write_text(
+        "import os, pathlib, pytest\n\n\n"
+        "@pytest.mark.smoke_id('hello')\ndef test_passes() -> None:\n    pass\n\n\n"
+        "@pytest.mark.smoke_id('host-lifecycle')\ndef test_hosts(request) -> None:\n"
+        "    left = os.environ.get('LEFT')\n"
+        "    if left is not None:\n"
+        "        pathlib.Path(os.environ['RHI_VERIFY_HOSTS_REASON_FILE']).write_text(left)\n"
+        "    pytest.skip('not run')\n",
+        encoding="utf-8",
+    )
+    reason.parent.mkdir()
+    more = {
+        verify.HOSTS_REASON_FILE_VARIABLE: str(reason),
+        verify.FAILED_TESTS_FILE_VARIABLE: str(failed),
+        "PYTEST_ADDOPTS": "-q -p no:cacheprovider -W ignore::pytest.PytestUnknownMarkWarning",
+        **({"LEFT": left} if left is not None else {}),
+    }
+
+    assert (run_tests_in(tmp_path, [str(tests)], more=more) != 0) is bool(exit_code)
+    # A skip that fails the run is named among the failed tests; one with its reason is not.
+    assert (failed.read_text(encoding="utf-8") if failed.exists() else None) == ("host-lifecycle\n" if exit_code else None)
+
+
+def test_the_tests_are_given_the_hosts_test_s_reason_file_and_settings_and_the_run_they_are_in(
+    tmp_path: Path,
+) -> None:
+    hosts = {
+        verify.HOSTS_REASON_FILE_VARIABLE: str(tmp_path / "hosts-not-run"),
+        verify.READY_TIMEOUT_MINUTES_VARIABLE: "10",
+        verify.LIFETIME_MIN_MINUTES_VARIABLE: "10",
+    }
+    left = tmp_path / "gpu-pools"
+    left.write_text("coursework\n", encoding="utf-8")
+    environ = {verify.ENDPOINT_VARIABLE: ENDPOINT, verify.GPU_POOLS_FILE_VARIABLE: str(left), **hosts}
+    runs = {"before": Run(), "in a session": Run()}
+
+    assert verification(environ, client=Secrets(a_key()), run=runs["in a session"], unbooked=runs["before"]) == 0
+
+    # Every run is given the hosts test's variables as the step gives them, and is told which run it is.
+    (before,), (on_mock, on_coursework) = runs["before"].environments, runs["in a session"].environments
+    for given in (before, on_mock, on_coursework):
+        assert {name: given.get(name) for name in hosts} == hosts
+    assert before[verify.UNBOOKED_VARIABLE] == verify.UNBOOKED_RUN and verify.POOL_VARIABLE not in before
+    assert verify.UNBOOKED_VARIABLE not in on_mock and verify.POOL_VARIABLE not in on_mock
+    assert on_coursework[verify.POOL_VARIABLE] == "coursework" and verify.UNBOOKED_VARIABLE not in on_coursework
 
 
 def test_a_failed_test_makes_the_script_exit_non_zero(tmp_path: Path) -> None:
