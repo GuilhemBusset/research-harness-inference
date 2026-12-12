@@ -135,11 +135,11 @@ class CodexEscalationTests(unittest.TestCase):
         return self.agents.examine("codex", self.req, {"items": []}, self.repo, self.base, head, [], [], [], since)
 
     # ---------------------------------------------------------------- which calls escalate
-    def test_the_checked_in_settings_escalate_to_astra_and_fall_back_to_sol(self):
+    def test_the_checked_in_settings_escalate_to_astra_6_3_and_fall_back_to_astra_6_2(self):
         roles = live.load_roles()
         for role in ("examine", "decide", "arbitrate"):
             self.assertEqual((roles[role].codex_escalated_model, roles[role].codex_fallback_model),
-                             ("gpt-6.2-astra", "gpt-6.2-sol"), role)
+                             ("gpt-6.3-astra", "gpt-6.2-astra"), role)
             self.assertIsNone(roles[role].codex_model, f"{role}: every other call stays on the default model")
         for role in ("explore", "plan", "triage", "build"):
             self.assertIsNone(roles[role].codex_escalated_model, role)
@@ -147,13 +147,13 @@ class CodexEscalationTests(unittest.TestCase):
 
     def test_every_arbitration_is_escalated(self):
         self.assertEqual(self.arbitrate().reason, "the item does not ask for it")
-        self.assertEqual(self.models(), ["gpt-6.2-astra"])
+        self.assertEqual(self.models(), ["gpt-6.3-astra"])
         self.assertTrue(self.records()[-1]["escalated"])
 
     def test_a_decision_is_escalated_only_when_a_protected_change_is_among_the_requests(self):
         self.decide("reclassify", "depends")
         self.decide("depends", "protected_change")
-        self.assertEqual(self.models(), ["", "gpt-6.2-astra"])
+        self.assertEqual(self.models(), ["", "gpt-6.3-astra"])
         self.assertNotIn("escalated", self.records()[0])
 
     def test_an_examination_is_escalated_when_the_change_touches_a_protected_path(self):
@@ -161,21 +161,21 @@ class CodexEscalationTests(unittest.TestCase):
         self.examine(docs)
         guarded = self.commit({"tools/hygiene/hygiene.toml": "rules = ['x']\n"})
         self.examine(guarded, since=docs)   # a follow-up examination: the whole change is what counts
-        self.assertEqual(self.models(), ["", "gpt-6.2-astra"])
+        self.assertEqual(self.models(), ["", "gpt-6.3-astra"])
 
     def test_moving_a_protected_file_out_is_escalated(self):
         git("mv", "tools/hygiene/hygiene.toml", "docs/hygiene.toml", cwd=self.repo)
         git("commit", "-q", "-m", "move", cwd=self.repo)
         self.examine(git("rev-parse", "HEAD", cwd=self.repo))
-        self.assertEqual(self.models(), ["gpt-6.2-astra"])
+        self.assertEqual(self.models(), ["gpt-6.3-astra"])
 
     def test_removing_a_protected_file_is_escalated(self):
         self.examine(self.commit({"tools/hygiene/hygiene.toml": None}))
-        self.assertEqual(self.models(), ["gpt-6.2-astra"])
+        self.assertEqual(self.models(), ["gpt-6.3-astra"])
 
     def test_a_change_whose_paths_cannot_be_listed_is_escalated(self):
         self.examine("f" * 40)
-        self.assertEqual(self.models(), ["gpt-6.2-astra"])
+        self.assertEqual(self.models(), ["gpt-6.3-astra"])
 
     def test_other_codex_calls_stay_on_the_default_model(self):
         self.answer("triage")
@@ -184,41 +184,41 @@ class CodexEscalationTests(unittest.TestCase):
 
     # ---------------------------------------------------------------- refusals and the fallback
     def test_a_refused_escalated_model_is_replaced_by_the_fallback_at_once_and_charged_nothing(self):
-        os.environ["ESCALATION_REFUSED"] = "gpt-6.2-astra"
+        os.environ["ESCALATION_REFUSED"] = "gpt-6.3-astra"
         self.assertEqual(self.arbitrate().reason, "the item does not ask for it")
-        self.assertEqual(self.models(), ["gpt-6.2-astra", "gpt-6.2-sol"])
+        self.assertEqual(self.models(), ["gpt-6.3-astra", "gpt-6.2-astra"])
         self.assertEqual(self.meter.outcomes, ["outage", "answered"], "the refused attempt is charged to nothing")
         self.assertEqual(self.sleeps, [], "the fallback is asked at once")
         refused, answered = self.records()
-        self.assertEqual((refused["model"], refused["outcome"], refused["refused"]), ("gpt-6.2-astra", "outage", True))
+        self.assertEqual((refused["model"], refused["outcome"], refused["refused"]), ("gpt-6.3-astra", "outage", True))
         self.assertIn("usage limit", refused["errors"][0])
-        self.assertEqual((answered["model"], answered["outcome"], answered["ok"]), ("gpt-6.2-sol", "answered", True))
+        self.assertEqual((answered["model"], answered["outcome"], answered["ok"]), ("gpt-6.2-astra", "answered", True))
 
-    def test_the_role_keeps_the_fallback_for_thirty_minutes_then_asks_astra_again(self):
-        os.environ["ESCALATION_REFUSED"] = "gpt-6.2-astra"
+    def test_the_role_keeps_the_fallback_for_thirty_minutes_then_asks_astra_6_3_again(self):
+        os.environ["ESCALATION_REFUSED"] = "gpt-6.3-astra"
         self.arbitrate()
         self.now += live.REFUSED_RETRY_S - 1
         self.arbitrate()
-        self.assertEqual(self.models(), ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-sol"])
+        self.assertEqual(self.models(), ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-astra"])
         self.now += 2
         os.environ["ESCALATION_REFUSED"] = ""
         self.arbitrate()
-        self.assertEqual(self.models()[-1], "gpt-6.2-astra")
+        self.assertEqual(self.models()[-1], "gpt-6.3-astra")
 
     def test_a_refused_model_is_passed_over_by_every_role_that_asks_for_it(self):
-        os.environ["ESCALATION_REFUSED"] = "gpt-6.2-astra"
+        os.environ["ESCALATION_REFUSED"] = "gpt-6.3-astra"
         self.arbitrate()
         os.environ["ESCALATION_REFUSED"] = ""
         self.decide("protected_change")
-        self.assertEqual(self.models(), ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-sol"],
-                         "astra refused the account, whichever role asked")
+        self.assertEqual(self.models(), ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-astra"],
+                         "astra 6.3 refused the account, whichever role asked")
 
     def test_with_both_models_refusing_the_call_is_an_outage_with_backoff(self):
-        os.environ["ESCALATION_REFUSED"] = "gpt-6.2-astra,gpt-6.2-sol"
+        os.environ["ESCALATION_REFUSED"] = "gpt-6.3-astra,gpt-6.2-astra"
         with self.assertRaises(live.AgentFailure) as caught:
             self.arbitrate()
         self.assertEqual((caught.exception.kind, caught.exception.vendor), ("outage", "codex"))
-        self.assertEqual(self.models(), ["gpt-6.2-astra"] + ["gpt-6.2-sol"] * 3)
+        self.assertEqual(self.models(), ["gpt-6.3-astra"] + ["gpt-6.2-astra"] * 3)
         self.assertEqual(set(self.meter.outcomes), {"outage"})
         self.assertEqual(self.sleeps, [30, 90])
 
@@ -230,18 +230,18 @@ class CodexEscalationTests(unittest.TestCase):
         self.assertEqual(self.models(), [""] * 3, "no fallback for a call on the default model")
 
     def test_a_crash_is_no_refusal(self):
-        os.environ["ESCALATION_REFUSED"] = "gpt-6.2-astra"
+        os.environ["ESCALATION_REFUSED"] = "gpt-6.3-astra"
         os.environ["ESCALATION_MESSAGE"] = "unexpected argument '--frobnicate' found"
         with self.assertRaises(live.AgentFailure) as caught:
             self.arbitrate()
         self.assertEqual(caught.exception.kind, "crash")
-        self.assertEqual(self.models(), ["gpt-6.2-astra"] * 3, "no fallback for a call that was not refused")
+        self.assertEqual(self.models(), ["gpt-6.3-astra"] * 3, "no fallback for a call that was not refused")
 
     def test_what_counts_as_a_codex_refusal(self):
         for text in (USAGE_LIMIT, "exceeded retry limit, last status: 429 Too Many Requests",
-                     "Rate limit reached for gpt-6.2-astra", "insufficient_quota: You exceeded your current quota",
-                     "The 'gpt-6.2-astra' model is not supported when using Codex with a ChatGPT account.",
-                     "model_not_found: The model `gpt-6.2-astra` does not exist or you do not have access to it."):
+                     "Rate limit reached for gpt-6.3-astra", "insufficient_quota: You exceeded your current quota",
+                     "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account.",
+                     "model_not_found: The model `gpt-6.3-astra` does not exist or you do not have access to it."):
             with self.subTest(text=text):
                 self.assertTrue(live.codex_refused([text], ""))
                 self.assertTrue(live.codex_refused([], text))

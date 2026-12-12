@@ -3,10 +3,15 @@
 # effort:       low | medium | high | xhigh | max (Claude); Codex uses it as model_reasoning_effort.
 # timeout_s:    a call taking longer is killed and retried (twice), then the step stops.
 # claude_model: alias or full id for `claude --model`; "" uses your Claude Code default.
-# claude_fallback_model: the model a call asks for instead while `claude_model` refuses calls
-#               (its usage limit reached, or rate limited). The refused attempt is charged to
+# claude_escalated_model: model for `claude --model` on a build the adapter escalates (ADR 0001,
+#               amendment 15): the issue's deliverables name a protected path, its branch already
+#               changes one since its base, or it has been examined `Caps.examiner_bound` times since
+#               its latest plan. "" or absent: such a build runs on `claude_model`.
+# claude_fallback_model: the model a call asks for instead while the model it asked for refuses
+#               calls (its usage limit reached, or rate limited). The refused attempt is charged to
 #               nothing; the role keeps the fallback for 30 minutes, then asks its own model again.
-#               "" or absent: no fallback, and the issue waits as an outage.
+#               "" or absent, or the very model that refused: no fallback, and the issue waits as
+#               an outage.
 # codex_model:  model for `codex exec -m`; "" uses your Codex default.
 # codex_escalated_model: model for `codex exec -m` on a call the adapter escalates (ADR 0001,
 #               amendment 13): deciding requests among which is a `protected_change`, any arbitration,
@@ -26,11 +31,12 @@
 # persistent call ceiling and a dollar ceiling (config.py, ADR 0012, ADR 0001); every call's cost
 # and tokens are logged to <run dir>/agents.jsonl.
 #
-# Roles here (ADR 0001, decision 2): with operator `claude`, plan and build run on Claude Fable,
-# on Claude Opus while Fable refuses calls, and explore on a cheap Claude model; triage, examine,
-# decide and arbitrate go to the other vendor, Codex, on its default model. The
-# escalated calls of examine, decide and arbitrate (above) run on Codex `gpt-6.2-astra`, and on
-# `gpt-6.2-sol`, the default, while astra refuses calls (ADR 0001, amendment 13).
+# Roles here (ADR 0001, decision 2, amendments 13 and 15): with operator `claude`, plan runs on
+# Claude Fable and build on Claude Opus, its escalated calls (above) on Fable; a Fable call runs on
+# Opus while Fable refuses calls. Explore runs on a cheap Claude model. Triage, examine, decide and
+# arbitrate go to the other vendor, Codex, on its default model; the escalated calls of examine,
+# decide and arbitrate (above) run on Codex `gpt-6.3-astra`, and on `gpt-6.2-astra` while 6.3
+# refuses calls.
 
 [roles.explore]
 effort = "low"
@@ -53,27 +59,28 @@ timeout_s = 1200
 [roles.build]
 effort = "high"
 timeout_s = 5400
-claude_model = "claude-fable-5-2"
+claude_model = "claude-opus-5-5"
+claude_escalated_model = "claude-fable-5-2"
 claude_fallback_model = "claude-opus-5-5"
 max_budget_usd = 25
 
 [roles.examine]
 effort = "high"
 timeout_s = 3600
-codex_escalated_model = "gpt-6.2-astra"
-codex_fallback_model = "gpt-6.2-sol"
+codex_escalated_model = "gpt-6.3-astra"
+codex_fallback_model = "gpt-6.2-astra"
 
 [roles.decide]
 effort = "high"
 timeout_s = 1800
-codex_escalated_model = "gpt-6.2-astra"
-codex_fallback_model = "gpt-6.2-sol"
+codex_escalated_model = "gpt-6.3-astra"
+codex_fallback_model = "gpt-6.2-astra"
 
 [roles.arbitrate]
 effort = "high"
 timeout_s = 1200
-codex_escalated_model = "gpt-6.2-astra"
-codex_fallback_model = "gpt-6.2-sol"
+codex_escalated_model = "gpt-6.3-astra"
+codex_fallback_model = "gpt-6.2-astra"
 
 # What this host cannot provide (ADR 0012; ADR 0001, decision 6). Only these make an item the
 # owner's; the doctor adds what it can verify (missing API keys, a WSL host lacking native
@@ -101,7 +108,7 @@ lacks = [
 ci_jobs = { "host:container-runtime" = "container-tests" }
 
 # Safety invariants: a finding that names one blocks even when it quotes no ledger item, and from
-# an issue's fourth examination on only such a finding blocks. Each names a specific harm: a broad
+# an issue's third examination on (`Caps.examiner_bound`) only such a finding blocks. Each names a specific harm: a broad
 # name ("data loss", "a false done") matches almost any finding, and the bound then never applies.
 # This is the only list of them: the engine and its tests read it here, and an engine whose
 # loop.toml gives no names refuses to start.

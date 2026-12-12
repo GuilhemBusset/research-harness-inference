@@ -15,7 +15,7 @@ from .model import Issue, IssueSpec, LedgerItem
 _HEADING = re.compile(r"^##\s+(.+?)\s*$")
 _CHECKBOX = re.compile(r"^\s*[-*]\s+\[( |x|X)\]\s+(.*\S)\s*$")
 _BRANCH = re.compile(r"Suggested branch:\s*`([^`]+)`")
-_TOKEN = re.compile(r"`([^`]+)`")
+TOKEN = re.compile(r"`([^`]+)`")   # a backticked token (also read by the live adapter)
 _PATHLIKE = re.compile(r"^[A-Za-z0-9_.\-/]+$")
 _EVIDENCE_SUFFIX = re.compile(r"\s+\(\[evidence\]\([^)]*\)\)\s*$")
 _SECTION_KEYS = {"deliverables": "deliverable", "acceptance criteria": "acceptance"}
@@ -91,7 +91,7 @@ def declared_paths(body: str) -> list[str]:
     """Paths named in the Deliverables section, as written: relative to the repository root."""
     found: list[str] = []
     for line in sections(body).get("deliverables", []):
-        for token in _TOKEN.findall(line):
+        for token in TOKEN.findall(line):
             if _is_path(token) and token not in found:
                 found.append(token)
     return found
@@ -103,7 +103,7 @@ def reference_paths(body: str) -> list[str]:
     for line in sections(body).get("references", []):
         if "](" in line:
             continue
-        for token in _TOKEN.findall(line):
+        for token in TOKEN.findall(line):
             if _is_path(token) and token not in found:
                 found.append(token)
     return found

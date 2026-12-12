@@ -18,8 +18,8 @@ person and nothing is parked. See `docs/adr/0001-software-factory.md` for the de
 `docs/factory/operating.md` for how to watch, stop and retry a run.
 
 This repository is the AWS infrastructure of an inference endpoint, and it is public. Its roles
-are fixed (ADR 0001, decision 2): Claude Fable plans and builds, Codex examines. So the operator
-passed to the engine is always `claude`, whichever harness you run in.
+are fixed (ADR 0001, decision 2 and amendment 15): Claude plans and builds, Codex examines. So
+the operator passed to the engine is always `claude`, whichever harness you run in.
 
 The user hears from you twice: once to confirm the launch, once with the final report.
 

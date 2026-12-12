@@ -1,5 +1,5 @@
-"""The examiner bound (ADR 0001, amendment 12): from an issue's fourth examination since its latest
-plan on, only a finding that names a safety invariant blocks. A finding that names only an item
+"""The examiner bound (ADR 0001, amendments 12 and 15): from an issue's third examination since its
+latest plan on, only a finding that names a safety invariant blocks. A finding that names only an item
 becomes a follow-up issue, and a head whose items are all met lands without the examiner's
 certificate. Fake agents, real git and the real verifier, as in test_engine.py."""
 
@@ -14,11 +14,16 @@ from test_engine import EngineCase
 
 
 class Agents(FakeAgents):
-    """FakeAgents that keep what each examination was told."""
+    """FakeAgents that keep what each examination was told, and the facts each build was given."""
 
     def __init__(self, scripts):
         super().__init__(scripts)
         self.told: list[list[str]] = []
+        self.built_with: list[dict] = []
+
+    def build(self, vendor, req, plan, worktree, feedback):
+        self.built_with.append({k: req.facts.get(k) for k in ("examinations", "examiner_bound", "base_ref")})
+        return super().build(vendor, req, plan, worktree, feedback)
 
     def examine(self, vendor, req, plan, worktree, base_sha, head_sha, evidence, memory, requests, since):
         self.told.append(list(req.feedback))
@@ -38,32 +43,32 @@ class ExaminerBoundTests(EngineCase):
     def findings(self, status):
         return [f for f in self.store.issue(2).findings if f["status"] == status]
 
-    def test_from_the_fourth_examination_a_finding_on_an_item_is_a_follow_up(self):
+    def test_from_the_third_examination_a_finding_on_an_item_is_a_follow_up(self):
         # Every examination finds another corner case, and every round handles the one it was shown.
         summary = self.run_bound(new_findings=9)
         self.assertEqual(summary["phases"], {"done": 1})
-        self.assertEqual(self.examinations(), [1, 2, 3, 4])
-        self.assertEqual(len([c for c in self.agents.calls if c[0] == "build"]), 4, "three rounds, then it lands")
+        self.assertEqual(self.examinations(), [1, 2, 3])
+        self.assertEqual(len([c for c in self.agents.calls if c[0] == "build"]), 3, "two rounds, then it lands")
         self.assertEqual([f["title"] for f in self.findings("closed")],
-                         ["corner case 0 breaks the item", "corner case 1 breaks the item", "corner case 2 breaks the item"])
+                         ["corner case 0 breaks the item", "corner case 1 breaks the item"])
         [late] = self.findings("follow_up")
-        self.assertEqual((late["title"], late["item"], late["blocking"]), ("corner case 3 breaks the item", "D1", False))
+        self.assertEqual((late["title"], late["item"], late["blocking"]), ("corner case 2 breaks the item", "D1", False))
         self.assertIn("examiner bound", late["reason"])
         self.assertEqual(self.events("examined", 2)[-1]["bounded"], [late["id"]])
-        self.assertIsNone(self.repo.main_file("corners_2/case_3.txt"), "the fourth corner case was not built")
+        self.assertIsNone(self.repo.main_file("corners_2/case_2.txt"), "the third corner case was not built")
         [followup] = [i for i in self.gh.issues.values() if {"name": "loop:follow-up"} in i["labels"]]
-        self.assertIn("corner case 3 breaks the item** (on D1)", followup["body"])
-        self.assertIn("from examination 4 on", followup["body"])
+        self.assertIn("corner case 2 breaks the item** (on D1)", followup["body"])
+        self.assertIn("from examination 3 on", followup["body"])
 
     def test_the_examiner_is_told_which_examination_it_is_and_what_blocks(self):
         self.run_bound(new_findings=9)
         notes = [told[0] for told in self.examiner.told]
         for k, note in enumerate(notes, 1):
             self.assertIn(f"This is examination {k} of #2 since its latest plan.", note)
-        self.assertTrue(all("From examination 4 on, only a finding that names a safety invariant will block" in n
-                            for n in notes[:3]))
-        self.assertIn("a finding that names only an item becomes a follow-up issue", notes[3])
-        self.assertIn("Certify this commit once every item an agent must prove is met", notes[3])
+        self.assertTrue(all("From examination 3 on, only a finding that names a safety invariant will block" in n
+                            for n in notes[:2]))
+        self.assertIn("a finding that names only an item becomes a follow-up issue", notes[2])
+        self.assertIn("Certify this commit once every item an agent must prove is met", notes[2])
 
     def test_past_the_bound_a_finding_that_names_a_safety_invariant_still_blocks(self):
         summary = self.run_bound(new_findings=9, invariant_findings=5)
@@ -74,20 +79,29 @@ class ExaminerBoundTests(EngineCase):
                          "each one blocked until the builder handled it")
         self.assertEqual(present(self.repo.main_file("corners_2/guard_4.txt")), "handled")
         self.assertEqual(sorted(f["title"] for f in self.findings("follow_up")),
-                         ["corner case 3 breaks the item", "corner case 4 breaks the item", "corner case 5 breaks the item"])
+                         ["corner case 2 breaks the item", "corner case 3 breaks the item", "corner case 4 breaks the item",
+                          "corner case 5 breaks the item"])
 
     def test_past_the_bound_a_withheld_certificate_does_not_hold_a_head_whose_items_are_met(self):
         summary = self.run_bound(new_findings=9, no_certify=99)
         self.assertEqual(summary["phases"], {"done": 1})
-        self.assertEqual(self.examinations(), [1, 2, 3, 4])
+        self.assertEqual(self.examinations(), [1, 2, 3])
         [certified] = self.events("certified_by_bound", 2)
-        self.assertEqual(certified["examination"], 4)
-        decision = next(d for d in self.store.issue(2).decisions if d["id"] == "examiner-bound-4")
+        self.assertEqual(certified["examination"], 3)
+        decision = next(d for d in self.store.issue(2).decisions if d["id"] == "examiner-bound-3")
         self.assertIn("fake examination", decision["rationale"], "the examiner's summary is published with it")
+
+    def test_each_build_is_given_the_examinations_the_bound_and_the_base_ref_that_escalate_it(self):
+        # What the live adapter escalates a build on (ADR 0001, amendment 15; test_claude_escalation).
+        self.run_bound(new_findings=9, invariant_findings=5)
+        built = self.examiner.built_with
+        self.assertEqual([b["examinations"] for b in built], [0, 1, 2, 3, 4, 5])
+        self.assertEqual({b["examiner_bound"] for b in built}, {3})
+        self.assertEqual({b["base_ref"] for b in built}, {self.engine.ws.base_ref()})
 
     def test_an_unmet_item_still_withholds_the_certificate_and_a_replan_starts_the_count_again(self):
         # D1 is judged unmet three times: the same failure twice more brings a replan, after which
-        # the examinations are counted from one again. No examination passed the bound.
+        # the examinations are counted from one again. At the bound, the unmet item still withheld it.
         summary = self.run_bound(review_items=("D1",), unmet_review=3)
         self.assertEqual(summary["phases"], {"done": 1})
         self.assertEqual(len(self.events("replan", 2)), 1)

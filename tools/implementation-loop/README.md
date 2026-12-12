@@ -73,16 +73,23 @@ Every agent call is a fresh headless process, started inside the sandbox (below)
 the answer validated against the role's schema
 (`implement_loop/schemas.py`), retried twice on failure, and recorded with its prompt, answer,
 duration and cost under `<run dir>/calls/` and `agents.jsonl`. Prompts are in `prompts/`;
-per-role effort, models and timeouts in `loop.toml`. Here the operator is `claude`: `plan` and
-`build` run on Claude Fable (`claude-fable-5-2`), `explore` on a cheap Claude model, and every
-examiner role on Codex with its default model (ADR 0001, decision 2). A Codex call that decides
-about a protected path is escalated to `codex_escalated_model` (`gpt-6.2-astra`): a `decide` call
-with a `protected_change` request among its requests, every `arbitrate` call, and an `examine`
-call on a head whose change against its base adds, changes or removes a protected path (ADR 0001,
+per-role effort, models and timeouts in `loop.toml`. Here the operator is `claude`: `plan` runs
+on Claude Fable (`claude-fable-5-2`), `build` on Claude Opus (`claude-opus-5-5`), `explore` on a
+cheap Claude model, and every examiner role on Codex with its default model (ADR 0001, decision 2
+and amendment 15). A build is escalated to `claude_escalated_model` (Fable) when the issue's
+deliverables name a protected path, when its branch already changes one, or once the issue has
+been examined `Caps.examiner_bound` times since its latest plan; the engine passes the count, the
+bound and the base ref in the request's facts, and the branch's change is read from its merge base
+with that ref. A Codex call that decides about a protected
+path is escalated to `codex_escalated_model` (`gpt-6.3-astra`): a `decide` call with a
+`protected_change` request among its requests, every `arbitrate` call, and an `examine` call on a
+head whose change against its base adds, changes or removes a protected path (ADR 0001,
 amendment 13). A model that refuses a call (`claude_refused`, `codex_refused`: a usage limit or
 quota, a rate limit, a model the account may not use) is an outage charged to nothing; with a
-fallback model for that vendor (`claude_fallback_model`, `codex_fallback_model`) the same attempt
-is made again at once on it, and the fallback is kept for 30 minutes.
+fallback model for that vendor (`claude_fallback_model`, `codex_fallback_model`) other than the
+model that refused, the same attempt is made again at once on it, and the fallback is kept for 30
+minutes. An ordinary build has Opus as both its model and its fallback: a refused Opus build is
+tried again after the usual backoff, and the issue waits as an outage if it is still refused.
 
 | Role | Vendor | Access |
 | --- | --- | --- |
@@ -204,7 +211,7 @@ place and the rule, never the line around a value.
 | planned | engine | Waits until the paths its issue names don't overlap any issue being built, and no shared file is held. |
 | build | builder, then engine | Before anything is committed the engine runs the standing checks on the working tree: a round they refuse is not committed and goes back with their output. The builder writes the code, its tests, the registrations and one or more commands per item (all of them run; each names exactly one item id as its criterion, and one that names no item is reported back, not kept; an item it gives commands for runs those from then on). It may change any file, tests included, except a protected path it was not granted. Never commits. Asks with a typed request (`protected_change`, `reclassify`, `depends`, `dispute`), decided by a fresh call of the other vendor (disputes: the arbiter). |
 | verify | engine | Runs the standing checks and the history checks, then every command and adopted probe from its own code (a command that several items name runs once, and its result counts for each): no skips, per-process pytest reports, protected paths changed only with a grant, open findings re-run. |
-| examine | examiner | In a disposable copy of the exact head: verdicts on review items, every finding at once (with memory of earlier rounds), probes, and a certificate. A probe only witnesses a finding and is never committed: the finding keeps it, and the verifier writes it into its copy of each head. A finding blocks only if the engine reproduces it and it quotes the item or names a safety invariant; others become a follow-up issue. From an issue's fourth examination since its latest plan (`Caps.examiner_bound`), only a safety invariant blocks, and a head whose items are all met is certified even without the examiner's certificate. A change that weakens a test is a finding, under the safety invariant about a weakened check when the test proves a gate or an invariant, and otherwise quoting the item: nothing locks a test, the examiner reviews it in the diff. The certified head is the one that lands, without being verified again: it was verified just before its examination. |
+| examine | examiner | In a disposable copy of the exact head: verdicts on review items, every finding at once (with memory of earlier rounds), probes, and a certificate. A probe only witnesses a finding and is never committed: the finding keeps it, and the verifier writes it into its copy of each head. A finding blocks only if the engine reproduces it and it quotes the item or names a safety invariant; others become a follow-up issue. From an issue's third examination since its latest plan (`Caps.examiner_bound`), only a safety invariant blocks, and a head whose items are all met is certified even without the examiner's certificate. A change that weakens a test is a finding, under the safety invariant about a weakened check when the test proves a gate or an invariant, and otherwise quoting the item: nothing locks a test, the examiner reviews it in the diff. The certified head is the one that lands, without being verified again: it was verified just before its examination. |
 | land | engine | One at a time across runs (a run that finds the queue held waits): the history checks once more on the exact head, then push without force, PR with `Refs #N`, evidence comment, the `required` check on the exact certified head, merge with that head SHA. A red check is never run again: it goes back to the builder with the failed job's log. Main moving means a clean merge of it, verified again on the exact head, which carries the certificate of the head it merged (`certificate_carried`), or a conflict for the builder, whose resolved head is examined. |
 | merged → delivered/done | engine | Takes the verifier's evidence of the head that landed (nothing runs again on `main`, where CI runs every test), ticks the checkboxes with evidence links, files the follow-up issue, and closes the issue, or keeps it open as delivered with its owner and deferred obligations. A failed deployment, or a ledger item without evidence, gets one fix-forward, then a revert PR. |
 
