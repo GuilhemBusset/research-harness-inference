@@ -36,7 +36,12 @@ def host(state: str, launch_id: str = LAUNCH_ID) -> httpx.Response:
 
 
 def listed(*names: str) -> httpx.Response:
-    return httpx.Response(200, json={"hosts": [{"name": name, "state": "ending"} for name in names]})
+    rows = [row(name, LAUNCH_ID if name == NAME else "f" * 32) for name in names]
+    return httpx.Response(200, json={"hosts": rows})
+
+
+def row(name: object, launch_id: object) -> dict[str, object]:
+    return {"name": name, "size": "small", "state": "ending", "launch_id": launch_id}
 
 
 def error(cause: HostCause) -> httpx.Response:
@@ -224,8 +229,12 @@ def test_a_removal_refused_fails_the_test_and_the_final_step_removes_the_host(tm
         # A host alone, or a body with no list, does not show the host absent.
         ([host("ending")], "the list of hosts was answered with no list", False),
         ([httpx.Response(200, json={"hosts": None})], "the list of hosts was answered with no list", False),
+        # Its launch ID listed under another name, or a row that cannot be told apart, is no absence.
+        ([httpx.Response(200, json={"hosts": [row("other", LAUNCH_ID)]})], "still listed 300 seconds", True),
+        ([httpx.Response(200, json={"hosts": [row(None, LAUNCH_ID)]})], "a row with no name or no launch ID", False),
+        ([httpx.Response(200, json={"hosts": [row("other", None)]})], "a row with no name or no launch ID", False),
     ],
-    ids=["listed for good", "a list refused", "a host for a list", "no list"],
+    ids=["listed for good", "a list refused", "a host for a list", "no list", "its launch ID", "no name", "no ID"],
 )
 def test_a_host_not_shown_gone_within_five_minutes_fails_the_test_and_is_removed(
     tmp_path: Path, hosts: list[httpx.Response], match: str, waits_out: bool

@@ -10,7 +10,8 @@ as a student's `rhi host up` and `rhi host rm` would:
    configuration's `ready_timeout_minutes` and `READY_GRACE_SECONDS` more: the sweeper ends a host
    that is not ready by then. A host that reads `ending`, or is gone, before `ready` fails the test.
 3. `POST /hosts/<name>/rm` with its launch ID.
-4. `GET /hosts` every `POLL_SECONDS` until the host is no longer listed, for at most `GONE_SECONDS`:
+4. `GET /hosts` every `POLL_SECONDS` until no row is the host, by its name or by its launch ID, for
+   at most `GONE_SECONDS`; a row with no name or no launch ID shows nothing and fails the test:
    the sweeper deletes an `ending` row once EC2 reports its instance shutting down, and that is the
    bound of the sweeper's own alarm.
 
@@ -205,9 +206,9 @@ def remove(api: Api, *, name: str, launch_id: str) -> None:
     assert answer.status_code == 200, _refused("the removal", answer)
 
 
-def wait_until_gone(api: Api, *, name: str) -> None:
-    """Lists the hosts every `POLL_SECONDS` until `name` is no longer listed, for at most `GONE_SECONDS`.
-    Only an answer that holds the list of hosts can show the host absent."""
+def wait_until_gone(api: Api, *, name: str, launch_id: str) -> None:
+    """Lists the hosts every `POLL_SECONDS` until neither `name` nor `launch_id` is listed, for at most
+    `GONE_SECONDS`. Only a list whose every row carries its name and launch ID can show the host absent."""
 
     def gone(answer: httpx.Response) -> bool:
         assert answer.status_code == 200, _refused("the list of hosts", answer)
@@ -216,7 +217,10 @@ def wait_until_gone(api: Api, *, name: str) -> None:
         assert isinstance(hosts, list) and all(isinstance(host, dict) for host in hosts), (
             "the list of hosts was answered with no list"
         )
-        return name not in {host.get("name") for host in hosts}
+        assert all(isinstance(host.get("name"), str) and isinstance(host.get("launch_id"), str) for host in hosts), (
+            "the list of hosts holds a row with no name or no launch ID"
+        )
+        return not any(host["name"] == name or host["launch_id"] == launch_id for host in hosts)
 
     _poll(
         api,
@@ -245,7 +249,7 @@ def lifecycle(api: Api, settings: Settings, *, name: str, launch_id: str) -> Non
             raise pytest.skip.Exception(f"the hosts test did not run: {not_run.reason}") from None
         wait_until_ready(api, name=name, launch_id=launch_id, ready_timeout_minutes=settings.ready_timeout_minutes)
         remove(api, name=name, launch_id=launch_id)
-        wait_until_gone(api, name=name)
+        wait_until_gone(api, name=name, launch_id=launch_id)
     finally:
         remove_at_last(api, name=name, launch_id=launch_id)
 
