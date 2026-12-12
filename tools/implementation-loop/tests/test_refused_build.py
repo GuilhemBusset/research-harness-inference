@@ -71,7 +71,7 @@ class RefusedBuildTests(EngineCase):
         self.log = self.tmp / "models.txt"
         os.environ["REFUSED_BUILD_LOG"] = str(self.log)
         roles = live.load_roles()
-        self.settings = roles["build"]   # the checked-in settings: Fable, then Opus
+        self.settings = roles["build"]   # the checked-in settings: an escalated build asks Fable, then Opus
         self.live = live.LiveAgents("claude", self.tmp / "run", StubWorkspace(self.tmp), roles=roles,
                                     claude_bin=str(claude), codex_bin=str(claude), sleep=lambda s: None)
         self.live.meter = self.engine
@@ -83,7 +83,7 @@ class RefusedBuildTests(EngineCase):
 
     def build(self):
         try:
-            return self.live.call("claude", "build", self.tmp, "build #2", issue=2)
+            return self.live.call("claude", "build", self.tmp, "build #2", issue=2, escalate=True)
         except live.AgentFailure as e:
             self.engine._finished(2, e)
             return None
@@ -93,15 +93,15 @@ class RefusedBuildTests(EngineCase):
 
     def test_a_refused_fable_build_is_answered_on_opus_and_charged_nothing(self):
         build = self.settings
-        os.environ["REFUSED_BUILD_MODELS"] = present(build.claude_model)
+        os.environ["REFUSED_BUILD_MODELS"] = present(build.claude_escalated_model)
         self.assertEqual(self.build(), BUILT)
-        self.assertEqual(self.models(), [build.claude_model, build.claude_fallback_model])
+        self.assertEqual(self.models(), [build.claude_escalated_model, build.claude_fallback_model])
         b = self.engine.store.budget(2)
         self.assertEqual((b["infra"], b["calls"], b.get("pending", 0)), (0, 1, 0))
 
     def test_refusals_past_the_infrastructure_budget_leave_the_issue_waiting_not_failed(self):
         build = self.settings
-        os.environ["REFUSED_BUILD_MODELS"] = f"{build.claude_model},{build.claude_fallback_model}"
+        os.environ["REFUSED_BUILD_MODELS"] = f"{build.claude_escalated_model},{build.claude_fallback_model}"
         rounds = 0
         while not self.log.exists() or len(self.models()) <= self.engine.caps.infra_budget:
             self.engine._set_phase(2, Phase.BUILD)   # the wait is over: the issue resumes its build

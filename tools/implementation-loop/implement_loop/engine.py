@@ -837,8 +837,12 @@ class Engine:
     # ------------------------------------------------------------------ helpers
     def _req(self, n: int, feedback: list[str] | None = None) -> IssueRequest:
         st = self.store.issue(n)
+        # The examinations since the latest plan, the bound and the base ref: what the live adapter
+        # reads to escalate a build (ADR 0001, amendment 15).
         facts = {"lacks": self.lacks, "invariants": list(self.invariants), "repair": self.repair,
-                 "decisions": st.decisions[-20:], "operator": self.op, "other": self.other}
+                 "decisions": st.decisions[-20:], "operator": self.op, "other": self.other,
+                 "examinations": self._examinations(n, st), "examiner_bound": self.caps.examiner_bound,
+                 "base_ref": self.ws.base_ref()}
         return IssueRequest(issue=self.plan.issues[n], spec=self.plan.specs[n],
                             context=self.store.state.get("context") or "", feedback=list(feedback or []), facts=facts)
 

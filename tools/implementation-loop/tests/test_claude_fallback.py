@@ -129,12 +129,25 @@ class ClaudeFallbackTests(unittest.TestCase):
         self.assertFalse(live.claude_refused({"is_error": True, "api_error_status": 500}))
         self.assertFalse(live.claude_refused({"is_error": False, "structured_output": {}}))
 
-    def test_the_checked_in_settings_fall_back_from_fable_to_opus(self):
+    def test_the_checked_in_settings_plan_on_fable_build_on_opus_and_fall_back_from_fable_to_opus(self):
         roles = live.load_roles()
-        for role in ("plan", "build"):
-            self.assertEqual((roles[role].claude_model, roles[role].claude_fallback_model),
-                             ("claude-fable-5-2", "claude-opus-5-5"), role)
+        plan, build = roles["plan"], roles["build"]
+        self.assertEqual((plan.claude_model, plan.claude_escalated_model, plan.claude_fallback_model),
+                         ("claude-fable-5-2", None, "claude-opus-5-5"))
+        self.assertEqual((build.claude_model, build.claude_escalated_model, build.claude_fallback_model),
+                         ("claude-opus-5-5", "claude-fable-5-2", "claude-opus-5-5"),
+                         "a build runs on Opus, an escalated one on Fable, and on Opus while Fable refuses")
+        for role in ("explore", "triage", "examine", "decide", "arbitrate"):
+            self.assertIsNone(roles[role].claude_escalated_model, role)
         self.assertIsNone(roles["explore"].claude_fallback_model)
+
+    def test_a_refused_model_with_itself_as_fallback_is_an_outage(self):
+        # The checked-in build role: Opus, the model a build runs on, is also its fallback.
+        self.agents.roles["plan"].claude_model, self.agents.roles["plan"].claude_fallback_model = "primary", "primary"
+        with self.assertRaises(live.AgentFailure) as caught:
+            self.call()
+        self.assertEqual(caught.exception.kind, "outage")
+        self.assertEqual(self.models(), ["primary"] * 3, "no fallback to the model that refused")
 
 
 if __name__ == "__main__":

@@ -89,7 +89,8 @@ repository's requirements:
    read closely, describes building it again.
 
 2. **Roles: Fable builds, the other vendor examines.** `explore` stays on a cheap Claude model;
-   `plan` and `build` run on `claude-fable-5-2` (`loop.toml`, operator `claude`). Triage,
+   `plan` and `build` run on `claude-fable-5-2` (`loop.toml`, operator `claude`; since amendment
+   15, `build` runs on Claude Opus and escalates to Fable). Triage,
    examination, request decisions and arbitration stay with Codex on the owner's default Codex
    model. The one controlled study found (arXiv 2607.21656, 116 puzzle tasks, reviewer unable to
    run tests) is asymmetric: Claude reviewing Codex drafts raised the pass rate from 71.6% to
@@ -371,7 +372,8 @@ are recorded here as proposed and are part of what the owner approves.
     Actions.
 12. **An examiner bound (2026-11-21).** Issues spent their call ceilings while every round
     closed the findings it was given and each examination raised new edge cases. From an issue's
-    fourth examination since its latest plan (`Caps.examiner_bound`; a replan, or an edit of the
+    fourth examination (the third since amendment 15) since its latest plan
+    (`Caps.examiner_bound`; a replan, or an edit of the
     issue, starts the count again), only a finding that names a safety invariant blocks. A
     finding that names only an item becomes the follow-up issue the engine already files for
     non-blocking findings, and a commit whose items are all met is certified even when the
@@ -382,8 +384,9 @@ are recorded here as proposed and are part of what the owner approves.
     (2026-11-21).** Amendment 3 is answered no: changes to the safety surface wait for no person,
     and the factory runs on its own. The examiner and the policy tests are then the only checks
     on those paths, so the calls that decide about one run on Codex `gpt-6.2-astra`
-    (`loop.toml`, `codex_escalated_model`): deciding requests among which is a `protected_change`,
-    every arbitration, and examining a commit whose change against its base adds, changes or
+    (`gpt-6.3-astra` since amendment 15; `loop.toml`, `codex_escalated_model`): deciding
+    requests among which is a `protected_change`, every arbitration, and examining a commit
+    whose change against its base adds, changes or
     removes a protected path (decision 10's lists, the safety surface included). While astra
     refuses calls (a usage limit or quota, a rate limit, a model the account may not use, as
     Codex reports it), those calls run on `gpt-6.2-sol`, the default model (`codex_fallback_model`),
@@ -408,6 +411,25 @@ are recorded here as proposed and are part of what the owner approves.
     that certifies lets the issue land, and nothing carries from the revoked head. A
     merge with a conflict is the builder's work, and the head that resolves it is examined, as is
     a rebased head or any other change. Landing a head the owner lands is unchanged.
+15. **The builder runs on Opus and escalates to Fable; the examiner bound is the third
+    examination (2026-12-12).** Over the 68 issues merged from 2026-12-09 to 2026-12-12, Fable's
+    usage limit sent about half the builds to Opus (amendment 8), which made the two comparable.
+    Issues built on Opus needed as many examinations as those built on Fable (3.47 and 3.46 on
+    average), and per round the examiner certified as often (34% each). An Opus build call took
+    4.2 minutes against 12.8 and cost $1.27 against $3.32, and an issue reached land in 34
+    minutes against 55 (medians). `build` therefore runs on `claude-opus-5-5` (`loop.toml`,
+    `claude_model`), and on `claude-fable-5-2` (`claude_escalated_model`) when the issue's
+    deliverables name a protected path, when its branch already changes one since its base, or
+    once the issue has been examined as many times as the examiner bound since its latest plan:
+    the cases where a stronger builder matters, and where Fable's usage limit is best spent.
+    While Fable refuses calls, such a build runs on Opus, as amendment 8 says; a refused Opus
+    build has no other model to go to, and the issue waits as an outage. `plan` stays on Fable.
+    The Codex calls of amendment 13 run on `gpt-6.3-astra`, and on `gpt-6.2-astra` while it
+    refuses calls. Decision 2's division between the vendors is unchanged. The examiner bound of
+    amendment 12 moves from the fourth examination to the third: replayed on the same 68 issues,
+    it would have certified 14 of them one or more examinations earlier (21 examinations in all,
+    about 13 minutes each). A finding that names a safety invariant still blocks in every
+    examination, and an `unmet` verdict still withholds the certificate.
 
 ## Verified and taken on trust
 

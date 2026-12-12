@@ -100,10 +100,13 @@ class RoleSettings:
     claude_model: str | None = None
     codex_model: str | None = None
     max_budget_usd: float | None = None   # Claude only: `--max-budget-usd` for one call (ADR 0001, decision 8)
-    claude_fallback_model: str | None = None   # used while `claude_model` refuses calls (`claude_refused`)
-    # Codex: the model of a call the adapter escalates (one that touches a protected path or settles
-    # a dispute: `LiveAgents.examine`, `decide`, `arbitrate`), and the model a Codex call asks for
+    claude_fallback_model: str | None = None   # used while the model a call asked for refuses calls (`claude_refused`)
+    # The model of a call the adapter escalates, per vendor (ADR 0001, amendments 13 and 15): for
+    # Claude, a build that changes a protected path or that the examiner bound has reached
+    # (`LiveAgents.build`); for Codex, a call that decides about a protected path or settles a
+    # dispute (`LiveAgents.examine`, `decide`, `arbitrate`). Then the model a Codex call asks for
     # while the one it asked for refuses calls (`codex_refused`).
+    claude_escalated_model: str | None = None
     codex_escalated_model: str | None = None
     codex_fallback_model: str | None = None
 
@@ -279,11 +282,12 @@ class LiveAgents:
 
     # ---------------------------------------------------------------- one call
     def _own_model(self, vendor: str, role: str, escalate: bool = False) -> str | None:
-        """The model a call of `role` is for: the role's Claude model, or its Codex model, or for an
-        escalated Codex call its `codex_escalated_model` when it has one. None: the CLI's default."""
+        """The model a call of `role` is for: the role's model for that vendor, or for an escalated
+        call its escalated model for that vendor when it has one (`claude_escalated_model`,
+        `codex_escalated_model`). None: the CLI's default."""
         s = self.roles[role]
         if vendor == "claude":
-            return s.claude_model
+            return (s.claude_escalated_model if escalate else None) or s.claude_model
         return (s.codex_escalated_model if escalate else None) or s.codex_model
 
     def _fallback_model(self, vendor: str, role: str) -> str | None:
@@ -390,8 +394,9 @@ class LiveAgents:
         `codex_fallback_model`), the same attempt is made again at once on that model, and the role
         keeps using it for `REFUSED_RETRY_S` before it asks its own model again.
 
-        `escalate`: a Codex call runs on the role's `codex_escalated_model` (ADR 0001, amendment
-        13), with the same fallback."""
+        `escalate`: the call runs on the role's escalated model for its vendor
+        (`claude_escalated_model`, `codex_escalated_model`; ADR 0001, amendments 13 and 15), with
+        the same fallback."""
         schema = schemas.BY_ROLE[role]
         s = self.roles[role]
         own, fallback = self._own_model(vendor, role, escalate), self._fallback_model(vendor, role)
@@ -432,7 +437,7 @@ class LiveAgents:
                       "exit": code, "seconds": round(time.monotonic() - started, 1),
                       "ok": code == 0 and not refused and not problems, "outcome": outcome, "problems": problems[:5],
                       "stderr_tail": err[-400:], **({"model": model} if model else {}),
-                      **({"escalated": True} if escalate and vendor == "codex" else {}), **meta}
+                      **({"escalated": True} if escalate else {}), **meta}
             with self._lock, self.log_path.open("a") as f:
                 f.write(json.dumps(record, default=str) + "\n")
             spent = getattr(self.meter, "spent", None)
@@ -488,6 +493,27 @@ class LiveAgents:
             return True
         return any(is_protected(p) or is_safety_surface(p) for p in proc.stdout.split("\0") if p)
 
+    def _escalate_build(self, req: IssueRequest, worktree: Path) -> bool:
+        """Whether a build runs on the role's `claude_escalated_model` (ADR 0001, amendment 15):
+        the issue has been examined at least `examiner_bound` times since its latest plan (the
+        bound past which only a safety-invariant finding blocks), its deliverables name a protected
+        path, or its branch already changes one (`_touches_protected`, from the branch's merge base
+        with the base ref: what `main` brought in by a merge is not the branch's change). The
+        engine gives the count, the bound and the base ref in the request's facts; a merge base
+        that cannot be found counts as a change to a protected path."""
+        facts = req.facts or {}
+        bound, examined = facts.get("examiner_bound"), facts.get("examinations")
+        if isinstance(bound, int) and isinstance(examined, int) and examined >= bound:
+            return True
+        if any(is_protected(p) or is_safety_surface(p) for p in req.spec.declared_paths):
+            return True
+        ref = facts.get("base_ref")
+        if not ref:
+            return False
+        proc = subprocess.run(["git", "merge-base", "HEAD", ref], cwd=worktree, capture_output=True, text=True,
+                              check=False)
+        return proc.returncode != 0 or self._touches_protected(worktree, proc.stdout.strip(), "HEAD")
+
     def _diff(self, worktree: Path, base: str, head: str) -> str:
         diff = subprocess.run(["git", "diff", f"{base}..{head}"], cwd=worktree, capture_output=True, text=True,
                               check=False).stdout
@@ -515,7 +541,8 @@ class LiveAgents:
     def build(self, vendor, req, plan, worktree, feedback):
         req = IssueRequest(issue=req.issue, spec=req.spec, context=req.context, feedback=feedback, facts=req.facts)
         prompt = render("build", plan=json.dumps(plan, indent=1), **self._issue_vars(req, "builder"))
-        v = self.call(vendor, "build", worktree, prompt, req.issue.number)
+        v = self.call(vendor, "build", worktree, prompt, req.issue.number,
+                      escalate=self._escalate_build(req, worktree))
         requests = []
         for r in v["requests"]:
             command = ({"criterion": r.get("item") or "", "command": r["command"], "cwd": r.get("cwd") or ".",

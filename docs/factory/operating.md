@@ -5,7 +5,8 @@ where its state lives. The decision behind it is [ADR 0001](../adr/0001-software
 engine's own reference is [`tools/implementation-loop/README.md`](../../tools/implementation-loop/README.md).
 
 The loop takes a GitHub epic or issue and works every open sub-issue in dependency order. Claude
-Fable plans and builds each issue, Codex examines the exact commit, and the engine (plain Python)
+plans and builds each issue (Fable plans, Opus builds, Fable builds what is escalated), Codex
+examines the exact commit, and the engine (plain Python)
 owns git, GitHub, the verifier and the merges. A run never waits for a person.
 
 ## Before the first run
@@ -100,7 +101,7 @@ An issue moves through `pending → plan → planned → build → verify → ex
 ends in one of the outcomes below.
 
 A finding of the examiner blocks when the engine reproduces it on the exact commit and it quotes
-an item or names a safety invariant (`loop.toml [invariants]`). From an issue's fourth examination
+an item or names a safety invariant (`loop.toml [invariants]`). From an issue's third examination
 since its latest plan on (a replan, or an edit of the issue, starts the count again), only a
 finding that names a safety invariant blocks. One that names only an item goes to the follow-up
 issue the engine files once the issue lands, and a commit whose items are all met is certified
@@ -188,17 +189,25 @@ Budgets, per issue and kept across runs:
   `loop:infra`;
 - a separate budget of 10 attempts that timed out or crashed. A vendor outage is charged to
   none of them, and neither is a call a model refused because the account's usage limit for it
-  is reached: `plan` and `build` then run on Claude Opus (`loop.toml`, `claude_fallback_model`)
-  and go back to Fable 30 minutes later, and an escalated Codex call (below) runs on
-  `gpt-6.2-sol` and goes back to `gpt-6.2-astra` 30 minutes later (`codex_fallback_model`).
+  is reached: a Fable call (`plan`, an escalated `build`) then runs on Claude Opus (`loop.toml`,
+  `claude_fallback_model`) and goes back to Fable 30 minutes later, and an escalated Codex call
+  (below) runs on `gpt-6.2-astra` and goes back to `gpt-6.3-astra` 30 minutes later
+  (`codex_fallback_model`). A refused Opus build has no other model to go to: the issue waits as
+  an outage.
   `agents.jsonl` names the model of every attempt that asked for one, and marks the escalated
   ones.
 
 Codex calls run on the host's default Codex model, except the steps that decide about a
-protected path (`PROTECTED_*` in `config.py`), which are escalated to `gpt-6.2-astra`
-(`loop.toml`, `codex_escalated_model`; ADR 0001, amendment 13): deciding requests among which is
-a `protected_change`, every arbitration, and examining a commit whose change against its base
-adds, changes or removes a protected path.
+protected path (`PROTECTED_*` in `config.py`), which are escalated to `gpt-6.3-astra`
+(`loop.toml`, `codex_escalated_model`; ADR 0001, amendments 13 and 15): deciding requests among
+which is a `protected_change`, every arbitration, and examining a commit whose change against its
+base adds, changes or removes a protected path.
+
+`plan` runs on Claude Fable and `build` on Claude Opus, which builds as well in as many rounds
+for a third of the time and of the cost. A build is escalated to Fable (`claude_escalated_model`;
+ADR 0001, amendment 15) when the issue's deliverables name a protected path, when its branch
+already changes one, or from the examiner bound on (above): the hard cases get the stronger model,
+and Fable's usage limit is kept for them.
 
 Each Claude call also stops at a budget of its own, by role (`loop.toml`: explore $2, plan $8,
 build $25); a call that stops there is charged and not tried again. The dollar figures are
