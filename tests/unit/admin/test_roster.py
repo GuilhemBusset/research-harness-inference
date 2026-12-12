@@ -5,6 +5,7 @@ is written in this file.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
 from pathlib import Path
@@ -12,9 +13,11 @@ from typing import Any
 
 import pytest
 
+from rhi_admin import hosts as admin_hosts
 from rhi_admin import main
 from rhi_admin import roster as admin_roster
 from rhi_admin.canary import CANARY_ALIAS, CANARY_GITHUB_ID, CANARY_SECRET
+from rhi_common.host_records import Seat, SeatState, StudentRecord, seat_from_item, seat_key
 from rhi_common.keys import is_valid_key, key_hash
 from rhi_common.students import RosterEntry, StudentKey, generation_key, generation_of
 
@@ -39,7 +42,7 @@ def student_keys(admin: main.Admin, github_id: int) -> list[StudentKey]:
     return [StudentKey.from_item(item) for item in items(admin.keys) if item.get("github_id") == github_id]
 
 
-def test_an_entry_is_added_listed_and_removed(admin: main.Admin, capsys: pytest.CaptureFixture[str]) -> None:
+def test_an_entry_is_added_listed_and_removed(admin: main.Admin, capsys: pytest.CaptureFixture[str], sweeper: Any) -> None:
     assert cli(admin, capsys, "roster", "add", str(OTTER), "otter")[0] == 0
     assert cli(admin, capsys, "roster", "add", str(HERON), "heron", "--limit", "2")[0] == 0
     # Without a limit, the default; there is no budget to give.
@@ -58,6 +61,7 @@ def test_an_entry_is_added_listed_and_removed(admin: main.Admin, capsys: pytest.
 
     for _ in range(2):
         assert cli(admin, capsys, "key", "issue", str(OTTER))[0] == 0
+    sweeper.answer()
     assert cli(admin, capsys, "roster", "remove", str(OTTER))[0] == 0
 
     assert str(OTTER) not in cli(admin, capsys, "roster", "list")[1]
@@ -74,6 +78,82 @@ def test_an_entry_is_added_listed_and_removed(admin: main.Admin, capsys: pytest.
     assert code == 1 and "held back" in refused
     assert cli(admin, capsys, "roster", "add", str(OTTER), "stoat")[0] == 0
 
+
+def launched(admin: main.Admin, github_id: int, seat: int, state: SeatState = SeatState.HELD) -> None:
+    """The student's record, naming that seat, and the seat, held by them or draining."""
+    table = admin.hosts().table
+    table.put_item(Item=StudentRecord(github_id, {"small": 1}, seat, (NOW - 60,), NOW + 10**7).to_item())
+    table.put_item(Item=Seat(seat, state, github_id, None, NOW + 10**7).to_item())
+
+
+def seat_of(admin: main.Admin, number: int) -> Seat:
+    return seat_from_item(number, admin.hosts().table.get_item(Key=seat_key(number), ConsistentRead=True).get("Item"))
+
+
+@pytest.mark.parametrize("run", ["ran", "busy", "failed"])
+def test_a_removal_drains_the_seat_once_the_keys_are_revoked_and_asks_the_sweeper_for_one_run(
+    admin: main.Admin, capsys: pytest.CaptureFixture[str], sweeper: Any, run: str
+) -> None:
+    for github_id, alias, seat in ((OTTER, "otter", 1), (HERON, "heron", 2)):
+        cli(admin, capsys, "roster", "add", str(github_id), alias)
+        cli(admin, capsys, "key", "issue", str(github_id))
+        launched(admin, github_id, seat)
+    hosts = admin.hosts().table
+    revoked_when_written: list[list[int | None]] = []
+
+    def seat_written(params: dict[str, Any], **_: Any) -> None:
+        if json.loads(params["body"])["TableName"] == hosts.name:
+            revoked_when_written.append([record.revoked_at for record in student_keys(admin, OTTER)])
+
+    hosts.meta.client.meta.events.register("before-call.dynamodb.UpdateItem", seat_written)
+    sweeper.answer(run)
+
+    code, printed = cli(admin, capsys, "roster", "remove", str(OTTER))
+
+    assert code == 0, printed
+    assert revoked_when_written == [[NOW]]
+    # Draining, the holder and the expiry kept; another student's seat is left as it is.
+    assert seat_of(admin, 1) == Seat(1, SeatState.DRAINING, OTTER, None, NOW + 10**7)
+    assert seat_of(admin, 2).state is SeatState.HELD
+    assert len(sweeper.invoked) == 1
+    removed, seat, ran = printed.splitlines()
+    assert removed == "Removed the entry and revoked 1 key(s)."
+    assert seat == main.SEAT_LINES[admin_hosts.Drain.DRAINED]
+    if run == "failed":
+        assert ran.startswith("The sweeper did not run for it") and admin_hosts.SWEEPER_LOG_GROUP in ran
+    else:
+        assert ran == {"ran": admin_hosts.SWEEPER_RAN, "busy": admin_hosts.SWEEPER_UNDER_WAY}[run]
+
+
+def test_a_removal_leaves_a_draining_seat_and_writes_none_for_a_student_who_never_launched(
+    admin: main.Admin, capsys: pytest.CaptureFixture[str], sweeper: Any
+) -> None:
+    cli(admin, capsys, "roster", "add", str(OTTER), "otter")
+    cli(admin, capsys, "roster", "add", str(HERON), "heron")
+    launched(admin, OTTER, 1, SeatState.DRAINING)
+    before = items(admin.hosts().table)
+
+    for github_id, said in ((OTTER, admin_hosts.Drain.LEFT), (HERON, admin_hosts.Drain.NO_SEAT)):
+        sweeper.answer()
+        code, printed = cli(admin, capsys, "roster", "remove", str(github_id))
+        assert code == 0 and main.SEAT_LINES[said] in printed
+
+    assert items(admin.hosts().table) == before
+    assert len(sweeper.invoked) == 2
+
+
+def test_a_removal_on_a_parked_stage_drains_the_seat_and_asks_for_no_run(
+    admin: main.Admin, capsys: pytest.CaptureFixture[str], sweeper: Any
+) -> None:
+    parked = dataclasses.replace(admin, hosts=lambda: sweeper.hosts(admin.hosts().table, parked=True))
+    cli(parked, capsys, "roster", "add", str(OTTER), "otter")
+    launched(parked, OTTER, 1)
+
+    code, printed = cli(parked, capsys, "roster", "remove", str(OTTER))
+
+    assert code == 0, printed
+    assert seat_of(parked, 1).state is SeatState.DRAINING
+    assert sweeper.invoked == [] and printed.splitlines()[-1] == admin_hosts.SWEEPER_NOT_ASKED
 
 
 def test_two_entries_added_at_once_are_never_given_one_alias(

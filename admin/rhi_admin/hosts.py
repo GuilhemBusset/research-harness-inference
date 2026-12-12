@@ -11,6 +11,12 @@ The commands:
   and, for `close --now`, a cutoff at the present moment, before which every host created has ended;
 - `run_sweeper`: asks the sweeper for a run now, as `rhi_admin.pools.run_scaler` asks the scaler.
 
+For a student who leaves the roster or is erased (sections 6.5 and 6.6; `rhi_admin.roster.remove`,
+`rhi_admin.privacy.erase`): `host_rows` and `student_record` read the student's rows and record with
+consistent reads, `drain_seat` moves their seat from held by them to draining in one conditional
+write, under the erase's guard when given, and `sweep_after_removal` asks the sweeper for a run and
+says what came of it in one line, failing neither.
+
 `close` and `open` write the class record, `rm` writes rows, and each then asks the sweeper for a
 run: the sweeper is the only role that terminates a host (section 5.1), and nothing here calls EC2.
 
@@ -38,15 +44,18 @@ import datetime
 import json
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any
 
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from rhi_admin.pools import RUN_UNDER_WAY
-from rhi_admin.roster import AdminError
+from rhi_admin.roster import ERASE_TAKEN_OVER, AdminError
 from rhi_common.host_records import (
     CLASS_KEY,
+    HOST_PREFIX,
     PARTITION,
+    SORT,
     ClassRecord,
     HostRow,
     HostState,
@@ -57,6 +66,9 @@ from rhi_common.host_records import (
     StudentRecord,
     class_record_from_item,
     item_kind,
+    seat_from_item,
+    seat_key,
+    student_key,
 )
 from rhi_common.host_settings import HostSettingsError, parse_host_settings
 from rhi_common.hosts import Change, removed
@@ -325,4 +337,122 @@ def swept(hosts: Hosts) -> bool:
     except SweeperBusy:
         return False
     return True
+
+
+def host_rows(hosts: Hosts, github_id: int) -> list[HostRow]:
+    """Every host row of the student, every page, with one consistent query of their partition; not
+    their record, which the same partition holds under another sort key."""
+    student = student_key(github_id)
+    query: dict[str, Any] = {
+        "KeyConditionExpression": "#partition = :student AND begins_with(#entry, :host)",
+        "ExpressionAttributeNames": {"#partition": PARTITION, "#entry": SORT},
+        "ExpressionAttributeValues": {":student": student[PARTITION], ":host": HOST_PREFIX},
+        "ConsistentRead": True,
+    }
+    rows: list[HostRow] = []
+    while True:
+        answer = hosts.table.query(**query)
+        rows.extend(HostRow.from_item(item) for item in answer.get("Items") or [])
+        if "LastEvaluatedKey" not in answer:
+            return rows
+        query["ExclusiveStartKey"] = answer["LastEvaluatedKey"]
+
+
+def student_record(hosts: Hosts, github_id: int) -> StudentRecord | None:
+    """The student's record, read with a consistent read; `None` for a student who never launched,
+    or whose seat the sweeper has freed."""
+    item = hosts.table.get_item(Key=student_key(github_id), ConsistentRead=True).get("Item")
+    return None if item is None else StudentRecord.from_item(item)
+
+
+class Drain(StrEnum):
+    """What a removal or an erase did to the student's seat."""
+
+    # Moved from held by the student to draining.
+    DRAINED = "drained"
+    # Already draining, held by another or free: left as it is.
+    LEFT = "left"
+    # No record, so no seat: the student never launched, or their seat was freed.
+    NO_SEAT = "no_seat"
+
+
+def _write_drain(hosts: Hosts, github_id: int, number: int, guard: dict[str, Any] | None) -> bool:
+    """Moves the seat from held by the student to draining, the holder and the expiry kept; `False`
+    when the seat is no longer held by them. With `guard`, in one transaction with it, and an
+    `AdminError` with `ERASE_TAKEN_OVER` when the guard no longer holds."""
+    update = {
+        "Key": seat_key(number),
+        "UpdateExpression": "SET #state = :draining",
+        "ConditionExpression": "#state = :held AND #holder = :holder",
+        "ExpressionAttributeNames": {"#state": "state", "#holder": "holder"},
+        "ExpressionAttributeValues": {
+            ":draining": SeatState.DRAINING.value,
+            ":held": SeatState.HELD.value,
+            ":holder": github_id,
+        },
+    }
+    try:
+        if guard is None:
+            hosts.table.update_item(**update)
+        else:
+            # The table resource's client, which takes the item's values as the table resource does.
+            items = [guard, {"Update": {"TableName": hosts.table.name, **update}}]
+            hosts.table.meta.client.transact_write_items(TransactItems=items)
+    except ClientError as error:
+        code = error.response.get("Error", {}).get("Code")
+        if guard is None and code == "ConditionalCheckFailedException":
+            return False
+        if guard is None or code != "TransactionCanceledException":
+            raise
+        reasons = [reason.get("Code") for reason in error.response.get("CancellationReasons") or []]
+        if reasons[:1] == ["ConditionalCheckFailed"]:
+            raise AdminError(ERASE_TAKEN_OVER) from None
+        if reasons[1:2] == ["ConditionalCheckFailed"]:
+            return False
+        raise
+    return True
+
+
+def drain_seat(hosts: Hosts, github_id: int, *, guard: dict[str, Any] | None = None) -> Drain:
+    """Marks the seat the student's record names draining, when that student holds it (section 6.5),
+    in one conditional write, with `guard` (`rhi_admin.roster.erasing`) in the same transaction when
+    given. A seat already draining, or no longer the student's, is left as it is; a student with no
+    record has no seat, and nothing is written. The sweeper frees the seat, and deletes the record,
+    once nothing can be in it."""
+    record = student_record(hosts, github_id)
+    if record is None:
+        return Drain.NO_SEAT
+    for _ in range(ATTEMPTS):
+        item = hosts.table.get_item(Key=seat_key(record.seat), ConsistentRead=True).get("Item")
+        seat = seat_from_item(record.seat, item)
+        if seat.state is not SeatState.HELD or seat.holder != github_id:
+            return Drain.LEFT
+        if _write_drain(hosts, github_id, seat.number, guard):
+            return Drain.DRAINED
+    raise AdminError("the student's seat kept changing while it was being marked draining; try again")
+
+
+# What a removal or an erase says of the run it asked the sweeper for; a run that is not made fails neither.
+SWEEPER_RAN = "The sweeper has run: the student's hosts end now."
+SWEEPER_UNDER_WAY = "The sweeper is already running: its next run, within a minute, ends the student's hosts."
+SWEEPER_NOT_ASKED = (
+    f"No run of the sweeper was asked: {PARKED}; its first runs once the stage is unparked free the seat."
+)
+SWEEPER_UNASKED = "The sweeper could not be asked for a run: its next run, within a minute, ends the student's hosts."
+
+
+def sweep_after_removal(hosts: Hosts) -> str:
+    """Asks the sweeper for a run, after a removal's or an erase's writes, and says what came of it
+    in one line. Nothing here raises: a run under way, a run that failed or a request that was not
+    answered leaves the writes made, and the sweeper runs every minute anyway. A stage with no
+    sweeper is asked for no run."""
+    if hosts.sweeper is None:
+        return SWEEPER_NOT_ASKED
+    try:
+        return SWEEPER_RAN if swept(hosts) else SWEEPER_UNDER_WAY
+    except AdminError as error:
+        # Its message is fixed text that names the sweeper's log group, never what AWS answered.
+        return f"The sweeper did not run for it: {error}; it runs every minute anyway."
+    except (BotoCoreError, ClientError):
+        return SWEEPER_UNASKED
 

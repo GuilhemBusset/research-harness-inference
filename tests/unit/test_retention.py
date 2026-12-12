@@ -23,10 +23,11 @@ from rhi import config
 from rhi_admin import keys as admin_keys
 from rhi_admin import main, privacy
 from rhi_admin import roster as admin_roster
+from rhi_admin.hosts import Hosts
 from rhi_common import retention
 from rhi_common.keys import generate_key, key_hash
 from rhi_common.students import RosterEntry, StudentKey, generation_key
-from rhi_common.tables import KEYS, ROSTER, USAGE, Table
+from rhi_common.tables import HOSTS, KEYS, ROSTER, USAGE, Table
 from rhi_gateway.budget import DynamoDBLedger, InMemoryLedger, Ledger, Reservation
 from rhi_issuer import mint, revoke, rules
 
@@ -98,12 +99,14 @@ def aws(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     monkeypatch.delenv("AWS_PROFILE", raising=False)
     with mock_aws():
         dynamodb = boto3.resource("dynamodb")
-        usage, roster, keys = (_create(dynamodb, table) for table in (USAGE, ROSTER, KEYS))
+        usage, roster, keys, hosts = (_create(dynamodb, table) for table in (USAGE, ROSTER, KEYS, HOSTS))
         # The owner's configuration, whose course end is 15 January 2027.
         example = config.load({"RHI_CONFIG": "example"})
         config.write_ssm(dataclasses.replace(example, course_end=COURSE_END), boto3.client("ssm"))
         stacks = _Stacks({main.ROSTER_LOGICAL_ID: roster.name, main.KEYS_LOGICAL_ID: keys.name})
-        yield SimpleNamespace(usage=usage, roster=roster, keys=keys, admin=main.connect(_Session(stacks)))
+        # The hosts stack, with no host and no sweeper to ask for a run.
+        admin = dataclasses.replace(main.connect(_Session(stacks)), hosts=lambda: Hosts(hosts, None, None))
+        yield SimpleNamespace(usage=usage, roster=roster, keys=keys, admin=admin)
 
 
 def _student() -> StudentKey:
