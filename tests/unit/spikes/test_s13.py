@@ -1343,11 +1343,12 @@ def test_an_ended_session_s_token_is_tried_at_each_delay_after_its_control(
     world = World(tmp_path, monkeypatch, ended_opens=20)
     clock = Clock(world.state, [])
     # By the run's clock, and by the digest of each session's token: when the case started each
-    # session, when the end of each one it ended returned, and when it asked for an address to be
-    # signed afresh.
+    # session, when the end of each one it ended returned, which takes `ending_takes` seconds after
+    # it was asked for, and when, and to what address, it had one signed afresh.
+    ending_takes = 10.0
     started: dict[str, float] = {}
     ended: dict[str, float] = {}
-    signed: dict[str, float] = {}
+    signed: dict[str, tuple[float, str]] = {}
     with cases_of(world, clock) as tried:
         run = tried.run
         open_session, end, afresh = run.open_session, run.ended, run.afresh
@@ -1358,13 +1359,15 @@ def test_an_ended_session_s_token_is_tried_at_each_delay_after_its_control(
             return session
 
         def ending(session: dict[str, str]) -> bool:
+            clock.now += ending_takes
             gone = end(session)
             ended[digest(session["TokenValue"])] = clock.now
             return gone
 
         def signing(session: dict[str, str]) -> dict[str, str]:
-            signed[digest(session["TokenValue"])] = clock.now
-            return afresh(session)
+            answer = afresh(session)
+            signed[digest(session["TokenValue"])] = (clock.now, digest(answer["StreamUrl"]))
+            return answer
 
         monkeypatch.setattr(run, "open_session", opened)
         monkeypatch.setattr(run, "ended", ending)
@@ -1373,17 +1376,22 @@ def test_an_ended_session_s_token_is_tried_at_each_delay_after_its_control(
 
     # Each delay, in its order: its control's token, then the token of a session ended for that
     # delay alone, its address signed afresh once. Twelve tokens, each given once, none to a plugin.
-    tokens = [line["token"] for line in world.log("channel")]
+    channels = world.log("channel")
+    tokens = [line["token"] for line in channels]
     controls, given = tokens[::2], tokens[1::2]
     assert len(tokens) == len(set(tokens)) == 2 * len(DELAYS)
     assert list(ended) == list(signed) == given
     assert set(started) == set(tokens)
     assert not world.log(hosts_fixture.PLUGIN)
-    for seconds, control, token in zip(s13_hand_off.ENDED_SECONDS, controls, given, strict=True):
+    for seconds, control, token, channel in zip(
+        s13_hand_off.ENDED_SECONDS, controls, given, channels[1::2], strict=True
+    ):
         # The ended session's address signed, and its control started, once the delay had passed
-        # since its end returned.
-        assert signed[token] - ended[token] >= seconds
+        # since its end returned; and that address, signed then, is the one its token went with.
+        moment, address = signed[token]
+        assert moment - ended[token] >= seconds
         assert started[control] - ended[token] >= seconds
+        assert channel["address"] == address and channel["signature"]
     rows = values(tried.rows, ENDED, "access", "seconds")
     assert rows == {("hand-off", seconds): int(seconds) < 20 for seconds in DELAYS}
     assert [(row.value, row.unit, row.labels["access"]) for row in tried.rows if row.name == UNTIL_REFUSED] == [
