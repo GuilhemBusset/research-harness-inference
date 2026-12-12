@@ -49,6 +49,7 @@ from rhi_common.host_records import (
     PARTITION,
     ClassRecord,
     HostRow,
+    HostState,
     ItemKind,
     Launches,
     Seat,
@@ -148,8 +149,9 @@ def listing(hosts: Hosts, *, now: int) -> list[str]:
     lines = ["alias\tname\tsize\tstate\tage_minutes\tminutes_left"]
     for row in contents.rows:
         age = max(0, now - row.created_at) // 60
-        # A host created before the cutoff has ended (section 5.1), whatever its row's end says.
-        ended = cutoff is not None and row.created_at < cutoff
+        # A host created before the cutoff has ended (section 5.1), and an `ending` one is being
+        # terminated now, whatever its row's end says: the sweeper ends a host early without moving it.
+        ended = row.state is HostState.ENDING or (cutoff is not None and row.created_at < cutoff)
         left = 0 if ended else max(0, min(row.ends_at, row.latest_end) - now) // 60
         lines.append(f"{row.alias}\t{row.name}\t{row.size}\t{row.state.value}\t{age}\t{left}")
     cap = max_vcpus(hosts)
@@ -286,14 +288,18 @@ def run_sweeper(*, hosts: Hosts) -> None:
         raise AdminError("Lambda throttled the request for a run of the sweeper, which did not run for it; its next run is within a minute") from None
     if answer.get("FunctionError"):
         raise AdminError(f"the sweeper's run failed; its log group {SWEEPER_LOG_GROUP} says why")
-    # The run's summary (`rhi_hosts.sweeper.SweeperRun.summary`) says whether it completed: a read that
-    # failed, the hosts table's among them, or an act that failed, is a run that did not apply the change.
+    # The run's summary (`rhi_hosts.sweeper.SweeperRun.summary`) says whether it completed and which of
+    # its acts failed: a read that failed, the hosts table's among them, or an act tried that failed (an
+    # end, a termination), is a run that did not apply the change.
     try:
         summary = json.loads(answer["Payload"].read())
     except (KeyError, ValueError):
         summary = None
     if not isinstance(summary, dict) or summary.get("completed") is not True:
         raise AdminError(f"the sweeper's run did not complete; its log group {SWEEPER_LOG_GROUP} says why")
+    failed = summary.get("failed_acts")
+    if not isinstance(failed, dict) or any(failed.values()):
+        raise AdminError(f"an act of the sweeper's run failed; its log group {SWEEPER_LOG_GROUP} says why")
 
 
 def swept(hosts: Hosts) -> bool:

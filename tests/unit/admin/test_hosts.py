@@ -175,7 +175,11 @@ class Deployed:
             )
             return
         # The sweeper answers with its run's summary (`rhi_hosts.sweeper.SweeperRun.summary`).
-        summary = {"completed": invoke != "incomplete", "read_errors": {"hosts_table": "TimeoutError"} if invoke == "incomplete" else {}}
+        summary = {
+            "completed": invoke != "incomplete",
+            "read_errors": {"hosts_table": "TimeoutError"} if invoke == "incomplete" else {},
+            "failed_acts": {"end": 1} if invoke == "act failed" else {},
+        }
         payload = json.dumps(summary).encode()
         answer: dict[str, Any] = {"StatusCode": 200, "Payload": StreamingBody(io.BytesIO(payload), len(payload))}
         if invoke == "failed":
@@ -259,6 +263,12 @@ def test_ls(deployed: Deployed) -> None:
     deployed.table.put_item(Item={**CLASS_KEY, "vcpus_in_use": 6, "launches": "closed", "cutoff": NOW - 1000})
     _, out, _ = deployed.run("ls")
     assert [line.rsplit("\t", 1)[1] for line in out.splitlines()[1:4]] == ["0", "0", "50"]
+
+    # A host the sweeper is ending has no time left, whatever its row's end says: an early end leaves it.
+    deployed.table.delete_item(Key=CLASS_KEY)
+    deployed.put(row(3, "h1", "cid", created=NOW - 660, ends=NOW + 2940, state=HostState.ENDING, ending_since=NOW - 60))
+    _, out, _ = deployed.run("ls")
+    assert out.splitlines()[4] == "cid\th1\tsmall\tending\t11\t0"
 
 
 def _seed(deployed: Deployed) -> list[dict[str, Any]]:
@@ -392,6 +402,11 @@ def test_each_write_asks_the_sweeper_for_a_run(deployed: Deployed) -> None:
 
     # A run that could not read the hosts table answers, with no function error, that it did not complete.
     status, _, err = deployed.run("close", invoke="incomplete")
+    assert status == 1 and "/rhi/hosts/sweeper" in err
+
+    # A run that completed but whose end of a host failed did not apply the change.
+    deployed.put(row(2, "h1", "bob"))
+    status, _, err = deployed.run("rm", "bob", invoke="act failed")
     assert status == 1 and "/rhi/hosts/sweeper" in err
 
     status, _, err = deployed.run("close", invoke="throttled")
