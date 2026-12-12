@@ -5,14 +5,15 @@
 
 | Input | Read |
 | --- | --- |
-| The rows, the students' records, the seats and the class record | The hosts table: every page, with consistent reads (`rhi_admin.hosts.read`) |
+| The rows, the students' records, the seats and the class record | The hosts table: every page, with consistent reads |
 | Every key's record, of which the comparison uses those a row names and those of kind `host` | The keys table: every page, with consistent reads |
 | The instances that carry the tag `rhi-host`: state, launch time, zone, private address, tags | `DescribeInstances` filtered on the tag's key, every page |
 | The security groups that carry the tag `rhi-seat` | `DescribeSecurityGroups` filtered on the tag's key, every page |
 | The time | The command's clock |
 
-A read that fails, that does not return every page, or that returns an item it cannot take as its
-record, ends the check with one fixed sentence that names the read (`AdminError`): nothing is
+A read that fails, that does not return every page, that returns a page the SDK could not parse
+whole (a scan page without its items and their count, a description without its list), or that
+returns an item it cannot take as its record, ends the check with one fixed sentence that names the read (`AdminError`): nothing is
 compared from what was not read whole, so the check never says "no difference" from an absence it
 did not see. The sentence holds nothing of AWS's error.
 
@@ -21,8 +22,9 @@ did not see. The sentence holds nothing of AWS's error.
 cutoff are compared here. Each `Difference` is one line that names what it concerns: a student's
 alias and a host's name, a seat's number, an instance's ID or a key's launch ID, as the instructor's
 terminal may show them (section 10). No line holds a key's hash, an SSH public host key or a value
-EC2 gave but an instance's ID and one of four states. A student is named by the alias of a row,
-else of a key; a student with neither is named by GitHub ID.
+EC2 gave but an instance's ID and one of four states. A student is named by the alias of their
+latest live key, else of a row, else of their latest key, whatever order the keys were read in; a
+student with none is named by GitHub ID. A host's key held by no row is named by its own alias.
 """
 
 from __future__ import annotations
@@ -35,6 +37,7 @@ from enum import StrEnum
 from typing import Any
 
 from botocore.exceptions import BotoCoreError, ClientError
+from botocore.parsers import ResponseParserError
 
 from rhi_admin import hosts as admin_hosts
 from rhi_admin.roster import AdminError
@@ -70,8 +73,22 @@ RESOLVED_BY_SWEEPER = (
 
 _KEY_HASH = re.compile(r"[0-9a-f]{64}")
 _SEAT_NUMBER = re.compile(r"[1-9][0-9]*")
-# The errors of a read: the SDK's, a record refused, or a response of another shape.
-_READ_ERRORS = (BotoCoreError, ClientError, RecordError, KeyError, TypeError, ValueError, AttributeError)
+# The errors of a read: the SDK's, a response the SDK could not parse, a record refused, or a
+# response of another shape.
+_READ_ERRORS = (
+    BotoCoreError,
+    ClientError,
+    ResponseParserError,
+    RecordError,
+    KeyError,
+    TypeError,
+    ValueError,
+    AttributeError,
+)
+
+
+class UnreadPage(ValueError):
+    """A page that does not hold what every page of its read holds: the read is not whole."""
 
 
 def unread(read: str) -> str:
@@ -131,10 +148,20 @@ def compare(
     """Every difference between the hosts table's items, the keys' records, the instances that carry
     the tag `rhi-host` and the seat numbers that the security groups tagged `rhi-seat` carry."""
     keys, instances = tuple(keys), tuple(instances)
+
+    def live(key: StudentKey) -> bool:
+        return key.revoked_at is None and now < key.expires_at
+
+    # A student's alias: that of their latest live key, else of a row, else of their latest key;
+    # never of the order the keys were read in.
     aliases: dict[int, str] = {}
-    for key in keys:
-        aliases.setdefault(key.github_id, key.alias)
+    for key in sorted(keys, key=lambda key: (key.issued_at, key.key_hash)):
+        if not live(key):
+            aliases[key.github_id] = key.alias
     aliases.update({row.github_id: row.alias for row in contents.rows})
+    for key in sorted(keys, key=lambda key: (key.issued_at, key.key_hash)):
+        if live(key):
+            aliases[key.github_id] = key.alias
 
     def student(github_id: int | None) -> str:
         if github_id is None:
@@ -208,9 +235,8 @@ def compare(
             say(Kind.KEY_ENDED, f"{host} has expired")
     launches = {row.launch_id for row in contents.rows}
     for key in keys:
-        live = key.revoked_at is None and now < key.expires_at
-        if key.kind is KeyKind.HOST and live and key.launch_id not in launches:
-            say(Kind.KEY_UNHELD, f"a host's key of the student {student(key.github_id)}, for the launch {key.launch_id}, is held by no row")
+        if key.kind is KeyKind.HOST and live(key) and key.launch_id not in launches:
+            say(Kind.KEY_UNHELD, f"a host's key of the student {key.alias}, for the launch {key.launch_id}, is held by no row")
 
     # The instances.
     by_id = {instance.instance_id: instance for instance in instances}
@@ -258,14 +284,23 @@ def _whole[T](read: str, call: Callable[[], T]) -> T:
 
 
 def _scan(table: Any) -> Iterator[Mapping[str, Any]]:
-    """Every item of a table, every page, with consistent reads."""
+    """Every item of a table, every page, with consistent reads. A page that does not hold its
+    items and their count, as one the SDK could not parse whole, is `UnreadPage`."""
     page: dict[str, Any] = {}
     while True:
         answer = table.scan(ConsistentRead=True, **page)
-        yield from answer.get("Items", [])
+        items = answer.get("Items")
+        if not isinstance(items, list) or answer.get("Count") != len(items):
+            raise UnreadPage
+        yield from items
         if not answer.get("LastEvaluatedKey"):
             return
         page = {"ExclusiveStartKey": answer["LastEvaluatedKey"]}
+
+
+def read_hosts(hosts: admin_hosts.Hosts) -> admin_hosts.Contents:
+    """Every item of the hosts table, as its records."""
+    return admin_hosts.contents(_scan(hosts.table))
 
 
 def read_keys(table: Any) -> list[StudentKey]:
@@ -275,11 +310,15 @@ def read_keys(table: Any) -> list[StudentKey]:
 
 
 def _pages(call: Callable[..., Mapping[str, Any]], key: str, tag: str) -> Iterator[Mapping[str, Any]]:
-    """Every result of an EC2 description filtered on a tag's key, every page."""
+    """Every result of an EC2 description filtered on a tag's key, every page. A page that does
+    not hold its list of results, even an empty one, is `UnreadPage`."""
     parameters: dict[str, Any] = {"Filters": [{"Name": "tag-key", "Values": [tag]}]}
     while True:
         answer = call(**parameters)
-        yield from answer.get(key) or []
+        results = answer.get(key)
+        if not isinstance(results, list):
+            raise UnreadPage
+        yield from results
         if not answer.get("NextToken"):
             return
         parameters = {**parameters, "NextToken": answer["NextToken"]}
@@ -314,7 +353,7 @@ def read_seat_groups(ec2: Any) -> set[int]:
 
 def check(*, hosts: admin_hosts.Hosts, keys: Any, ec2: Callable[[], Any], now: int) -> list[Difference]:
     """Reads the four inputs whole, then compares them. `ec2` makes the EC2 client."""
-    contents = _whole(HOSTS_TABLE, lambda: admin_hosts.read(hosts))
+    contents = _whole(HOSTS_TABLE, lambda: read_hosts(hosts))
     records = _whole(KEYS_TABLE, lambda: read_keys(keys))
     client = _whole(INSTANCES, ec2)
     instances = _whole(INSTANCES, lambda: read_instances(client))

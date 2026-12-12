@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import datetime
 import json
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -101,26 +101,33 @@ class Contents:
 def read(hosts: Hosts) -> Contents:
     """Every item of the hosts table, every page, with consistent reads. An item that is not its
     record is a `RecordError`, and a failed call the SDK's error."""
+    items: list[Mapping[str, Any]] = []
+    page: dict[str, Any] = {}
+    while True:
+        answer = hosts.table.scan(ConsistentRead=True, **page)
+        items.extend(answer.get("Items", []))
+        if "LastEvaluatedKey" not in answer:
+            break
+        page = {"ExclusiveStartKey": answer["LastEvaluatedKey"]}
+    return contents(items)
+
+
+def contents(items: Iterable[Mapping[str, Any]]) -> Contents:
+    """The hosts table's records, from its items: an item that is not its record is a `RecordError`."""
     rows: list[HostRow] = []
     students: list[StudentRecord] = []
     seats: list[Seat] = []
     class_item = None
-    page: dict[str, Any] = {}
-    while True:
-        answer = hosts.table.scan(ConsistentRead=True, **page)
-        for item in answer.get("Items", []):
-            kind = item_kind(item)
-            if kind is ItemKind.HOST_ROW:
-                rows.append(HostRow.from_item(item))
-            elif kind is ItemKind.STUDENT:
-                students.append(StudentRecord.from_item(item))
-            elif kind is ItemKind.SEAT:
-                seats.append(Seat.from_item(item))
-            elif kind is ItemKind.CLASS:
-                class_item = item
-        if "LastEvaluatedKey" not in answer:
-            break
-        page = {"ExclusiveStartKey": answer["LastEvaluatedKey"]}
+    for item in items:
+        kind = item_kind(item)
+        if kind is ItemKind.HOST_ROW:
+            rows.append(HostRow.from_item(item))
+        elif kind is ItemKind.STUDENT:
+            students.append(StudentRecord.from_item(item))
+        elif kind is ItemKind.SEAT:
+            seats.append(Seat.from_item(item))
+        elif kind is ItemKind.CLASS:
+            class_item = item
     rows.sort(key=lambda row: (row.alias, row.name))
     return Contents(rows=rows, seats=seats, class_record=class_record_from_item(class_item), students=students)
 

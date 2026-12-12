@@ -97,6 +97,7 @@ from typing import Any, TextIO
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
+from botocore.parsers import ResponseParserError
 
 from rhi.config import Config, ConfigError, read_ssm
 from rhi_admin import host_check
@@ -135,6 +136,13 @@ HOSTS_TABLE_LOGICAL_ID = "TablesHosts450B60D0"
 SWEEPER_FUNCTION_LOGICAL_ID = "SweeperFunction15FDF226"
 # What refuses a command when the access stack's tables cannot be looked up.
 ACCESS_STACK_UNREAD = "the access stack's tables could not be found: CloudFormation did not answer"
+# What CloudFormation's description of a stack's resource fails with: the SDK's errors, and a
+# response it could not parse.
+_LOOKUP_ERRORS = (BotoCoreError, ClientError, ResponseParserError)
+
+
+class Unnamed(AdminError):
+    """A stack's resource that CloudFormation describes with no deployed name, as one still being created."""
 
 
 @dataclass(frozen=True)
@@ -157,7 +165,10 @@ class Admin:
 def physical_id(cloudformation: Any, logical_id: str, stack: str = STACK_NAME) -> str:
     """The name of the deployed resource with that logical ID in the stack, the access stack unless given."""
     answer = cloudformation.describe_stack_resource(StackName=stack, LogicalResourceId=logical_id)
-    return answer["StackResourceDetail"]["PhysicalResourceId"]
+    name = (answer.get("StackResourceDetail") or {}).get("PhysicalResourceId")
+    if not isinstance(name, str) or not name:
+        raise Unnamed(f"the stack {stack} names no deployed {logical_id}")
+    return name
 
 
 def pool_access(session: Any) -> admin_pools.Pools:
@@ -485,7 +496,7 @@ def _host_check(admin: Admin, now: int, out: TextIO) -> int:
     refused with its fixed sentence, before anything is printed."""
     try:
         hosts = admin.hosts()
-    except (BotoCoreError, ClientError):
+    except (*_LOOKUP_ERRORS, Unnamed):
         raise AdminError(host_check.unread(host_check.HOSTS_STACK)) from None
     differences = host_check.check(hosts=hosts, keys=admin.keys, ec2=admin.ec2, now=now)
     for difference in differences:
@@ -603,7 +614,7 @@ def run(
     try:
         try:
             target = admin if isinstance(admin, Admin) else admin()
-        except (BotoCoreError, ClientError):
+        except _LOOKUP_ERRORS:
             raise AdminError(ACCESS_STACK_UNREAD) from None
         return _dispatch(arguments, target, int(time.time()) if now is None else now, out or sys.stdout)
     except AdminError as error:

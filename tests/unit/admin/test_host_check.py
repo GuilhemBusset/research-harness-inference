@@ -19,6 +19,8 @@ from typing import Any
 import boto3
 import pytest
 from botocore.exceptions import ClientError
+from botocore.parsers import EC2QueryParser, JSONParser
+from botocore.session import get_session
 from moto import mock_aws
 
 from rhi_admin import host_check, main
@@ -191,15 +193,32 @@ def _error(operation: str) -> ClientError:
     return ClientError({"Error": {"Code": AWS_CODE, "Message": AWS_TEXT}}, operation)
 
 
-class _Table:
-    """A moto table whose scan reads two items a page, and fails at the page `fail_page`."""
+def _unparsed(service: str, operation: str) -> dict[str, Any]:
+    """What the SDK makes of a page whose body was cut short: for DynamoDB, a page without its
+    items; for EC2's instances, its parser's error, which quotes the body; for EC2's groups, a
+    page without its list."""
+    response = {"status_code": 200, "headers": {}}
+    if service == "dynamodb":
+        shape = get_session().get_service_model("dynamodb").operation_model(operation).output_shape
+        return JSONParser().parse({**response, "body": b'{"Items": [{"' + AWS_TEXT.encode()}, shape)
+    if operation == "describe_instances":
+        return EC2QueryParser().parse({**response, "body": f"<Response>{AWS_TEXT}".encode()}, None)
+    shape = get_session().get_service_model("ec2").operation_model("DescribeSecurityGroups").output_shape
+    return EC2QueryParser().parse({**response, "body": b"<DescribeSecurityGroupsResponse/>"}, shape)
 
-    def __init__(self, table: Any, fail_page: int | None) -> None:
-        self.table, self.fail_page, self.pages = table, fail_page, 0
+
+class _Table:
+    """A moto table whose scan reads two items a page, and fails at the page `fail_page`: with
+    the SDK's error, or (`unparsed`) as a page cut short."""
+
+    def __init__(self, table: Any, fail_page: int | None, unparsed: bool) -> None:
+        self.table, self.fail_page, self.unparsed, self.pages = table, fail_page, unparsed, 0
 
     def scan(self, **kwargs: Any) -> Any:
         self.pages += 1
         if self.pages == self.fail_page:
+            if self.unparsed:
+                return _unparsed("dynamodb", "Scan")
             raise _error("Scan")
         return self.table.scan(**kwargs, Limit=2)
 
@@ -209,15 +228,20 @@ class _Table:
 
 @dataclass
 class _EC2:
-    """EC2's descriptions, one result a page; `fail` names one that fails. Any other call answers nothing."""
+    """EC2's descriptions, one result a page; `fail` names one that fails at the page `fail_page`,
+    with the SDK's error or (`unparsed`) as a page cut short. Any other call answers nothing."""
 
     world: World
     fail: str | None = None
+    fail_page: int = 1
+    unparsed: bool = False
 
     def _pages(self, operation: str, key: str, results: list[dict[str, Any]], kwargs: dict[str, Any]) -> dict[str, Any]:
-        if operation == self.fail:
-            raise _error(operation)
         at = int(kwargs.get("NextToken", "0"))
+        if operation == self.fail and at + 1 == self.fail_page:
+            if self.unparsed:
+                return _unparsed("ec2", operation)
+            raise _error(operation)
         answer: dict[str, Any] = {key: results[at : at + 1]}
         if at + 1 < len(results):
             answer["NextToken"] = str(at + 1)
@@ -244,8 +268,12 @@ class _CloudFormation:
     names: dict[str, str]
     parked: bool = False
     fail: str | None = None
+    unparsed: bool = False
 
     def describe_stack_resource(self, *, StackName: str, LogicalResourceId: str) -> dict[str, Any]:
+        if LogicalResourceId == self.fail and self.unparsed:
+            # A resource still being created: CloudFormation gives it no deployed name yet.
+            return {"StackResourceDetail": {"LogicalResourceId": LogicalResourceId, "ResourceStatus": "CREATE_IN_PROGRESS"}}
         if LogicalResourceId == self.fail:
             raise _error("DescribeStackResource")
         if self.parked and LogicalResourceId == main.SWEEPER_FUNCTION_LOGICAL_ID:
@@ -280,7 +308,15 @@ class Stage:
     def items(self) -> list[list[dict[str, Any]]]:
         return [sorted(table.scan(ConsistentRead=True)["Items"], key=str) for table in (self.hosts, self.keys)]
 
-    def run(self, world: World, *, parked: bool = False, fail: str | None = None, fail_page: int | None = None) -> tuple[int, str, str]:
+    def run(
+        self,
+        world: World,
+        *,
+        parked: bool = False,
+        fail: str | None = None,
+        fail_page: int | None = None,
+        unparsed: bool = False,
+    ) -> tuple[int, str, str]:
         self.load(world)
         self.calls.clear()
         names = {
@@ -289,8 +325,8 @@ class Stage:
             main.HOSTS_TABLE_LOGICAL_ID: self.hosts.name,
             main.SWEEPER_FUNCTION_LOGICAL_ID: "deployed-sweeper",
         }
-        cloudformation = _CloudFormation(names, parked=parked, fail=fail)
-        ec2 = _EC2(world, fail=fail)
+        cloudformation = _CloudFormation(names, parked=parked, fail=fail, unparsed=unparsed)
+        ec2 = _EC2(world, fail=fail, fail_page=fail_page or 1, unparsed=unparsed)
         stage = self
 
         class Session:
@@ -307,7 +343,7 @@ class Stage:
                 table = stage.real.resource("dynamodb").Table(name)
                 label = {stage.hosts.name: "hosts", stage.keys.name: "keys"}.get(name, name)
                 pages = fail_page if fail == label else None
-                return _Recorded(_Table(table, pages), f"table {label}", stage.calls)
+                return _Recorded(_Table(table, pages, unparsed), f"table {label}", stage.calls)
 
         out, err = io.StringIO(), io.StringIO()
         status = main.run(["host", "check"], lambda: main.connect(Session()), now=NOW, out=out, err=err)
@@ -477,38 +513,44 @@ def test_nothing_is_written(stage: Stage, broken: str | None, parked: bool) -> N
 
 
 INCOMPLETE = {
-    "the hosts table fails": ("hosts", 1, host_check.unread(host_check.HOSTS_TABLE)),
-    "the hosts table's second page fails": ("hosts", 2, host_check.unread(host_check.HOSTS_TABLE)),
-    "the keys table fails": ("keys", 1, host_check.unread(host_check.KEYS_TABLE)),
-    "the keys table's second page fails": ("keys", 2, host_check.unread(host_check.KEYS_TABLE)),
-    "EC2's instances fail": ("describe_instances", 1, host_check.unread(host_check.INSTANCES)),
-    "EC2's groups fail": ("describe_security_groups", 1, host_check.unread(host_check.SEAT_GROUPS)),
-    "the hosts table is not found": (main.HOSTS_TABLE_LOGICAL_ID, 1, host_check.unread(host_check.HOSTS_STACK)),
-    "the keys table is not found": (main.KEYS_LOGICAL_ID, 1, main.ACCESS_STACK_UNREAD),
+    "the hosts table fails": ("hosts", 1, False, host_check.unread(host_check.HOSTS_TABLE)),
+    "the hosts table's second page fails": ("hosts", 2, False, host_check.unread(host_check.HOSTS_TABLE)),
+    "the hosts table's second page is cut short": ("hosts", 2, True, host_check.unread(host_check.HOSTS_TABLE)),
+    "the keys table fails": ("keys", 1, False, host_check.unread(host_check.KEYS_TABLE)),
+    "the keys table's second page fails": ("keys", 2, False, host_check.unread(host_check.KEYS_TABLE)),
+    "the keys table's second page is cut short": ("keys", 2, True, host_check.unread(host_check.KEYS_TABLE)),
+    "EC2's instances fail": ("describe_instances", 1, False, host_check.unread(host_check.INSTANCES)),
+    "EC2's instances' second page is cut short": ("describe_instances", 2, True, host_check.unread(host_check.INSTANCES)),
+    "EC2's groups fail": ("describe_security_groups", 1, False, host_check.unread(host_check.SEAT_GROUPS)),
+    "EC2's groups' second page is cut short": ("describe_security_groups", 2, True, host_check.unread(host_check.SEAT_GROUPS)),
+    "the hosts table is not found": (main.HOSTS_TABLE_LOGICAL_ID, 1, False, host_check.unread(host_check.HOSTS_STACK)),
+    "the hosts table has no deployed name yet": (main.HOSTS_TABLE_LOGICAL_ID, 1, True, host_check.unread(host_check.HOSTS_STACK)),
+    "the keys table is not found": (main.KEYS_LOGICAL_ID, 1, False, main.ACCESS_STACK_UNREAD),
 }
 
 
 @pytest.mark.parametrize("case", list(INCOMPLETE))
 def test_an_incomplete_read(stage: Stage, case: str) -> None:
-    fail, page, sentence = INCOMPLETE[case]
+    fail, page, unparsed, sentence = INCOMPLETE[case]
     # A world with differences: none of them is printed, from reads that were not whole.
     world = consistent()
     _break("instance unnamed", world)
 
-    status, out, err = stage.run(world, fail=fail, fail_page=page)
+    status, out, err = stage.run(world, fail=fail, fail_page=page, unparsed=unparsed)
 
     # One sentence that names the read, and nothing compared: no difference, and no "no difference".
     assert (status, out, err) == (1, "", f"Refused: {sentence}.\n")
 
 
+@pytest.mark.parametrize("unparsed", [False, True], ids=["failed", "cut short"])
 @pytest.mark.parametrize("fail", [None, "hosts", "keys", "describe_instances", "describe_security_groups", main.HOSTS_TABLE_LOGICAL_ID])
-def test_what_it_never_prints(stage: Stage, fail: str | None) -> None:
+def test_what_it_never_prints(stage: Stage, fail: str | None, unparsed: bool) -> None:
     world = consistent()
     for case in ("key missing", "key unheld"):
         _break(case, world)
     world.keys[0] = dataclasses.replace(world.keys[0], revoked_at=NOW - 60)
 
-    status, out, err = stage.run(world, fail=fail, fail_page=1)
+    status, out, err = stage.run(world, fail=fail, fail_page=1, unparsed=unparsed)
 
     assert status == 1
     printed = out + err
@@ -520,3 +562,23 @@ def test_what_it_never_prints(stage: Stage, fail: str | None) -> None:
     for secret in (*hashes, *host_keys, *(host_key.split()[1] for host_key in host_keys), AWS_TEXT, AWS_CODE):
         assert secret not in printed
 
+
+def test_a_student_is_named_by_their_current_alias() -> None:
+    # A student enrolled again under a new alias, with no host left: a revoked key of the former
+    # alias, a live key of the present one, and a live host's key that no row holds.
+    world = consistent()
+    world.students[1] = dataclasses.replace(world.students[1], hosts={"small": 2})
+    bob1 = world.row("bob", "h1")
+    former = _key(bob1, key_hash=_hash("bob's key"), kind=KeyKind.STUDENT, launch_id=None, revoked_at=NOW - 7200)
+    present = dataclasses.replace(former, key_hash=_hash("bea's key"), alias="bea", issued_at=bob1.created_at + 1, revoked_at=None)
+    orphan = _key(bob1, key_hash=_hash("bea's host"), alias="bea", launch_id="e" * 32)
+    world.rows.remove(bob1)
+    world.class_record = dataclasses.replace(world.class_record, vcpus_in_use=6)
+    instances = [instance for instance in host_check.read_instances(_EC2(world)) if instance.instance_id != "i-bobh1"]
+    others = [key for key in world.keys if key.github_id != 2]
+
+    for keys in ([former, present, orphan], [orphan, present, former]):
+        found = host_check.compare(world.contents(), [*others, *keys], instances, world.groups, NOW)
+        lines = {difference.kind: difference.line for difference in found}
+        assert lines[Kind.STUDENT_COUNT] == "student count: the student bea counts 2 host(s) of size small and has 0 row(s) of that size"
+        assert lines[Kind.KEY_UNHELD] == f"key unheld: a host's key of the student bea, for the launch {'e' * 32}, is held by no row"
