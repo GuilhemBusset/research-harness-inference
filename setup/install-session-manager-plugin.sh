@@ -6,7 +6,8 @@
 # folder into the user's data folder and links the program from ~/.local/bin, which must be on
 # PATH. It runs no installer and starts no service. The plugin reads a logging configuration only
 # from /usr/local/sessionmanagerplugin/seelog.xml, whatever folder it is installed in, and without
-# one it logs nothing, as after AWS's own installer: this script writes no such file.
+# one it logs nothing, as after AWS's own installer: this script writes no such file. It starts the
+# plugin once, for its version, without any AWS_ variable of its own environment.
 #
 # Run it again after a pin moves; an installed version stays until its folder is removed:
 #   rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/session-manager-plugin" ~/.local/bin/session-manager-plugin
@@ -46,4 +47,12 @@ case ":$PATH:" in
   *":$bin:"*) ;;
   *) echo "Add $bin to PATH: the spikes find the plugin there." >&2 ;;
 esac
-echo "session-manager-plugin $("$bin/session-manager-plugin" --version) installed."
+# The plugin is started without any variable whose name begins with AWS_, as the CLI starts it
+# (client/rhi_cli/plugin.py): the caller's AWS credentials, a build's among them, never reach it.
+version="$(
+  for name in $(compgen -e); do
+    case "$name" in AWS_*) unset "$name" ;; esac
+  done
+  exec "$bin/session-manager-plugin" --version
+)"
+echo "session-manager-plugin $version installed."
