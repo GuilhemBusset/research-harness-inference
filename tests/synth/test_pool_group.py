@@ -220,3 +220,46 @@ def test_every_configured_pool_synthesizes_with_its_findings_acknowledged(
         if statement["Action"] == "autoscaling:SuspendProcesses"
     ]
     assert sorted(c["StringEquals"]["autoscaling:ResourceTag/rhi-pool"] for c in conditions) == ["coursework", "second"]
+
+
+def test_a_coursework_pool_with_a_choice_of_sizes(app_module: ModuleType, tmp_path: Path) -> None:
+    """The owner's opt-in of docs/runbooks/capacity-failure.md: the coursework pool lists the
+    single-GPU sizes in order, each priced, on the zones that offer all of them. The group is the
+    single-type group but for its overrides: the scaler alone sets its desired capacity."""
+    sizes = ("g7e.2xlarge", "g7e.4xlarge", "g7e.8xlarge")
+    (single,) = [pool for pool in EXAMPLE.pools if pool.name == "coursework"]
+    assert single.instance_types == sizes[:1]  # the example keeps the single-type default
+    assert EXAMPLE.zones is not None
+    assert single.zones is not None
+    positions = [EXAMPLE.zones.index(zone) + 1 for zone in single.zones]
+    assert positions == [1, 2, 4]  # a strict subset of the VPC's zones
+    pool = dataclasses.replace(single, instance_types=sizes, prices={"g7e.2xlarge": 3.36, "g7e.4xlarge": 4.5, "g7e.8xlarge": 9.0})
+    configured = dataclasses.replace(
+        EXAMPLE,
+        pools=tuple(pool if other is single else other for other in EXAMPLE.pools),
+        allowed_instance_types=(*EXAMPLE.allowed_instance_types, *sizes[1:]),
+    )
+    cdk_json = Path(__file__).resolve().parents[2] / "cdk.json"
+    context = json.loads(cdk_json.read_text(encoding="utf-8"))["context"] | {"aws:cdk:bundling-stacks": []}
+    app = app_module.build(configured, outdir=str(tmp_path), context=context)
+    app.synth()
+    stage = app.node.find_child("Rhi")
+    template = json.loads((Path(stage.outdir) / stage.pools.template_file).read_text(encoding="utf-8"))
+    (properties,) = [
+        group
+        for group in of_type(template, "AWS::AutoScaling::AutoScalingGroup").values()
+        if group["AutoScalingGroupName"] == group_name("coursework")
+    ]
+    policy = properties["MixedInstancesPolicy"]
+    assert policy["LaunchTemplate"]["Overrides"] == [{"InstanceType": size} for size in sizes]  # no weights
+    assert policy["InstancesDistribution"] == {
+        "OnDemandAllocationStrategy": "prioritized",
+        "OnDemandBaseCapacity": 0,
+        "OnDemandPercentageAboveBaseCapacity": 100,
+    }
+    subnets = [subnet["Fn::ImportValue"] for subnet in properties["VPCZoneIdentifier"]]
+    assert len(subnets) == len(positions)
+    assert all(f"PrivateSubnet{position}" in subnet for position, subnet in zip(positions, subnets, strict=True))
+    assert properties["MaxSize"] == str(single.max_instances)
+    assert properties["MinSize"] == "0"
+    assert "DesiredCapacity" not in properties

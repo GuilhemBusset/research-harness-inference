@@ -54,6 +54,18 @@ WITH_A_FALLBACK = changed(
     (f'allowed_instance_types = ["{SMALL}", "{GPU}"]', f'allowed_instance_types = ["{SMALL}", "{GPU}", "{FALLBACK}"]'),
 )
 
+# The coursework pool's ordered choice of single-GPU sizes (docs/runbooks/capacity-failure.md).
+LARGEST = "g7e.8xlarge"
+WITH_TWO_FALLBACKS = changed(
+    EXAMPLE,
+    (f'instance_types = ["{GPU}"]', f'instance_types = ["{GPU}", "{FALLBACK}", "{LARGEST}"]'),
+    (f'prices = {{ "{GPU}" = 3.36 }}', f'prices = {{ "{GPU}" = 3.36, "{FALLBACK}" = 4.5, "{LARGEST}" = 9.0 }}'),
+    (
+        f'allowed_instance_types = ["{SMALL}", "{GPU}"]',
+        f'allowed_instance_types = ["{SMALL}", "{GPU}", "{FALLBACK}", "{LARGEST}"]',
+    ),
+)
+
 
 class Zones:
     """An EC2 client, as far as the zone check uses one: the zones of a region, given in no order
@@ -179,6 +191,25 @@ def test_the_example_is_written_when_every_zone_offers_every_type(write: Any) ->
         assert request["LocationType"] == "availability-zone"
         assert request["Filters"] == [{"Name": "instance-type", "Values": sorted([GPU, SMALL])}]
     assert [request.get("NextToken") for _, request in offerings] == [None, *map(str, range(2, 2 * len(offerings), 2))]
+
+
+def test_a_choice_of_sizes_is_written_when_every_pool_zone_offers_all_of_them(write: Any) -> None:
+    # A zone the pool does not list may lack any of them.
+    ec2 = Zones(without=[("example-zone-c", LARGEST), ("example-zone-e", FALLBACK)])
+    assert write(WITH_TWO_FALLBACKS, ec2).accepted()
+    offerings = [request for operation, request in ec2.calls if operation == "describe_instance_type_offerings"]
+    assert len(offerings) > 1  # every page, to the last
+    assert offerings[-1].get("NextToken") and all(
+        request["Filters"] == [{"Name": "instance-type", "Values": sorted([GPU, SMALL, FALLBACK, LARGEST])}]
+        for request in offerings
+    )
+
+
+def test_a_pool_zone_missing_only_the_last_fallback_prevents_every_write(write: Any) -> None:
+    refused = write(WITH_TWO_FALLBACKS, Zones(without=[("example-zone-d", LARGEST)]))
+    assert not refused.accepted()  # which holds that no parameter was put
+    assert refused.put == []
+    assert all(name in refused.printed for name in ("'coursework'", "third zone", "third instance type"))
 
 
 @pytest.mark.parametrize(

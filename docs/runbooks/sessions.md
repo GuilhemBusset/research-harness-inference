@@ -71,19 +71,85 @@ Do these the day before the class.
    aws service-quotas list-service-quotas --service-code ec2 --query "Quotas[?QuotaName=='Running On-Demand G and VT instances' || QuotaName=='Running On-Demand P instances'].[QuotaName,Value]" --output text
    ```
 
+   That value is the **applied** quota, the one launches are held to: a request that is still open
+   or was refused does not change it. The figure the quota must cover is what this booking needs,
+   plus everything else that runs under the same quota at the same time. The G and VT quota is
+   shared by every G-family and VT-family instance of the account in that region, whoever started
+   it: another pool's session, a rehearsal, a build, or anything outside this endpoint. What runs
+   under it now, in vCPUs, as the account counts it, the highest of the last hour:
+
+   ```sh
+   aws cloudwatch get-metric-statistics --namespace AWS/Usage --metric-name ResourceCount      --dimensions Name=Service,Value=EC2 Name=Type,Value=Resource Name=Resource,Value=vCPU        Name=Class,Value=G/OnDemand      --start-time "$(date -u -d '1 hour ago' +%FT%TZ)" --end-time "$(date -u +%FT%TZ)"      --period 300 --statistics Maximum --query 'max_by(Datapoints,&Maximum).Maximum' --output text
+   ```
+
+   The metric counts G and VT instances together, as the quota does. Its class for the P quota is
+   `P/OnDemand`. Instances of this endpoint's own pools that are in service now count in it. A
+   number, `0` included, is a measurement. `None` is not a zero: it means the hour holds no
+   sample, and a metric can lack samples while instances run, so it tells you nothing about what
+   runs. Whatever the metric printed, count what holds the same quota now yourself, in the same
+   region, whoever started it. First, the On-Demand G and VT instances that run, by type:
+
+   ```sh
+   aws ec2 describe-instances --filters Name=instance-state-name,Values=running --query "Reservations[].Instances[?(starts_with(InstanceType, 'g') || starts_with(InstanceType, 'vt')) && InstanceLifecycle != 'spot'][].InstanceType" --output text | tr '\t' '\n' | sort | uniq -c
+   ```
+
+   A Spot instance names `spot` as its `InstanceLifecycle` and is left out: Spot has quotas of
+   its own and takes nothing from the On-Demand one. Second, the instances still pending, which
+   hold nothing yet but will as soon as they run, by type:
+
+   ```sh
+   aws ec2 describe-instances --filters Name=instance-state-name,Values=pending --query "Reservations[].Instances[?(starts_with(InstanceType, 'g') || starts_with(InstanceType, 'vt')) && InstanceLifecycle != 'spot'][].InstanceType" --output text | tr '\t' '\n' | sort | uniq -c
+   ```
+
+   Third, the active Capacity Reservations of G and VT types, with the instances each could still
+   hold. An unused slot of a reservation holds the On-Demand quota as an instance would, whoever
+   it was made for. A slot an instance runs in is already in the first count. So take only the
+   unused slots, the `AvailableInstanceCount`, and the occupied slot is not counted twice:
+
+   ```sh
+   aws ec2 describe-capacity-reservations --filters Name=state,Values=active --query "CapacityReservations[?starts_with(InstanceType, 'g') || starts_with(InstanceType, 'vt')].[InstanceType,AvailableInstanceCount]" --output text
+   ```
+
+   Then each type's vCPUs, with the type in place of `<type>`:
+
+   ```sh
+   aws ec2 describe-instance-types --instance-types <type> --query 'InstanceTypes[].VCpuInfo.DefaultVCpus' --output text
+   ```
+
+   For each type, multiply the running instances and the unused reserved slots by its vCPUs, and
+   add the products over the types. The sum is what holds the quota now, in vCPUs. For the P
+   quota, use the types that start with `p`. The **reading** is the larger of that sum and the
+   metric's number. When the metric printed `None`, the reading is the sum alone. When the
+   instances or the reservations could not be listed, there is no reading, and you do not book on
+   the quota's strength. The **spare headroom** is the applied quota less the reading. It must
+   cover this booking's need, plus the pending instances, plus what else will start before the
+   session ends: another pool booked at the same time, a rehearsal, or any other G or VT instance
+   you know is planned in the account. A pool that is in service now and that the booking replaces
+   is part of the reading, so take its share out of the reading rather than counting it twice.
+   Book only when the headroom covers all of it; otherwise free some of that use or request more.
+
+   For a coursework pool that lists a choice of sizes (the runbook
+   [a session short of capacity](capacity-failure.md), Act, step 7), the need is that of its
+   largest type, whichever the group launches: 16 × (`max_instances` + 1) for a list that ends at
+   `g7e.4xlarge`, 32 × (`max_instances` + 1) for one that ends at `g7e.8xlarge`.
+
    If it is short, request more, well ahead of the class, since an increase can take days. The
-   quota step of the owner-setup script computes the request for a coursework pool of
-   `g7e.2xlarge` alone, the example's: use the pool's `max_instances` as `N`, or the new maximum if
-   step 2 raises it; the script adds the one instance more.
+   quota step of the owner-setup script computes the request for the coursework pool, and the
+   upgrade pool if it is wanted: use the pool's `max_instances` as `N`, or the new maximum if step
+   2 raises it, and name the largest type the pool lists; the script adds the one instance more.
+   Without `--coursework-type` it takes `g7e.2xlarge`, the example's only type:
 
    ```sh
    setup/owner-setup.sh --step quotas --max-instances N
+   setup/owner-setup.sh --step quotas --max-instances N --coursework-type g7e.4xlarge
    ```
 
-   If your pools list another type, or several pools of one family are booked together, the
-   script's figure is not yours: request the total you computed above instead, in the Service
-   Quotas console, under Amazon EC2, for the quota of that family. A launch the quota refuses is
-   waited for like any other, and `session status` then reads the cause `quota` (Act, step 2).
+   The script's figure is the need of these pools alone. If the reading above shows other use of
+   the quota that will still run during the session, or several other pools of one family are
+   booked together, the script's figure is not yours: request the applied quota you need, the
+   pools' needs plus that other use, in the Service Quotas console, under Amazon EC2, for the quota
+   of that family. A launch the quota refuses is waited for like any other, and `session status`
+   then reads the cause `quota` (Act, step 2).
 
 2. **A pool's maximum, if the class needs more instances.** A session books from 1 to the pool's
    `max_instances`, as the running scaler holds it, and `session start` and `session set` refuse
