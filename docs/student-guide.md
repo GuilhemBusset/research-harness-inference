@@ -422,6 +422,21 @@ WSL's Ubuntu.
 The stanza's proxy command runs rhi host proxy for each connection. `ssh` runs it: do not type
 it by hand.
 
+**VS Code on Windows.** Its Remote - SSH extension runs the `ssh` of Windows itself, which does
+not read WSL's configuration. Make it run WSL's instead: in a folder of your Windows user folder,
+make a file `ssh.bat` that holds these two lines,
+
+```bat
+@echo off
+C:\Windows\System32\wsl.exe ssh %*
+```
+
+and set VS Code's setting `remote.SSH.path` to that file's whole path. Leave the setting
+`remote.SSH.configFile` empty: WSL's `ssh` reads its own `~/.ssh/config`. Then run the command
+**Remote-SSH: Connect to Host…**, type `rhi-demo` (the list VS Code offers shows only the hosts
+of your Windows configuration), choose Linux if it asks, and open a folder on the host,
+`/home/ubuntu` for one.
+
 ### The host's key
 
 Before each connection, the CLI writes the host's own SSH key, which the host reported when it
