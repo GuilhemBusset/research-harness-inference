@@ -13,7 +13,9 @@ Scaling. For the sessions the script books, on the mock pool and on the coursewo
 given the pools stack's name, the pool-state table's logical ID and the configuration's two numbers,
 its role may describe that one stack's resources and read and write the items of those two pools of
 that one table, and its timeout grows with the wait for each of them. For the hosts test, the step
-is given the hosts' two settings, and its timeout grows by the test's three waits.
+is given the hosts' two settings, installs the Session Manager plugin with its setup script beside
+uv, so that the tests' commands find it on their PATH, and its timeout grows by the test's three
+waits and its connection's two minutes.
 
 The tests read the app's own pipeline, the one that is deployed. Two of them also build the app
 from a changed configuration, with no listener and with no pool.
@@ -37,6 +39,7 @@ import pytest
 import gpu_verification as decision
 import verify as script
 from rhi import config
+from rhi_cli import plugin
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -175,7 +178,11 @@ def test_the_verification_is_the_action_named_verify_after_the_deployment(verifi
 
 def test_the_step_runs_the_script_outside_the_network_and_builds_no_image(verification: Verification) -> None:
     install, build = verification.phases["install"]["commands"], verification.phases["build"]["commands"]
-    assert all(re.fullmatch(r"python3 -m pip install uv==\d+\.\d+\.\d+", command) for command in install) and install
+    # uv, then the plugin the hosts test connects through, with its setup script, and its folder on
+    # the PATH of the build's shell.
+    assert re.fullmatch(r"python3 -m pip install uv==\d+\.\d+\.\d+", install[0])
+    assert install[1:] == ['export PATH="$HOME/.local/bin:$PATH"', "bash setup/install-session-manager-plugin.sh"]
+    assert (REPO / "setup/install-session-manager-plugin.sh").is_file()
     # The decision and the script are each a command of their own, after the locked environment:
     # each one's exit is the build's.
     assert build == [
@@ -188,6 +195,40 @@ def test_the_step_runs_the_script_outside_the_network_and_builds_no_image(verifi
     assert verification.project["Environment"]["PrivilegedMode"] is False
     commands = [command for phase in verification.phases.values() for command in phase["commands"]]
     assert not any("docker" in command for command in commands)
+
+
+def test_the_tests_commands_find_the_plugin_the_install_phase_installs(
+    verification: Verification, tmp_path: Path
+) -> None:
+    # The install phase after uv, in one shell as CodeBuild runs a build's commands, for a user whose
+    # home is a temporary folder, then a command of the build phase: it finds the plugin on its PATH,
+    # in ~/.local/bin, where the setup script links it. The plugin's folder of the pinned version is
+    # there already, so the script downloads nothing; the programs it checks for are stand-ins, and
+    # the platform is the build's, Linux x86-64.
+    plugin_script = (REPO / "setup/install-session-manager-plugin.sh").read_text(encoding="utf-8")
+    match = re.search(r'^VERSION="([0-9.]+)"$', plugin_script, re.MULTILINE)
+    assert match is not None
+    # The pin is the CLI's minimum or later.
+    assert tuple(int(part) for part in match[1].split(".")) >= plugin.MINIMUM_PLUGIN
+    home, tools = tmp_path / "home", tmp_path / "tools"
+    installed = home / ".local/share/session-manager-plugin" / match[1] / "bin/session-manager-plugin"
+    installed.parent.mkdir(parents=True)
+    tools.mkdir()
+    for name, body in (
+        ("session-manager-plugin", f"echo {match[1]}"),
+        ("uname", '[ "$1" = -s ] && echo Linux || echo x86_64'),
+        ("curl", "exit 1"),
+        ("sha256sum", "exit 1"),
+        ("dpkg-deb", "exit 1"),
+    ):
+        stand_in = installed if name == "session-manager-plugin" else tools / name
+        stand_in.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        stand_in.chmod(0o755)
+    shell = "set -e\n" + "\n".join([*verification.phases["install"]["commands"][1:], "command -v session-manager-plugin"])
+    environ = {"HOME": str(home), "PATH": f"{tools}:/usr/bin:/bin"}
+    ran = subprocess.run(["/bin/sh", "-c", shell], env=environ, cwd=REPO, capture_output=True, text=True, check=False)
+    assert ran.returncode == 0, ran.stderr
+    assert ran.stdout.splitlines()[-1] == str(home / ".local/bin/session-manager-plugin")
 
 
 def test_the_post_build_phase_copies_what_the_script_left(verification: Verification, tmp_path: Path) -> None:
@@ -534,10 +575,12 @@ def hosts_test() -> dict[str, Any]:
 
 
 def hosts_waits_minutes(ready_timeout_minutes: int) -> float:
-    """The hosts test's three waits, as the test itself bounds them, in minutes: `busy` asked again,
-    the wait for `ready`, `ready_timeout_minutes` and its grace, and the wait for the host's absence."""
+    """The hosts test's waits, as the test itself bounds them, in minutes: `busy` asked again, the
+    wait for `ready`, `ready_timeout_minutes` and its grace, the connection to the host, and the wait
+    for the host's absence."""
     hosts = hosts_test()
-    seconds = hosts["BUSY_SECONDS"] + ready_timeout_minutes * 60 + hosts["READY_GRACE_SECONDS"] + hosts["GONE_SECONDS"]
+    ready = ready_timeout_minutes * 60 + hosts["READY_GRACE_SECONDS"]
+    seconds = hosts["BUSY_SECONDS"] + ready + hosts["CONNECT_SECONDS"] + hosts["GONE_SECONDS"]
     return seconds / 60
 
 
@@ -548,12 +591,16 @@ def test_the_step_s_timeout_covers_the_wait_for_the_session_s_instance_and_the_h
     # test's three waits and its final removal, and the stop of each session: a longer wait is a
     # longer timeout, by twice as much, and beside the waits there are hours for the rest.
     example = config.load({"RHI_CONFIG": "example"})
-    # The test's waits: two minutes of busy, ready_timeout_minutes and two more, and five minutes.
-    assert hosts_waits_minutes(example.hosts.ready_timeout_minutes) == 2 + example.hosts.ready_timeout_minutes + 2 + 5
-    waits = 2 * example.check_wait_minutes + hosts_waits_minutes(example.hosts.ready_timeout_minutes)
+    # The test's waits: two minutes of busy, ready_timeout_minutes and two more, the connection's
+    # two minutes, and five minutes.
+    ready_timeout = example.hosts.ready_timeout_minutes
+    assert hosts_waits_minutes(ready_timeout) == 2 + ready_timeout + 2 + 2 + 5
+    waits = 2 * example.check_wait_minutes + hosts_waits_minutes(ready_timeout)
     beside_the_waits = verification.project["TimeoutInMinutes"] - waits
-    # The old timeout, of the sessions' waits alone, and the hosts test's three waits on top of it.
+    # The old timeout, of the sessions' waits alone, and the hosts test's waits on top of it.
     assert beside_the_waits == 180
+    # The timeout of the step before the connection, with the hosts test's three waits, and two minutes more.
+    assert verification.project["TimeoutInMinutes"] == 180 + 2 * example.check_wait_minutes + (2 + ready_timeout + 2 + 5) + 2
     longer = build(app_module, tmp_path / "longer", lambda data: data.update(check_wait_minutes=180))
     assert longer.project["TimeoutInMinutes"] == verification.project["TimeoutInMinutes"] + 2 * (
         180 - example.check_wait_minutes

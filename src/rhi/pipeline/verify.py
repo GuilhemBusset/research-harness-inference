@@ -46,21 +46,27 @@ the mark again.
 **The hosts test.** In the run on the mock pool, the smoke test `host-lifecycle` launches one small
 host for the configuration's `lifetime_min_minutes`, waits for it to read `ready`, removes it and
 waits until it is no longer listed (`tests/smoke/deployed/test_hosts.py`; agent hosts design,
-section 8.2). A launch refused because launches are closed, the class is at its cap or AWS had no
-capacity leaves its reason in the file `RHI_VERIFY_HOSTS_REASON_FILE` names, and the test is
-skipped. The post-build phase copies that file, when there is one, to the object
-`verification/<execution ID>/hosts-not-run`, from any build, as it copies `gpu-not-run`, and the
-reporter gives the verification's success the description of that reason (`rhi_reporter.status`)
-when the mark was written since the run of the action that succeeded started. The step never opens
-launches and never changes the cap: its role is unchanged.
+section 8.2). Between `ready` and the removal it connects to the host as a student does, with
+`rhi host ssh` through the proxy, which starts the plugin without the build's AWS credentials, and
+calls the mock pool from the host with the host's key. For that, the install phase runs
+`setup/install-session-manager-plugin.sh`, which puts the plugin, at its pinned version, in
+`~/.local/bin`, and puts that folder first on the `PATH` the build phase's commands inherit; the
+build image's OpenSSH client is used as it is. A launch refused because launches are closed, the
+class is at its cap or AWS had no capacity leaves its reason in the file
+`RHI_VERIFY_HOSTS_REASON_FILE` names, and the test is skipped. The post-build phase copies that
+file, when there is one, to the object `verification/<execution ID>/hosts-not-run`, from any build,
+as it copies `gpu-not-run`, and the reporter gives the verification's success the description of
+that reason (`rhi_reporter.status`) when the mark was written since the run of the action that
+succeeded started. The step never opens launches and never changes the cap: its role is unchanged.
 
 **How long the step runs.** Its timeout is `timeout`: `TIMEOUT`, which covers the set-up, the
 decision and two runs of the tests, `check_wait_minutes` more for each pool of `BOOKED_POOLS`, the
-longest the script waits for the instance of each session, and the hosts test's three waits
+longest the script waits for the instance of each session, and the hosts test's waits
 (`hosts_wait_minutes`): two minutes of `busy`, `ready_timeout_minutes` and two minutes more for
-`ready`, and five minutes for the host's absence. So the build is not cut before the waits are over,
-the tests have run, the hosts test's final removal is made and the sessions are stopped. A wait that
-would take the timeout beyond CodeBuild's limit for one build is refused at synthesis.
+`ready`, the connection's two minutes, and five minutes for the host's absence. So the build is not
+cut before the waits are over, the tests have run, the hosts test's final removal is made and the
+sessions are stopped. A wait that would take the timeout beyond CodeBuild's limit for one build is
+refused at synthesis.
 
 **The action is named `ACTION`.** The reporter maps an action of that name to the context
 `verify/<stage>`, so the step's name is its contract: `tests/policy/test_pipeline.py` lists it.
@@ -248,23 +254,33 @@ POOL_STATE_ITEMS = ["dynamodb:GetItem", "dynamodb:PutItem"]
 # CodePipeline's variable for the ID of the execution an action runs in.
 EXECUTION_ID = "#{codepipeline.PipelineExecutionId}"
 
-INSTALL_COMMANDS = [f"python3 -m pip install uv=={UV_VERSION}"]
+# uv, then the Session Manager plugin for the hosts test's connection, in `~/.local/bin`, a folder
+# put first on the `PATH` of the build's shell, so that the tests' commands find the plugin.
+PLUGIN_SCRIPT = "setup/install-session-manager-plugin.sh"
+INSTALL_COMMANDS = [
+    f"python3 -m pip install uv=={UV_VERSION}",
+    'export PATH="$HOME/.local/bin:$PATH"',
+    f"bash {PLUGIN_SCRIPT}",
+]
 COMMANDS = ["uv sync --locked", f"uv run --locked python {DECISION}", f"uv run --locked python {SCRIPT}"]
 # The longest the step runs beside its waits for the instances of the sessions it booked: the
 # set-up, the decision, and the smoke tests on the mock pool and on the coursework pool, each with
 # the workspace's lag.
 TIMEOUT = cdk.Duration.hours(3)
 # The hosts test's waits (`tests/smoke/deployed/test_hosts.py`): `busy` asked again for at most two
-# minutes, the wait for `ready` for `ready_timeout_minutes` and two minutes more, and the wait for
-# the host's absence for at most five minutes.
+# minutes, the wait for `ready` for `ready_timeout_minutes` and two minutes more, the connection to
+# the host for at most two minutes, and the wait for the host's absence for at most five minutes.
 HOSTS_BUSY_MINUTES = 2
 HOSTS_READY_GRACE_MINUTES = 2
+HOSTS_CONNECT_MINUTES = 2
 HOSTS_GONE_MINUTES = 5
 
 
 def hosts_wait_minutes(ready_timeout_minutes: int) -> int:
     """The longest the hosts test waits, in minutes, for a configuration's `ready_timeout_minutes`."""
-    return HOSTS_BUSY_MINUTES + ready_timeout_minutes + HOSTS_READY_GRACE_MINUTES + HOSTS_GONE_MINUTES
+    return (
+        HOSTS_BUSY_MINUTES + ready_timeout_minutes + HOSTS_READY_GRACE_MINUTES + HOSTS_CONNECT_MINUTES + HOSTS_GONE_MINUTES
+    )
 
 
 def timeout(check_wait_minutes: int, ready_timeout_minutes: int | None = None) -> cdk.Duration:

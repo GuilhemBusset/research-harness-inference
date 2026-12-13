@@ -9,8 +9,19 @@ as a student's `rhi host up` and `rhi host rm` would:
 2. `GET /hosts/<name>` every `POLL_SECONDS` until the host reads `ready`, for at most the
    configuration's `ready_timeout_minutes` and `READY_GRACE_SECONDS` more: the sweeper ends a host
    that is not ready by then. A host that reads `ending`, or is gone, before `ready` fails the test.
-3. `POST /hosts/<name>/rm` with its launch ID.
-4. `GET /hosts` every `POLL_SECONDS` until no row is the host, by its name or by its launch ID, for
+3. The connection, as a student makes it (section 8.2): the CLI, `python -m rhi_cli` through the
+   interpreter that runs the tests, in a home of its own, a temporary folder as `HOME` and another
+   as `XDG_CONFIG_HOME` where the CLI's store holds the endpoint and the canary's key in its file
+   (a build has no keychain), runs `rhi host ssh <name> -- <command>`, which makes the key pair and
+   the known-hosts entry as on a laptop and connects through the proxy (`rhi_cli.proxy`), which
+   starts the plugin without any `AWS_` variable of the build's. The command, `remote_command`,
+   sends one request for the mock pool to the endpoint's `/v1/messages` with the host's inference
+   key, which `rhi token` prints on the host, and prints the HTTP status alone. The connection
+   passes when `ssh` exits 0 and the status printed is 200, within `CONNECT_SECONDS`; anything
+   else fails the test with one line of `connect`'s own, which holds nothing the child printed but
+   the status. What `ssh` and the proxy print goes to the test's own pipes, never to the log.
+4. `POST /hosts/<name>/rm` with its launch ID.
+5. `GET /hosts` every `POLL_SECONDS` until no row is the host, by its name or by its launch ID, for
    at most `GONE_SECONDS`; a row with no name or no launch ID shows nothing and fails the test:
    the sweeper deletes an `ending` row once EC2 reports its instance shutting down, and that is the
    bound of the sweeper's own alarm.
@@ -25,7 +36,8 @@ script fails a skip of this test that left no such reason (`scripts/pipeline/ver
 other answer fails the test, `host_limit` among them, which says that an earlier run left hosts.
 
 The test never opens launches and never changes the cap: it calls no route of the instructor's.
-The verification step gives, beside the variables of `../conftest.py` and `conftest.py`:
+The verification step gives, beside the variables of `../conftest.py` and `conftest.py`, and a
+`PATH` on which `session-manager-plugin` and the build's OpenSSH client are found:
 
 | Variable | Holds |
 | --- | --- |
@@ -36,17 +48,27 @@ The verification step gives, beside the variables of `../conftest.py` and `conft
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import secrets
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
 import time
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 
+import rhi_cli
+from rhi_cli import store
 from rhi_common.host_causes import HostCause
 
 HOSTS_REASON_FILE_VARIABLE = "RHI_VERIFY_HOSTS_REASON_FILE"
@@ -61,7 +83,22 @@ POLL_SECONDS = 3.0
 BUSY_SECONDS = 120.0
 READY_GRACE_SECONDS = 120.0
 GONE_SECONDS = 300.0
+# The bound of the connection's child process, and of the call it makes from the host.
+CONNECT_SECONDS = 120.0
+CALL_SECONDS = 60
 MINUTE_SECONDS = 60
+# The pool the call from the host is for, and what it asks.
+MOCK_POOL = "mock"
+PROMPT = "Say hello."
+# The folder that holds the package `rhi_cli`, which the child imports wherever it runs.
+CLIENT = Path(rhi_cli.__file__).resolve().parents[1]
+# The lines a connection that does not pass fails the test with: nothing the child printed but
+# the status, and only when it is one.
+CONNECT_EXITED = "the connection to the host failed: rhi host ssh exited {}"
+CALL_ANSWERED = "the call from the host answered {}, not 200"
+NO_STATUS = "no status"
+CONNECT_OUTLIVED = "the connection to the host outlived two minutes"
+_STATUS = re.compile(r"[0-9]{3}", re.ASCII)
 # The causes of a refused launch that say the test did not run, each with the reason it leaves.
 REASONS: dict[str, str] = {
     HostCause.HOSTS_CLOSED: "hosts-closed",
@@ -237,8 +274,123 @@ def remove_at_last(api: Api, *, name: str, launch_id: str) -> None:
     assert answer.status_code == 200 or cause_of(answer) == HostCause.NOT_FOUND, _refused("the final removal", answer)
 
 
-def lifecycle(api: Api, settings: Settings, *, name: str, launch_id: str) -> None:
-    """The four steps, then the final removal whatever became of them. A launch refused for a cause
+def remote_command(endpoint: str) -> str:
+    """The one shell line run on the host: one request for the mock pool to the endpoint's
+    `/v1/messages`, with the key `rhi token` prints there, which the shell of the host reads, so
+    it is in no word given to `ssh`; it prints the HTTP status alone, and asks nothing again."""
+    body = {"model": MOCK_POOL, "max_tokens": 16, "messages": [{"role": "user", "content": PROMPT}]}
+    words = [
+        "curl",
+        "--silent",
+        "--output",
+        "/dev/null",
+        "--write-out",
+        "%{http_code}",
+        "--max-time",
+        str(CALL_SECONDS),
+        "--header",
+        "content-type: application/json",
+        "--data",
+        json.dumps(body, separators=(",", ":")),
+    ]
+    quoted = " ".join(shlex.quote(word) for word in words)
+    return f'{quoted} --header "Authorization: Bearer $(rhi token)" {shlex.quote(endpoint + "/v1/messages")}'
+
+
+def run_bounded(argv: Sequence[str], env: Mapping[str, str], seconds: float) -> subprocess.CompletedProcess[str]:
+    """Runs `argv` in `env`, reading /dev/null, its two streams into pipes of its own, in a session
+    of its own, so that no terminal is its; what it ran with its exit status and what it printed.
+    One that outlives `seconds` is killed with every process of its group, `ssh` and the proxy
+    among them, and raises `subprocess.TimeoutExpired`, without what it printed."""
+    out, err, timed_out = "", "", False
+    with subprocess.Popen(
+        list(argv),
+        env=dict(env),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        start_new_session=True,
+    ) as process:
+        try:
+            out, err = process.communicate(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    # Leaving the block closed the pipes and waited for the child: a process of the group that
+    # escaped the kill and holds a pipe does not hold the test.
+    if timed_out:
+        raise subprocess.TimeoutExpired(list(argv), seconds)
+    return subprocess.CompletedProcess(list(argv), process.returncode, out, err)
+
+
+@dataclass(frozen=True)
+class Connection:
+    """What the connection is made with: the endpoint the smoke tests are given, the canary's key,
+    the build's environment, and `run`, which runs a child process within a bound (`run_bounded`)."""
+
+    endpoint: str
+    key: str
+    environ: Mapping[str, str] = field(repr=False)
+    run: Callable[[Sequence[str], Mapping[str, str], float], subprocess.CompletedProcess[str]] = run_bounded
+
+
+@contextmanager
+def _config_home(folder: Path) -> Generator[None]:
+    """`XDG_CONFIG_HOME` is `folder` in this process while the block runs, as it was after."""
+    before = os.environ.get("XDG_CONFIG_HOME")
+    os.environ["XDG_CONFIG_HOME"] = str(folder)
+    try:
+        yield
+    finally:
+        if before is None:
+            del os.environ["XDG_CONFIG_HOME"]
+        else:
+            os.environ["XDG_CONFIG_HOME"] = before
+
+
+def child_environment(environ: Mapping[str, str], home: Path, config_home: Path) -> dict[str, str]:
+    """The build's environment as the child sees it: its own `HOME` and `XDG_CONFIG_HOME`, no other
+    folder of the XDG's, and the folder of `rhi_cli` first on `PYTHONPATH`. The rest, `PATH` and
+    the build's AWS credentials among it, is the build's: the proxy keeps the latter from the plugin."""
+    env = {name: value for name, value in environ.items() if not name.startswith("XDG_")}
+    path = [str(CLIENT), *filter(None, [environ.get("PYTHONPATH")])]
+    return env | {"HOME": str(home), "XDG_CONFIG_HOME": str(config_home), "PYTHONPATH": os.pathsep.join(path)}
+
+
+def connect(connection: Connection, *, name: str) -> None:
+    """Connects to the host `name` with `rhi host ssh`, in a home of its own, and runs
+    `remote_command` there. A child that exits other than 0, a status other than 200 and a child
+    that outlives `CONNECT_SECONDS` each fail the test with its own line."""
+    with tempfile.TemporaryDirectory(prefix="rhi-verify-home-") as folder:
+        home = Path(folder)
+        config_home = home / "config"
+        with _config_home(config_home):
+            store.save_config(store.Config(endpoint=connection.endpoint))
+            store.save_key_file(connection.key)
+        argv = [sys.executable, "-m", "rhi_cli", "host", "ssh", name, "--", remote_command(connection.endpoint)]
+        env = child_environment(connection.environ, home, config_home)
+        try:
+            ran = connection.run(argv, env, CONNECT_SECONDS)
+        except subprocess.TimeoutExpired:
+            ran = None
+    # Failed outside the handler, so that nothing of the child is chained to the failure.
+    if ran is None:
+        raise pytest.fail.Exception(CONNECT_OUTLIVED, pytrace=False)
+    if ran.returncode != 0:
+        raise pytest.fail.Exception(CONNECT_EXITED.format(ran.returncode), pytrace=False)
+    status = (ran.stdout or "").strip()
+    if status != "200":
+        answered = status if _STATUS.fullmatch(status) else NO_STATUS
+        raise pytest.fail.Exception(CALL_ANSWERED.format(answered), pytrace=False)
+
+
+def lifecycle(api: Api, settings: Settings, *, name: str, launch_id: str, connection: Connection) -> None:
+    """The five steps, then the final removal whatever became of them. A launch refused for a cause
     of `REASONS` leaves its reason in the settings' file, and skips the test."""
     try:
         try:
@@ -248,6 +400,7 @@ def lifecycle(api: Api, settings: Settings, *, name: str, launch_id: str) -> Non
             settings.reason_file.write_text(not_run.reason + "\n", encoding="utf-8")
             raise pytest.skip.Exception(f"the hosts test did not run: {not_run.reason}") from None
         wait_until_ready(api, name=name, launch_id=launch_id, ready_timeout_minutes=settings.ready_timeout_minutes)
+        connect(connection, name=name)
         remove(api, name=name, launch_id=launch_id)
         wait_until_gone(api, name=name, launch_id=launch_id)
     finally:
@@ -255,7 +408,8 @@ def lifecycle(api: Api, settings: Settings, *, name: str, launch_id: str) -> Non
 
 
 @pytest.mark.smoke_id("host-lifecycle")
-def test_a_small_host_is_launched_ready_removed_and_gone(stack: Any) -> None:
+def test_a_small_host_is_launched_ready_connected_to_removed_and_gone(stack: Any) -> None:
     settings = settings_of(os.environ)
     name, launch_id = f"verify-{secrets.token_hex(4)}", secrets.token_hex(16)
-    lifecycle(Api(stack.request), settings, name=name, launch_id=launch_id)
+    connection = Connection(endpoint=stack.endpoint, key=stack.key, environ=dict(os.environ))
+    lifecycle(Api(stack.request), settings, name=name, launch_id=launch_id, connection=connection)

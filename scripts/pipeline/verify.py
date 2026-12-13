@@ -111,8 +111,9 @@ retry of the stage keeps the execution's ID, so it takes the mark only of the ru
 (`rhi_reporter.handler`).
 
 **The hosts test.** The test `host-lifecycle`, of `MOCK_POOL_ONLY`, launches one small host through
-the hosts API, sees it ready, removes it and sees it gone (`tests/smoke/deployed/test_hosts.py`,
-agent hosts design, section 8.2). It is run once per verification, in the run on the mock pool,
+the hosts API, sees it ready, connects to it with `rhi host ssh` and calls the mock pool from it with
+the host's key, removes it and sees it gone (`tests/smoke/deployed/test_hosts.py`, agent hosts
+design, section 8.2). It is run once per verification, in the run on the mock pool,
 inside the session the script books: a run that names a pool leaves it out, and the run on the
 unbooked mock pool keeps only its own test. The tests read the file `RHI_VERIFY_HOSTS_REASON_FILE`
 names and the two settings of the configuration the step gives, from the environment every run is
