@@ -12,7 +12,7 @@
 A second region helps with one problem, and the paper keeps it apart from the other one:
 
 - **A capacity shortfall.** A's gateway, its tables and its scaler work, and A has too few GPUs. A second region helps only if its hosts are **launched, in service on the intended release, allowed by the residency policy and reachable from the students' request path by the deadline**. Offered capacity, a placement score or a reservation does not count. One healthy host in A and eleven eligible in B make the twelve of #969 only when **both fleets serve one class concurrently** (alternative 4). A whole-session switch to B gives eleven (section 8, S1).
-- **A region outage.** A's gateway or its control plane is lost. Overflow behind A's gateway then serves **nothing**, because the remote fleet is reached through the gateway that failed (S5a). Only a second deployment, prepared in advance and selected before the session, keeps a class on the endpoint (alternative 3, S5b). It needs its own gateway, a copy of the keys, its own session record and its own scaler.
+- **A region outage.** A's gateway or its control plane is lost. Overflow behind A's gateway then serves **nothing**, because the remote fleet is reached through the gateway that failed (S5a). Only a second deployment, prepared in advance and selected before the session, keeps a class on the endpoint (alternative 3, S5b). It needs its own gateway, a copy of the keys, its own session record and its own scaler. It is safe only when A's record is known to hold no session for the class. If A is lost with the class booked there, nothing can stop A's scaler from acting on that record when A returns, so B is not booked and the class uses personal subscriptions (S5c).
 
 In both cases the baseline stays the one of [ADR 0003](../adr/0003-sessions-only-and-usage-logged.md): when the endpoint cannot serve, students use their own subscriptions to hosted models.
 
@@ -32,7 +32,7 @@ In both cases the baseline stays the one of [ADR 0003](../adr/0003-sessions-only
 | --- | --- | --- |
 | Endpoint name and edge (DNS, public ALB, WAF) | A's, as today | Must be served from outside A. The DNS record is global and can be repointed without A `[R18]`. The edge (load balancer, certificate, WAF) must already exist in the serving region |
 | Authentication: keys table, 60-second cache | A's | A copy of the keys in the serving region, readable without A |
-| Session record and its single writer | A's pool-state table | The serving region's own record; A's stale record must not come back to life (section 6) |
+| Session record and its single writer | A's pool-state table | The serving region's own record. B is booked only when A's record is known to hold no session for the class (the switch precondition, section 6) |
 | Scaler: desired capacity, cap, drain | A's scaler, which also allocates the remote share of the session | The serving region's own scaler. A remote fleet that depended on A must stop by itself (fail closed) |
 | Fleet: GPUs behind an internal ALB | A's hosts, plus B's behind B's internal ALB over private routing | The serving region's hosts behind its own internal ALB |
 | Per-student concurrency lease, affinity cookie | A's usage table, written by A's gateway | The serving region's usage table |
@@ -43,7 +43,7 @@ In both cases the baseline stays the one of [ADR 0003](../adr/0003-sessions-only
 | --- | --- | --- |
 | 1. Diversified single region | Partly: more sizes, zones and reservations in A | No |
 | 2. Relocate the whole deployment between courses | For the next course, if the new region has the capacity | No, within a course |
-| 3. Select one of two prepared regional deployments before a session | Yes, as a whole-session switch | Yes, if B is ready before the session |
+| 3. Select one of two prepared regional deployments before a session | Yes, as a whole-session switch | Yes, if B is ready and A's record holds no session for the class |
 | 4. One gateway, overflow to a second region's private GPU fleet | Yes, concurrently | No: the remote fleet needs A's gateway |
 
 ## 3. Four capacity words
@@ -110,10 +110,10 @@ The request path of the accepted design is harness → public ALB → gateway (F
 
 - **What it is:** two full deployments, A and B, each with its own edge, gateway, tables, scaler and pool. One of them serves each session. The operator chooses before the session (or before the deadline, as in S1b) and points the endpoint's name at it. This is a **whole-session switch**: at any moment, one region serves the class.
 - **Request path:** harness → endpoint name (repointed) → B's public ALB → B's gateway → B's internal ALB → B's engines. Nothing crosses regions on the request path.
-- **Control path:** admin CLI → B's session record → B's scaler → B's group. A's session is stopped first while A can be reached (section 6). Keys are issued in A and copied to B (section 6).
-- **What it buys:** **[Obs]** in the rehearsal, eleven hosts at the deadline against one (S1b), and eleven when A is lost before the session (S5b). It does not reach twelve: a switch uses one region's hosts.
+- **Control path:** admin CLI → B's session record → B's scaler → B's group. B is booked only after the switch precondition of section 6 holds: A's record holds no session for the class, and A's group is reconciled. Keys are issued in A and copied to B (section 6).
+- **What it buys:** **[Obs]** in the rehearsal, eleven hosts at the deadline against one (S1b), and eleven when A is lost before the class was booked there (S5b). Nothing when A is lost with the class booked (S5c). It does not reach twelve: a switch uses one region's hosts.
 - **What it costs:** **[Est]** a second idle platform, about $150 a month at the design's estimate (section 11.2), or parked between sessions. It also needs its own quota, its own certificate and a release published to B on every deployment.
-- **New failure modes:** two session records that may both be active (conflicting writers). Keys that cannot be revoked while A is lost. A release in B that lags A's. A DNS change that caches clients on the old address for the record's lifetime **[Est]**.
+- **New failure modes:** two session records that may both be active (conflicting writers), which the switch precondition rules out at the price of S5c: an outage of A during a booked class is not covered. Keys that cannot be revoked while A is lost. A release in B that lags A's. A DNS change that caches clients on the old address for the record's lifetime **[Est]**.
 - **Shortfall or outage:** both, as a whole-session switch.
 
 ### 5.4 Alternative 4: one gateway, overflow to a second region's private GPU fleet
@@ -123,7 +123,7 @@ The request path of the accepted design is harness → public ALB → gateway (F
 - **Control path:** admin CLI → A's session record → A's scaler, which writes A's desired capacity and, through a session lease, B's. B's local scaler applies the lease to B's group and fails closed when the lease is not renewed.
 - **What it buys:** **[Obs]** in the rehearsal, twelve at the deadline: the one in A and eleven in B (S1c). It is the only alternative that adds hosts to a class that already runs in A.
 - **What it costs:** **[Est]** a small idle footprint in B (section 7.8) and transfer between regions, about $0.90 per session in the rehearsal (section 7.9). It needs a quota in B.
-- **New failure modes:** a remote fleet that serves nothing when A's gateway or peering fails, and that keeps running and billing until its lease expires (S5a). Late launches in A above the combined cap when A's outstanding demand is not cancelled (S4b). A release in B that differs from A's (S3). Peering cannot carry security-group references across regions, so B's engines must admit A's private address range rather than one security group `[R11]`, a change to the invariant "only the internal ALB reaches port 8000" (section 6.5).
+- **New failure modes:** a remote fleet that serves nothing when A's gateway or peering fails, and that keeps running and billing until its lease expires (S5a). Late launches in A above the combined cap when A's outstanding demand is not cancelled, or when B is allotted slots before A's group is reconciled (S4b, section 6). A release in B that differs from A's (S3). The one hop that crosses regions is A's gateway to B's internal ALB. Peering cannot carry security-group references across regions `[R11]`, so B's internal ALB must admit A's gateway by address range rather than by its security group, a change to the invariant "only the gateway reaches the internal ALB" (section 6.5, section 7.1). B's engines keep admitting B's internal ALB's security group alone.
 - **Shortfall or outage:** shortfall only.
 
 **Whole-session switch versus concurrent use.** Alternatives 2 and 3 switch: a course or a session runs in one region. They keep every authority in one region at a time, and cannot add one region's hosts to another's. Alternative 4 is concurrent: it can add them, at the price of a cross-region authority for the cap, the session and placement (section 6). The rehearsal's S1 shows the difference on the same hosts: 11 under a switch, 12 concurrent.
@@ -142,7 +142,7 @@ One writer per act is the design's rule (section 5.1). For each concern, the tab
 | Concern | Overflow | Partition | Failback | Drain |
 | --- | --- | --- | --- | --- |
 | Session (start, end, number) | A's pool-state record, written by the admin CLI. B holds only a lease: the end time and B's allotment, renewed by A's scaler every run | A's record. B keeps its last lease until it expires (15 minutes in the rehearsal), then sets B to zero | A's record | A's record. B's lease carries the end, so B drains at the end even if A cannot be reached |
-| Fleet limits and the combined cap | A's scaler alone. It allots a share to B only after it **lowers A's desired capacity** to what A has in service or starting, which **cancels A's outstanding requests**. A's and B's desired capacity together never exceed the session's number. B's group maximum and B's quota are backstops | A's scaler counts B's last allotment as running until B's lease and its drain have passed, so it never re-allots it. B launches nothing new without a fresh lease | A's scaler raises A by n only after B's allotment is lowered by n and B reports those hosts gone. **Drain first, then raise**, so the overlap stays within the one instance of slack the cap allows. The rehearsal recommends no failback during a class (S4a) | A's scaler lowers both. B's scaler terminates B's hosts by the lease's end plus `drain_seconds` and its margin |
+| Fleet limits and the combined cap | A's scaler alone, in two steps on separate runs. First it **lowers A's desired capacity** to what A has in service or starting, which **cancels A's outstanding requests**. The cancelled slots are then **uncertain**: a launch already under way may still arrive, and what the group does with an instance still starting when desired capacity falls is unsettled (system design, section 5.1, spike S7). Second, it releases slots to B only once A's group is **reconciled**: no launch activity in progress at two consecutive runs, and every A instance counted whatever its state (pending, starting, in service, draining). B's lease is then at most the session's number less A's counted instances. An A instance that arrived after the lowering keeps its slot until it is gone. B's group maximum and B's quota are backstops | A's scaler counts B's last allotment as running until B's lease and its drain have passed, so it never re-allots it. B launches nothing new without a fresh lease | A's scaler raises A by n only after B's allotment is lowered by n and B reports those hosts gone. **Drain first, then raise**, so the overlap stays within the one instance of slack the cap allows. The rehearsal recommends no failback during a class (S4a) | A's scaler lowers both. B's scaler terminates B's hosts by the lease's end plus `drain_seconds` and its margin |
 | Student keys and revocation | A's issuer writes and A's gateway reads. B sees no key: its engines are reached only from A's gateway | Unchanged. Revocation acts within 60 seconds | Unchanged | Unchanged |
 | Per-student concurrency | A's usage table, written by A's gateway, for requests to both regions | Unchanged: requests to B fail, and their leases expire | Unchanged | Unchanged |
 | Affinity | A's gateway places a student in a region at their first request and keeps the region on the usage record, beside the per-pool cookie of section 5.5. Within B, B's internal ALB's cookie keeps the instance | A's gateway marks B's pool not ready when B's target health cannot be read (section 5.3), and places students anew in A, or answers `capacity_unavailable`. A stream cut on B ends with `engine_error` | A student moves at most once, at their next request after B's allotment drops. Their transcript is computed once on the new instance | Section 5.1, unchanged |
@@ -152,19 +152,22 @@ One writer per act is the design's rule (section 5.1). For each concern, the tab
 
 | Concern | Switch | Partition, or A lost | Failback | Drain |
 | --- | --- | --- | --- | --- |
-| Session | The serving region's record only. The operator **stops A's session first**, then starts B's. The selection is one fact, which region the endpoint's name points at, written by the operator alone | B's record. A's record, if still active, is stale: when A returns, ending it is the first step, before A's scaler can relaunch A's fleet | Only between sessions: end B's session, repoint, then book in A | Each region drains its own fleet (section 5.1) |
-| Fleet limits | Each region's scaler for its own group. The combined cap holds because only one region has a session | Each region's own cap. A's lost scaler leaves A's group as it was, so the owner empties it by hand (section 5.1) | As the switch | As the switch |
+| Session | The serving region's record only, behind the **switch precondition**: B is booked only when A's record is known to hold no session booked or active for the class, either because the operator ended it with a write to A's table that succeeded, or because A's record was read to hold none before A was lost. The selection is one fact, which region the endpoint's name points at, written by the operator alone | B's record, only if the precondition held. If A is lost while its record holds the class's session, **B is not booked**: A's scaler runs every minute on its own and would ask for the session's number as soon as A returns, whatever the endpoint points at, and nothing outside A can end that record. The class uses personal subscriptions (S5c) | Only between sessions, in this order: B's session ends and B's fleet drains; A's record is confirmed empty and A's group at zero; the endpoint is repointed to A; the next session is booked in A | Each region drains its own fleet (section 5.1) |
+| Fleet limits | Each region's scaler for its own group. The combined cap holds because B is booked only after A's group is reconciled (no launch in progress, its remaining instances counted), and for at most the session's number less those instances | Each region's own cap. A's lost scaler leaves A's group as it was, so the owner empties it by hand (section 5.1) | As the switch, from B back to A | As the switch |
 | Student keys and revocation | Issued in A only. B's gateway reads a replica `[R16]`. One writer by rule: the issuer and the admin CLI of A | B reads its replica. **No key can be issued or revoked until A returns**, unless the owner promotes B's issuer (decision 5) | A again | — |
 | Per-student concurrency, affinity | The serving region's usage table. The other region's table is not read | B's | A's | — |
 | Usage | Each region logs what it served. Export and erasure (section 6.6) must cover both | B's | Both regions' records until they expire | — |
 
-**Who cancels outstanding primary demand.** In alternative 4, A's scaler cancels it, in the same run that first allots instances to B. It lowers A's desired capacity to A's in-service and starting hosts, then writes B's lease. If it does not, the requests AWS fills later arrive above the cap (S4b: 23 hosts against a cap of 13, $56 more for hosts nobody needs). In alternative 3 the operator cancels it, by stopping A's session before booking B's (S1b). The pool-state record's conditional write (section 5.6) refuses a second active session on the same table, but not across two regions' tables. So the order of the two acts is the safeguard, and the tabletop checks it (section 12).
+**Who cancels outstanding primary demand.** In alternative 4, A's scaler cancels it, by lowering A's desired capacity to A's in-service and starting hosts. It writes B's lease on a later run, once A's group is reconciled, for at most the session's number less A's counted instances: lowering desired capacity does not by itself prove that the launches already under way have stopped. If it never cancels, the requests AWS fills later arrive above the cap (S4b: 23 hosts against a cap of 13, $6.78 more even when the over-cap alarm brings them down at once). If it allots B in the same run as the lowering, a launch already under way in A can arrive beside B's eleven and exceed the cap. In alternative 3 the operator cancels it, by ending A's session, and books B only once the switch precondition holds (S1b). The pool-state record's conditional write (section 5.6) refuses a second active session on the same table, but not across two regions' tables. So the order of the acts and the reconciliation between them are the safeguard, and the tabletop checks them (section 12).
 
 ## 7. What a second region would need
 
 ### 7.1 Private routing
 
-- **[Obs]** Inter-region VPC peering needs non-overlapping CIDR blocks, is not transitive, and cannot reference a peer's security group across regions: rules name the peer's CIDR `[R11]`. The engines' port 8000 would admit A's private subnets' range, not only A's internal ALB. The invariant of section 6.5 and its test under `tests/policy/` would have to be restated (a protected path).
+- **[Obs]** Inter-region VPC peering needs non-overlapping CIDR blocks, is not transitive, and cannot reference a peer's security group across regions: rules name the peer's CIDR `[R11]`.
+- **Which hop crosses.** Under alternative 4 the request goes from A's gateway tasks, over the peering, to B's internal ALB. The hop from B's internal ALB to B's engines stays inside B. So the rule that changes is the one on **B's internal ALB**: it must admit A's gateway by address range. B's engines keep the rule of section 6.5 unchanged, port 8000 admitted from B's internal ALB's security group only, a reference within one VPC as an ALB's security groups are meant to be used `[R20]`.
+- **[Obs]** In A, the gateway's tasks share the private subnets with the GPU instances, Grafana and the agent hosts' seats (system design, section 6.5; [agent hosts](agent-hosts.md), section 6.5). A rule on B's internal ALB that admitted A's private subnets' range would let a student's seat reach B's internal ALB, which the seat invariant forbids ("no group admits a range that covers the private subnets").
+- **[Est]** So alternative 4 would give A's gateway tasks subnets of their own, whose range covers no seat and no instance, and B's internal ALB would admit that range alone. The invariant "only the gateway reaches the internal ALB" becomes, for B, "only addresses of A's gateway subnets reach B's internal ALB", and its test under `tests/policy/` would be restated (a protected path). The four-route allow-list and the pool's bearer secret stay the controls behind it (section 4.1).
 - **[Est]** Transit Gateway inter-region peering would allow the same with an attachment charge per hour and per GB processed `[R12]`, without changing the security-group limit. For one pair of VPCs, peering is the simpler.
 - Alternative 3 needs no private routing between regions. Alternatives 1 and 2 need none.
 
@@ -184,7 +187,8 @@ One writer per act is the design's rule (section 5.1). For each concern, the tab
 
 - **[Obs]** GPU vCPU quotas are per region, 0 in a new account, and adjustable. How long an increase takes is not documented `[E6]` `[R17]`. B's quota must leave room for one instance more than B's maximum, as A's does (section 5.4).
 - **[Obs]** An On-Demand Capacity Reservation is for one zone and one type, is charged at the On-Demand rate from creation to cancellation, and may fail to be created for lack of capacity `[E32]` `[R9]`. A future-dated reservation is requested 5 to 120 days ahead, for at least 32 vCPUs, with a 14-day commitment for the G family `[E32]`. Capacity Blocks exist for no G type `[E32]` `[R10]`.
-- **[Est]** A future-dated reservation of one `g7e.2xlarge` for a 2-hour class therefore commits about 14 × 24 × $3.36 ≈ $1,129. That is a cost for a course that must not start short, not for a shortfall seen on the day. An immediate reservation, created on class day only if the capacity is there, costs the host-hours it holds, and its idle slots are billed (S3: two idle slots in a zone the group did not span).
+- **[Est]** A `g7e.2xlarge` has 8 vCPUs `[E5]`, so the smallest future-dated reservation of that type is four instances (32 vCPUs). Over its 14-day commitment it costs 4 × 14 × 24 × $3.36 = **$4,515.84**, whether one class or none uses it. That is about $1,129 per reserved host, but the minimum purchase is the four. It is a cost for a course that must not start short, not for a shortfall seen on the day.
+- **[Obs]** An immediate reservation has no commitment, and the 32-vCPU minimum is stated for future-dated requests only `[E32]`. **[Est]** Created on class day, only if the capacity is there, it costs the slot-hours it holds, and a slot no instance uses is billed all the same. An open reservation is used by an instance that matches its zone and type; Auto Scaling picks each launch's zone without regard to it unless the group is told to use reservations first `[E32]`. In S3 the group places one host in the reservation's zone and the others in B's two other zones, so two of the three slots stay idle and are billed.
 
 ### 7.5 Deployment and rollback
 
@@ -195,7 +199,7 @@ One writer per act is the design's rule (section 5.1). For each concern, the tab
 ### 7.6 Monitoring
 
 - **[Obs]** Prometheus, the alarms and the Grafana dashboards are in A. The alarm on instances running with nothing in service, and the alarm on a scaler that has not run, are what catch hidden spend (sections 5.1 and 7.3; [`../architecture/observability-and-guardrails.md`](../architecture/observability-and-guardrails.md)).
-- **[Est]** B needs both alarms locally, so that B's spend is seen when A is lost. The fleet dashboard needs the four capacity words of section 3 per region, because the class's `ready` hides a shortfall. AWS Budgets alerts are account-wide and cover both regions.
+- **[Est]** B needs both alarms locally, so that B's spend is seen when A is lost. Under alternative 4, A's scaler also needs an alarm on the instances launched in both regions together above the combined cap, which fires within a run of the scaler (S4b). The fleet dashboard needs the four capacity words of section 3 per region, because the class's `ready` hides a shortfall. AWS Budgets alerts are account-wide and cover both regions.
 
 ### 7.7 Latency
 
@@ -233,14 +237,15 @@ Every number in this table is recomputed by `tests/unit/test_regional_coursework
 | | Scenario | Alternative, mode | Offered | Reserved | Launched | Serving at 60 | Short | Peak (cap 13) | Cost |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | S1a | Observed shortage, A only | 1, single region | 1 | 0 | 1 | 1 | 11 | 1 | $10.70 |
-| S1b | Observed shortage, switch to B | 3, whole session | 12 | 0 | 12 | 11 | 1 | 12 | $107.89 |
+| S1b | Observed shortage, switch to B | 3, whole session | 12 | 0 | 12 | 11 | 1 | 12 | $107.78 |
 | S1c | Observed shortage, overflow to B | 4, concurrent | 12 | 0 | 12 | **12** | 0 | 12 | $116.93 |
 | S2 | No secondary capacity | 4, concurrent | 1 | 0 | 1 | 1 | 11 | 1 | $11.52 |
 | S3 | Late or incompatible secondary | 4, concurrent | 14 | 3 | 14 | 7 | 5 | 12 | $111.82 |
 | S4a | A recovers during streams, its demand cancelled | 4, concurrent | 23 | 0 | 12 | 12 | 0 | 12 | $116.93 |
-| S4b | A recovers, its demand left outstanding | 4, concurrent | 23 | 0 | 23 | 12 | 0 | **23, over** | $172.99 |
+| S4b | A recovers, its demand left outstanding | 4, concurrent | 23 | 0 | 23 | 12 | 0 | **23, over** | $123.71 |
 | S5a | A's gateway and control plane lost at minute 40 | 4, concurrent | 12 | 0 | 12 | **0** | 12 | 12 | $39.85 |
-| S5b | A lost before the session, prepared B selected | 3, whole session | 11 | 0 | 11 | 11 | 1 | 11 | $115.40 |
+| S5b | A lost before the class was booked there, prepared B selected | 3, whole session | 11 | 0 | 11 | 11 | 1 | 11 | $115.40 |
+| S5c | A lost at minute 40 with the class booked there, B not booked | 3, whole session | 1 | 0 | 1 | **0** | 12 | 1 | $11.52 |
 
 **How a host is judged** at the deadline, in this order: outside the residency policy; on another release; unreachable (its path does not start at the gateway students use, or crosses a component that failed by the deadline, or, under a single-region mode, it is in another region); late (not in service by the deadline); stopped before the deadline. Otherwise it serves. **How cost is counted:**
 
@@ -257,14 +262,14 @@ Every number in this table is recomputed by `tests/unit/test_regional_coursework
 
 **S1b, switch to a prepared B at minute 20.**
 
-- **Operator:** stop A's session (its one host drains by minute 31), book B's, repoint the endpoint.
+- **Operator:** at minute 18, end A's session (its one host drains by minute 29). At minute 20, with A's group reconciled (no launch in progress, its one host counted), book eleven in B and repoint the endpoint.
 - **Students:** eleven instances at the deadline, one host short.
-- **Return:** B's session ends and drains. The next session is booked in A.
-- A's host is billed for 31 minutes and serves no one.
+- **Return:** B's session ends and drains. A's record is confirmed empty, the endpoint is repointed to A between sessions, and the next session is booked in A.
+- A's host is billed for 29 minutes and serves no one.
 
 **S1c, overflow to B.**
 
-- **Operator:** allot eleven to B. A's scaler cancels A's eleven outstanding requests in the same run.
+- **Operator:** allot eleven to B. At minute 18 A's scaler lowers A to its one host, cancelling eleven outstanding requests. At minute 20, A's group reconciled, it writes B's lease for eleven: the session's twelve less A's one counted instance.
 - **Students:** twelve instances. Students placed on B see one round trip more per request.
 - **Return:** no failback during the class. Both fleets drain at the end.
 - This is the only case in which one host in A and eleven in B make the twelve. The test shows that the same hosts under a whole-session switch or a single region give at most eleven.
@@ -281,7 +286,7 @@ Every number in this table is recomputed by `tests/unit/test_regional_coursework
 - three in B run the old release `r0`, because B's copy lagged;
 - two in B are in service at minute 75;
 - two in C are outside the example policy;
-- of the reservation's three slots, one holds a serving host and two are idle, in a zone the group did not span.
+- of the reservation's three slots, one holds a serving host and two are idle: the group placed one host in the reservation's zone and the others in B's two other zones (section 7.4).
 
 - **Operator:** stop the old-release and C hosts at once. Let the late two join.
 - **Students:** seven instances at the deadline and nine from minute 75. The rest use their own subscriptions until then.
@@ -294,9 +299,11 @@ Every number in this table is recomputed by `tests/unit/test_regional_coursework
 - **Students:** streams on B finish where they run. No one is moved during the class.
 - **Return:** both fleets drain at the end. The next session asks in A first.
 
-**S4b, the same with A's demand never cancelled.** This is the defect the rehearsal exists to catch. Eleven late A hosts arrive at minute 100. The fleet reaches 23 against a cap of 13 and costs $56.06 more for hosts that serve students who were already served.
+**S4b, the same with A's demand never cancelled.** This is the defect the rehearsal exists to catch. Eleven late A hosts launch at minute 100, and the fleet reaches 23 against a cap of 13.
 
-- **Return:** lower A to its one instance at once. The eleven drain, billed to their end.
+- **Operator:** the over-cap alarm (section 7.6) fires at minute 100, and the operator lowers A to its one instance at once.
+- **Students:** no change. The eleven never come in service.
+- **Return:** the eleven are gone one drain later, by minute 111, billed from launch to then: $6.78 more than S4a. Left until the session's end, they would run to minute 191 and cost $56.06 more. The scaler's cancellation is fixed before the next session.
 
 **S5a, A's gateway and control plane lost at minute 40, with overflow.**
 
@@ -305,11 +312,18 @@ Every number in this table is recomputed by `tests/unit/test_regional_coursework
 - **Return:** when A returns, end its session before anything else, then check that both groups are at zero.
 - B's eleven hosts are running and in service, and unreachable. They bill until B's lease expires and they drain, at minute 66. A's host, with no scaler, runs until the owner empties the group.
 
-**S5b, A lost before the session, prepared B selected.**
+**S5b, A lost at minute −30, before the class was booked there, prepared B selected.**
 
-- **Operator:** book the session in B and repoint the endpoint before the class. B's gateway reads keys from its replica.
+- **Operator:** the switch precondition holds: A's record was read to hold no session for the class before A was lost. Book the session in B and repoint the endpoint before the class. B's gateway reads keys from its replica.
 - **Students:** eleven instances. Keys work, but none can be issued or revoked until A returns.
-- **Return:** after the class, with A back, end A's stale session, repoint to A, then let B's session end.
+- **Return:** the endpoint stays on B until B's session ends and its fleet has drained, at minute 191. With A back, confirm that A's record holds no session and A's group is at zero. Then repoint the endpoint to A, between sessions, and book the next session in A.
+
+**S5c, A lost at minute 40 with the class booked there.**
+
+- **Operator:** the switch precondition fails. A's record holds the class's active session, and nothing outside A can end it. A's scaler would ask for twelve as soon as A returns, beside anything B ran. So B is not booked. Tell the class to use their own subscriptions.
+- **Students:** no endpoint.
+- **Return:** when A returns, end A's session and see A's group at zero before a session is booked in either region.
+- A's host, with no scaler, runs until the owner empties the group. The release copy to B is the cost of having prepared B.
 
 **What the rehearsal answers.**
 
@@ -319,7 +333,8 @@ Every number in this table is recomputed by `tests/unit/test_regional_coursework
   - a fleet that serves nothing when A's gateway goes (S5a);
   - late launches over the cap (S4b);
   - a lagging release (S3);
-  - two session writers and frozen revocation under a switch (S1b, S5b).
+  - two session writers under a switch, ruled out by the switch precondition, which leaves an outage during a booked class uncovered (S5c);
+  - frozen revocation while A is lost (S5b).
 
 ## 9. Recommendation
 
@@ -333,8 +348,8 @@ Every number in this table is recomputed by `tests/unit/test_regional_coursework
 Build no second region now. The reasons:
 
 - The observations are one reading of a proxy. They show B's signal for twelve hosts only when all three sizes are accepted. The cost of being wrong is a class on personal subscriptions, which is the accepted baseline (ADR 0003).
-- Alternative 4 is the only one that turns one healthy host into twelve. It adds a cross-region authority for the cap, the session and placement. It weakens the network invariant of section 6.5. It helps no outage, and it touches the pipeline and the bootstrap policies.
-- Alternative 3 survives an outage, but doubles the idle platform, freezes revocation while A is lost, and still gives only one region's hosts.
+- Alternative 4 is the only one that turns one healthy host into twelve. It adds a cross-region authority for the cap, the session and placement, with a reconciliation step before any slot moves to B. It restates the network invariant of section 6.5 for B's internal ALB, which must admit A's gateway by address range, and it moves A's gateway tasks to subnets of their own. It helps no outage, and it touches the pipeline and the bootstrap policies.
+- Alternative 3 survives an outage only when the class was not yet booked in A, doubles the idle platform, freezes revocation while A is lost, and still gives only one region's hosts.
 
 **The next step, if the shortfall persists:** relocate between courses (alternative 2) to the candidate with the better record. It keeps one region and A4 as written. It needs no new authority, and it costs a setup rather than a standing platform.
 
@@ -359,7 +374,7 @@ All open. Each has a recommendation, which stands until the owner decides otherw
 4. **Relocation between courses:** whether to measure the candidates (validation step V1) during this course, so that the next course's region can be chosen on more than one reading.
 5. **Under alternative 3 only:** who may issue and revoke keys while A is lost. Recommended: no one, with revocation frozen, until A returns. The alternative is a promotion of B's issuer by the owner, with the owner's own credentials.
 6. **Under alternative 4 only:**
-   - whether to accept a CIDR rule in place of the security-group rule on the engines' port (section 7.1);
+   - whether to admit A's gateway to B's internal ALB by an address range, with the gateway's tasks moved to subnets of their own (section 7.1);
    - whether to forbid failback during a class (recommended, S4a);
    - and the lease length after which B fails closed (15 minutes in the rehearsal).
 7. **The budget for the validation plan** (section 11), written to the configuration, never to the repository.
@@ -397,7 +412,8 @@ This replay is the owner's (`needs human:owner-decision`). It walks three cases 
 | --- | --- | --- | --- |
 | 0 | Admin CLI → A's session record | Book twelve in A | One record, one writer |
 | 15 | Owner | Create a reservation of three in B | Its end is written down: 191 |
-| 20 | A's scaler | Lower A's desired capacity to its one host, which cancels eleven outstanding requests. Then write B's lease for eleven | A's desired plus B's allotment ≤ 12. No A request left to fill late |
+| 18 | A's scaler | Lower A's desired capacity to its one host, which cancels eleven outstanding requests. The eleven slots are uncertain: nothing goes to B yet | No lease written to B in the run that lowers A |
+| 19–20 | A's scaler | Reconcile A: no launch activity in progress at two consecutive runs, and every A instance counted, whatever its state. Then write B's lease for the session's twelve less A's counted instances: eleven | A's counted instances plus B's lease ≤ 12. An A instance that arrived after 18 keeps its slot until it is gone |
 | 32–35 | B's scaler, A's gateway | B's hosts come in service. The release check excludes the three on `r0` | Excluded hosts get no student |
 | 45 | B's scaler | Terminate the three `r0` hosts, and the two in C | Gone by 45. Not drained past the deadline |
 | 60 | Operator | Class starts on seven. Students beyond them use their own subscriptions | `ready` is not "full": read the four words |
@@ -415,16 +431,17 @@ This replay is the owner's (`needs human:owner-decision`). It walks three cases 
 | 180 | A's scaler | Session end: both fleets drain together | No failback during the class, so no make-before-break overlap |
 | 191 | Both scalers | Every host gone | Nothing running after 191 |
 
-### 12.3 Loss of the primary (S5a and S5b)
+### 12.3 Loss of the primary (S5a, S5b and S5c)
 
 | Minute | Writer | Step | Check |
 | --- | --- | --- | --- |
 | 40 (S5a) | — | A's gateway and control plane lost. B's eleven are unreachable | Nothing serves. Tell the class to use their own subscriptions |
 | 55 (S5a) | B's scaler | B's lease expired: B sets itself to zero | B's fail-closed step needs nothing from A |
 | 66 (S5a) | B's scaler | B's hosts gone | Nothing in B after 66 |
-| Before 0 (S5b) | Operator | A lost before the session: book in B, repoint the endpoint. Keys read from B's replica, no revocation possible | One active session, B's. A's record may still read active: it is stale |
-| On A's return | Owner, then A's admin CLI | **End A's session first**, then empty A's group by hand if its scaler did not run, then repoint to A after B's session has ended | Two active session records must never both have a scaler and a fleet. A's group at zero |
-| 191 (S5b) | B's scaler | B's hosts gone | Nothing in B after 191 |
+| −30 (S5b) | Operator | A lost. Its record was read to hold no session for the class: the switch precondition holds. Book in B, repoint the endpoint. Keys read from B's replica, no revocation possible | One session, B's. A's scaler, when A returns, finds no session and asks for nothing |
+| 40 (S5c) | Operator | A lost with the class's session active in its record: the precondition fails. B is not booked. The class uses its own subscriptions | Nothing outside A can end A's record, so no second session is started beside it |
+| 191 (S5b) | B's scaler | B's session ended at 180. B's hosts gone. The endpoint still points at B | Nothing in B after 191. No request reaches A while B serves |
+| On A's return | Owner, then A's admin CLI | S5c: **end A's session first**. Both: empty A's group by hand if its scaler did not run, and see it at zero. S5b only, between sessions: repoint the endpoint to A and book the next session there | A's record and A's group are reconciled before the endpoint points at A. Two session records never both have a scaler and a fleet |
 
 **The record.** The owner fills this in after the replay. The agents leave it blank.
 
@@ -456,3 +473,4 @@ Repository sources were read for this paper on 2026-12-13. AWS pages were confir
 - `[R17]` EC2 instance quotas: https://docs.aws.amazon.com/ec2/latest/instancetypes/ec2-instance-quotas.html
 - `[R18]` Route 53 DNS failover: https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/dns-failover.html
 - `[R19]` Copying an AMI: https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/CopyingAMIs.html
+- `[R20]` Security groups of an Application Load Balancer, and the targets' rule that admits the load balancer's group: https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-update-security-groups.html

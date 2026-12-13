@@ -12,6 +12,10 @@
 #                      drain), in service from `ready_min` (absent: never), serving `release`,
 #                      reached through `path` (its first element is the gateway students use),
 #                      and, with `reservation`, running inside that capacity reservation.
+# A region's hosts are released to another region only once the first region's group is reconciled:
+# its outstanding requests cancelled, no launch in progress, every instance it still has counted
+# (regional-coursework-fallback.md, section 6). The timelines below start the second region's
+# launches at that moment.
 # `front` is the region whose gateway the students' endpoint points at. `mode` is
 # "single-region", "whole-session-switch" (only the front region's hosts serve) or "concurrent"
 # (hosts of several regions serve behind the front gateway).
@@ -112,7 +116,7 @@ failed = []
 reservations = []
 transfers = [{ label = "release copy to B (weights 31 GB, image 10 GB)", gb = 41.0 }]
 hosts = [
-  { id = "a-in-service", region = "A", count = 1, state = "launched", launched_min = 0, ready_min = 10, stop_min = 31, release = "r1", path = ["gateway-A"] },
+  { id = "a-in-service", region = "A", count = 1, state = "launched", launched_min = 0, ready_min = 10, stop_min = 29, release = "r1", path = ["gateway-A"] },
   { id = "a-waiting", region = "A", count = 11, state = "asked" },
   { id = "b-in-service", region = "B", count = 11, state = "launched", launched_min = 20, ready_min = 35, release = "r1", path = ["gateway-B"] },
   { id = "b-waiting", region = "B", count = 1, state = "asked" },
@@ -126,11 +130,11 @@ shortfall = 1
 meets_demand = false
 peak_launched = 12
 within_cap = true
-total_cost_usd = 107.892
+total_cost_usd = 107.780
 excluded = { residency = 0, release = 0, unreachable = 1, late = 0, stopped = 0 }
-operator_decision = "At minute 20 stop A's session, then start B's and repoint the endpoint to B."
+operator_decision = "At minute 18 end A's session; at minute 20, A's group reconciled (no launch in progress, its one host draining), book eleven in B and repoint the endpoint to B."
 student_experience = "Eleven instances at the deadline; one host short of the class."
-return_path = "Next session is booked in A again; B's session ends and drains at its end."
+return_path = "B's session ends and drains; A's record is confirmed empty; the endpoint is repointed to A between sessions."
 
 [[scenarios]]
 id = "shortage-overflow-to-b"
@@ -160,7 +164,7 @@ peak_launched = 12
 within_cap = true
 total_cost_usd = 116.932
 excluded = { residency = 0, release = 0, unreachable = 0, late = 0, stopped = 0 }
-operator_decision = "Allocate eleven of the session's twelve to B; A's scaler cancels A's eleven outstanding requests."
+operator_decision = "At minute 18 A's scaler lowers A to its one host; at minute 20, A's group reconciled, it releases eleven slots to B's lease."
 student_experience = "Twelve instances; students placed on B see one inter-region round trip more per request."
 return_path = "No failback during the class; both fleets drain at the session's end."
 
@@ -204,8 +208,9 @@ alternative = "overflow-one-gateway"
 mode = "concurrent"
 front = "A"
 failed = []
-# Three slots reserved in one zone of B; the group spans that zone with one host only, so two slots
-# stay idle and are charged.
+# Three slots reserved in one zone of B. Auto Scaling picks each launch's zone without regard to an
+# open reservation unless told to use reservations first; in this timeline it places one host in the
+# reservation's zone and the others in B's two other zones, so two slots stay idle and are charged.
 reservations = [{ id = "res-b", region = "B", count = 3, start_min = 15, end_min = 191 }]
 transfers = [
   { label = "release copy to B (weights 31 GB, image 10 GB)", gb = 41.0 },
@@ -284,7 +289,9 @@ transfers = [
 hosts = [
   { id = "a-in-service", region = "A", count = 1, state = "launched", launched_min = 0, ready_min = 10, release = "r1", path = ["gateway-A"] },
   { id = "b-overflow", region = "B", count = 11, state = "launched", launched_min = 20, ready_min = 35, release = "r1", path = ["gateway-A", "peering-A-B"] },
-  { id = "a-late-fill", region = "A", count = 11, state = "launched", launched_min = 100, ready_min = 112, release = "r1", path = ["gateway-A"] },
+  # The over-cap alarm fires at minute 100 and the operator lowers A at once: the eleven never come
+  # in service and are gone one drain later.
+  { id = "a-late-fill", region = "A", count = 11, state = "launched", launched_min = 100, stop_min = 111, release = "r1", path = ["gateway-A"] },
 ]
 [scenarios.expected]
 offered = 23
@@ -295,11 +302,11 @@ shortfall = 0
 meets_demand = true
 peak_launched = 23
 within_cap = false
-total_cost_usd = 172.988
+total_cost_usd = 123.708
 excluded = { residency = 0, release = 0, unreachable = 0, late = 11, stopped = 0 }
-operator_decision = "The defect this rehearsal exists to catch: A's eleven requests were never cancelled."
-student_experience = "None better: eleven more instances serve students who were already served."
-return_path = "Lower A to its one instance at once; the late eleven drain and are billed to their end."
+operator_decision = "The defect this rehearsal exists to catch: A's eleven requests were never cancelled. At minute 100 the over-cap alarm fires and the operator lowers A to its one instance."
+student_experience = "No change: the eleven late hosts never come in service and serve no one."
+return_path = "A's late eleven are gone by minute 111, billed from launch to then; the scaler's cancellation is fixed before the next session."
 
 # --- S5. Loss of the primary's gateway and control plane ----------------------------------------
 
@@ -342,7 +349,9 @@ situation = "primary-control-plane-lost"
 alternative = "select-prepared-region"
 mode = "whole-session-switch"
 front = "B"
-failed = [{ component = "gateway-A", at_min = 0 }, { component = "control-A", at_min = 0 }]
+# A is lost at minute -30, before anyone booked the class in A: A's record holds no session, which
+# is the switch's precondition.
+failed = [{ component = "gateway-A", at_min = -30 }, { component = "control-A", at_min = -30 }]
 reservations = []
 transfers = [{ label = "release copy to B (weights 31 GB, image 10 GB)", gb = 41.0 }]
 hosts = [
@@ -360,6 +369,36 @@ peak_launched = 11
 within_cap = true
 total_cost_usd = 115.396
 excluded = { residency = 0, release = 0, unreachable = 0, late = 0, stopped = 0 }
-operator_decision = "Before the class, book the session in B and repoint the endpoint to B; keys are read from B's copy."
+operator_decision = "A's record was read empty for the class before A was lost: book the session in B and repoint the endpoint to B; keys are read from B's copy."
 student_experience = "Eleven instances; keys work, but no key can be revoked or issued until A returns."
-return_path = "After the class, with A back: end A's stale session, repoint to A, then let B's session end."
+return_path = "The endpoint stays on B until B's session ends and drains at minute 191; with A back, its record is confirmed empty and its group at zero; the endpoint is repointed to A between sessions."
+
+[[scenarios]]
+id = "primary-lost-session-booked"
+situation = "primary-control-plane-lost"
+alternative = "select-prepared-region"
+mode = "whole-session-switch"
+front = "A"
+# A is lost at minute 40 with the class's session active in A's record. Nothing can end that record
+# while A is lost, and A's scaler would act on it when A returns, so B is not booked.
+failed = [{ component = "gateway-A", at_min = 40 }, { component = "control-A", at_min = 40 }]
+reservations = []
+transfers = [{ label = "release copy to B (weights 31 GB, image 10 GB)", gb = 41.0 }]
+hosts = [
+  { id = "a-in-service", region = "A", count = 1, state = "launched", launched_min = 0, ready_min = 10, release = "r1", path = ["gateway-A"] },
+  { id = "a-waiting", region = "A", count = 11, state = "asked" },
+]
+[scenarios.expected]
+offered = 1
+reserved = 0
+launched = 1
+serving_at_deadline = 0
+shortfall = 12
+meets_demand = false
+peak_launched = 1
+within_cap = true
+total_cost_usd = 11.516
+excluded = { residency = 0, release = 0, unreachable = 1, late = 0, stopped = 0 }
+operator_decision = "B is not booked: A's active session cannot be ended while A is lost. Tell the class to use their own subscriptions."
+student_experience = "No endpoint: every student on their own subscription for the class."
+return_path = "When A returns, end A's session and see A's group at zero before a session is booked in either region."
