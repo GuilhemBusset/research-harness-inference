@@ -27,7 +27,7 @@ HOSTS = "Rhi-Hosts"
 # The logical ID of the sweeper's function, the construct `Sweeper` and its child `Function`: the
 # admin CLI finds the function by it, in the hosts stack.
 FUNCTION_LOGICAL_ID = "SweeperFunction15FDF226"
-PSEUDO = {"AWS::Partition": "P", "AWS::Region": "R", "AWS::AccountId": "A"}
+PSEUDO = {"AWS::Partition": "P", "AWS::Region": "R", "AWS::AccountId": "A", "AWS::StackId": "<stack ID>"}
 HERE = "arn:P:{service}:R:A"
 VARIABLES = {
     "RHI_HOSTS_TABLE",
@@ -36,6 +36,7 @@ VARIABLES = {
     "RHI_HOST_SEATS",
     "RHI_HOSTS_SETTINGS",
     "RHI_REMOTE_WRITE_URL",
+    "RHI_HOSTS_STACK",
 }
 READS = {"dynamodb:BatchGetItem", "dynamodb:ConditionCheckItem", "dynamodb:GetItem", "dynamodb:Query", "dynamodb:Scan"}
 WRITES = {"dynamodb:BatchWriteItem", "dynamodb:DeleteItem", "dynamodb:PutItem", "dynamodb:UpdateItem"}
@@ -135,10 +136,10 @@ def test_one_rule_invokes_it_every_minute_with_no_retry(unparked: Stage) -> None
     assert target["RetryPolicy"]["MaximumRetryAttempts"] == 0
 
 
-def test_the_environment_is_the_six_variables_the_sweeper_reads(unparked: Stage) -> None:
+def test_the_environment_is_the_seven_variables_the_sweeper_reads(unparked: Stage) -> None:
     hosts_stack, access = unparked.stage.hosts, unparked.stage.access
     variables = unparked.templates[HOSTS]["Resources"][FUNCTION_LOGICAL_ID]["Properties"]["Environment"]["Variables"]
-    assert set(variables) == VARIABLES
+    assert set(variables) == VARIABLES and len(variables) == 7
     # The settings are a literal string, which reads back to the configuration's.
     assert isinstance(variables["RHI_HOSTS_SETTINGS"], str)
     configured = config.load({"RHI_CONFIG": "example"}).hosts
@@ -156,6 +157,8 @@ def test_the_environment_is_the_six_variables_the_sweeper_reads(unparked: Stage)
         "RHI_KEYS_TABLE": f"<Rhi-Access/{unparked.logical_id(access.tables.keys)}>",
         "RHI_HOST_ISSUER_FUNCTION": f"<{HOSTS}/{unparked.logical_id(hosts_stack.issuer.function)}>",
         "RHI_REMOTE_WRITE_URL": f"<Rhi-Observability/{workspace}.PrometheusEndpoint>api/v1/remote_write",
+        # The hosts stack's own ID, by which the cleanup of the image reads the stack's status.
+        "RHI_HOSTS_STACK": "<stack ID>",
     }
 
 
@@ -188,29 +191,68 @@ def test_the_role_holds_section_8_4_s_row_and_nothing_else(unparked: Stage) -> N
     keys = HERE.format(service="dynamodb") + f":table/<Rhi-Access/{unparked.logical_id(access.tables.keys)}>"
     workspace = unparked.logical_id(unparked.stage.observability.prometheus.workspace)
     issuer = f"<{HOSTS}/{unparked.logical_id(unparked.stage.hosts.issuer.function)}.Arn>"
+    images, snapshots = "arn:P:ec2:R::image/*", "arn:P:ec2:R::snapshot/*"
     assert granted == {
         instances: {"ec2:TerminateInstances"},
-        "*": {"ec2:DescribeInstances", "ec2:DescribeNetworkInterfaces", "cloudwatch:PutMetricData"},
+        "*": {
+            "ec2:DescribeInstances",
+            "ec2:DescribeNetworkInterfaces",
+            "cloudwatch:PutMetricData",
+            "ec2:DescribeLaunchTemplateVersions",
+            "ec2:DescribeImages",
+        },
         f"<{HOSTS}/{unparked.logical_id(unparked.stage.hosts.tables.hosts)}.Arn>": READS | WRITES,
         keys: READS,
         issuer: {"lambda:InvokeFunction"},
         f"<{HOSTS}/{unparked.logical_id(sweeper.log_group)}.Arn>": {"logs:CreateLogStream", "logs:PutLogEvents"},
         HERE.format(service="aps") + f":workspace/<Rhi-Observability/{workspace}.WorkspaceId>": {"aps:RemoteWrite"},
+        # The cleanup of the hosts' image: the hosts stack alone, the images and their snapshots.
+        "<stack ID>": {"cloudformation:DescribeStacks"},
+        images: {"ec2:DeregisterImage"},
+        snapshots: {"ec2:DeleteSnapshot"},
     }
-    # Terminating requires the tag rhi-host, publishing the namespace rhi/hosts, and no other
+    # Terminating requires the tag rhi-host, publishing the namespace rhi/hosts, deregistering an
+    # image the tag Ec2ImageBuilderArn naming the hosts' recipe, deleting a snapshot Image Builder's
+    # tag, the two descriptions of the cleanup a request in the stack's region, and no other
     # statement has a condition.
     (terminate,) = [s for s in statements if "ec2:TerminateInstances" in as_list(s["Action"])]
     assert terminate["Condition"] == {"Null": {"aws:ResourceTag/rhi-host": "false"}}
     (publish,) = [s for s in statements if "cloudwatch:PutMetricData" in as_list(s["Action"])]
     assert as_list(publish["Action"]) == ["cloudwatch:PutMetricData"]
     assert publish["Condition"] == {"StringEquals": {"cloudwatch:namespace": "rhi/hosts"}}
-    assert [s for s in statements if "Condition" in s and s not in (terminate, publish)] == []
+    (deregister,) = [s for s in statements if "ec2:DeregisterImage" in as_list(s["Action"])]
+    assert as_list(deregister["Action"]) == ["ec2:DeregisterImage"]
+    assert [unparked.text(r) for r in as_list(deregister["Resource"])] == [images]
+    ((operator, condition),) = deregister["Condition"].items()
+    ((key, value),) = condition.items()
+    assert (operator, key, unparked.text(value)) == (
+        "StringLike",
+        "aws:ResourceTag/Ec2ImageBuilderArn",
+        HERE.format(service="imagebuilder") + ":image/rhi-hosts-image*",
+    )
+    (delete,) = [s for s in statements if "ec2:DeleteSnapshot" in as_list(s["Action"])]
+    assert as_list(delete["Action"]) == ["ec2:DeleteSnapshot"]
+    assert [unparked.text(r) for r in as_list(delete["Resource"])] == [snapshots]
+    assert delete["Condition"] == {"StringEquals": {"aws:ResourceTag/CreatedBy": "EC2 Image Builder"}}
+    (describe,) = [s for s in statements if "ec2:DescribeImages" in as_list(s["Action"])]
+    assert sorted(as_list(describe["Action"])) == ["ec2:DescribeImages", "ec2:DescribeLaunchTemplateVersions"]
+    assert describe["Condition"] == {"StringEquals": {"aws:RequestedRegion": {"Ref": "AWS::Region"}}}
+    (stack_read,) = [s for s in statements if "cloudformation:DescribeStacks" in as_list(s["Action"])]
+    assert [unparked.text(r) for r in as_list(stack_read["Resource"])] == ["<stack ID>"]
+    assert as_list(stack_read["Action"]) == ["cloudformation:DescribeStacks"] and "Condition" not in stack_read
+    conditioned = (terminate, publish, deregister, delete, describe)
+    assert [s for s in statements if "Condition" in s and s not in conditioned] == []
     actions = set().union(*granted.values())
     assert {a for a in actions if a.startswith("ec2:")} == {
         "ec2:TerminateInstances",
         "ec2:DescribeInstances",
         "ec2:DescribeNetworkInterfaces",
+        "ec2:DescribeLaunchTemplateVersions",
+        "ec2:DescribeImages",
+        "ec2:DeregisterImage",
+        "ec2:DeleteSnapshot",
     }
+    assert {a for a in actions if a.startswith("cloudformation:")} == {"cloudformation:DescribeStacks"}
     assert not {"ec2:RunInstances", "ssm:SendCommand", "ssm:StartSession"} & actions
     assert not WRITES & granted[keys]
     (invoke,) = [s for s in statements if "lambda:InvokeFunction" in as_list(s["Action"])]

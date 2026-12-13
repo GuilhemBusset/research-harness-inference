@@ -31,7 +31,20 @@ under its logical ID (`log_group`).
 - writing to its own log group, and `aps:RemoteWrite` on the metrics workspace alone;
 - `cloudwatch:PutMetricData` on every resource, the only way AWS grants it, under the condition that
   the namespace is `rhi/hosts` and no other, as the scaler's role holds it (`rhi.pools.scaler`): a
-  completed run publishes the three numbers the hosts' alarms read (`rhi_hosts.cloudwatch`).
+  completed run publishes the three numbers the hosts' alarms read (`rhi_hosts.cloudwatch`);
+- for the cleanup of the hosts' image (`rhi_hosts.images`), four grants:
+  - `cloudformation:DescribeStacks` on the hosts stack alone, by its own ID;
+  - `ec2:DescribeLaunchTemplateVersions` and `ec2:DescribeImages` on every resource, the only way
+    EC2 grants them, for a request made in the stack's region alone (`aws:RequestedRegion`), as
+    `rhi.hosts.image_roles` conditions its descriptions;
+  - `ec2:DeregisterImage` on the images of the stack's region, whose ARNs hold no account, under
+    the condition that the image carries the tag `Ec2ImageBuilderArn` with a value that names an
+    image of the hosts' recipe: Image Builder's image ARN in the stack's account and region, up to
+    the recipe's name (`NAME` of `rhi.hosts.image`), then anything;
+  - `ec2:DeleteSnapshot` on the snapshots of the stack's region, under the condition that the
+    snapshot carries Image Builder's tag `CreatedBy` with the value `EC2 Image Builder`, as the
+    image's execution role holds it: EC2 asks for it of whoever deletes an image's snapshots with
+    the image.
 
 It may not launch, open a session, send a command, or write the keys table. The keys table and the
 workspace are another stack's, read through their outputs (`rhi.hosts.stack`); each statement names
@@ -43,7 +56,8 @@ them by an ARN built here, in the stack's account and region, around the name or
 - `RHI_HOST_ISSUER_FUNCTION`: the host issuer's function's name;
 - `RHI_HOST_SEATS`: each seat's number and its security group's ID (`seats_text`);
 - `RHI_HOSTS_SETTINGS`: the configuration's `hosts` settings, a literal string (`settings_text`);
-- `RHI_REMOTE_WRITE_URL`: the workspace's remote-write address, joined as the scaler's is.
+- `RHI_REMOTE_WRITE_URL`: the workspace's remote-write address, joined as the scaler's is;
+- `RHI_HOSTS_STACK`: the hosts stack's own ID, whose status the image's cleanup reads.
 
 The two texts of the seats and the settings are made here, once, by `seats_text` and
 `settings_text`: the hosts API is given the very same.
@@ -65,12 +79,16 @@ from constructs import Construct
 from rhi import packaging
 from rhi.access.issuer import READ_ACTIONS, WRITE_ACTIONS
 from rhi.hosts.connect import HOST_TAG
+from rhi.hosts.image import NAME as RECIPE
+from rhi.hosts.image_roles import CREATED_BY, IMAGE_BUILDER
 from rhi.hosts.issuer import REMOTE_WRITE_URL_VARIABLE
 from rhi.observability import prometheus
 from rhi.pools.scaler import REMOTE_WRITE_PATH
 from rhi_common.host_settings import settings_table
 from rhi_hosts import handler as api_handler
 from rhi_hosts.cloudwatch import NAMESPACE as METRICS_NAMESPACE
+from rhi_hosts.images import TAG as IMAGE_TAG
+from rhi_hosts.sweeper import HOSTS_STACK_VARIABLE
 
 if TYPE_CHECKING:
     from aws_cdk import aws_dynamodb as dynamodb
@@ -100,6 +118,12 @@ INVOKE = ("lambda:InvokeFunction",)
 LOG_ACTIONS = ("logs:CreateLogStream", "logs:PutLogEvents")
 # Granted on every resource only, and narrowed by its condition to the sweeper's namespace.
 PUBLISH_ACTIONS = ("cloudwatch:PutMetricData",)
+# The cleanup of the hosts' image: the stack's status, the template's latest version and the AMIs,
+# the last two granted on every resource only, and the removal of an AMI with its snapshots.
+STACK_READ = ("cloudformation:DescribeStacks",)
+IMAGE_DESCRIBE = ("ec2:DescribeLaunchTemplateVersions", "ec2:DescribeImages")
+DEREGISTER = ("ec2:DeregisterImage",)
+DELETE_SNAPSHOT = ("ec2:DeleteSnapshot",)
 
 
 def log_group(scope: Construct) -> logs.LogGroup:
@@ -141,6 +165,10 @@ def statements(
     workspace_arn = stack.format_arn(
         service="aps", resource="workspace", resource_name=workspace.workspace.attr_workspace_id
     )
+    # The ARN of an image and of a snapshot holds no account.
+    images = f"arn:{stack.partition}:ec2:{stack.region}::image/*"
+    snapshots = f"arn:{stack.partition}:ec2:{stack.region}::snapshot/*"
+    of_the_recipe = f"arn:{stack.partition}:imagebuilder:{stack.region}:{stack.account}:image/{RECIPE}*"
     return [
         # The tag exists, whatever its value: only a host carries it.
         iam.PolicyStatement(
@@ -158,6 +186,23 @@ def statements(
             actions=list(PUBLISH_ACTIONS),
             resources=["*"],
             conditions={"StringEquals": {"cloudwatch:namespace": METRICS_NAMESPACE}},
+        ),
+        # The cleanup of the hosts' image.
+        iam.PolicyStatement(actions=list(STACK_READ), resources=[stack.stack_id]),
+        iam.PolicyStatement(
+            actions=list(IMAGE_DESCRIBE),
+            resources=["*"],
+            conditions={"StringEquals": {"aws:RequestedRegion": stack.region}},
+        ),
+        iam.PolicyStatement(
+            actions=list(DEREGISTER),
+            resources=[images],
+            conditions={"StringLike": {f"aws:ResourceTag/{IMAGE_TAG}": of_the_recipe}},
+        ),
+        iam.PolicyStatement(
+            actions=list(DELETE_SNAPSHOT),
+            resources=[snapshots],
+            conditions={"StringEquals": {f"aws:ResourceTag/{CREATED_BY}": IMAGE_BUILDER}},
         ),
     ]
 
@@ -218,6 +263,7 @@ class Sweeper(Construct):
                 REMOTE_WRITE_URL_VARIABLE: cdk.Fn.join(
                     "", [workspace.workspace.attr_prometheus_endpoint, REMOTE_WRITE_PATH]
                 ),
+                HOSTS_STACK_VARIABLE: stack.stack_id,
             },
         )
         # The function names its role, and the CDK makes it depend on the role as well, which cfn-lint

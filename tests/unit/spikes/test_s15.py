@@ -145,7 +145,8 @@ class Left:
     events: list[dict[str, Any]]  # oldest first
     images: list[dict[str, Any]]  # the account's own
     snapshots: list[dict[str, Any]]
-    launched: str  # the AMI of the launch template's default version
+    launched: str  # the AMI of the launch template's latest version
+    default: str | None = None  # the AMI of its default version, when that is an earlier one
     shared: list[dict[str, Any]] = field(default_factory=list)  # the AMIs of others the account may launch
     roles: dict[str, list[str]] = field(default_factory=lambda: {BUILD_ROLE: []})  # each role's managed policies
     fails: str | None = None  # the operation that fails
@@ -226,6 +227,9 @@ def replacement() -> Left:
     left.stack_status = "UPDATE_COMPLETE"
     left.events += [*_built(3, image_arn(1), start, BUILD_SECONDS), *_completed(start + BUILD_SECONDS + 30, 1)]
     left.images, left.snapshots, left.launched = [ami(3)], [snapshot(3)], an_id("ami", 3)
+    # The deployment wrote a new version of the launch template and left the default one, which
+    # names the first image, where it was.
+    left.default = an_id("ami", 1)
     return left
 
 
@@ -238,6 +242,22 @@ def _describe_images(left: Left, **arguments: Any) -> dict[str, Any]:
         message = identifying("reason", f"The image id '[{arguments['ImageIds'][0]}]' does not exist")
         raise ClientError({"Error": {"Code": "InvalidAMIID.NotFound", "Message": message}}, "DescribeImages")
     return {"Images": found}
+
+
+def _describe_launch_template_versions(left: Left, *, Versions: list[str], **_: Any) -> dict[str, Any]:
+    """The versions asked for, by `$Latest` or `$Default`: one version when no default was left behind."""
+    latest_is_default = left.default is None
+    named = {"$Latest": (left.launched, latest_is_default), "$Default": (left.default or left.launched, True)}
+    return {
+        "LaunchTemplateVersions": [
+            {
+                "LaunchTemplateId": an_id("lt", 1),
+                "DefaultVersion": named[version][1],
+                "LaunchTemplateData": {"ImageId": named[version][0]},
+            }
+            for version in Versions
+        ]
+    }
 
 
 def _get_role(left: Left, *, RoleName: str) -> dict[str, Any]:
@@ -276,15 +296,7 @@ ANSWERS: dict[str, dict[str, Callable[..., dict[str, Any]]]] = {
     "ec2": {
         "describe_images": _describe_images,
         "describe_snapshots": lambda left, **_: {"Snapshots": left.snapshots},
-        "describe_launch_template_versions": lambda left, **_: {
-            "LaunchTemplateVersions": [
-                {
-                    "LaunchTemplateId": an_id("lt", 1),
-                    "DefaultVersion": True,
-                    "LaunchTemplateData": {"ImageId": left.launched},
-                }
-            ]
-        },
+        "describe_launch_template_versions": _describe_launch_template_versions,
     },
     "iam": {
         "get_role": _get_role,
@@ -528,6 +540,13 @@ def _managed_policy() -> Left:
     return left
 
 
+def _only_the_default_version_s_image_left() -> Left:
+    """One image and one snapshot stayed, of the default version, which no launch names."""
+    left = replacement()
+    left.images, left.snapshots = [ami(1)], [snapshot(1)]
+    return left
+
+
 def _launches_a_deleted_image() -> Left:
     left = replacement()
     left.launched = an_id("ami", 1)
@@ -545,6 +564,7 @@ def _launches_a_deleted_image() -> Left:
         (_role_appeared, ABSENT, {"service_linked_role": True}),
         (_managed_policy, ABSENT, {"build_role_managed_policies": 1}),
         (_launches_a_deleted_image, ("replacement",), {"launch_template_image_available": False}),
+        (_only_the_default_version_s_image_left, ("replacement",), {"launch_template_image_available": False}),
     ],
     ids=[
         "two-images",
@@ -555,6 +575,7 @@ def _launches_a_deleted_image() -> Left:
         "role-appeared",
         "managed-policy",
         "launch-template-image-deleted",
+        "only-the-default-version-s-image-left",
     ],
 )
 def test_a_run_fails_on_the_rows_that_do_not_hold(
@@ -732,7 +753,7 @@ def test_every_call_is_a_read_the_sdk_has(take: Callable[..., Taken]) -> None:
 
     # Each is asked of the hosts stack, and of the launch template by its fixed name.
     assert {arguments["StackName"] for service, _, arguments in calls if service == "cloudformation"} == {"Rhi-Hosts"}
-    assert {"LaunchTemplateName": "rhi-host", "Versions": ["$Default"]} in [arguments for _, _, arguments in calls]
+    assert {"LaunchTemplateName": "rhi-host", "Versions": ["$Latest"]} in [arguments for _, _, arguments in calls]
     # AMIs are the account's own, or the one the launch template names: never every AMI there is.
     asked_for = [arguments for _, operation, arguments in calls if operation == "describe_images"]
     assert {"ImageIds": [another.launched]} in asked_for

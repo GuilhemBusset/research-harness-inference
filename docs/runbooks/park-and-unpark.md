@@ -11,7 +11,7 @@ Parking is not how a class ends: that is the stop of its session. A session (run
 students and with how many instances; booking or stopping one removes nothing and deploys nothing.
 The sessions are records in the pool-state table, and parking keeps the table. A session cannot be
 booked or stopped while the endpoint is parked, since no pool is deployed, and a deployment that
-parks waits while one is active (Check, step 1).
+parks waits while one is active (Check, step 2).
 
 **What parking removes.** The public load balancer with its certificate, its HTTPS listener, its
 alias record and its web ACL; the NAT gateway, so the private subnets have no way out; the internal
@@ -33,6 +33,17 @@ So a key issued before parking is still valid after unparking: parking deletes n
 stops working only when it is revoked or when it expires at the course end (section 6.4). The admin
 CLI works while the endpoint is parked, since its tables are there.
 
+**Agent hosts** (agent hosts design, section 8.5). Parking keeps the hosts table, with its class
+record, and the seats, the security groups students' hosts are launched in. It keeps nothing that
+acts: the three functions (the hosts API, the sweeper and the host issuer) go, with the sweeper's
+schedule, the hosts' alarms, the listener rule of the hosts API, the enrolment document, the
+launch template and the image. Nothing can launch a host in a parked stage, and nothing could end
+one: **so a stage is parked only when it holds no host** (Check, step 1). While parked,
+`rhi_admin host ls` reads the table, which is kept, and lists no host; a command that needs the
+sweeper (`host rm`, `host close`, `host open`) is refused with a line that says the hosts stack
+holds no sweeper, having written nothing. Launches stay as the class record holds them: closed,
+after Check, step 1.
+
 **What does not work while parked.** `rhi login`, `rhi status`, `rhi wait` and every request: the
 endpoint's address no longer resolves. Grafana, which is a Fargate service. The image promotion
 job, which refuses a pool that has no group (`no-group`). And the verification: every execution of
@@ -43,7 +54,8 @@ changes in the endpoint is first tested by the execution that unparks.
 waits while a session is active on any pool (section 8.2, step 5). An execution that parks during
 a class waits for the session's end. It is a check before the deployment, not a pause of one: a
 deployment that has passed it runs to its end, so book no session until the execution has ended
-(Check, step 1).
+(Check, step 2). On a deployment that parks, the same hold also waits while the hosts table holds a
+host row (Act, step 1).
 
 **How the steps are written.** A command of this repository (`rhi`, `rhi_admin`, or a script of
 the repository) is in a code block and is checked by `tests/unit/test_runbooks.py`. A change to the
@@ -72,7 +84,27 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
 
 ## Check
 
-1. **No session is booked or active.** A deployment that parks removes the gateway and the pools
+1. **Before parking only: no host runs.** Close launches and end every host, as the runbook
+   [close and drain every host](hosts-close-and-drain.md) does (its Act, then its Verify):
+
+   ```sh
+   rhi_admin host close --now
+   ```
+
+   It prints `Launches are closed.`, then the cutoff, then that the sweeper has run or runs within
+   a minute. A `Refused:` line is that runbook's, not this one's: follow it there. Within about two
+   minutes, the hosts are gone:
+
+   ```sh
+   rhi_admin host ls
+   ```
+
+   It lists no host, and reads `vCPUs in use: 0` and `launches: closed`. A host still listed as
+   `ending` is being ended: read again a minute later. So a stage is parked only when it holds no
+   host. Launches stay closed from here on, through the park and the unpark, until Verify, step 7
+   opens them again.
+
+2. **No session is booked or active.** A deployment that parks removes the gateway and the pools
    under a class. Read the sessions:
 
    ```sh
@@ -86,11 +118,11 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
    ended (Verify). Before unparking, a parked stage has no pool deployed, and the command prints
    no pool's line.
 
-2. **No execution of the pipeline is in progress,** on the pipeline's page in the CodePipeline
+3. **No execution of the pipeline is in progress,** on the pipeline's page in the CodePipeline
    console. The pipeline runs its executions one after the other: an execution in progress deploys
    before yours, and a merge of it may change what yours deploys. Let it end first.
 
-3. **Before unparking only:**
+4. **Before unparking only:**
 
    - **The course end is still ahead, or this is a new cohort.** Every key, the canary's too,
      expires at the course end. Unparking for the cohort that was parked keeps its keys, the
@@ -151,6 +183,21 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
    and the NAT gateway. The gateway's tasks drain before they stop, for up to 30 minutes (section
    8.5), so the execution can take that long and more.
 
+   **The hold, while a host row exists** (`scripts/pipeline/deploy_hold.py`; agent hosts design,
+   sections 8.2 and 8.5). On a deployment that parks, the hold waits while the hosts table holds a
+   host row. It closes nothing itself: ending the hosts is Check, step 1. While it waits, the step
+   `Hold` prints, at each read, about once a minute, the number of host rows it found, and nothing
+   of a row: no name, no student. Its CodeBuild log, from the action's details, reads
+   `deploy_hold: the hosts table holds 1 host row`, then
+   `deploy_hold: a host row is left: the parking deployment waits`, and once the last row is gone
+   `deploy_hold: the hosts table holds 0 host rows`, then that the deployment goes ahead.
+
+   A parking deployment that still finds a host row at the hold's limit, CodeBuild's limit for one
+   build, fails at the step `Hold`, before the stage's stacks change: the stage stays unparked,
+   with everything it had. Verify, step 1 shows the action `Hold` `Failed`. The fix is Check,
+   step 1 again: `rhi_admin host close --now`, then `rhi_admin host ls` until it lists no host;
+   then start the deployment again as this step starts it, with **Release change**.
+
 2. **To unpark,** set the flag back, or remove its line, which reads `false`:
 
    ```toml
@@ -198,6 +245,17 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
    The deployment creates the load balancers, the certificate (validated through the hosted
    zone), the NAT gateway, the services, the scaler and each pool's group, at zero instances: a
    pool has none until a session is booked on it.
+
+   **Unparking builds the hosts' image again** (agent hosts design, sections 4.2 and 8.5): parking
+   removed it, and the hosts stack, which deploys last, waits for its build and its test. That
+   deployment takes an estimated 20 to 60 minutes longer. A build or a test that fails, fails the
+   execution after the endpoint's other stacks have changed, and here there is no previous image
+   to fall back on: parking removed it with the launch template, so no host can start until an
+   execution builds and tests an image that passes. Launches stay closed until then, and Verify,
+   steps 6 and 7 wait for it. The execution and the image's logs are read as the runbook
+   [hosts will not start](hosts-will-not-start.md), Check, step 4 says. The deployment also brings back
+   the hosts' three functions, the sweeper's schedule, the alarms, the listener rule, the enrolment
+   document and the launch template; launches stay closed, as the class record kept them.
 
 ## Verify
 
@@ -288,7 +346,7 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
 
    It lists each pool with its state. A refusal reads `invalid_key` whatever its cause: the
    gateway never says whether a key expired, was revoked or was never issued. Parking deletes no
-   key, so look for the cause elsewhere. If the course end has passed (Check, step 3), every key
+   key, so look for the cause elsewhere. If the course end has passed (Check, step 4), every key
    has expired. Otherwise the key may have been revoked. Log in again for a new key and ask for
    the status once more.
 
@@ -299,4 +357,33 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
    "Release each instance serves: image digest and model revision", shows the release its
    instances serve.
 
-Walked through on the deployed system: 2026-11-28, a park and an unpark at night with no session booked, for the cohort that was parked: the flag written to SSM by a script that validates the configuration as the configuration step does, each Release change started from the CLI, and each first execution cancelled at the pipeline's self-update, then completed by a second Release change; Verify 1 to 4 as written, step 4 with a key issued before parking answered on the models route in place of `rhi status`; Verify 5's fleet panel on 2026-11-29, at the first coursework session after the unpark. The new-cohort branches of Check 3 and Act 2, and the panel "Release each instance serves", were not walked.
+6. **After unparking, the hosts' rows, counts, seats, keys and instances agree.** It changes
+   nothing, and asks the sweeper for no run:
+
+   ```sh
+   rhi_admin host check
+   ```
+
+   It prints no difference: `No difference: the rows, the counts, the seats, the keys and the
+   instances agree.` A difference that a second check, a few minutes later, still prints is the
+   runbook [the sweeper is not running](sweeper-not-running.md). Then the hosts and the setting:
+
+   ```sh
+   rhi_admin host ls
+   ```
+
+   No host, `vCPUs in use: 0` against the cap, which reads again now that the sweeper is back, and
+   `launches: closed` with the cutoff of Check, step 1.
+
+7. **After unparking, reopen launches to the canary.** Launches stay closed until someone opens
+   them, and this runbook opens them to the canary and the spikes' students only:
+
+   ```sh
+   rhi_admin host open --canary
+   ```
+
+   It prints `Launches are open to the canary only.` and the cutoff, which stays: no host of before
+   the park comes back. Opening launches to the class is the instructor's, once phase H2 is done
+   (agent hosts design, section 8.5), and is not a step of this runbook.
+
+Walked through on the deployed system: 2026-11-28, a park and an unpark at night with no session booked, for the cohort that was parked: the flag written to SSM by a script that validates the configuration as the configuration step does, each Release change started from the CLI, and each first execution cancelled at the pipeline's self-update, then completed by a second Release change; Verify 1 to 4 as written, step 4 with a key issued before parking answered on the models route in place of `rhi status`; Verify 5's fleet panel on 2026-11-29, at the first coursework session after the unpark. The new-cohort branches of Check 3 (now Check 4) and Act 2, and the panel "Release each instance serves", were not walked. The hosts steps (Check 1, the hold in Act 1, the image's rebuild in Act 2, Verify 6 and 7): not yet.

@@ -5,8 +5,11 @@ The hosts' image is a resource of the hosts stack, built and tested by EC2 Image
 stack creates it (`src/rhi/hosts/image.py`). The design reads from the resource provider's source,
 not from its documentation, that the stack waits for the build and fails with it. This spike asks
 it under the pipeline's bounded deployment role. **Pass:** the stack fails with the test and the
-previous image stays; one image and one snapshot are left after a replacement and after a
-rollback; no service-linked role appears; the time is recorded.
+previous image stays; after the cleanup, one image and one snapshot; no service-linked role
+appears; the time is recorded. The cleanup is the sweeper's (`services/hosts/rhi_hosts/images.py`):
+once the hosts stack has settled, it removes each AMI of the hosts' recipe that the launch
+template's latest version does not name, with its snapshots, so `failed-test` and `replacement`
+are read once the sweeper has run after the stack settled.
 
 **How it runs.** The deployments are the pipeline's, so they are the owner's acts, merges of pull
 requests. This script only reads what each left, with the owner's own credentials, from a
@@ -63,9 +66,12 @@ It does not start while a file under `spikes/` holds an uncommitted change
   account does not hold. EC2 writes one description for the snapshot of an image it makes from an
   instance, and another for the snapshot of an image it copies, which names the copy, the image
   it was copied from and that image's snapshot: the snapshot is the copy's.
-- `launch_template_image_available`: the AMI that the default version of the launch template
-  `LAUNCH_TEMPLATE` names is available, whether it is one of the account's or another account's
-  that the account may launch: the first is read among the account's own, the second by its ID.
+- `launch_template_image_available`: the AMI that the latest version (`LATEST`) of the launch
+  template `LAUNCH_TEMPLATE` names is available: every launch names the latest version, and a
+  deployment that builds an image writes a new version and leaves the default one where it was,
+  so the image the cleanup keeps is the latest version's. It is available whether it is one of
+  the account's or another account's that the account may launch: the first is read among the
+  account's own, the second by its ID.
 - `service_linked_role_before_first_build`: the owner's reading, as it was given.
 - `service_linked_role`: IAM holds the role `SERVICE_LINKED_ROLE`.
 - `build_role_managed_policies`: the managed policies attached to the roles of the instance
@@ -135,6 +141,8 @@ STACK_TYPE = "AWS::CloudFormation::Stack"
 # ends the update.
 CLEANUP = "UPDATE_COMPLETE_CLEANUP_IN_PROGRESS"
 IMAGE_TYPE = "AWS::ImageBuilder::Image"
+# The version of the launch template that every launch names.
+LATEST = "$Latest"
 # The property of the image resource that names its recipe, in the properties an event carries.
 RECIPE_PROPERTY = "ImageRecipeArn"
 INFRASTRUCTURE_TYPE = "AWS::ImageBuilder::InfrastructureConfiguration"
@@ -210,8 +218,8 @@ REASONS = (CALL_FAILED, NOT_READ, NOT_COUNTED, ROLE_WAS_THERE, NOT_REPLACED)
 
 SPIKE = Spike(
     "S15",
-    "The stack fails with the test and the previous image stays; one image and one snapshot after a "
-    "replacement and after a rollback; no service-linked role appears; the time is recorded",
+    "The stack fails with the test and the previous image stays; after the cleanup, one image and one "
+    "snapshot; no service-linked role appears; the time is recorded",
     reasons=REASONS,
 )
 
@@ -430,7 +438,7 @@ def read(run: str, session: Any, role_before: bool | None) -> tuple[dict[str, bo
         if snapshot["SnapshotId"] in behind or any(image not in held for image in of):
             rows["snapshots"] += 1
 
-    versions = ec2.describe_launch_template_versions(LaunchTemplateName=LAUNCH_TEMPLATE, Versions=["$Default"])
+    versions = ec2.describe_launch_template_versions(LaunchTemplateName=LAUNCH_TEMPLATE, Versions=[LATEST])
     if len(versions["LaunchTemplateVersions"]) != 1:
         raise NotMeasured
     launched = versions["LaunchTemplateVersions"][0]["LaunchTemplateData"].get("ImageId")
