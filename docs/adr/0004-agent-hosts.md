@@ -147,6 +147,12 @@ The agent hosts design is accepted as the basis of the subsystem.
     fifth rule, the Hosts dashboard, the runbooks of section 9, each tested once, the student
     guide's chapter and the privacy notice. It ends when the owner has connected from macOS and
     from Windows, the emergency drain has been run once, and decisions 18 and 21 to 23 are given.
+
+    > Superseded on 2026-12-13: a student on Windows works in WSL, with an Ubuntu distribution,
+    > since the CLI is POSIX-only. H2 ends when the owner has connected from macOS and from
+    > Windows through WSL, and S13 is held to macOS and Linux (assumption HA5 and sections 12 and
+    > 14 of the hosts design).
+
   - **H3** is the first class with hosts, with launches `open`. Its exit is a session in which
     students launch hosts, with launch-to-ready, refusals and failed starts read from the
     dashboard and `rhi_admin host check` printing no difference.
