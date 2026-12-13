@@ -83,7 +83,8 @@ MAY_STAY = {
 
 # What parking removes, by type: the load balancers, their listeners, rules and target groups, the
 # alias record and the web ACL, the NAT gateway, the Fargate services, the groups, the scaler's
-# schedule and the alarms.
+# and the hosts' sweeper's schedules, the alarms, and the hosts' launch template, documents and
+# image (agent hosts design, sections 8.3 and 8.5).
 REMOVED = (
     "AWS::ElasticLoadBalancingV2::LoadBalancer",
     "AWS::ElasticLoadBalancingV2::Listener",
@@ -96,6 +97,9 @@ REMOVED = (
     "AWS::AutoScaling::AutoScalingGroup",
     "AWS::Events::Rule",
     "AWS::CloudWatch::Alarm",
+    "AWS::EC2::LaunchTemplate",
+    "AWS::SSM::Document",
+    "AWS::ImageBuilder::Image",
 )
 
 # What must stay under its stack and logical ID, by type, beside every log group of a fixed name:
