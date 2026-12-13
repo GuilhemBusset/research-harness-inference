@@ -26,7 +26,7 @@ import host_harnesses as exercise
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
-KEY = "rhi_key_marker_0123456789abcdef"
+PLANTED = "planted-student-marker-0123456789abcdef"  # the student's key the exercise must never print
 ENDPOINT = "inference.example.com"
 ADDRESS = "https://inference.example.com"
 PRINTED = "printed-by-the-harness-marker"
@@ -78,7 +78,7 @@ class Cli:
         return [self.step(argv) for argv, _, _ in self.calls]
 
 
-def run(cli: Cli, state: str = "ready", read_key: Callable[[], str] = lambda: KEY) -> tuple[int, list[str], list]:
+def run(cli: Cli, state: str = "ready", read_key: Callable[[], str] = lambda: PLANTED) -> tuple[int, list[str], list]:
     """The exercise's status, its output's lines, and each read of the pool (address, key)."""
     reads: list[tuple[str, str]] = []
 
@@ -99,12 +99,12 @@ def test_a_pool_that_cannot_serve_stops_the_exercise_before_any_launch(state: st
     cli = Cli()
     status, lines, reads = run(cli, state)
     assert (status, lines, cli.calls) == (2, [exercise.NOT_SERVING], [])
-    assert reads == [(ADDRESS, KEY)]
+    assert reads == [(ADDRESS, PLANTED)]
 
 
 def test_unreadable_keys_stop_the_exercise_with_a_fixed_sentence() -> None:
     def no_key() -> str:
-        raise RuntimeError(f"text of AWS {KEY}")
+        raise RuntimeError(f"text of AWS {PLANTED}")
 
     cli = Cli()
     assert run(cli, read_key=no_key)[:2] == (2, [exercise.NO_KEY])
@@ -131,7 +131,7 @@ def test_the_steps_run_in_order_in_a_home_of_their_own_and_each_harness_once_by_
 
     homes = {environment["XDG_CONFIG_HOME"] for _, environment, _ in cli.calls}
     assert len(homes) == 1 and homes != {os.environ.get("XDG_CONFIG_HOME")}
-    assert cli.home == {"config": {"endpoint": ADDRESS, "installation": None}, "key": KEY, "mode": 0o600}
+    assert cli.home == {"config": {"endpoint": ADDRESS, "installation": None}, "key": PLANTED, "mode": 0o600}
     assert not Path(homes.pop()).exists()
 
 
@@ -210,16 +210,16 @@ def test_a_truncated_status_is_a_pool_that_cannot_serve(monkeypatch: pytest.Monk
     monkeypatch.setattr(urllib.request, "urlopen", lambda *_, **__: Truncated())
     cli = Cli()
     out = io.StringIO()
-    status = exercise.exercise(ENDPOINT, read_key=lambda: KEY, state_of=exercise.pool_state, run=cli, out=out)
+    status = exercise.exercise(ENDPOINT, read_key=lambda: PLANTED, state_of=exercise.pool_state, run=cli, out=out)
     assert (status, out.getvalue().splitlines(), cli.calls) == (2, [exercise.NOT_SERVING], [])
 
 
 def test_the_output_holds_the_four_lines_and_the_verdict_alone() -> None:
-    cli = Cli(up=(0, f"{PRINTED} {KEY} {ADDRESS}"), opencode=(3, f"{PRINTED} {KEY}"))
+    cli = Cli(up=(0, f"{PRINTED} {PLANTED} {ADDRESS}"), opencode=(3, f"{PRINTED} {PLANTED}"))
     _, lines, _ = run(cli)
     assert lines == [f"{h} {'fail' if h == 'opencode' else 'pass'}" for h in EXPECTED] + ["verdict fail"]
     text = "\n".join(lines)
-    assert all(marker not in text for marker in (PRINTED, KEY, ENDPOINT, "example.com"))
+    assert all(marker not in text for marker in (PRINTED, PLANTED, ENDPOINT, "example.com"))
 
 
 def test_a_command_prints_nothing_through_and_is_killed_whole_past_its_limit(capfd: pytest.CaptureFixture) -> None:
