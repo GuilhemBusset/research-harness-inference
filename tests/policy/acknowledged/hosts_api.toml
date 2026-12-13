@@ -3,7 +3,7 @@
 # here as comments. `tests/synth/test_hosts_api.py` holds the role to it.
 #
 # The hosts API's function's own role, trusted by Lambda alone, with no AWS managed policy. In its
-# one policy, twelve statements:
+# one policy, sixteen statements:
 # - ec2:RunInstances on the launch template rhi-host alone, by its ARN around a reference to it,
 #   with no condition: the API launches a host from the hosts' template and from no other.
 # - ec2:RunInstances on instance/* of the deploying account and region, only in a call that names
@@ -54,12 +54,32 @@
 #   the function writes its own logs, and the log group is created by the stack, not by it.
 # - aps:RemoteWrite on the metrics workspace only, by its ARN: the API's metrics of launches and
 #   refusals go to the workspace's remote-write address, RHI_REMOTE_WRITE_URL.
+# The route connect's grants (agent hosts design, sections 6.1, 6.2 and 8.4), written as the connect
+# role writes them (src/rhi/hosts/connect.py), in four statements:
+# - ec2-instance-connect:SendSSHPublicKey on instance/* of the deploying account and region, only
+#   for an instance that carries the tag rhi-host, whatever its value (Null on
+#   aws:ResourceTag/rhi-host is false), and only for the operating-system user ubuntu (StringEquals
+#   on ec2:osuser): the route pushes a student's key to their host for the 60 seconds EC2 Instance
+#   Connect keeps it.
+# - ssm:StartSession on instance/* of the deploying account and region, only for an instance that
+#   carries the tag rhi-host (Null on ssm:resourceTag/rhi-host is false): the session the route
+#   starts to the host.
+# - ssm:StartSession on the stack's document rhi-host-ssh of the deploying account and region alone,
+#   by its ARN around its fixed name (DOCUMENT_NAME of rhi.hosts.connect), with no condition: a
+#   session to the port 22 alone. IAM reads a condition on each resource a call names, and a
+#   document carries no host's tag, so the instances and the document are two statements. Not AWS's
+#   AWS-StartSSHSession, and no other document.
+# - ssmmessages:OpenDataChannel on session/* of the deploying account and region, only for a session
+#   whose tag aws:ssmmessages:session-id equals ${aws:userid}, the caller's user ID: the data
+#   channel of a session the role itself started, whose address the route signs.
 # Nothing else: no terminate, stop, start or modify of an instance, no tag change outside a launch,
-# no security group change, no key pair, no write to the keys table, no command, no session.
+# no security group change, no key pair, no write to the keys table, no command, no session resumed
+# or terminated, no session started on another document.
 
 [nag]
 "AwsSolutions-L1" = "The hosts API runs on the Lambda runtime of the Python that .python-version names, the one its tests and its bundle's libraries are built for, which packaging.RUNTIME holds for every function of the app."
-"AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ec2:<AWS::Region>:<AWS::AccountId>:instance/*]" = "A host's instance ID is chosen by EC2 when the API launches it, so the launch and the tags it gives name the instances of the deploying account and region by pattern, the launch only from the hosts' template with both tags in the request, the tags only within that launch."
+"AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ec2:<AWS::Region>:<AWS::AccountId>:instance/*]" = "A host's instance ID is chosen by EC2 when the API launches it, so the launch, the tags it gives, the key push and the session start name the instances of the deploying account and region by pattern: the launch only from the hosts' template with both tags in the request, the tags only within that launch, the key push only to an instance that carries the tag rhi-host and only for the user ubuntu, and the session start only to an instance that carries the tag rhi-host."
+"AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ssm:<AWS::Region>:<AWS::AccountId>:session/*]" = "A session's ID is chosen by Session Manager when the route starts the session, so the data channel names the sessions of the deploying account and region by pattern, and holds only for a session the role itself started, by the tag aws:ssmmessages:session-id equal to the caller's user ID."
 "AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ec2:<AWS::Region>:<AWS::AccountId>:volume/*]" = "A host's root volume is created by the launch, with an ID EC2 chooses, so the launch names the volumes of the deploying account and region by pattern, only in a call that names the hosts' template."
 "AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ec2:<AWS::Region>:<AWS::AccountId>:network-interface/*]" = "A host's network interface is created by the launch, with an ID EC2 chooses, so the launch names the network interfaces of the deploying account and region by pattern, only in a call that names the hosts' template."
 "AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ec2:<AWS::Region>:<AWS::AccountId>:security-group/*]" = "The seats' groups are many and their number is configured, so the launch names the groups of the deploying account and region by pattern, only in a call that names the hosts' template and only for a group that carries the tag rhi-seat."
