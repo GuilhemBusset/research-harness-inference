@@ -1,0 +1,207 @@
+"""The exercise of the four harnesses on a host (`spikes/host_harnesses.py`): the pool read first,
+the launch, each harness's command line, the verdicts, the removal on every path and what is
+printed. The CLI is stood in by a runner that records each command and answers as the test says,
+and the gateway and the spikes' secret by two functions: nothing leaves the process.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import shlex
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import pytest
+
+import host_harnesses as exercise
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping, Sequence
+
+KEY = "rhi_key_marker_0123456789abcdef"
+ENDPOINT = "inference.example.com"
+ADDRESS = "https://inference.example.com"
+PRINTED = "printed-by-the-harness-marker"
+CLI = [sys.executable, "-m", "rhi_cli"]
+EXPECTED = {
+    "claude": ["claude", "-p", exercise.PROMPT, "--model", "mock"],
+    "codex": ["codex", "exec", "--profile", "rhi", "--skip-git-repo-check", "--model", "mock", exercise.PROMPT],
+    "opencode": ["opencode", "run", "--model", "rhi/mock", exercise.PROMPT],
+    "pi": ["pi", "--print", "--provider", "rhi", "--model", "mock", exercise.PROMPT],
+}
+
+type Answer = tuple[int, str] | BaseException
+
+
+class Cli:
+    """Stands for the CLI: records each command line, its environment and its limit, with what the
+    home held at the first call, and answers each step as the test says (exit 0 with `PRINTED` by
+    default). A step is `up`, `rm` or a harness's name."""
+
+    def __init__(self, **answers: Answer | list[Answer]) -> None:
+        self.answers = {step: answer if isinstance(answer, list) else [answer] for step, answer in answers.items()}
+        self.calls: list[tuple[list[str], dict[str, str], float]] = []
+        self.home: dict[str, object] = {}
+
+    def step(self, argv: Sequence[str]) -> str:
+        words = list(argv[len(CLI) :])
+        if words[1] == "ssh":
+            return next(h for h, form in EXPECTED.items() if shlex.split(shlex.split(" ".join(words[4:]))[2]) == form)
+        return words[1]
+
+    def __call__(self, argv: Sequence[str], environment: Mapping[str, str], seconds: float) -> tuple[int, str]:
+        assert list(argv[: len(CLI)]) == CLI
+        if not self.calls:
+            folder = Path(environment["XDG_CONFIG_HOME"]) / "rhi"
+            key_file = folder / "key"
+            self.home = {
+                "config": json.loads((folder / "config.json").read_text(encoding="utf-8")),
+                "key": key_file.read_text(encoding="utf-8"),
+                "mode": stat.S_IMODE(key_file.stat().st_mode),
+            }
+        self.calls.append((list(argv), dict(environment), seconds))
+        queue = self.answers.get(self.step(argv), [])
+        answer = queue.pop(0) if queue else (0, f"{PRINTED}\n")
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    def steps(self) -> list[str]:
+        return [self.step(argv) for argv, _, _ in self.calls]
+
+
+def run(cli: Cli, state: str = "ready", read_key: Callable[[], str] = lambda: KEY) -> tuple[int, list[str], list]:
+    """The exercise's status, its output's lines, and each read of the pool (address, key)."""
+    reads: list[tuple[str, str]] = []
+
+    def state_of(address: str, key: str) -> str:
+        reads.append((address, key))
+        return state
+
+    out = io.StringIO()
+    status = exercise.exercise(ENDPOINT, read_key=read_key, state_of=state_of, run=cli, out=out)
+    return status, out.getvalue().splitlines(), reads
+
+
+ALL_PASS = [*(f"{h} pass" for h in EXPECTED), "verdict pass"]
+
+
+@pytest.mark.parametrize("state", ["", "warming", "unavailable"])
+def test_a_pool_that_cannot_serve_stops_the_exercise_before_any_launch(state: str) -> None:
+    cli = Cli()
+    status, lines, reads = run(cli, state)
+    assert (status, lines, cli.calls) == (2, [exercise.NOT_SERVING], [])
+    assert reads == [(ADDRESS, KEY)]
+
+
+def test_unreadable_keys_stop_the_exercise_with_a_fixed_sentence() -> None:
+    def no_key() -> str:
+        raise RuntimeError(f"text of AWS {KEY}")
+
+    cli = Cli()
+    assert run(cli, read_key=no_key)[:2] == (2, [exercise.NO_KEY])
+    assert cli.calls == []
+
+
+def test_the_steps_run_in_order_in_a_home_of_their_own_and_each_harness_once_by_its_one_shot_form() -> None:
+    cli = Cli()
+    status, lines, _ = run(cli)
+    assert (status, lines) == (0, ALL_PASS)
+    assert cli.steps() == ["up", "claude", "codex", "opencode", "pi", "rm"]
+
+    up, *harnesses, rm = [argv[len(CLI) :] for argv, _, _ in cli.calls]
+    name = up[up.index("--name") + 1]
+    assert up == ["host", "up", "--size", "small", "--for", "10m", "--name", name]
+    assert rm == ["host", "rm", name]
+    for words, (harness, form) in zip(harnesses, EXPECTED.items(), strict=True):
+        assert words[:6] == ["host", "ssh", name, "--", "bash", "-ic"], harness
+        # What the host's shell reads: ssh hands it the words after the alias as one line.
+        remote = shlex.split(" ".join(words[4:]))
+        assert remote[:2] == ["bash", "-ic"] and len(remote) == 3, harness
+        assert shlex.split(remote[2]) == form, harness
+    assert [seconds for _, _, seconds in cli.calls[1:5]] == [180.0] * 4
+
+    homes = {environment["XDG_CONFIG_HOME"] for _, environment, _ in cli.calls}
+    assert len(homes) == 1 and homes != {os.environ.get("XDG_CONFIG_HOME")}
+    assert cli.home == {"config": {"endpoint": ADDRESS, "installation": None}, "key": KEY, "mode": 0o600}
+    assert not Path(homes.pop()).exists()
+
+
+TIMED_OUT = subprocess.TimeoutExpired(["ssh"], 180.0)
+
+
+@pytest.mark.parametrize("harness", list(EXPECTED))
+@pytest.mark.parametrize("answer", [(1, f"{PRINTED}\n"), (0, ""), (0, " \n"), TIMED_OUT], ids=str)
+def test_a_non_zero_exit_an_empty_answer_or_three_minutes_fail_that_harness_and_the_verdict(
+    harness: str, answer: Answer
+) -> None:
+    cli = Cli(**{harness: answer})
+    status, lines, _ = run(cli)
+    assert status == 1
+    assert lines == [*(f"{h} {'fail' if h == harness else 'pass'}" for h in EXPECTED), "verdict fail"]
+    assert cli.steps()[-1] == "rm" and cli.steps().count("rm") == 1
+
+
+def test_a_host_that_does_not_become_ready_runs_no_harness_and_is_removed() -> None:
+    cli = Cli(up=(1, PRINTED))
+    status, lines, _ = run(cli)
+    assert (status, lines) == (1, [exercise.NOT_READY, "verdict fail"])
+    assert cli.steps() == ["up", "rm"]
+
+
+def test_a_removal_that_fails_is_said() -> None:
+    cli = Cli(rm=(1, PRINTED))
+    status, lines, _ = run(cli)
+    assert (status, lines) == (0, [*ALL_PASS[:4], exercise.NOT_REMOVED, "verdict pass"])
+
+
+def test_an_error_in_a_step_still_removes_the_host() -> None:
+    cli = Cli(codex=OSError("cannot start"))
+    with pytest.raises(OSError, match="cannot start"):
+        run(cli)
+    assert cli.steps() == ["up", "claude", "codex", "rm", "rm"]
+
+
+@pytest.mark.parametrize(
+    ("step", "before"),
+    [("up", ["up"]), ("claude", ["up", "claude"]), ("pi", ["up", "claude", "codex", "opencode", "pi"])],
+)
+def test_an_interruption_removes_the_host_twice(step: str, before: list[str]) -> None:
+    cli = Cli(**{step: KeyboardInterrupt()})
+    status, lines, _ = run(cli)
+    assert cli.steps() == [*before, "rm", "rm"]
+    assert status == 130 and lines[-1] == exercise.INTERRUPTED
+    name = cli.calls[0][0][-1]
+    assert all(argv[-1] == name for argv, _, _ in cli.calls if argv[-2] == "rm")
+
+
+def test_an_interruption_during_the_removal_removes_the_host_once_more() -> None:
+    cli = Cli(rm=[KeyboardInterrupt(), (0, "")])
+    status, lines, _ = run(cli)
+    assert cli.steps() == ["up", "claude", "codex", "opencode", "pi", "rm", "rm"]
+    assert (status, lines) == (130, [*ALL_PASS[:4], exercise.INTERRUPTED])
+
+
+def test_the_output_holds_the_four_lines_and_the_verdict_alone() -> None:
+    cli = Cli(up=(0, f"{PRINTED} {KEY} {ADDRESS}"), opencode=(3, f"{PRINTED} {KEY}"))
+    _, lines, _ = run(cli)
+    assert lines == [f"{h} {'fail' if h == 'opencode' else 'pass'}" for h in EXPECTED] + ["verdict fail"]
+    text = "\n".join(lines)
+    assert all(marker not in text for marker in (PRINTED, KEY, ENDPOINT, "example.com"))
+
+
+def test_a_command_prints_nothing_through_and_is_killed_whole_past_its_limit(capfd: pytest.CaptureFixture) -> None:
+    script = f"echo {PRINTED}; echo {PRINTED} >&2; read line; echo read-$?"
+    status, printed = exercise.run_quietly(["sh", "-c", script], os.environ, 30)
+    assert (status, printed.split()) == (0, [PRINTED, "read-1"])
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        exercise.run_quietly(["sh", "-c", "sleep 30 & wait"], os.environ, 0.5)
+    assert time.monotonic() - started < 10
+    assert capfd.readouterr() == ("", "")
