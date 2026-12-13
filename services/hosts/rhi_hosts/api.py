@@ -70,7 +70,8 @@ function's credentials is read; the key is pushed to the row's instance, a sessi
 a client of that set, and its stream address is signed with the same set (`rhi_hosts.connect`).
 The answer is the host, as a read gives it, with `ssh_host_key`, the row's key, `session`, of
 `SessionId`, `StreamUrl` and `TokenValue`, and `region`, the function's. No row is written: a
-connection changes nothing of a host.
+connection changes nothing of a host. `serve` gives, beside that 200 answer alone, the connection
+opened and the host's size for the metrics; a refusal, a busy answer or an error gives none.
 
 **The answers.** Every answer is JSON, with `Cache-Control: no-store`, its headers in the event's
 form: `multiValueHeaders`, each a list of one value, for an event that carries them, else `headers`. A host is the object of
@@ -151,13 +152,15 @@ TRANSPORT = (HTTPClientError, SdkConnectionError)
 
 @dataclass(frozen=True)
 class LaunchOutcome:
-    """What a launch request came to, for the metrics: the size of a launch whose transaction
-    landed (`None` for a repeat or a refusal before it), and the cause of its refusal (`None` when
-    it was answered with the host). Both are set when EC2 refused a launch whose transaction
-    landed."""
+    """What a launch or a connect request came to, for the metrics: the size of a launch whose
+    transaction landed (`None` for a repeat or a refusal before it), and the cause of its refusal
+    (`None` when it was answered with the host). Both are set when EC2 refused a launch whose
+    transaction landed. `connected_size` is the host's size of a connection opened, a session
+    handed over in a 200 answer of `connect`, and `None` for any other request."""
 
     landed_size: str | None
     refusal: HostCause | None
+    connected_size: str | None = None
 
 
 def is_throttled(error: BaseException) -> bool:
@@ -405,7 +408,8 @@ class HostsApi:
         self, event: Mapping[str, Any], *, landed: Callable[[str], object] = lambda size: None
     ) -> tuple[Answer, LaunchOutcome | None]:
         """The answer to one event, in the event's form of headers, and the launch's outcome when
-        the event is a launch. `landed` is told the size of a launch as soon as its transaction
+        the event is a launch, or the connection opened and its host's size when it is a connect
+        answered 200 (none for a connect refused, busy or raised). `landed` is told the size of a launch as soon as its transaction
         lands, so that the launch is known even when a later call raises."""
         try:
             answer, outcome = self._serve(event, landed)
@@ -460,7 +464,7 @@ class HostsApi:
         if route.act in (Act.SET, Act.RM) and name is not None:
             return self._change(student, route.act, name, event), None
         if route.act is Act.CONNECT and name is not None:
-            return self._connect(student, name, event), None
+            return self._connect(student, name, event)
         return self.error(HostCause.NOT_FOUND), None
 
     def _student(self, event: Mapping[str, Any]) -> StudentKey | None:
@@ -696,26 +700,30 @@ class HostsApi:
         line["time"] = int(self.clock())
         self.log(json.dumps(line))
 
-    def _connect(self, student: StudentKey, name: str, event: Mapping[str, Any]) -> Answer:
+    def _connect(
+        self, student: StudentKey, name: str, event: Mapping[str, Any]
+    ) -> tuple[Answer, LaunchOutcome | None]:
         """The hand-off of one session to a `ready` host of the student: the key pushed, the
-        session started and its address signed with one set of credentials; no row written."""
+        session started and its address signed with one set of credentials; no row written. The
+        outcome names the host's size of the session handed over, and is `None` for a refusal."""
         try:
             key = connect.public_key(_body(event, connect.unique_members))
         except HostRefusal as refusal:
-            return self.error(refusal.cause)
+            return self.error(refusal.cause), None
         item = self.hosts.get_item(Key=host_row_key(student.github_id, name), ConsistentRead=True).get("Item")
         if item is None:
-            return self.error(HostCause.NOT_FOUND)
+            return self.error(HostCause.NOT_FOUND), None
         row = HostRow.from_item(item)
         instance, host_key = row.instance_id, row.ssh_host_key
         if row.state is not HostState.READY or row.ends_at <= self.clock() or instance is None or host_key is None:
-            return self.error(HostCause.NOT_READY)
+            return self.error(HostCause.NOT_READY), None
         credentials = self.credentials()
         connect.push(self.instance_connect, instance, key)
         started = connect.start(self.sessions(credentials), instance)
         self._log_connect(row)
         session = connect.handed(started, credentials, self.region)
-        return _answer(200, {**host_body(row), "ssh_host_key": host_key, "session": session, "region": self.region})
+        body = {**host_body(row), "ssh_host_key": host_key, "session": session, "region": self.region}
+        return _answer(200, body), LaunchOutcome(None, None, connected_size=row.size)
 
     def _log_connect(self, row: HostRow) -> None:
         line = {

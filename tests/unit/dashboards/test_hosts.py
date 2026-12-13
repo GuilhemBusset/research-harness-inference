@@ -25,6 +25,7 @@ PANELS = {
     "vCPUs": {hm.VCPUS_IN_USE, hm.VCPUS_CAP},
     "Seats": {hm.SEATS},
     "Launches and refusals": {hm.LAUNCHES, hm.REFUSALS},
+    "Connections": {hm.CONNECTIONS},
     "Launch to ready": {hm.LAUNCH_TO_READY, hm.ENROLMENT},
     "Failures": {hm.FAILED_STARTS, hm.ENROLMENT_ATTEMPTS},
     "Sweeper": {hm.LAST_COMPLETED_RUN, hm.INCOMPLETE_RUNS},
@@ -32,7 +33,7 @@ PANELS = {
     "Counts and rows": {hm.COUNT_DIFFERENCE},
     "Students": {hm.STUDENT_HOSTS},
 }
-COUNTERS = {hm.LAUNCHES, hm.REFUSALS, hm.FAILED_STARTS, hm.ENROLMENT_ATTEMPTS, hm.INCOMPLETE_RUNS}
+COUNTERS = {hm.LAUNCHES, hm.REFUSALS, hm.CONNECTIONS, hm.FAILED_STARTS, hm.ENROLMENT_ATTEMPTS, hm.INCOMPLETE_RUNS}
 # The labels a query may group, match or name a series by: the series' own, and the pool `rules.increase` adds.
 LABELS = {label for spec in hm.SPECS.values() for label in spec.labels} - {hm.PROCESS_LABEL} | {rules.POOL}
 LEGEND_LABEL = re.compile(r"\{\{\s*(\w+)\s*\}\}")

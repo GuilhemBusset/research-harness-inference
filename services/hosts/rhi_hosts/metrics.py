@@ -21,9 +21,10 @@ launch reads it: the item of a seat the deployment no longer has counts nowhere.
 The two counters count the incomplete runs and the failed starts by size, each from 0 at the
 process's start for every size.
 
-**The hosts API** counts, for its process, the launches whose row was written by size and the
-launch requests refused by cause, from the `LaunchOutcome` that `HostsApi.serve` gives
-(`api_series`), and sends them only when a count changed.
+**The hosts API** counts, for its process, the launches whose row was written by size, the
+launch requests refused by cause and the connections opened by the host's size, from the
+`LaunchOutcome` that `HostsApi.serve` gives (`api_series`), and sends them only when a count
+changed.
 """
 
 from __future__ import annotations
@@ -94,10 +95,14 @@ def sweeper_series(
 
 
 def api_series(outcome: LaunchOutcome | None, counters: Counters, milliseconds: int) -> list[Series]:
-    """Counts a launch's outcome for this process, and returns its counters at the time
-    `milliseconds`; nothing when no count changed (an event that is not a launch, or a repeat)."""
+    """Counts a launch's or a connection's outcome for this process, and returns its counters at
+    the time `milliseconds`; nothing when no count changed (an event that is neither a launch nor a
+    connection opened, or a repeat)."""
     process: Labels = (("process", host_metrics.PROCESS),)
     changed = False
+    if outcome is not None and outcome.connected_size is not None:
+        counters.add(host_metrics.CONNECTIONS, (("size", outcome.connected_size), *process))
+        changed = True
     if outcome is not None and outcome.landed_size is not None:
         counters.add(host_metrics.LAUNCHES, (("size", outcome.landed_size), *process))
         changed = True
