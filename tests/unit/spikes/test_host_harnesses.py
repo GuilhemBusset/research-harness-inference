@@ -34,7 +34,15 @@ CLI = [sys.executable, "-m", "rhi_cli"]
 EXPECTED = {
     "claude": ["claude", "-p", exercise.PROMPT, "--model", "mock"],
     "codex": ["codex", "exec", "--profile", "rhi", "--skip-git-repo-check", "--model", "mock", exercise.PROMPT],
-    "opencode": ["opencode", "run", "--model", "rhi/mock", exercise.PROMPT],
+    "opencode": [
+        "env",
+        'OPENCODE_CONFIG_CONTENT={"provider":{"rhi":{"models":{"mock":{}}}}}',
+        "opencode",
+        "run",
+        "--model",
+        "rhi/mock",
+        exercise.PROMPT,
+    ],
     "pi": ["pi", "--print", "--provider", "rhi", "--model", "mock", exercise.PROMPT],
 }
 

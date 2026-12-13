@@ -30,7 +30,12 @@ hosts go with that home.
    `RHI_API_KEY`, Codex's profile written). The command is the harness's one-shot form with one
    short prompt, `PROMPT`, as spike S3 gives each one (`s3_harness_task.command_of`), and the
    harness's own option for its model naming the pool `mock`, the gateway's name for it; nothing
-   else of the harness's configuration on the host is set or changed (`command_of`). `ssh` hands
+   else of the harness's configuration on the host is set or changed (`command_of`), but for one
+   thing OpenCode needs. OpenCode answers only for a model its provider entry declares, and a
+   host's entry declares the default pool alone, the one students use. So OpenCode's command also
+   gives it, in `OPENCODE_CONFIG_CONTENT`, which OpenCode merges into its configuration, the pool
+   `mock` among the models of the provider `rhi` (`OPENCODE_POOL`): the host's file is untouched,
+   and the address and the key are still the entry's. `ssh` hands
    the host's shell its command as one line, so the command after `-ic` is quoted for that shell.
    A harness passes when its command exits 0 and prints a non-empty answer within
    `HARNESS_SECONDS`.
@@ -89,6 +94,9 @@ HARNESSES = ("claude", "codex", "opencode", "pi")
 PROMPT = "Reply with one word: ready."
 # The provider name the guide's OpenCode and Pi entries, and Codex's profile, are written under.
 PROVIDER = login_files.NAME
+# What OpenCode's command merges into its configuration: the pool among the models of the provider,
+# which a host's entry does not declare (step 3).
+OPENCODE_POOL = json.dumps({"provider": {PROVIDER: {"models": {POOL: {}}}}}, separators=(",", ":"))
 # Seconds: a harness's whole run, the launch with its wait (the CLI's own wait is ten minutes),
 # and one removal.
 HARNESS_SECONDS = 180.0
@@ -119,7 +127,15 @@ def command_of(harness: str) -> list[str]:
         # a folder outside a git repository, as a host's home is, without the check skipped.
         return ["codex", "exec", "--profile", login_files.NAME, "--skip-git-repo-check", "--model", POOL, PROMPT]
     if harness == "opencode":
-        return ["opencode", "run", "--model", f"{PROVIDER}/{POOL}", PROMPT]
+        return [
+            "env",
+            f"OPENCODE_CONFIG_CONTENT={OPENCODE_POOL}",
+            "opencode",
+            "run",
+            "--model",
+            f"{PROVIDER}/{POOL}",
+            PROMPT,
+        ]
     if harness == "pi":
         return ["pi", "--print", "--provider", PROVIDER, "--model", POOL, PROMPT]
     raise ValueError("not one of the four harnesses")
