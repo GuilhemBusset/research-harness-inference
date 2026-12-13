@@ -379,8 +379,11 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
    - **The route's failure** (sections 5.3 and 6.1). EC2 Instance Connect refuses the push, or
      answers that it did not push the key, or Session Manager refuses the session, for instance
      because the host's agent holds no open channel. The route catches no such error: the
-     function fails the invocation, the load balancer answers with no cause, and the proxy prints
-     "The hosts API gave an answer the CLI cannot read: no connection was made." It shows to the
+     function fails the invocation, the load balancer answers with no cause, and the proxy makes
+     a new hand-off, a new call of the route, 3 seconds later, up to four in all, printing "The
+     host did not answer yet: trying again in a moment." before each new one; after the fourth it
+     prints "The hosts API gave an answer the CLI cannot read: no connection was made." Each
+     failed call is a failed invocation of the function. It shows to the
      owner in three places, read with the owner's credentials:
      - **The function's errors.** The alarm `ApiErrors` counts `Errors` of `AWS/Lambda` for the
        hosts API's function, and notifies on any failed invocation in 5 minutes. Its state:

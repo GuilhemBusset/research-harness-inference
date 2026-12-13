@@ -1,9 +1,10 @@
 """rhi_cli.proxy: what `ssh` runs as its proxy command, against a stand-in API and a stand-in plugin.
 
-The stand-in API is a transport that records each call and gives one answer. The stand-in plugin
-is a Python script named `session-manager-plugin`, alone on the `PATH`: it answers `--version`,
-and in a session records its arguments, its environment and the known-hosts file as it found it,
-writes a line naming the session and a marker on its error stream, then SSH's first line and bytes.
+The stand-in API is a transport that records each call and gives the next of its answers. The
+stand-in plugin is a Python script named `session-manager-plugin`, alone on the `PATH`: it answers
+`--version`, and in a session counts its start, records its arguments, its environment and the
+known-hosts file as it found it, writes a line naming the session and a marker on its error stream,
+then SSH's first line and bytes.
 The session's ID, address and token are marked strings that no output, error line or file the
 proxy wrote may hold.
 """
@@ -55,6 +56,7 @@ def ended(number, _frame):
     open(record + ".signal", "w").write(str(number))
     sys.exit(7)
 signal.signal(signal.SIGTERM, ended)
+open(record + ".started", "a").write("started\\n")
 found = open(known).read() if os.path.exists(known) else None
 json.dump({{"argv": sys.argv, "env": dict(os.environ), "known": found}}, open(record, "w"))
 print({plugin_error!r}, file=sys.stderr, flush=True)
@@ -66,6 +68,8 @@ if mode == "early":
     sys.exit(3)
 out.write({ssh!r})
 out.flush()
+if mode == "fail":
+    sys.exit(4)
 while mode == "wait":
     time.sleep(0.05)
 """
@@ -96,20 +100,22 @@ def answer(**changed: Any) -> dict[str, Any]:
 
 
 class Api:
-    """The stand-in API: each call recorded, one answer given, or `raises` raised."""
+    """The stand-in API: each call recorded and given the next answer, the last again once they run
+    out; an answer is a status and a body, or an exception raised. With none, the session."""
 
-    def __init__(self, status: int = 200, body: Any = None, raises: Exception | None = None) -> None:
-        self.status, self.body, self.raises = status, answer() if body is None else body, raises
+    def __init__(self, *answers: tuple[int, Any] | Exception) -> None:
+        self.answers = list(answers) or [(200, answer())]
         self.calls: list[login.Call] = []
         self.before: Callable[[], object] | None = None
 
     def __call__(self, call: login.Call) -> tuple[int, Any]:
+        given = self.answers[min(len(self.calls), len(self.answers) - 1)]
         self.calls.append(call)
         if self.before is not None:
             self.before()
-        if self.raises is not None:
-            raise self.raises
-        return self.status, self.body
+        if isinstance(given, Exception):
+            raise given
+        return given
 
 
 class Setup:
@@ -119,6 +125,7 @@ class Setup:
         self.bin.mkdir()
         self.records.mkdir()
         self.record = self.records / "plugin.json"
+        self.pauses: list[float] = []
         self.mode = self.records / "mode"
         self.mode.write_text("connect")
         self.logging = tmp_path / "usr-local" / plugin.SEELOG
@@ -161,11 +168,17 @@ class Setup:
             stdin=subprocess.DEVNULL,
             output=output,
             err=err,
+            sleep=self.pauses.append,
         )
         return code, output.getvalue(), err.getvalue().splitlines()
 
     def recorded(self) -> dict[str, Any] | None:
         return json.loads(self.record.read_text()) if self.record.exists() else None
+
+    def plugins(self) -> int:
+        """The sessions the stand-in plugin started, `--version` aside."""
+        started = self.records / "plugin.json.started"
+        return len(started.read_text().splitlines()) if started.exists() else 0
 
     def written(self) -> bytes:
         """Every file under the test's folder but the stand-in's own record."""
@@ -230,6 +243,7 @@ def test_a_connection_hands_the_session_to_the_plugin_in_its_environment_alone(
     api = Api()
     code, output, err = setup.run(api)
     assert (code, output, err) == (0, SSH_BYTES, [TIME_LEFT])
+    assert (setup.plugins(), setup.pauses) == (1, [])
 
     (call,) = api.calls
     assert (call.method, call.url) == ("POST", ENDPOINT + "/hosts/web/connect")
@@ -258,6 +272,22 @@ def test_a_connection_hands_the_session_to_the_plugin_in_its_environment_alone(
     assert PLUGIN_ERROR not in captured.err + captured.out + "\n".join(err) + output.decode("latin-1")
 
 
+def test_a_route_failure_with_no_cause_makes_a_new_hand_off_after_a_pause(setup: Setup) -> None:
+    api = Api((502, None), (200, answer()))
+    assert setup.run(api) == (0, SSH_BYTES, [*said(proxy.AGAIN), TIME_LEFT])
+    assert (len(api.calls), setup.plugins(), setup.pauses) == (2, 1, [host.POLL_SECONDS])
+    first, second = api.calls
+    assert (first.url, first.headers, first.fields) == (second.url, second.headers, second.fields)
+
+
+@pytest.mark.parametrize("body", [None, {"message": "Internal Server Error"}])
+def test_a_route_failure_with_no_cause_that_persists_ends_after_four_hand_offs(setup: Setup, body: Any) -> None:
+    api = Api((502, body))
+    assert setup.run(api) == (1, b"", said(*[proxy.AGAIN] * 3, proxy.UNREADABLE))
+    assert (len(api.calls), setup.plugins(), setup.pauses) == (4, 0, [3] * 3)
+    assert host.POLL_SECONDS == 3
+
+
 def test_the_time_left_counts_whole_minutes_to_the_hosts_end() -> None:
     assert proxy.time_left("web", ENDS_AT, NOW) == f"web ends at {host._when(ENDS_AT)}: 42 minutes left."
     assert proxy.time_left("web", NOW + 61, NOW).endswith(": 1 minute left.")
@@ -270,12 +300,9 @@ def test_the_time_left_counts_whole_minutes_to_the_hosts_end() -> None:
 @pytest.mark.parametrize("cause", list(HostCause))
 def test_each_cause_the_route_answers_prints_its_sentence(setup: Setup, cause: HostCause) -> None:
     rendered = render(cause)
-    assert setup.run(Api(rendered.status, json.loads(rendered.body))) == (
-        1,
-        b"",
-        said(f"{cause.value}: {cause.sentence}"),
-    )
-    assert setup.recorded() is None
+    api = Api((rendered.status, json.loads(rendered.body)))
+    assert setup.run(api) == (1, b"", said(f"{cause.value}: {cause.sentence}"))
+    assert (len(api.calls), setup.pauses, setup.recorded()) == (1, [], None)
 
 
 def without(body: dict[str, Any], member: str) -> dict[str, Any]:
@@ -305,12 +332,11 @@ UNREADABLE_ANSWERS = {
 def test_an_answer_the_proxy_cannot_read_prints_its_sentence_and_starts_no_plugin(
     setup: Setup, status: int, body: Any
 ) -> None:
-    api = Api(status, body)
-    if body is None:
-        api.body = None
+    api = Api((status, body))
+    hand_offs = proxy.HAND_OFFS if status >= 500 else 1  # only a failure with no cause is tried again
     code, output, err = setup.run(api)
-    assert (code, output, err) == (1, b"", said(proxy.UNREADABLE))
-    assert setup.recorded() is None
+    assert (code, output, err) == (1, b"", said(*[proxy.AGAIN] * (hand_offs - 1), proxy.UNREADABLE))
+    assert (len(api.calls), setup.recorded()) == (hand_offs, None)
     with pytest.raises(proxy.Refused) as raised:
         proxy.connection("web", status, body)
     assert no_marks("".join(traceback.format_exception(raised.value)))
@@ -322,8 +348,9 @@ def test_an_answer_the_proxy_cannot_read_prints_its_sentence_and_starts_no_plugi
 def test_a_refused_known_hosts_entry_starts_no_plugin(setup: Setup) -> None:
     known = setup.ssh / ssh_files.KNOWN_HOSTS_FILE
     known.write_text(f"rhi-web {made_up_key(3)} {LAUNCH}\n")
-    assert setup.run(Api()) == (1, b"", said(ssh_files.CHANGED_KEY))
-    assert setup.recorded() is None
+    api = Api()
+    assert setup.run(api) == (1, b"", said(ssh_files.CHANGED_KEY))
+    assert (len(api.calls), setup.recorded()) == (1, None)
 
 
 # Step 6: the relay.
@@ -344,21 +371,36 @@ def test_the_relay_drops_the_lines_before_sshs_and_passes_every_byte_after_in_ch
 
 def test_a_signal_reaches_the_plugin_and_the_proxy_ends_with_its_status(setup: Setup) -> None:
     setup.mode.write_text("wait")
-    relaying = (
-        "import subprocess, sys\n"
+    calls = setup.records / "calls"
+    proxying = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
         "from rhi_cli import proxy\n"
-        f"started = subprocess.Popen([{str(setup.program)!r}], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)\n"
-        "sys.exit(proxy.relay(started, open(1, 'wb', buffering=0, closefd=False), sys.stderr))\n"
+        "def transport(call):\n"
+        f"    open({str(calls)!r}, 'a').write(call.url + '\\n')\n"
+        f"    return 200, json.loads({json.dumps(answer())!r})\n"
+        f"sys.exit(proxy.run('web', transport=transport, plugin_logging=Path({str(setup.logging)!r})))\n"
     )
     # Only what the child needs: nothing of the runner's environment is handed on, so the plugin records nothing of it.
-    environment = {"PYTHONPATH": os.pathsep.join(filter(None, [str(CLIENT), os.environ.get("PYTHONPATH")]))}
-    child = subprocess.Popen([sys.executable, "-c", relaying], stdout=subprocess.PIPE, env=environment)
+    environment = {
+        "PYTHONPATH": os.pathsep.join(filter(None, [str(CLIENT), os.environ.get("PYTHONPATH")])),
+        "PATH": str(setup.bin),
+        "XDG_CONFIG_HOME": os.environ["XDG_CONFIG_HOME"],
+    }
+    child = subprocess.Popen(
+        [sys.executable, "-c", proxying],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        env=environment,
+    )
     assert child.stdout is not None
     assert child.stdout.read(len(b"SSH-2.0")) == b"SSH-2.0"
     child.send_signal(signal.SIGTERM)
     child.stdout.read()
     assert child.wait(timeout=30) == 7
     assert (setup.records / "plugin.json.signal").read_text() == str(int(signal.SIGTERM))
+    assert len(calls.read_text().splitlines()) == 1
 
 
 @pytest.mark.parametrize(
@@ -387,25 +429,34 @@ def test_the_proxy_ends_with_the_plugins_status_and_maps_its_failure_to_a_senten
 def test_no_failing_step_writes_the_session(setup: Setup, capfd: pytest.CaptureFixture[str]) -> None:
     marked = f"{SESSION['SessionId']} {SESSION['StreamUrl']} {SESSION['TokenValue']}"
     runs: list[tuple[Api, str, int]] = [
-        (Api(raises=RuntimeError(marked)), proxy.NO_ANSWER, 1),
-        (Api(raises=login.LoginError(marked)), proxy.NO_ANSWER, 1),
-        (Api(503, {"error": {"code": "busy", "message": marked}}), f"busy: {HostCause.BUSY.sentence}", 1),
-        (Api(body=answer(ssh_host_key=marked)), proxy.UNREADABLE, 1),
-        (Api(body=answer(region=marked)), proxy.UNREADABLE, 1),
+        (Api(RuntimeError(marked)), proxy.NO_ANSWER, 1),
+        (Api(login.LoginError(marked)), proxy.NO_ANSWER, 1),
+        (Api((503, {"error": {"code": "busy", "message": marked}})), f"busy: {HostCause.BUSY.sentence}", 1),
+        (Api((200, answer(ssh_host_key=marked))), proxy.UNREADABLE, 1),
+        (Api((200, answer(region=marked))), proxy.UNREADABLE, 1),
     ]
     for api, sentence, status in runs:
         assert setup.run(api) == (status, b"", said(sentence))
+        assert len(api.calls) == 1
 
     not_executable = Api()
     not_executable.before = lambda: setup.program.chmod(0o644)
     assert setup.run(not_executable) == (1, b"", [TIME_LEFT, *said(proxy.NOT_STARTED)])
     setup.program.chmod(0o755)
 
-    setup.mode.write_text("early")
-    assert setup.run(Api()) == (3, b"", [TIME_LEFT, *said(proxy.ENDED_EARLY)])
+    # A plugin that ends before SSH's first line, then one that ends with an error after it: one call each.
+    for mode, ended in (
+        ("early", (3, b"", [TIME_LEFT, *said(proxy.ENDED_EARLY)])),
+        ("fail", (4, SSH_BYTES, [TIME_LEFT, *said(proxy.PLUGIN_FAILED)])),
+    ):
+        setup.mode.write_text(mode)
+        api = Api()
+        assert setup.run(api) == ended
+        assert len(api.calls) == 1
 
     (setup.ssh / ssh_files.KNOWN_HOSTS_FILE).write_text(f"rhi-web {made_up_key(3)} {LAUNCH}\n")
     assert setup.run(Api()) == (1, b"", said(ssh_files.CHANGED_KEY))
+    assert setup.pauses == []
 
     captured = capfd.readouterr()
     assert no_marks(captured.out, captured.err, setup.written())
