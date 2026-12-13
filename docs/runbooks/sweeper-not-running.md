@@ -345,4 +345,4 @@ no sweeper, and this runbook does not apply.
    `The sweeper has run: the change applies now.`: a command of `rhi_admin host` asks for a run once more, and this one completes.
    The last line of `rhi_admin host ls` reads as Check noted.
 
-Walked through on the deployed system: not yet.
+Walked through on the deployed system: 2026-12-13, during an induced outage of the sweeper's schedule, with a test host of ten minutes: Check 1 to 5 (the alarm in `ALARM` six minutes after the last completed run, and the host still listed past its end), Act 1, Act 2 by the runbook [an emergency drain](hosts-emergency-drain.md), Act 3 (the schedule enabled again), and Verify 1 to 4; Act 4 was not walked.
