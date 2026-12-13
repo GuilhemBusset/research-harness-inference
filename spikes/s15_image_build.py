@@ -5,8 +5,11 @@ The hosts' image is a resource of the hosts stack, built and tested by EC2 Image
 stack creates it (`src/rhi/hosts/image.py`). The design reads from the resource provider's source,
 not from its documentation, that the stack waits for the build and fails with it. This spike asks
 it under the pipeline's bounded deployment role. **Pass:** the stack fails with the test and the
-previous image stays; one image and one snapshot are left after a replacement and after a
-rollback; no service-linked role appears; the time is recorded.
+previous image stays; after the cleanup, one image and one snapshot; no service-linked role
+appears; the time is recorded. The cleanup is the sweeper's (`services/hosts/rhi_hosts/images.py`):
+once the hosts stack has settled, it removes each AMI of the hosts' recipe that the launch
+template's latest version does not name, with its snapshots, so `failed-test` and `replacement`
+are read once the sweeper has run after the stack settled.
 
 **How it runs.** The deployments are the pipeline's, so they are the owner's acts, merges of pull
 requests. This script only reads what each left, with the owner's own credentials, from a
@@ -210,8 +213,8 @@ REASONS = (CALL_FAILED, NOT_READ, NOT_COUNTED, ROLE_WAS_THERE, NOT_REPLACED)
 
 SPIKE = Spike(
     "S15",
-    "The stack fails with the test and the previous image stays; one image and one snapshot after a "
-    "replacement and after a rollback; no service-linked role appears; the time is recorded",
+    "The stack fails with the test and the previous image stays; after the cleanup, one image and one "
+    "snapshot; no service-linked role appears; the time is recorded",
     reasons=REASONS,
 )
 

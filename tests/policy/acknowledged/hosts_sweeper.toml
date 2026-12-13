@@ -3,7 +3,7 @@
 # is written here as comments. `tests/synth/test_hosts_sweeper.py` holds the role to it.
 #
 # The sweeper's function's own role, trusted by Lambda alone, with no AWS managed policy. In its
-# one policy, eight statements:
+# one policy, twelve statements:
 # - ec2:TerminateInstances on instance/* of the deploying account and region, under one condition:
 #   the instance carries the tag rhi-host, whatever its value (Null on aws:ResourceTag/rhi-host is
 #   false). The sweeper ends a host's instance, and may touch no instance without the tag.
@@ -19,14 +19,36 @@
 # - aps:RemoteWrite on the metrics workspace only, by its ARN.
 # - cloudwatch:PutMetricData on every resource, with the condition that cloudwatch:namespace is
 #   rhi/hosts: a completed run publishes the three numbers the hosts' alarms read, and nothing else.
-# Nothing else: no launch, no session, no command, no write to the keys table, no other table.
+# And four for the cleanup of the hosts' image, which removes each AMI of the hosts' recipe that
+# the launch template's latest version does not name, with its snapshots, once the hosts stack has
+# settled (services/hosts/rhi_hosts/images.py):
+# - cloudformation:DescribeStacks on the hosts stack alone, by its own ID: the cleanup removes
+#   nothing unless the stack's status ends an operation.
+# - ec2:DescribeLaunchTemplateVersions and ec2:DescribeImages on every resource, the only way EC2
+#   grants them, under the condition that the request is made in the stack's region
+#   (aws:RequestedRegion): the AMI the template's latest version names, and the account's AMIs
+#   that carry Image Builder's tag.
+# - ec2:DeregisterImage on image/* of the stack's region, whose ARNs hold no account, under the
+#   condition that the image carries the tag Ec2ImageBuilderArn with a value that names an image
+#   of the hosts' recipe (StringLike on aws:ResourceTag/Ec2ImageBuilderArn, Image Builder's image
+#   ARN in the stack's account and region up to rhi-hosts-image, then *): no image of another
+#   recipe and no image without the tag.
+# - ec2:DeleteSnapshot on snapshot/* of the stack's region, under the condition that the snapshot
+#   carries Image Builder's tag CreatedBy = EC2 Image Builder: EC2 asks for it of whoever deletes
+#   an image's snapshots with the image, and no snapshot without that tag can be deleted.
+# Nothing else: no launch, no session, no command, no write to the keys table, no other table, no
+# other stack, no image of another recipe, no snapshot without Image Builder's tag.
 
 [nag]
 "AwsSolutions-L1" = "The sweeper runs on the Lambda runtime of the Python that .python-version names, the one its tests and its bundle's libraries are built for, which packaging.RUNTIME holds for every function of the app."
 "AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ec2:<AWS::Region>:<AWS::AccountId>:instance/*]" = "A host's instance ID is chosen by EC2 when a student launches it, so the statement that terminates a host names the instances of the deploying account and region by pattern, and holds only for an instance that carries the tag rhi-host."
-"AwsSolutions-IAM5[Resource::*]" = "AWS grants DescribeInstances, DescribeNetworkInterfaces and PutMetricData only on every resource: one statement holds those two reads alone, of the hosts' instances and of the network interfaces in the seats' groups, and another holds PutMetricData alone, under the condition that the namespace is rhi/hosts."
+"AwsSolutions-IAM5[Resource::*]" = "AWS grants DescribeInstances, DescribeNetworkInterfaces, PutMetricData, DescribeLaunchTemplateVersions and DescribeImages only on every resource: one statement holds the first two reads alone, of the hosts' instances and of the network interfaces in the seats' groups; another holds PutMetricData alone, under the condition that the namespace is rhi/hosts; a third holds the reads of the launch template's versions and of the AMIs alone, for requests in the stack's region only."
+"AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ec2:<AWS::Region>::image/*]" = "The AMIs the cleanup removes are those a build of the hosts' image made, whose IDs EC2 chooses when it makes them, so the statement names the images of the stack's region by pattern, and holds only for an image whose tag Ec2ImageBuilderArn names an image of the hosts' recipe in the stack's account and region."
+"AwsSolutions-IAM5[Resource::arn:<AWS::Partition>:ec2:<AWS::Region>::snapshot/*]" = "The snapshots of an AMI the cleanup removes are deleted with it, and their IDs are chosen by EC2 when a build makes the image, so the statement names the snapshots of the stack's region by pattern, and holds only for a snapshot that carries Image Builder's tag CreatedBy = EC2 Image Builder."
 
 [wildcard_actions]
 "ec2:DescribeInstances" = "AWS grants this action only on every resource, and the sweeper reads with it the state, the launch time and the tags of every instance that carries the tag rhi-host."
 "ec2:DescribeNetworkInterfaces" = "AWS grants this action only on every resource, and the sweeper reads with it whether a seat's security group still has a network interface attached before it frees the seat."
+"ec2:DescribeLaunchTemplateVersions" = "EC2 grants describing launch templates only on every resource, and the sweeper reads with it the AMI that the latest version of the launch template rhi-host names, which the cleanup never removes; the statement holds only for requests in the stack's region."
+"ec2:DescribeImages" = "EC2 grants describing images only on every resource, and the sweeper reads with it the account's AMIs that carry Image Builder's tag Ec2ImageBuilderArn, to find those of the hosts' recipe; the statement holds only for requests in the stack's region."
 "cloudwatch:PutMetricData" = "AWS grants this action only on every resource, and the statement's condition on cloudwatch:namespace limits it to rhi/hosts, where the sweeper publishes the three numbers the hosts' alarms read."
