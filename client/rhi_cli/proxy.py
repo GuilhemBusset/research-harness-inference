@@ -7,9 +7,9 @@
 2. `POST /hosts/<name>/connect` to the stored endpoint, with the stored key as `Authorization:
    Bearer` and the body `{"public_key": ...}` of the pair's public half, as the other host commands
    send theirs (`rhi_cli.host`).
-3. The answer is checked: the host's name, as asked, and its launch ID, its end `ends_at`, an
-   ed25519 `ssh_host_key`, a `session` of three non-empty strings, `SessionId`, `StreamUrl` with
-   the scheme `wss`, and `TokenValue`, and a `region`. An error answer prints its cause's sentence;
+3. The answer is checked: the host's name, as asked, and its launch ID, its end `ends_at`, a time
+   the client can print, an ed25519 `ssh_host_key`, a `session` of exactly three non-empty strings,
+   `SessionId`, `StreamUrl` with the scheme `wss`, and `TokenValue`, and a `region`. An error answer prints its cause's sentence;
    anything else is `UNREADABLE`, which says nothing of what came.
 4. The host's key is written into the known-hosts file under the alias `rhi-<name>` with the launch
    ID (`ssh_files.write_host_entry`), before a byte is relayed, so before `ssh` reads the host's
@@ -23,7 +23,8 @@
 6. What the plugin writes is relayed to the proxy's output from the first line that begins with
    `SSH-` on (`relayed`); the lines before it, one of which names the session, are dropped, and the
    plugin's error stream goes nowhere. A signal the proxy is sent goes on to the plugin, and the
-   proxy ends with the plugin's status (`relay`).
+   proxy ends with the plugin's status (`relay`). A plugin that ends before SSH's first line is
+   `ENDED_EARLY`; one that ends with an error after it, unasked, is `PLUGIN_FAILED`.
 
 What is never written: the session's ID, address and token, the keys and the student's key, on the
 output, the error stream, in a file but the known-hosts entry, or in an exception's text. Every line
@@ -35,6 +36,7 @@ of `services/`: the route and the causes are its copy, which a test holds to the
 from __future__ import annotations
 
 import contextlib
+import datetime
 import json
 import os
 import re
@@ -58,9 +60,8 @@ SESSION_VARIABLE = "AWS_SSM_START_SESSION_RESPONSE"
 START_SESSION = "StartSession"
 SESSION_MEMBERS = ("SessionId", "StreamUrl", "TokenValue")
 STREAM_SCHEME = "wss"
-# The switch that keeps the plugin from looking for credentials of its own, and the variables it never gets.
+# The switch that keeps the plugin from looking for credentials of its own.
 SWITCH = "SSM_PLUGIN_SKIP_CLIENT_CONFIGURE"
-AWS_VARIABLES = "AWS_"
 
 SSH_START = b"SSH-"
 RELAY_BYTES = 1 << 16
@@ -76,6 +77,7 @@ NO_ANSWER = "The hosts API did not answer: check your connection, then try again
 UNREADABLE = "The hosts API gave an answer the CLI cannot read: no connection was made."
 NOT_STARTED = "The Session Manager plugin could not be started."
 ENDED_EARLY = "The Session Manager plugin ended before the host's SSH server answered: try again in a moment."
+PLUGIN_FAILED = "The Session Manager plugin ended the connection with an error: try again in a moment."
 FAILED = "The connection failed: try again in a moment."
 
 # The causes the route answers, with their sentences, as the hosts API writes them
@@ -160,6 +162,15 @@ def _cause_sentence(body: Any) -> str:
     return f"{code}: {CAUSES[code]}"
 
 
+def _printable(epoch: int) -> bool:
+    """Whether `epoch` is a time the client can print, as `host._when` prints it."""
+    try:
+        datetime.datetime.fromtimestamp(epoch, tz=datetime.UTC).astimezone()
+    except (OverflowError, OSError, ValueError):
+        return False
+    return True
+
+
 def _is_stream(address: str) -> bool:
     try:
         parts = urllib.parse.urlsplit(address)
@@ -178,15 +189,17 @@ def connection(name: str, status: int, body: Any) -> Connection:
     ends_at, given = body.get("ends_at"), body.get("session")
     if launch_id is None or _LAUNCH_ID.fullmatch(launch_id) is None:
         raise Refused(UNREADABLE)
-    if not isinstance(ends_at, int) or isinstance(ends_at, bool):
+    if not isinstance(ends_at, int) or isinstance(ends_at, bool) or not _printable(ends_at):
         raise Refused(UNREADABLE)
     if host_key is None or not ssh_files.is_host_key(host_key):
         raise Refused(UNREADABLE)
     if region is None or _REGION.fullmatch(region) is None:
         raise Refused(UNREADABLE)
+    if not isinstance(given, dict) or set(given) != set(SESSION_MEMBERS):
+        raise Refused(UNREADABLE)
     session: dict[str, str] = {}
     for member in SESSION_MEMBERS:
-        value = _string(given.get(member)) if isinstance(given, dict) else None
+        value = _string(given[member])
         if value is None:
             raise Refused(UNREADABLE)
         session[member] = value
@@ -198,8 +211,10 @@ def connection(name: str, status: int, body: Any) -> Connection:
 def plugin_environment(own: Mapping[str, str], session: Mapping[str, str]) -> dict[str, str]:
     """The plugin's environment: `own` without any variable whose name begins with `AWS_`, the
     switch set to `true`, and the session as JSON in `SESSION_VARIABLE`."""
-    environment = {name: value for name, value in own.items() if not name.startswith(AWS_VARIABLES)}
-    return environment | {SWITCH: "true", SESSION_VARIABLE: json.dumps(dict(session), separators=(",", ":"))}
+    return plugin.without_aws(own) | {
+        SWITCH: "true",
+        SESSION_VARIABLE: json.dumps(dict(session), separators=(",", ":")),
+    }
 
 
 def plugin_command(found: Path, region: str) -> list[str]:
@@ -232,9 +247,14 @@ def relayed(read: Callable[[int], bytes]) -> Iterator[bytes]:
 def relay(started: subprocess.Popen[bytes], output: BinaryIO, err: TextIO) -> int:
     """Give `output` what the plugin writes from SSH's first line on, until its output ends, and
     return its status, 128 and the signal's number for a plugin a signal ended. A signal the proxy
-    takes meanwhile goes on to the plugin. A plugin that ends before SSH's first line is `ENDED_EARLY`."""
+    takes meanwhile goes on to the plugin. A plugin that ends before SSH's first line is
+    `ENDED_EARLY`; one that ends with an error after it, when no signal and no closed output asked
+    it to end, is `PLUGIN_FAILED`. The plugin's own status is returned in every case."""
+    asked = False  # a signal passed on, or `ssh` reading no more, ended the plugin
 
     def pass_on(number: int, _frame: object) -> None:
+        nonlocal asked
+        asked = True
         with contextlib.suppress(OSError):
             started.send_signal(number)
 
@@ -252,6 +272,7 @@ def relay(started: subprocess.Popen[bytes], output: BinaryIO, err: TextIO) -> in
                     left = left[output.write(left) or 0 :]
                 output.flush()
         except OSError:  # `ssh` reads no more: the plugin is ended
+            asked = True
             with contextlib.suppress(OSError):
                 started.terminate()
         if started.stdout is not None:
@@ -263,7 +284,8 @@ def relay(started: subprocess.Popen[bytes], output: BinaryIO, err: TextIO) -> in
     status = status if status >= 0 else 128 - status
     if not relayed_any:
         _say(err, ENDED_EARLY)
-        return status or 1
+    elif status != 0 and not asked:
+        _say(err, PLUGIN_FAILED)
     return status
 
 

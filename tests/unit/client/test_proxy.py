@@ -48,6 +48,7 @@ STAND_IN = """#!{python}
 import json, os, signal, sys, time
 record, known, mode = {record!r}, {known!r}, open({mode!r}).read()
 if sys.argv[1:] == ["--version"]:
+    json.dump(sorted(os.environ), open(record + ".version", "w"))
     print("1.2.896.0")
     sys.exit(0)
 def ended(number, _frame):
@@ -245,6 +246,10 @@ def test_a_connection_hands_the_session_to_the_plugin_in_its_environment_alone(
     assert environment["KEPT"] == "kept"
     assert no_marks(" ".join(record["argv"]), json.dumps(environment))
     assert proxy.SESSION_VARIABLE not in os.environ
+    # The plugin check's `--version` is not given the proxy's AWS variables either.
+    version_environment = json.loads((setup.records / "plugin.json.version").read_text())
+    assert "KEPT" in version_environment
+    assert not [name for name in version_environment if name.startswith("AWS_")]
     # The host's entry was in the known-hosts file when the plugin started.
     assert record["known"] == f"rhi-web {HOST_KEY} {LAUNCH}\n"
 
@@ -286,6 +291,8 @@ UNREADABLE_ANSWERS = {
     "rsa-host-key": (200, answer(ssh_host_key="ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ")),
     "https-stream": (200, answer(session=SESSION | {"StreamUrl": "https://stream.example.com/MARK-URL-address"})),
     "empty-token": (200, answer(session=SESSION | {"TokenValue": ""})),
+    "a-fourth-session-member": (200, answer(session=SESSION | {"Extra": "fourth"})),
+    "an-end-in-milliseconds": (200, answer(ends_at=ENDS_AT * 1000)),
     "another-host": (200, answer(name="db")),
     "not-json": (200, None),
     "a-list": (200, [answer()]),
@@ -343,9 +350,8 @@ def test_a_signal_reaches_the_plugin_and_the_proxy_ends_with_its_status(setup: S
         f"started = subprocess.Popen([{str(setup.program)!r}], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)\n"
         "sys.exit(proxy.relay(started, open(1, 'wb', buffering=0, closefd=False), sys.stderr))\n"
     )
-    environment = os.environ | {
-        "PYTHONPATH": os.pathsep.join(filter(None, [str(CLIENT), os.environ.get("PYTHONPATH")]))
-    }
+    # Only what the child needs: nothing of the runner's environment is handed on, so the plugin records nothing of it.
+    environment = {"PYTHONPATH": os.pathsep.join(filter(None, [str(CLIENT), os.environ.get("PYTHONPATH")]))}
     child = subprocess.Popen([sys.executable, "-c", relaying], stdout=subprocess.PIPE, env=environment)
     assert child.stdout is not None
     assert child.stdout.read(len(b"SSH-2.0")) == b"SSH-2.0"
@@ -353,6 +359,26 @@ def test_a_signal_reaches_the_plugin_and_the_proxy_ends_with_its_status(setup: S
     child.stdout.read()
     assert child.wait(timeout=30) == 7
     assert (setup.records / "plugin.json.signal").read_text() == str(int(signal.SIGTERM))
+
+
+@pytest.mark.parametrize(
+    ("script", "sentences"),
+    [
+        ("print('starting')", said(proxy.ENDED_EARLY)),
+        ("print('starting'); raise SystemExit(5)", said(proxy.ENDED_EARLY)),
+        ("print('SSH-2.0-example'); raise SystemExit(4)", said(proxy.PLUGIN_FAILED)),
+        ("print('SSH-2.0-example')", []),
+    ],
+)
+def test_the_proxy_ends_with_the_plugins_status_and_maps_its_failure_to_a_sentence(
+    script: str, sentences: list[str]
+) -> None:
+    started = subprocess.Popen(
+        [sys.executable, "-c", script], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0
+    )
+    err = io.StringIO()
+    status = proxy.relay(started, io.BytesIO(), err)
+    assert (status, err.getvalue().splitlines()) == (started.returncode, sentences)
 
 
 # Nothing of the session, in a run whose every step fails.
