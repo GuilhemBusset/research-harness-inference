@@ -18,7 +18,8 @@ credentials, read once for the request: the SDK renews credentials that near the
 readings may be two sets, and the signature must be of the principal that started the session.
 
 Nothing here catches an error of either service: the API answers a throttled call `busy` and lets
-any other reach the function.
+any other reach the function. A push the service answers as not done raises `NotPushed`, before
+any session is started. A body that names a member twice is refused like any other body.
 """
 
 from __future__ import annotations
@@ -71,9 +72,25 @@ def public_key(body: object) -> str:
     return str(body[MEMBER])
 
 
+class NotPushed(Exception):
+    """EC2 Instance Connect answered that it did not push the key: no session is started."""
+
+
+def unique_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """A JSON object's members, for `json.loads`'s `object_pairs_hook`: a `ValueError` for a member
+    named twice, which `json.loads` would otherwise keep the last of."""
+    members = dict(pairs)
+    if len(members) != len(pairs):
+        raise ValueError("a member is named twice")
+    return members
+
+
 def push(instance_connect: Any, instance_id: str, key: str) -> None:
-    """Sends the key to the instance with EC2 Instance Connect, for the user `USER`."""
-    instance_connect.send_ssh_public_key(InstanceId=instance_id, InstanceOSUser=USER, SSHPublicKey=key)
+    """Sends the key to the instance with EC2 Instance Connect, for the user `USER`; `NotPushed` if
+    the service answers that it did not."""
+    pushed = instance_connect.send_ssh_public_key(InstanceId=instance_id, InstanceOSUser=USER, SSHPublicKey=key)
+    if not pushed.get("Success"):
+        raise NotPushed("EC2 Instance Connect did not push the key")
 
 
 def start(ssm: Any, instance_id: str) -> dict[str, Any]:

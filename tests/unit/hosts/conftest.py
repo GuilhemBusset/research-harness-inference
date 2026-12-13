@@ -162,9 +162,10 @@ class ConnectDouble:
     """EC2 Instance Connect's `send_ssh_public_key` and Systems Manager's `start_session`, recorded
     in one list in the order they were called, each with the error `refuse` names for it. Each read
     of `credentials` gives a new set, and `ssm` records the set each client is made from; each
-    session started has its own ID, address and token."""
+    session started has its own ID, address and token. `pushed` is the `Success` a push answers."""
 
     refuse: dict[str, str] = field(default_factory=dict)
+    pushed: bool = True
     calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     reads: list[ReadOnlyCredentials] = field(default_factory=list)
     made: list[ReadOnlyCredentials] = field(default_factory=list)
@@ -187,7 +188,7 @@ class ConnectDouble:
 
     def send_ssh_public_key(self, **call: Any) -> dict[str, Any]:
         self._call("SendSSHPublicKey", call)
-        return {"RequestId": secrets.token_hex(8), "Success": True}
+        return {"RequestId": secrets.token_hex(8), "Success": self.pushed}
 
     def start_session(self, **call: Any) -> dict[str, Any]:
         self._call("StartSession", call)

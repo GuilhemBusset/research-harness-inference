@@ -113,6 +113,24 @@ def test_any_other_body_is_refused_before_any_read(world: Any, body: object) -> 
     assert world.connect.calls == world.connect.reads == []
 
 
+def test_a_member_named_twice_is_refused_before_any_read(world: Any) -> None:
+    put(world)
+    body = '{"public_key": "invalid", "public_key": ' + json.dumps(FIXED) + "}"
+    answer = connecting(world, world.api(hosts=world.refusing()), world.key(), body=body)
+    assert refused(answer, HostCause.REQUEST_REFUSED)
+    assert world.connect.calls == world.connect.reads == []
+
+
+def test_a_key_not_pushed_starts_no_session(world: Any, capsys: pytest.CaptureFixture[str]) -> None:
+    put(world)
+    api, key = world.api(hosts=Writes(world.hosts)), world.key()
+    world.connect.pushed = False
+    with pytest.raises(connect.NotPushed):
+        connecting(world, api, key)
+    assert [operation for operation, _ in world.connect.calls] == ["SendSSHPublicKey"]
+    assert world.connect.started == [] and capsys.readouterr().out == ""
+
+
 def test_a_host_key_does_not_open_it(world: Any) -> None:
     row = put(world)
     answer = connecting(world, world.api(hosts=world.refusing()), world.key(kind=KeyKind.HOST, launch=row.launch_id))

@@ -304,13 +304,14 @@ def _bearer_key(event: Mapping[str, Any]) -> str | None:
     return key if scheme.lower() == "bearer" else None
 
 
-def _body(event: Mapping[str, Any]) -> object:
-    """The event's body as JSON; `None` for a body that is not JSON."""
+def _body(event: Mapping[str, Any], object_pairs_hook: Callable[[list[tuple[str, Any]]], Any] | None = None) -> object:
+    """The event's body as JSON, each object made by `object_pairs_hook` if one is given; `None` for
+    a body that is not JSON or that the hook refuses with a `ValueError`."""
     body = event.get("body")
     try:
         if event.get("isBase64Encoded") and isinstance(body, str):
             body = base64.b64decode(body, validate=True).decode("utf-8")
-        return json.loads(body) if isinstance(body, str) else None
+        return json.loads(body, object_pairs_hook=object_pairs_hook) if isinstance(body, str) else None
     except (binascii.Error, ValueError, RecursionError):
         return None
 
@@ -691,7 +692,7 @@ class HostsApi:
         """The hand-off of one session to a `ready` host of the student: the key pushed, the
         session started and its address signed with one set of credentials; no row written."""
         try:
-            key = connect.public_key(_body(event))
+            key = connect.public_key(_body(event, connect.unique_members))
         except HostRefusal as refusal:
             return self.error(refusal.cause)
         item = self.hosts.get_item(Key=host_row_key(student.github_id, name), ConsistentRead=True).get("Item")
