@@ -15,7 +15,7 @@ series to Managed Prometheus (`rhi_common.host_metrics`). The dashboard, "Hosts"
 | Sweeper | `rhi_hosts_sweeper_last_completed_run_seconds`, `rhi_hosts_sweeper_incomplete_runs_total` | The seconds since its last completed run, and its incomplete runs over the range |
 | Oldest instance | `rhi_hosts_oldest_instance_age_seconds` | Its age, against the alarm's eight hours and a quarter |
 | Counts and rows | `rhi_hosts_count_difference` | The three differences of the sweeper's last run, each 0 when the counts agree with the rows |
-| Students | `rhi_hosts_student_hosts` | A table of the hosts each student runs, by alias and size |
+| Students | `rhi_hosts_student_hosts` | A table of the hosts each student runs, by alias and size, at the latest read |
 | NAT gateway | CloudWatch's `AWS/NATGateway` | The bytes out to and in from the internet: an upper bound on the hosts' traffic |
 
 Connections opened, the access route's series, is not here: that work adds it with its route.
@@ -26,10 +26,18 @@ issuer (each with its own `process` label), is counted from its own start. Hosts
 pools' sessions, so none of the helpers that count only during a session applies.
 
 **The two durations are gauges with one sample for each host made ready**, not a histogram: they
-are shown as points and as a maximum, never as a percentile. A point is the largest sample of its
-size in each step of the graph (`max_over_time` over `$__interval`, the graph's own step), so each
-sample is drawn once, at the step it falls in, and not again for as long as Prometheus would look
-back for it. Two hosts of one size made ready in the same step draw the larger of the two.
+are shown as points and as a maximum, never as a percentile. The points are the samples themselves:
+one instant query of each series over the dashboard's range (`name[$__range]`), which Prometheus
+answers with every sample at its own time, so each host made ready is one point, drawn once, even
+when two hosts of one size are made ready in the same step of the graph, and not again for as long
+as Prometheus would look back for it. Beside them, the longest of each over the range.
+
+**The Students table shows the latest read of the hosts table.** The sweeper sends a student's
+series only for the sizes the student runs, so a series whose hosts have all gone is not sent
+again, and Prometheus would go on reading its last sample for as long as it looks back. The table
+keeps a sample only when it is as recent as the newest of `rhi_hosts_hosts`, which every read of
+the hosts table sends, at the same time and for every size and state: a read that finds no host
+leaves the table empty, and a run whose read was incomplete leaves the previous read's.
 
 **The sweeper's last completed run** is the time of that run, in seconds since the epoch; the panel
 shows how long ago that is, from the latest sample of the past day, so a sweeper that stopped
@@ -102,9 +110,8 @@ OUTCOME = "outcome"
 COUNT = "count"
 ALIAS = host_metrics.ALIAS
 
-# A counter, over the dashboard's range; a point, over the graph's own step.
+# A counter and the durations' points, over the dashboard's range.
 RANGE = "$__range"
-STEP = "$__interval"
 # How far back the sweeper's last completed run is looked for.
 SWEEPER_LOOKBACK = "1d"
 # The age of the oldest instance that raises the alarm, in seconds: eight hours and a quarter.
@@ -210,15 +217,16 @@ def launches_panel() -> stat_builders.Panel:
 
 def launch_to_ready_panel() -> timeseries_builders.Panel:
     description = (
-        "Each host made ready, as two points by size: the seconds from its launch to ready, and those "
-        "of its enrolment. A point is the largest of its size in each step of the graph."
+        "Each host made ready over the dashboard's range, as two points by size, at the time it was made "
+        "ready: the seconds from its launch to ready, and those of its enrolment."
     )
+    # Every sample of the range, each at its own time: one point for each host made ready.
     queries = {
-        f"launch to ready {{{{{SIZE}}}}}": f"max by ({SIZE}) (max_over_time({host_metrics.LAUNCH_TO_READY}[{STEP}]))",
-        f"enrolment {{{{{SIZE}}}}}": f"max by ({SIZE}) (max_over_time({host_metrics.ENROLMENT}[{STEP}]))",
+        f"launch to ready {{{{{SIZE}}}}}": f"{host_metrics.LAUNCH_TO_READY}[{RANGE}]",
+        f"enrolment {{{{{SIZE}}}}}": f"{host_metrics.ENROLMENT}[{RANGE}]",
     }
     panel = _graph("Launch to ready", description, "s").draw_style(common.GraphDrawStyle.POINTS).point_size(6)
-    return _with(panel, queries)
+    return _with(panel, queries, instant=True)
 
 
 def longest_panel() -> stat_builders.Panel:
@@ -283,8 +291,12 @@ def counts_panel() -> stat_builders.Panel:
 
 
 def students_panel() -> table_builders.Panel:
-    description = "The hosts each student runs, by alias and size, from the sweeper's last run."
-    expression = f"sum by ({ALIAS}, {SIZE}) ({host_metrics.STUDENT_HOSTS})"
+    description = "The hosts each student runs, by alias and size, from the sweeper's latest read of the hosts table."
+    # A student's sample only when it is of the newest read of the hosts table, which sends every
+    # size and state of `rhi_hosts_hosts`: a series whose hosts have gone is not sent again.
+    latest_read = f"max(timestamp({host_metrics.HOSTS}))"
+    of_latest = f"timestamp({host_metrics.STUDENT_HOSTS}) >= on() group_left() {latest_read}"
+    expression = f"sum by ({ALIAS}, {SIZE}) ({host_metrics.STUDENT_HOSTS} and on({ALIAS}, {SIZE}) ({of_latest}))"
     target = rules.query(expression, "hosts", "A", instant=True).format(prometheus.PromQueryFormat.TABLE)
     hidden = {"excludeByName": {"Time": True}, "renameByName": {"Value": "Hosts"}}
     return (
