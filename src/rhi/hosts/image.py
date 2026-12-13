@@ -56,7 +56,7 @@ build needs for the packages' registries through the NAT gateway. It is not a se
 tag `rhi-seat`: `tests/policy/test_no_public_ingress.py` refuses a configuration that names one.
 
 **The image.** One `AWS::ImageBuilder::Image` from the recipe and that configuration, so one image
-exists, and two during a replacement. The recipe is a create-only property of the image: a change
+exists, and two while a deployment builds one. The recipe is a create-only property of the image: a change
 to a file of the archive replaces the recipe and so builds a new image, and any other change
 leaves the image alone. With no distribution configuration, Image Builder names the AMI after the
 recipe, with the time of the build appended: the hosts' AMI is the account's one whose name starts
@@ -65,8 +65,10 @@ with `NAME`.
 - Its test stage is on, for `TEST_TIMEOUT_MINUTES`, the least the resource takes.
 - It names the execution role of `rhi.hosts.image_roles`, so Image Builder needs no service-linked
   role, which the deployment may not create (`setup/bootstrap/policies.yaml`; evidence E39).
-- Its deletion settings name the same role, so the replaced image and its snapshot are removed
-  once the new one is in place.
+- Its deletion settings name the same role, so that the replaced image and its snapshot are
+  removed once the new one is in place; in spike S15's runs they were not. They act only when
+  CloudFormation deletes an image resource, and a build that fails its test leaves its AMI and its
+  snapshot. The sweeper removes both, and what the deletion settings left (`rhi_hosts.images`).
 - Its build's log goes to the build's log group, which keeps the stage's retention, where Image
   Builder would otherwise create a log group of its own with none.
 - It collects no enhanced image metadata: Image Builder gathers it through Systems Manager's

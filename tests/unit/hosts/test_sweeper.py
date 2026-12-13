@@ -1,6 +1,7 @@
 """The sweeper's run, run after run, against the hosts and keys tables that moto creates
 (tests/unit/hosts/conftest.py), a stand-in for EC2 that pages its answers and records each
-termination, and the Lambda double that records each invocation. Nothing here reaches a network."""
+termination and each AMI it deregisters, a stand-in for CloudFormation that answers the hosts
+stack's status, and the Lambda double that records each invocation. Nothing here reaches a network."""
 
 from __future__ import annotations
 
@@ -43,6 +44,9 @@ from rhi_hosts.sweeper import Clients, Environment, SweeperRun, Tables, run_once
 
 GROUPS = {1: "sg-00000001", 2: "sg-00000002", 3: "sg-00000003", 4: "sg-00000004"}
 HOST_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleHostKeyOnly"
+STACK_ID = "arn:aws:cloudformation:us-east-1:123456789012:stack/Rhi-Hosts/0f0e0d0c-0b0a-4908-8706-050403020100"
+# The AMI the launch template's latest version names, of the hosts' recipe.
+TEMPLATE_AMI = "ami-0000000000000001"
 SMALL = size_vcpus("small")
 MINUTE = 60
 
@@ -81,6 +85,11 @@ class Ec2:
     terminations: list[list[str]] = field(default_factory=list)
     groups_asked: list[list[str]] = field(default_factory=list)
     malformed: bool = False
+    # The cleanup's reads: the AMIs the account owns, by ID and state, each of the hosts' recipe;
+    # the image calls `refuse_images` names raise.
+    amis: dict[str, str] = field(default_factory=lambda: {TEMPLATE_AMI: "available"})
+    refuse_images: set[str] = field(default_factory=set)
+    deregistered: list[dict[str, Any]] = field(default_factory=list)
 
     def _failure(self, operation: str) -> Exception:
         return ResponseParserError(self.world.aws_text) if self.malformed else failure(self.world, operation)
@@ -114,6 +123,22 @@ class Ec2:
             raise self._failure("TerminateInstances")
         self.terminations.append(list(InstanceIds))
         return {"TerminatingInstances": []}
+
+    def describe_launch_template_versions(self, **call: Any) -> dict[str, Any]:
+        return {"LaunchTemplateVersions": [{"VersionNumber": 2, "LaunchTemplateData": {"ImageId": TEMPLATE_AMI}}]}
+
+    def describe_images(self, **call: Any) -> dict[str, Any]:
+        if "DescribeImages" in self.refuse_images:
+            raise self._failure("DescribeImages")
+        image = "arn:aws:imagebuilder:us-east-1:123456789012:image/rhi-hosts-image-" + "0a" * 32 + "/1.0.0/1"
+        tags = [{"Key": "Ec2ImageBuilderArn", "Value": image}]
+        return {"Images": [{"ImageId": one, "State": state, "Tags": tags} for one, state in self.amis.items()]}
+
+    def deregister_image(self, **call: Any) -> dict[str, Any]:
+        if "DeregisterImage" in self.refuse_images:
+            raise self._failure("DeregisterImage")
+        self.deregistered.append(call)
+        return {"Return": True, "DeleteSnapshotResults": [{"SnapshotId": "snap-0000000000000002", "ReturnCode": "success"}]}
 
     def set_state(self, instance_id: str, state: str) -> None:
         next(each for each in self.instances if each["InstanceId"] == instance_id)["State"] = {"Name": state}
@@ -259,6 +284,28 @@ class CloudWatch:
         return {}
 
 
+class CloudFormation:
+    """CloudFormation's description of the hosts stack, settled."""
+
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+
+    def describe_stacks(self, StackName: str) -> dict[str, Any]:
+        self.asked.append(StackName)
+        return {"Stacks": [{"StackId": StackName, "StackStatus": "UPDATE_ROLLBACK_COMPLETE"}]}
+
+
+def clients(world: Any, ec2: Ec2, functions: Any = None, cloudwatch: CloudWatch | None = None) -> Clients:
+    return Clients(
+        ec2=ec2,
+        functions=functions or world.functions,
+        host_issuer_function=world.host_issuer,
+        cloudwatch=cloudwatch or CloudWatch(),
+        cloudformation=CloudFormation(),
+        hosts_stack=STACK_ID,
+    )
+
+
 def sweep(
     world: Any,
     ec2: Ec2,
@@ -268,14 +315,8 @@ def sweep(
     functions: Any = None,
     cloudwatch: CloudWatch | None = None,
 ) -> SweeperRun:
-    clients = Clients(
-        ec2=ec2,
-        functions=functions or world.functions,
-        host_issuer_function=world.host_issuer,
-        cloudwatch=cloudwatch or CloudWatch(),
-    )
     tables = Tables(hosts=world.hosts if hosts is None else hosts, keys=world.keys)
-    return run_once(clients, tables, HostSettings(), world.now if at is None else at, seat_groups=GROUPS)
+    return run_once(clients(world, ec2, functions, cloudwatch), tables, HostSettings(), world.now if at is None else at, seat_groups=GROUPS)
 
 
 def stored_row(world: Any, name: str) -> HostRow | None:
@@ -610,6 +651,64 @@ def test_each_act(world: Any, caplog: pytest.LogCaptureFixture, case: str) -> No
     assert summary["terminations"] == {"ending": 1, "no_row": 1}
 
 
+# test_the_image_cleanup
+
+
+@pytest.mark.parametrize("case", ["removed", "removal_fails", "read_fails", "cleanup_raises"])
+def test_the_image_cleanup(
+    world: Any, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """A run removes, after its acts, an AMI of the hosts' recipe that the template does not name,
+    with its snapshots; a cleanup that fails, in a call, in a read or as a whole, is logged by its
+    error's class, and the run still applies every act of its decision and completes."""
+    caplog.set_level(logging.INFO)
+    ec2 = Ec2(world)
+    acts = each_act(world, ec2)
+    stray = "ami-0000000000000003"
+    ec2.amis[stray] = "available"
+    if case == "removal_fails":
+        ec2.refuse_images = {"DeregisterImage"}
+    if case == "read_fails":
+        ec2.refuse_images = {"DescribeImages"}
+    if case == "cleanup_raises":
+
+        def raising(*arguments: object) -> None:
+            raise RuntimeError(world.aws_text)
+
+        monkeypatch.setattr(sweeper.images, "clean", raising)
+    published = CloudWatch()
+
+    run = sweep(world, ec2, cloudwatch=published)
+
+    assert effects(world, ec2, acts) == {name: True for name in effects(world, ec2, acts)}
+    assert run.completed is True and run.failed_acts == {}
+    assert len(published.calls) == 1
+    (summary,) = [line for line in lines(caplog) if line["event"] == "sweeper_run"]
+    assert summary["completed"] is True
+    logged = [json.loads(r.getMessage()) for r in caplog.records if r.name in ("rhi_hosts.images", "rhi_hosts.sweeper")]
+    cleanup = [line for line in logged if line["event"].startswith(("hosts_image", "sweeper_images"))]
+    if case == "removed":
+        assert ec2.deregistered == [{"ImageId": stray, "DeleteAssociatedSnapshots": True}]
+        assert cleanup == [
+            {
+                "event": "hosts_image_removed",
+                "image_id": stray,
+                "snapshots": [{"snapshot_id": "snap-0000000000000002", "result": "success"}],
+            }
+        ]
+        # After the acts of the decision.
+        events = [line["event"] for line in logged]
+        assert events.index("hosts_image_removed") > max(i for i, e in enumerate(events) if e == "sweeper_act")
+        return
+    assert ec2.deregistered == []
+    assert all(world.aws_text not in record.getMessage() for record in caplog.records)
+    assert cleanup == {
+        "removal_fails": [{"event": "hosts_image_removal", "image_id": stray, "error": "ClientError"}],
+        "read_fails": [{"event": "hosts_images_read", "read": "images", "error": "ClientError"}],
+        "cleanup_raises": [{"event": "sweeper_images", "error": "RuntimeError"}],
+    }[case]
+
+
 # test_an_ending_row_to_its_end
 
 
@@ -922,6 +1021,7 @@ def environment(world: Any, **changes: str | None) -> dict[str, str]:
         "RHI_HOST_ISSUER_FUNCTION": world.host_issuer,
         "RHI_HOST_SEATS": json.dumps({"1": GROUPS[1], "2": GROUPS[2]}),
         "RHI_HOSTS_SETTINGS": json.dumps({"launch_grace_minutes": 3, "seat_drain_minutes": 20}),
+        "RHI_HOSTS_STACK": STACK_ID,
     }
     for name, value in changes.items():
         if value is None:
@@ -938,7 +1038,8 @@ def test_the_handler(world: Any, monkeypatch: pytest.MonkeyPatch) -> None:
 
     def connector(found: Environment) -> tuple[Clients, Tables]:
         connected.append(found)
-        return Clients(ec2, world.functions, found.host_issuer_function, CloudWatch()), Tables(hosts, world.keys)
+        assert found.hosts_stack == STACK_ID
+        return clients(world, ec2), Tables(hosts, world.keys)
 
     seen: list[Inputs] = []
     decide = sweeper.decide
@@ -964,6 +1065,9 @@ def test_the_handler(world: Any, monkeypatch: pytest.MonkeyPatch) -> None:
         with pytest.raises(ConfigurationError) as raised:
             sweeper.handler({}, None, environment(world, **{name: None}), connector=connector)
         assert raised.value.variable == name
+    with pytest.raises(ConfigurationError) as raised:
+        sweeper.handler({}, None, environment(world, RHI_HOSTS_STACK="Rhi-Hosts"), connector=connector)
+    assert raised.value.variable == "RHI_HOSTS_STACK"
     with pytest.raises(HostSettingsError):
         sweeper.handler({}, None, environment(world, RHI_HOSTS_SETTINGS='{"max_vcpus": 0}'), connector=connector)
     assert connected == []
@@ -1062,7 +1166,7 @@ def test_a_push_that_fails_changes_nothing_of_the_run(
     writer = Writer(refuse=refuse)
 
     def connector(found: Environment) -> tuple[Clients, Tables]:
-        return Clients(ec2, world.functions, found.host_issuer_function, CloudWatch()), Tables(world.hosts, world.keys)
+        return clients(world, ec2), Tables(world.hosts, world.keys)
 
     answer = sweeper.handler(
         {},
