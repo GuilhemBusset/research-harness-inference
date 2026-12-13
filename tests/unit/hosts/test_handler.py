@@ -3,6 +3,8 @@ moto creates and the doubles of tests/unit/hosts/conftest.py, and no AWS credent
 
 from __future__ import annotations
 
+import base64
+import dataclasses
 import json
 import logging
 import os
@@ -16,6 +18,7 @@ from botocore.exceptions import ClientError
 
 from rhi_common import host_metrics
 from rhi_common.host_metrics import Counters
+from rhi_common.host_records import HostState
 from rhi_common.host_settings import HostSettings, parse_host_settings
 from rhi_common.remote_write import Series
 from rhi_hosts import handler, metrics
@@ -256,3 +259,37 @@ def test_a_launch_that_landed_counts_when_a_later_write_raises(environment: Any,
     (pushed,) = writing.pushed
     assert [(one.name, one.samples[-1][0]) for one in pushed] == [(host_metrics.LAUNCHES, 1.0)]
     assert dict(pushed[0].labels)["size"] == row.size
+
+
+
+def test_a_failed_push_after_a_connection_changes_no_answer(
+    environment: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    world = environment
+    caplog.set_level(logging.INFO)
+    api, key = world.api(), world.key()
+    api.answer(world.event("POST", "/hosts", key, {"launch_id": world.launch_id(), "name": "web", "size": "medium"}))
+    ready = dataclasses.replace(
+        world.row("web"), state=HostState.READY, key_hash="ab" * 32, ssh_host_key="ssh-ed25519 AAAAexample"
+    )
+    world.hosts.put_item(Item=ready.to_item())
+    monkeypatch.setattr(metrics, "API_COUNTERS", Counters())
+    served: list[Any] = []
+
+    class Recorded:
+        def serve(self, event: Mapping[str, Any], **told: Any) -> Any:
+            served.append(api.serve(event, **told))
+            return served[-1]
+
+    monkeypatch.setattr(handler, "from_environment", Recorded)
+    wire = (11).to_bytes(4) + b"ssh-ed25519" + (32).to_bytes(4) + bytes(32)
+    public = "ssh-ed25519 " + base64.b64encode(wire).decode()
+    connect = world.event("POST", "/hosts/web/connect", key, {"public_key": public})
+    refusing = Writer(refuse=True)
+
+    answer = handler.handler(connect, None, writer=lambda: refusing)
+    # The push was tried, with the connection, and raised: the answer is the route's, session and all.
+    assert [[one.name for one in series] for series in refusing.pushed] == [[host_metrics.CONNECTIONS]]
+    assert answer is served[-1][0] and answer["statusCode"] == 200 and "session" in json.loads(answer["body"])
+    (failure,) = [json.loads(r.getMessage()) for r in caplog.records if r.name == host_metrics.LOGGER.name]
+    assert failure == {"event": "hosts_metrics", "message": host_metrics.PUSH_FAILED, "error": "ConnectionError"}

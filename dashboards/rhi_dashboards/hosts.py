@@ -10,6 +10,7 @@ series to Managed Prometheus (`rhi_common.host_metrics`). The dashboard, "Hosts"
 | vCPUs | `rhi_hosts_vcpus_in_use`, `rhi_hosts_vcpus_cap` | The vCPUs in use against the cap |
 | Seats | `rhi_hosts_seats` | The seats free, held and draining |
 | Launches and refusals | `rhi_hosts_launches_total`, `rhi_hosts_refusals_total` | The launches by size, and the refusals by cause, over the range |
+| Connections | `rhi_hosts_connections_total` | The connections opened, by the host's size, over the range |
 | Launch to ready | `rhi_hosts_launch_to_ready_seconds`, `rhi_hosts_enrolment_seconds` | Each host's two durations as points by size; beside it, the longest of each over the range |
 | Failures | `rhi_hosts_failed_starts_total`, `rhi_hosts_enrolment_attempts_total` | The failed starts by size, and the enrolment attempts by outcome, over the range |
 | Sweeper | `rhi_hosts_sweeper_last_completed_run_seconds`, `rhi_hosts_sweeper_incomplete_runs_total` | The seconds since its last completed run, and its incomplete runs over the range |
@@ -17,8 +18,6 @@ series to Managed Prometheus (`rhi_common.host_metrics`). The dashboard, "Hosts"
 | Counts and rows | `rhi_hosts_count_difference` | The three differences of the sweeper's last run, each 0 when the counts agree with the rows |
 | Students | `rhi_hosts_student_hosts` | A table of the hosts each student runs, by alias and size, at the latest read |
 | NAT gateway | CloudWatch's `AWS/NATGateway` | The bytes out to and in from the internet: an upper bound on the hosts' traffic |
-
-Connections opened, the access route's series, is not here: that work adds it with its route.
 
 **A counter is counted over the range** with `rules.increase`, taken for each series and then
 summed, so a process that starts again from zero, or a new process of the hosts API or the host
@@ -96,6 +95,7 @@ SERIES = (
     host_metrics.FAILED_STARTS,
     host_metrics.LAUNCHES,
     host_metrics.REFUSALS,
+    host_metrics.CONNECTIONS,
     host_metrics.LAUNCH_TO_READY,
     host_metrics.ENROLMENT,
     host_metrics.ENROLMENT_ATTEMPTS,
@@ -213,6 +213,15 @@ def launches_panel() -> stat_builders.Panel:
         f"refused {{{{{CAUSE}}}}}": rules.increase(host_metrics.REFUSALS, window=RANGE, by=(CAUSE,)),
     }
     return _with(_now("Launches and refusals, dashboard's range", description), queries, instant=True).decimals(0)
+
+
+def connections_panel() -> stat_builders.Panel:
+    description = (
+        "The connections opened, sessions the hosts API handed over to a student, by the host's size, "
+        "over the dashboard's range: each series counted on its own, then summed over every process of the hosts API."
+    )
+    queries = {f"{{{{{SIZE}}}}}": rules.increase(host_metrics.CONNECTIONS, window=RANGE, by=(SIZE,))}
+    return _with(_now("Connections, dashboard's range", description), queries, instant=True).decimals(0)
 
 
 def launch_to_ready_panel() -> timeseries_builders.Panel:
@@ -350,8 +359,9 @@ def dashboard(config: Config) -> dashboard_builders.Dashboard:
         (hosts_panel(), HALF),
         (vcpus_panel(), QUARTER),
         (seats_panel(), QUARTER),
-        (launches_panel(), HALF),
-        (failures_panel(), HALF),
+        (launches_panel(), THIRD),
+        (connections_panel(), THIRD),
+        (failures_panel(), THIRD),
         (launch_to_ready_panel(), 2 * THIRD),
         (longest_panel(), THIRD),
         (sweeper_panel(), QUARTER),

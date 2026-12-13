@@ -8,7 +8,7 @@ from rhi_common.host_metrics import Kind, Sender
 
 def test_every_series_is_named_with_its_kind() -> None:
     specs = host_metrics.SPECS
-    assert len(specs) == 15
+    assert len(specs) == 16
     for name, spec in specs.items():
         assert name.startswith("rhi_hosts_")
         assert name.endswith("_total") == (spec.kind is Kind.COUNTER)
