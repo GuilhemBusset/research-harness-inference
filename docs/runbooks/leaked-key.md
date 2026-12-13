@@ -1,14 +1,23 @@
 # A leaked key
 
 Over a term, a student will probably leak a key: pushed in a homework branch, pasted in a chat,
-left in a harness's settings file (system design, section 13). A leaked key gives inference in
-that student's name, and nothing else: a key carries no other privilege. The gateway serves a key
-only on a pool whose session is active (section 5.6; runbook
-[a session booked, changed and stopped](sessions.md)), and a request never starts an instance, so
-outside a session a leaked key gets `no_session` and costs nothing. During every session it works
-like any other key, until it is revoked or until it expires at the course end: revoke it at once,
-whether a session is active or not. Revoking it is the fix. A revoked key stops working within
-60 seconds, which is the gateway's lookup cache (section 6.4).
+left in a harness's settings file (system design, section 13). A leaked key gives two things in
+that student's name, and nothing else:
+
+- **Inference.** The gateway serves a key only on a pool whose session is active (section 5.6;
+  runbook [a session booked, changed and stopped](sessions.md)), and a request never starts an
+  instance, so outside a session a leaked key gets `no_session` and costs nothing. During every
+  session it works like any other key.
+- **The student's agent hosts** (agent hosts design, section 6.4). The key commands them, in or
+  out of a session: whoever holds it can launch hosts in the student's name, up to the student's
+  maximums, move their ends and remove them. Each host runs, and is billed, until its end, at
+  most eight hours after its launch.
+
+The key works until it is revoked or until it expires at the course end: revoke it at once,
+whether a session is active or not. Revoking it is the fix. A revoked key stops giving inference
+within 60 seconds, which is the gateway's lookup cache (section 6.4); the hosts API reads the key
+with no cache, so it stops commanding hosts at once. The revocation also ends the student's hosts
+within about two minutes (Act, step 1).
 
 This runbook shows no key, not even an invented one: the hygiene scanner refuses anything shaped
 like one. A key starts with the prefix `rhi_`, followed by random characters and a checksum.
@@ -131,8 +140,39 @@ A key that only expired at the course end is not a leak: there is nothing to rev
    is a sign that the key is used by someone else; it does not show it, and it does not say which
    requests were whose.
 
-3. **Do not wait for the reading to revoke.** The reading of step 2 is for what you tell the
-   student, not a condition of acting: a key that is public is revoked whatever it has spent.
+3. **What the key did with hosts.** The student's hosts that run now, with every other host:
+
+   ```sh
+   rhi_admin host ls
+   ```
+
+   One line for each host: the student's alias, the host's name, its size, its state (`launching`,
+   `ready` or `ending`), its age and the minutes it has left. Read the lines of the student's alias.
+   A host the student does not know of, or more hosts than they use, is a sign that someone else
+   holds the key.
+
+   What the key did since the leak is in the hosts API's log, `/rhi/hosts/api` (in
+   `src/rhi/hosts/api.py`): one line for each launch (`"act": "launch"`), each change of end
+   (`"act": "set"`) and each removal (`"act": "rm"`). Each line holds the alias, the host's name,
+   the size, the instance's ID, the private address and the time, in seconds since the epoch
+   (agent hosts design, section 6.6). With your own AWS credentials, in the region of the endpoint,
+   with the student's alias in place of `<alias>` and the time the key could first have leaked, in
+   UTC (`2026-03-02T14:05:00Z`, for instance), in place of `<since>`:
+
+   ```sh
+   aws logs tail /rhi/hosts/api --since <since> \
+       --filter-pattern '{ ($.alias = "<alias>") && (($.act = "launch") || ($.act = "set") || ($.act = "rm")) }'
+   ```
+
+   Launches the student did not make, ends moved to their latest, or removals they did not ask for
+   are signs of the key's use, never proof of who sent them: the API knows the key, not the person.
+   The lines name the student and their hosts' addresses: read them in your terminal, and paste
+   them nowhere, the student's message included. The log group keeps each line for 90 days
+   (section 6.6): older acts are no longer in it.
+
+4. **Do not wait for the reading to revoke.** The readings of steps 2 and 3 are for what you tell
+   the student, not a condition of acting: a key that is public is revoked whatever it has spent
+   or launched.
 
 ## Act
 
@@ -169,12 +209,27 @@ A key that only expired at the course end is not a leak: there is nothing to rev
    rhi_admin roster remove 1234567
    ```
 
+   **The revocation also ends the student's hosts** (agent hosts design, section 6.3). Before it
+   revokes a key, `rhi_admin key revoke` and `rhi_admin roster remove` raise the student's
+   revocation generation, a count kept for each student in the keys table, and they revoke the
+   hosts' own inference keys with the student's. The removal also marks the student's seat
+   draining and asks the sweeper for a run, and says what came of it in its last two lines. The
+   sweeper then ends every host whose generation is not the current one, those still `launching`
+   included, within about two minutes: from the run the removal asks for, or, for a revocation,
+   from its next scheduled run, within a minute. A host launched before the revocation never
+   obtains a key after it: its enrolment checks that the generation has not moved. Nothing more is
+   needed to end them; Verify, step 2, sees them gone.
+
 2. **Tell the student,** in the course's private channel, never in the place where the key leaked:
 
    - their keys were revoked, every installation's, and why; what the dashboard shows their alias
      spent since the leak, if anything looked wrong (Check, step 2): numbers of tokens, not money,
      and nothing the student owes, with the input of generations and the tokens of token counts
      given apart, never added together;
+   - that their agent hosts were ended with the revocation, every one of them, and that whatever
+     they had not pushed or copied elsewhere from those hosts is lost: a host's disk is deleted
+     with it (agent hosts design, section 5.6). A student whose keys alone were revoked launches
+     new hosts once they have logged in again;
    - to log in again on each installation they use, which issues a new key there (the endpoint is
      stored from their first login):
 
@@ -214,12 +269,28 @@ A key that only expired at the course end is not a leak: there is nothing to rev
    ```
 
    Every key issued before the revocation of Act, step 1 has a `revoked_at` that is a time; a key
-   issued after it, the replacement, has `revoked_at` `null`. The export holds the student's data (their usage rows and log
+   issued after it, the replacement or the key of a host launched since, has `revoked_at` `null`.
+   The list holds the keys of the student's hosts too, each host's own inference key, issued at
+   the host's enrolment, and it does not say which key is a host's: each host key of before the
+   revocation reads revoked like the student's own keys, so no key issued before the revocation
+   may read `null`. The export holds the student's data (their usage rows and log
    records as well): read it in the terminal and keep no copy of it. A student removed from the
    roster cannot be exported; for them the second run of the revocation in Act, step 1, which
    printed 0, is the check, and no key can be issued to them any more.
 
-2. **The leaked key no longer works.** The proof is step 1: every key the student held is revoked
+2. **No host of the student is left,** about two minutes after the revocation of Act, step 1:
+
+   ```sh
+   rhi_admin host ls
+   ```
+
+   No line of the student's alias. A host of theirs still listed as `ending`, with 0 minutes left,
+   is being ended: read again a minute later. A host of theirs still listed after that, in any
+   state, is one the sweeper does not end: go to the runbook
+   [the sweeper is not running](sweeper-not-running.md). A host of theirs listed again later, after
+   a new login, is one they launched with their new key.
+
+3. **The leaked key no longer works.** The proof is step 1: every key the student held is revoked
    in the keys table, and the gateway refuses a revoked key once its 60-second lookup has
    expired. The dashboard is not the proof. A revoked key's requests are refused before the
    gateway accepts the key, so they carry no alias and draw on no student's series, but a request
@@ -229,7 +300,7 @@ A key that only expired at the course end is not a leak: there is nothing to rev
    If the usage under the alias still looks wrong a few minutes after the student has logged in
    again, start again from Check: another of their keys, or the new one, may be leaking.
 
-3. **The student is back.** The student confirms that `rhi login` succeeded on each of their
+4. **The student is back.** The student confirms that `rhi login` succeeded on each of their
    installations and that their harness works during the next session.
 
-Walked through on the deployed system: 2026-11-27, with a test roster entry and keys the admin CLI issued to it, in place of a student's login; Check 2's dashboard and Verify 3 were not walked.
+Walked through on the deployed system: 2026-11-27, with a test roster entry and keys the admin CLI issued to it, in place of a student's login; Check 2's dashboard and Verify 4 were not walked; the hosts' steps (Check 3, Act 1's end of the hosts, Verify 1's host keys and Verify 2), on a test roster entry with a test host: not yet.
