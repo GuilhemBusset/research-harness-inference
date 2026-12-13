@@ -1,0 +1,365 @@
+# Rehearsal inputs for the proposal in regional-coursework-fallback.md (not accepted).
+#
+# Synthetic: anonymous regions A (the primary), B and C (the candidates), one fixed class, minutes
+# counted from the moment the session asks for its instances. Nothing here describes a deployed
+# resource. tests/unit/test_regional_coursework_scenarios.py recomputes every number of each
+# scenario's `expected` table from the raw inputs above it, with code of its own.
+#
+# A host group is one of:
+#   state = "asked"    asked of AWS and never filled: it costs nothing and serves nothing;
+#   state = "offered"  capacity AWS shows (an offering, a placement score) that nobody took;
+#   state = "launched" running from `launched_min` to `stop_min` (default: session end plus
+#                      drain), in service from `ready_min` (absent: never), serving `release`,
+#                      reached through `path` (its first element is the gateway students use),
+#                      and, with `reservation`, running inside that capacity reservation.
+# `front` is the region whose gateway the students' endpoint points at. `mode` is
+# "single-region", "whole-session-switch" (only the front region's hosts serve) or "concurrent"
+# (hosts of several regions serve behind the front gateway).
+
+[course]
+demand_hosts = 12          # the observed request of the one-of-twelve shortage
+deadline_min = 60          # the class begins an hour after the session asks
+session_end_min = 180      # a two-hour class (system design, assumption A2)
+drain_min = 11             # an instance is gone about eleven minutes after its release (5.1)
+combined_cap_hosts = 13    # the session's twelve and one instance of drain overlap (5.4, quota)
+intended_release = "r1"    # one image digest, model revision and engine flags
+
+[residency]
+# The example policy: prompts may be processed in A and B only. C is outside it.
+allowed_regions = ["A", "B"]
+
+[rates]
+host_usd_per_hour = 3.36   # observation: g7e.2xlarge On-Demand in A (system design 11.1, E5)
+transfer_usd_per_gb = 0.02 # estimate: inter-region data transfer, many region pairs
+
+[regions.A]
+role = "primary"
+on_demand_ratio = 1.0      # observation, 2026-12-13
+zones_offering = 3
+[regions.B]
+role = "candidate"
+on_demand_ratio = 1.0
+zones_offering = 3
+[regions.C]
+role = "candidate"
+on_demand_ratio = 1.0
+zones_offering = 4
+
+# Observations of 2026-12-13, scrubbed: Spot placement scores, 1 to 10, a proxy for spare
+# capacity and no promise of On-Demand capacity.
+[[observations.spot_placement]]
+sizes = "g7e.2xlarge alone"
+hosts = 1
+scores = { A = 2, B = 3, C = 8 }
+[[observations.spot_placement]]
+sizes = "g7e.2xlarge alone"
+hosts = 3
+scores = { A = 1, B = 1, C = 2 }
+[[observations.spot_placement]]
+sizes = "g7e.2xlarge alone"
+hosts = 12
+scores = { A = 1, B = 1, C = 1 }
+[[observations.spot_placement]]
+sizes = "the three single-GPU sizes together"
+hosts = 1
+scores = { A = 8, B = 9, C = 8 }
+[[observations.spot_placement]]
+sizes = "the three single-GPU sizes together"
+hosts = 3
+scores = { A = 2, B = 9, C = 2 }
+[[observations.spot_placement]]
+sizes = "the three single-GPU sizes together"
+hosts = 12
+scores = { A = 1, B = 9, C = 1 }
+
+# --- S1. The observed one-of-twelve shortage, under three alternatives -----------------------
+
+[[scenarios]]
+id = "shortage-primary-only"
+situation = "observed-shortage"
+alternative = "diversified-single-region"
+mode = "single-region"
+front = "A"
+failed = []
+reservations = []
+transfers = []
+hosts = [
+  { id = "a-in-service", region = "A", count = 1, state = "launched", launched_min = 0, ready_min = 10, release = "r1", path = ["gateway-A"] },
+  { id = "a-waiting", region = "A", count = 11, state = "asked" },
+]
+[scenarios.expected]
+offered = 1
+reserved = 0
+launched = 1
+serving_at_deadline = 1
+shortfall = 11
+meets_demand = false
+peak_launched = 1
+within_cap = true
+total_cost_usd = 10.696
+excluded = { residency = 0, release = 0, unreachable = 0, late = 0, stopped = 0 }
+operator_decision = "Keep the session asking in A; tell the class at the deadline that one instance serves."
+student_experience = "A few students on the endpoint; the rest on their own subscriptions."
+return_path = "None needed: the session ends and drains as usual."
+
+[[scenarios]]
+id = "shortage-switch-to-b"
+situation = "observed-shortage"
+alternative = "select-prepared-region"
+mode = "whole-session-switch"
+front = "B"
+failed = []
+reservations = []
+transfers = [{ label = "release copy to B (weights 31 GB, image 10 GB)", gb = 41.0 }]
+hosts = [
+  { id = "a-in-service", region = "A", count = 1, state = "launched", launched_min = 0, ready_min = 10, stop_min = 31, release = "r1", path = ["gateway-A"] },
+  { id = "a-waiting", region = "A", count = 11, state = "asked" },
+  { id = "b-in-service", region = "B", count = 11, state = "launched", launched_min = 20, ready_min = 35, release = "r1", path = ["gateway-B"] },
+  { id = "b-waiting", region = "B", count = 1, state = "asked" },
+]
+[scenarios.expected]
+offered = 12
+reserved = 0
+launched = 12
+serving_at_deadline = 11
+shortfall = 1
+meets_demand = false
+peak_launched = 12
+within_cap = true
+total_cost_usd = 107.892
+excluded = { residency = 0, release = 0, unreachable = 1, late = 0, stopped = 0 }
+operator_decision = "At minute 20 stop A's session, then start B's and repoint the endpoint to B."
+student_experience = "Eleven instances at the deadline; one host short of the class."
+return_path = "Next session is booked in A again; B's session ends and drains at its end."
+
+[[scenarios]]
+id = "shortage-overflow-to-b"
+situation = "observed-shortage"
+alternative = "overflow-one-gateway"
+mode = "concurrent"
+front = "A"
+failed = []
+reservations = []
+transfers = [
+  { label = "release copy to B (weights 31 GB, image 10 GB)", gb = 41.0 },
+  { label = "prompts and streams between A's gateway and B's fleet", gb = 4.0 },
+]
+hosts = [
+  { id = "a-in-service", region = "A", count = 1, state = "launched", launched_min = 0, ready_min = 10, release = "r1", path = ["gateway-A"] },
+  { id = "a-waiting", region = "A", count = 11, state = "asked" },
+  { id = "b-overflow", region = "B", count = 11, state = "launched", launched_min = 20, ready_min = 35, release = "r1", path = ["gateway-A", "peering-A-B"] },
+]
+[scenarios.expected]
+offered = 12
+reserved = 0
+launched = 12
+serving_at_deadline = 12
+shortfall = 0
+meets_demand = true
+peak_launched = 12
+within_cap = true
+total_cost_usd = 116.932
+excluded = { residency = 0, release = 0, unreachable = 0, late = 0, stopped = 0 }
+operator_decision = "Allocate eleven of the session's twelve to B; A's scaler cancels A's eleven outstanding requests."
+student_experience = "Twelve instances; students placed on B see one inter-region round trip more per request."
+return_path = "No failback during the class; both fleets drain at the session's end."
+
+# --- S2. No secondary capacity ---------------------------------------------------------------
+
+[[scenarios]]
+id = "no-secondary-capacity"
+situation = "no-secondary-capacity"
+alternative = "overflow-one-gateway"
+mode = "concurrent"
+front = "A"
+failed = []
+reservations = []
+transfers = [{ label = "release copy to B (weights 31 GB, image 10 GB)", gb = 41.0 }]
+hosts = [
+  { id = "a-in-service", region = "A", count = 1, state = "launched", launched_min = 0, ready_min = 10, release = "r1", path = ["gateway-A"] },
+  { id = "a-waiting", region = "A", count = 11, state = "asked" },
+  { id = "b-waiting", region = "B", count = 11, state = "asked" },
+]
+[scenarios.expected]
+offered = 1
+reserved = 0
+launched = 1
+serving_at_deadline = 1
+shortfall = 11
+meets_demand = false
+peak_launched = 1
+within_cap = true
+total_cost_usd = 11.516
+excluded = { residency = 0, release = 0, unreachable = 0, late = 0, stopped = 0 }
+operator_decision = "At the deadline withdraw B's request; keep asking in A only."
+student_experience = "As in the shortage on A alone: most students on their own subscriptions."
+return_path = "B's group returns to zero at once; nothing ran there."
+
+# --- S3. A late or incompatible secondary -----------------------------------------------------
+
+[[scenarios]]
+id = "late-or-incompatible-secondary"
+situation = "late-or-incompatible-secondary"
+alternative = "overflow-one-gateway"
+mode = "concurrent"
+front = "A"
+failed = []
+# Three slots reserved in one zone of B; the group spans that zone with one host only, so two slots
+# stay idle and are charged.
+reservations = [{ id = "res-b", region = "B", count = 3, start_min = 15, end_min = 191 }]
+transfers = [
+  { label = "release copy to B (weights 31 GB, image 10 GB)", gb = 41.0 },
+  { label = "prompts and streams between A's gateway and B's fleet", gb = 3.0 },
+]
+hosts = [
+  { id = "a-in-service", region = "A", count = 1, state = "launched", launched_min = 0, ready_min = 10, release = "r1", path = ["gateway-A"] },
+  { id = "a-waiting", region = "A", count = 11, state = "asked" },
+  { id = "b-reserved", region = "B", count = 1, state = "launched", launched_min = 20, ready_min = 35, release = "r1", path = ["gateway-A", "peering-A-B"], reservation = "res-b" },
+  { id = "b-overflow", region = "B", count = 5, state = "launched", launched_min = 20, ready_min = 35, release = "r1", path = ["gateway-A", "peering-A-B"] },
+  { id = "b-old-release", region = "B", count = 3, state = "launched", launched_min = 20, ready_min = 32, stop_min = 45, release = "r0", path = ["gateway-A", "peering-A-B"] },
+  { id = "b-late", region = "B", count = 2, state = "launched", launched_min = 50, ready_min = 75, release = "r1", path = ["gateway-A", "peering-A-B"] },
+  { id = "c-outside-policy", region = "C", count = 2, state = "launched", launched_min = 20, ready_min = 30, stop_min = 45, release = "r1", path = ["gateway-A", "peering-A-C"] },
+]
+[scenarios.expected]
+offered = 14
+reserved = 3
+launched = 14
+serving_at_deadline = 7
+shortfall = 5
+meets_demand = false
+peak_launched = 12
+within_cap = true
+total_cost_usd = 111.816
+excluded = { residency = 2, release = 3, unreachable = 0, late = 2, stopped = 0 }
+operator_decision = "Stop the hosts on the old release and those in C at once; let the late two join when ready."
+student_experience = "Seven instances at the deadline, nine from minute 75; the rest on their own subscriptions until then."
+return_path = "Cancel the reservation at the session's end; fix B's release copy before the next session."
+
+# --- S4. The primary recovers while streams run on B -------------------------------------------
+
+[[scenarios]]
+id = "primary-recovers-demand-cancelled"
+situation = "primary-recovers-during-stream"
+alternative = "overflow-one-gateway"
+mode = "concurrent"
+front = "A"
+failed = []
+reservations = []
+transfers = [
+  { label = "release copy to B (weights 31 GB, image 10 GB)", gb = 41.0 },
+  { label = "prompts and streams between A's gateway and B's fleet", gb = 4.0 },
+]
+hosts = [
+  { id = "a-in-service", region = "A", count = 1, state = "launched", launched_min = 0, ready_min = 10, release = "r1", path = ["gateway-A"] },
+  { id = "b-overflow", region = "B", count = 11, state = "launched", launched_min = 20, ready_min = 35, release = "r1", path = ["gateway-A", "peering-A-B"] },
+  { id = "a-recovered", region = "A", count = 11, state = "offered" },
+]
+[scenarios.expected]
+offered = 23
+reserved = 0
+launched = 12
+serving_at_deadline = 12
+shortfall = 0
+meets_demand = true
+peak_launched = 12
+within_cap = true
+total_cost_usd = 116.932
+excluded = { residency = 0, release = 0, unreachable = 0, late = 0, stopped = 0 }
+operator_decision = "Take nothing of A's returning capacity; streams on B finish where they run."
+student_experience = "No change: no student is moved during the class."
+return_path = "At the session's end both fleets drain; the next session asks in A first."
+
+[[scenarios]]
+id = "primary-recovers-demand-left-outstanding"
+situation = "primary-recovers-during-stream"
+alternative = "overflow-one-gateway"
+mode = "concurrent"
+front = "A"
+failed = []
+reservations = []
+transfers = [
+  { label = "release copy to B (weights 31 GB, image 10 GB)", gb = 41.0 },
+  { label = "prompts and streams between A's gateway and B's fleet", gb = 4.0 },
+]
+hosts = [
+  { id = "a-in-service", region = "A", count = 1, state = "launched", launched_min = 0, ready_min = 10, release = "r1", path = ["gateway-A"] },
+  { id = "b-overflow", region = "B", count = 11, state = "launched", launched_min = 20, ready_min = 35, release = "r1", path = ["gateway-A", "peering-A-B"] },
+  { id = "a-late-fill", region = "A", count = 11, state = "launched", launched_min = 100, ready_min = 112, release = "r1", path = ["gateway-A"] },
+]
+[scenarios.expected]
+offered = 23
+reserved = 0
+launched = 23
+serving_at_deadline = 12
+shortfall = 0
+meets_demand = true
+peak_launched = 23
+within_cap = false
+total_cost_usd = 172.988
+excluded = { residency = 0, release = 0, unreachable = 0, late = 11, stopped = 0 }
+operator_decision = "The defect this rehearsal exists to catch: A's eleven requests were never cancelled."
+student_experience = "None better: eleven more instances serve students who were already served."
+return_path = "Lower A to its one instance at once; the late eleven drain and are billed to their end."
+
+# --- S5. Loss of the primary's gateway and control plane ----------------------------------------
+
+[[scenarios]]
+id = "primary-lost-overflow"
+situation = "primary-control-plane-lost"
+alternative = "overflow-one-gateway"
+mode = "concurrent"
+front = "A"
+failed = [{ component = "gateway-A", at_min = 40 }, { component = "control-A", at_min = 40 }]
+reservations = []
+transfers = [{ label = "release copy to B (weights 31 GB, image 10 GB)", gb = 41.0 }]
+hosts = [
+  # A's scaler is lost with its control plane, so A's instance runs until the owner empties the
+  # group by hand after the class.
+  { id = "a-in-service", region = "A", count = 1, state = "launched", launched_min = 0, ready_min = 10, release = "r1", path = ["gateway-A"] },
+  { id = "a-waiting", region = "A", count = 11, state = "asked" },
+  # B's own scaler fails closed: the session lease from A expires 15 minutes after the loss, then
+  # the fleet drains.
+  { id = "b-overflow", region = "B", count = 11, state = "launched", launched_min = 20, ready_min = 35, stop_min = 66, release = "r1", path = ["gateway-A", "peering-A-B"] },
+]
+[scenarios.expected]
+offered = 12
+reserved = 0
+launched = 12
+serving_at_deadline = 0
+shortfall = 12
+meets_demand = false
+peak_launched = 12
+within_cap = true
+total_cost_usd = 39.852
+excluded = { residency = 0, release = 0, unreachable = 12, late = 0, stopped = 0 }
+operator_decision = "Tell the class to use their own subscriptions; B stops itself; empty A's group by hand."
+student_experience = "No endpoint: every student on their own subscription for the class."
+return_path = "When A returns, end its session before anything else, then check that both groups are at zero."
+
+[[scenarios]]
+id = "primary-lost-switch-to-b"
+situation = "primary-control-plane-lost"
+alternative = "select-prepared-region"
+mode = "whole-session-switch"
+front = "B"
+failed = [{ component = "gateway-A", at_min = 0 }, { component = "control-A", at_min = 0 }]
+reservations = []
+transfers = [{ label = "release copy to B (weights 31 GB, image 10 GB)", gb = 41.0 }]
+hosts = [
+  { id = "b-in-service", region = "B", count = 11, state = "launched", launched_min = 5, ready_min = 20, release = "r1", path = ["gateway-B"] },
+  { id = "b-waiting", region = "B", count = 1, state = "asked" },
+]
+[scenarios.expected]
+offered = 11
+reserved = 0
+launched = 11
+serving_at_deadline = 11
+shortfall = 1
+meets_demand = false
+peak_launched = 11
+within_cap = true
+total_cost_usd = 115.396
+excluded = { residency = 0, release = 0, unreachable = 0, late = 0, stopped = 0 }
+operator_decision = "Before the class, book the session in B and repoint the endpoint to B; keys are read from B's copy."
+student_experience = "Eleven instances; keys work, but no key can be revoked or issued until A returns."
+return_path = "After the class, with A back: end A's stale session, repoint to A, then let B's session end."
