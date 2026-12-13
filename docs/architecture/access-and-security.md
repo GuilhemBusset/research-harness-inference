@@ -209,7 +209,8 @@ The details, with the launch and the end, are on the [agent hosts](agent-hosts.m
    entry, key hashes and times, usage rows, the gateway's log records and Prometheus series under
    the alias, and source addresses in load balancer, WAF and gateway logs. For agent hosts: lines
    for each launch, enrolment attempt, change of end, connection, and each act of a host's end
-   (ending, revocation, termination, deletion), under the alias, in the log groups of the hosts API,
+   (ending, revocation, termination, deletion), under the alias when the line can name the host's
+   row, in the log groups of the hosts API,
    the sweeper and the host issuer, and the series of hosts per student,
    in Prometheus only. Nothing typed or shown on a host is kept, no file of one, and no record of
    what a host connected to: VPC flow logs are off.
@@ -222,8 +223,10 @@ The details, with the launch and the end, are on the [agent hosts](agent-hosts.m
    the hosts functions' included; the hosts table's rows, which go at each host's end, are not in
    it. `privacy erase <github-id>` removes the roster entry, holding the alias back so no other
    student inherits its records, and revokes the keys, which raises the revocation generation;
-   it then asks the sweeper for a run, waits until the student's hosts have ended, drains their
-   seat, and deletes the keys, the usage rows and the remaining records ([`privacy.py`](../../admin/rhi_admin/privacy.py)). Students read
+   it then asks the sweeper for a run, waits until the student's hosts have ended, marks their
+   seat draining, and deletes the keys, the usage rows and the revocation generation. The sweeper
+   frees the seat later and deletes the student's hosts record with it; the log records and
+   series under the alias go with their retention ([`privacy.py`](../../admin/rhi_admin/privacy.py)). Students read
    the [privacy notice](../privacy-notice.md).
 
 ### The network and the trust boundary
@@ -274,8 +277,8 @@ The details, with the launch and the end, are on the [agent hosts](agent-hosts.m
      its own sessions. It may not terminate, stop or modify an instance, write the keys table or
      send a command;
    - the **sweeper** may terminate instances tagged `rhi-host` and no other, and deregister only
-     images whose Image Builder tag names the hosts' recipe (the function itself picks those the
-     launch template no longer names); it may not launch, open a session or write the keys table;
+     images whose Image Builder tag starts with the hosts' recipe's name (the function itself
+     matches the recipe exactly and picks those the launch template no longer names); it may not launch, open a session or write the keys table;
    - the **host issuer** may send the document `rhi-host-enrol` and no other, to instances tagged
      `rhi-host`, and read and write the keys table; it may not launch, terminate or open a session;
    - the **hosts' instance role** has the Systems Manager agent's five actions and nothing else: a

@@ -274,11 +274,12 @@ starts a build instance that runs `install.sh`, then a test instance from the ne
 baked in, and each harness starting. The launch template moves to the new image only once it has
 passed, and a running host keeps the image it started from. A build that fails fails the
 execution after the endpoint's stacks have changed, so a pull request that changes the image
-changes nothing else, and such a deployment takes an estimated 20 to 60 minutes longer. After a
-complete run, once the stack has settled, the sweeper deregisters the available AMIs of the hosts'
-recipe that the launch template's latest version does not name, with their snapshots; it skips an
-image still pending, changes nothing when a read was incomplete, and tries again at its next run
-what failed. A pin in `versions.toml`
+changes nothing else, and such a deployment takes an estimated 20 to 60 minutes longer. At each
+run the sweeper also cleans images: once the stack has settled, and only when its own reads of the
+template, the images and the stack were whole, it deregisters the AMIs of the hosts' recipe that
+the launch template's latest version does not name, pending ones aside, and deletes their
+snapshots. An image whose deregistration failed is found again at the next run; a snapshot whose
+deletion failed is only logged. A pin in `versions.toml`
 moved by a pull request is how a host is patched.
 
 ### 7. Delivery and the switches
@@ -350,7 +351,7 @@ the plugin's diagnostics.
 | --- | --- |
 | The sweeper stops running | Hosts outlive their end. The alarm `SweeperRunCompleted` fires after 5 minutes without a completed run; each host still powers itself off 8 hours and 5 minutes after its launch. Runbook [a sweeper that does not run](../runbooks/sweeper-not-running.md) |
 | The sweeper runs and cannot end | The alarm `OldestInstanceAge` fires once an instance tagged `rhi-host` is older than 8 hours and 15 minutes. Runbook [an emergency drain](../runbooks/hosts-emergency-drain.md), with the owner's own credentials |
-| A host never becomes ready | The sweeper ends it after `ready_timeout_minutes` and counts a failed start; `rhi host up` stops waiting and says so. Runbook [hosts that will not start](../runbooks/hosts-will-not-start.md) |
+| A host never becomes ready | The sweeper ends it after `ready_timeout_minutes`, and counts a failed start when that is the reason it ends (an end or a cutoff already passed comes first); `rhi host up` stops waiting and says so. Runbook [hosts that will not start](../runbooks/hosts-will-not-start.md) |
 | AWS has no capacity for the size | The launch tries the next zone, then is taken back: `capacity_unavailable`. A launch never waits in a queue |
 | The class fills up | `class_limit` at the cap or with no seat free. The alarm `VcpusInUse` fires when the vCPUs in use, averaged over 24 hours, pass half the cap |
 | A launch's answer is lost | The CLI sends it again with the same launch ID. An instance that appears with no row is terminated after the launch grace |
@@ -358,9 +359,9 @@ the plugin's diagnostics.
 | A host misbehaves on the internet | Every host leaves from the NAT gateway's address; the hosts' records say who had hosts at that time. Runbook [an abuse report](../runbooks/hosts-abuse-report.md) |
 | Hosts must stop now | `rhi_admin host close --now` ends every host created before that moment, within about two minutes; `host ls` and `host check` confirm it. Runbook [close and drain every host](../runbooks/hosts-close-and-drain.md) |
 | A deployment parks while hosts run | The hold waits while a host row remains, and fails at its own limit if one still does: the stage stays unparked. Runbook [park and unpark](../runbooks/park-and-unpark.md) |
-| An image build fails | The execution fails after the endpoint's stacks changed, and its verification does not run; the launch template keeps the previous image, and the sweeper's image cleanup removes the failed build's AMI at a later run |
+| An image build fails | The execution fails after the endpoint's stacks changed, and its verification does not run; the launch template keeps the previous image, and the sweeper's image cleanup deregisters the failed build's AMI once the stack has settled |
 | The counts drift from the rows | The sweeper reports the difference as `rhi_hosts_count_difference`; `rhi_admin host check` prints it |
-| Session Manager refuses the hand-off one day | Each deployment's verification connects through the proxy and fails. The connect role, built and measured, is the fallback, taken by a decision of its own |
+| Session Manager refuses the hand-off one day | A verification that launches its host connects through the proxy, and fails. The connect role, built and measured, is the fallback, taken by a decision of its own |
 
 ## Where to go next
 

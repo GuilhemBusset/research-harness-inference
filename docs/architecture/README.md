@@ -50,8 +50,8 @@ The numbers match the badges in the picture.
    a pull request whose `required` check is green. The merge starts CodePipeline: mirror the
    pinned images, synthesize with cdk-nag, publish assets, copy weights, hold while any session
    is active, deploy the seven stacks in order, then verify against the live endpoint, a host
-   launched, reached and removed included when launches are open to the canary and capacity
-   allows. A reporter posts `deploy/<stage>` and
+   launched, reached and removed included when the stage is not parked, launches are open to the
+   canary and capacity allows. A reporter posts `deploy/<stage>` and
    `verify/<stage>` back as commit statuses. [Design, section 8](../design/system-design.md#8-delivery).
 5. **Launch a host.** `rhi host up` sends the student's key to the hosts API, a Lambda behind the
    public load balancer under `/hosts`. One DynamoDB transaction checks the student's maximum per
@@ -60,8 +60,10 @@ The numbers match the badges in the picture.
    issuer enrols it through Run Command: the host makes an inference key of its own, and only its
    hash is recorded. `rhi host ssh` then asks the API for a connection: it pushes the student's SSH
    key for 60 seconds and hands over one Session Manager session to port 22, so a host needs no
-   public address and no inbound rule. The sweeper, a Lambda run every minute, is the only thing
-   that ends a host, at the end the student chose. [Agent hosts](agent-hosts.md).
+   public address and no inbound rule. The sweeper, a Lambda run every minute, is the only role
+   that terminates a host, once its end has come: the student's choice, at most eight hours after
+   the launch. Failing the sweeper, a host powers itself off 8 hours and 5 minutes after its
+   launch. [Agent hosts](agent-hosts.md).
 
 Signals run beside all five: the gateway, the instances, the scaler and the hosts' three functions
 send metrics to Managed Prometheus, which Grafana shows; CloudWatch alarms, an AWS budget and cost

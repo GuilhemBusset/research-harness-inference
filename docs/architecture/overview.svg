@@ -172,7 +172,7 @@
     <text x="1094" y="692" class="t" text-anchor="end">a student's harnesses call /v1</text>
     <text x="696" y="721" class="t">EC2 m7i-flex, four sizes, one image Image Builder bakes</text>
     <text x="696" y="741" class="t">a seat per student · no public address · out via NAT</text>
-    <text x="696" y="761" class="t">SSH through Session Manager · ends ≤ 8 h after launch</text>
+    <text x="696" y="761" class="t">SSH through Session Manager · end ≤ 8 h after launch</text>
     <rect x="1188" y="655" width="274" height="125" rx="10" class="svc"/>
     <use href="#lambda" x="1204" y="669" width="32" height="32"/>
     <text x="1246" y="692" class="h">Sweeper, host issuer</text>
