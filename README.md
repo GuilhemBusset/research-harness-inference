@@ -6,8 +6,8 @@ coding-agent harnesses (Claude Code, Codex CLI, OpenCode, Pi, their own SDK scri
 address and get an open-weight model, served by vLLM on GPU machines that the course runs itself.
 The GPUs run only during class sessions the instructor books ahead: no request starts a machine,
 and outside a session none runs. A student can also launch an agent host: a CPU machine on AWS,
-reached with SSH, with the harnesses installed and pointed at the endpoint, which ends by itself
-within eight hours.
+reached with SSH, with the harnesses installed and pointed at the endpoint, whose end is at most
+eight hours after its launch.
 
 The repository holds all of it as code: the AWS infrastructure (Python CDK, with uv and ty), the
 services that run on it, the students' and the instructor's command-line tools, the dashboards,
@@ -62,7 +62,8 @@ sessions. The system design is accepted
 [ADR 0003](docs/adr/0003-sessions-only-and-usage-logged.md) and by
 [ADR 0004](docs/adr/0004-agent-hosts.md), which accepts the design of one more subsystem, the
 agent hosts: machines a student launches to run coding agents. The hosts are built and deployed
-by the same pipeline, and the verification launches one after every deployment; the instructor
+by the same pipeline, and each deployment's verification launches one unless launches are
+closed or capacity is short, which it records as the reason; the instructor
 opens launches to students with `rhi_admin host open`, and the first class with hosts is the
 design's phase H3. The backlog is published as GitHub issues: one epic per phase, each with its issues as sub-issues.
 

@@ -18,8 +18,8 @@ scripts) at one HTTPS endpoint. A gateway checks each request's key and the pool
 forwards the request to one open-weight model served by vLLM on GPU instances, and streams the
 answer back. GPU instances exist only while a session the instructor booked is active: no request
 starts one, and outside a session none runs. A student can also launch an **agent host**, a
-machine without a GPU on which their agents run, reached with SSH and ended at most eight hours
-after its launch; its harnesses call the same endpoint with a key of the host's own. Everything
+machine without a GPU on which their agents run, reached with SSH, whose end is at most eight
+hours after its launch; its harnesses call the same endpoint with a key of the host's own. Everything
 else is small and always on. The whole account is described by a Python CDK app in this
 repository and is changed only by AWS CodePipeline, after a pull request merges to `main`.
 
@@ -50,7 +50,8 @@ The numbers match the badges in the picture.
    a pull request whose `required` check is green. The merge starts CodePipeline: mirror the
    pinned images, synthesize with cdk-nag, publish assets, copy weights, hold while any session
    is active, deploy the seven stacks in order, then verify against the live endpoint, a host
-   launched, reached and removed included. A reporter posts `deploy/<stage>` and
+   launched, reached and removed included when launches are open to the canary and capacity
+   allows. A reporter posts `deploy/<stage>` and
    `verify/<stage>` back as commit statuses. [Design, section 8](../design/system-design.md#8-delivery).
 5. **Launch a host.** `rhi host up` sends the student's key to the hosts API, a Lambda behind the
    public load balancer under `/hosts`. One DynamoDB transaction checks the student's maximum per

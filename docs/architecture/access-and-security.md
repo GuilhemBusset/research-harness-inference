@@ -144,7 +144,7 @@ flowchart LR
    points Claude Code (`apiKeyHelper`) and Codex (profile `rhi`, an auth command) at `rhi token`,
    so the key is in no settings file a student might commit. `rhi harness off <harness>` takes the
    course's entries out of a harness before the student signs it in to a subscription of their
-   own, and `rhi harness on` writes them back.
+   own, and `rhi harness on <harness>` writes them back.
 9. On every request the gateway checks the key's shape and checksum, then looks up its SHA-256,
    caching the answer for 60 seconds ([request path](request-path.md)). `rhi status` and
    `rhi wait` use the same key to read `GET /status` ([sessions and the fleet](sessions-and-fleet.md)).
@@ -165,8 +165,9 @@ The details, with the launch and the end, are on the [agent hosts](agent-hosts.m
 2. **A host's key is made on the host.** At its enrolment, the host issuer sends the host one fixed
    command through Run Command; the host makes an inference key for itself and prints its hash and
    its SSH public host key. The host issuer records the hash under the student, of kind `host`,
-   expiring at the host's latest end, and revokes it at the host's end. No secret is in user data
-   or crosses the network. The issuer's limits, two installations and the issuances a day, count
+   expiring at the earliest of the host's latest end, eight hours after its launch and the course's
+   key expiry, and revokes it at the host's end. No secret is in user data or in the enrolment's
+   answer: the key leaves the host only as the bearer of its own requests to the endpoint. The issuer's limits, two installations and the issuances a day, count
    students' keys only.
 3. **A connection is opened for its student only.** `rhi host ssh` makes the student's SSH key pair
    at its first use; its private half never leaves the laptop. For a host's own student, and a host
@@ -176,9 +177,11 @@ The details, with the launch and the end, are on the [agent hosts](agent-hosts.m
 4. **The host is known before the first connection.** The proxy pins the SSH host key that the
    host reported at its enrolment, under the host's alias and launch ID, and `ssh` checks it
    strictly. A leaked session token gives a stream of bytes to one host's port 22 and no login:
-   `sshd` admits only the key just pushed, and SSH encrypts what is typed.
+   `sshd` admits only a key authorised on the host, which the token's holder lacks, and SSH
+   encrypts what is typed.
 5. **The student holds no AWS identity.** The proxy starts AWS's Session Manager plugin with the
-   session in its environment alone and without any `AWS_` variable, and prints and logs nothing of
+   session in `AWS_SSM_START_SESSION_RESPONSE` and no other `AWS_` variable of the student's, and
+   prints and logs nothing of
    the session. The owner of the account can still reach any host with their own credentials, as
    any instance of the account; the privacy notice says so.
 
@@ -204,20 +207,23 @@ The details, with the launch and the end, are on the [agent hosts](agent-hosts.m
 
 1. Prompts, responses and GitHub tokens are not stored. What is kept is personal data: the roster
    entry, key hashes and times, usage rows, the gateway's log records and Prometheus series under
-   the alias, and source addresses in load balancer, WAF and gateway logs. For agent hosts: one
-   line per launch, enrolment, change of end, connection and end, under the alias, in the log
-   groups of the hosts API, the sweeper and the host issuer, and the series of hosts per student,
+   the alias, and source addresses in load balancer, WAF and gateway logs. For agent hosts: lines
+   for each launch, enrolment attempt, change of end, connection, and each act of a host's end
+   (ending, revocation, termination, deletion), under the alias, in the log groups of the hosts API,
+   the sweeper and the host issuer, and the series of hosts per student,
    in Prometheus only. Nothing typed or shown on a host is kept, no file of one, and no record of
    what a host connected to: VPC flow logs are off.
 2. Every store has a retention: table items expire by `expires_at`, never after the course end
    plus 90 days, and log groups and the Prometheus workspace keep 90 days
    ([`retention.py`](../../src/rhi/retention.py)). Nothing per student goes to CloudWatch metrics,
    which cannot be deleted.
-3. `privacy export <github-id>` gathers everything kept of a student as one JSON document, the
-   hosts functions' log lines included; `privacy erase <github-id>` raises the revocation
-   generation and waits until the student's hosts have ended, revokes and deletes the keys, the
-   usage rows and the roster entry, drains their seat, and holds the alias back so no other
-   student inherits its records ([`privacy.py`](../../admin/rhi_admin/privacy.py)). Students read
+3. `privacy export <github-id>` gathers what is kept of a student as one JSON document: the
+   roster entry, the keys' times, the usage rows, and the log records and series under the alias,
+   the hosts functions' included; the hosts table's rows, which go at each host's end, are not in
+   it. `privacy erase <github-id>` removes the roster entry, holding the alias back so no other
+   student inherits its records, and revokes the keys, which raises the revocation generation;
+   it then asks the sweeper for a run, waits until the student's hosts have ended, drains their
+   seat, and deletes the keys, the usage rows and the remaining records ([`privacy.py`](../../admin/rhi_admin/privacy.py)). Students read
    the [privacy notice](../privacy-notice.md).
 
 ### The network and the trust boundary
@@ -235,8 +241,10 @@ The details, with the launch and the end, are on the [agent hosts](agent-hosts.m
    Manager. A host's only group is its student's seat, whose one inbound rule is from the seat
    itself; no other group names a seat or admits a range of the VPC, so a host reaches no pool
    instance, task or load balancer but by the endpoint's public name, like any client. A host has
-   no public address either, requires IMDSv2 with a hop limit of 1, and is reached on port 22
-   through Session Manager only. The image's build runs in a group of its own with no inbound rule.
+   no public address either and requires IMDSv2 with a hop limit of 1. From outside its seat, port
+   22 is reached through Session Manager only; inside the seat, the student's other hosts reach it
+   directly, and `sshd` admits any key authorised on the host, the one Instance Connect pushes or
+   one the student added. The image's build runs in a group of its own with no inbound rule.
 3. **Edge.** The HTTPS listener uses `ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09`, and nothing
    listens on port 80: a redirect would mean the key already crossed in cleartext. Four rules
    forward: the gateway at priority 10, the issuer at 20, Grafana at 30, the hosts API at 40.
@@ -266,7 +274,8 @@ The details, with the launch and the end, are on the [agent hosts](agent-hosts.m
      its own sessions. It may not terminate, stop or modify an instance, write the keys table or
      send a command;
    - the **sweeper** may terminate instances tagged `rhi-host` and no other, and deregister only
-     the images of the hosts' recipe; it may not launch, open a session or write the keys table;
+     images whose Image Builder tag names the hosts' recipe (the function itself picks those the
+     launch template no longer names); it may not launch, open a session or write the keys table;
    - the **host issuer** may send the document `rhi-host-enrol` and no other, to instances tagged
      `rhi-host`, and read and write the keys table; it may not launch, terminate or open a session;
    - the **hosts' instance role** has the Systems Manager agent's five actions and nothing else: a
@@ -274,7 +283,8 @@ The details, with the launch and the end, are on the [agent hosts](agent-hosts.m
 
    A wildcard resource is allowed only for an action AWS grants no other way, with its reason in
    the module's file under [`tests/policy/acknowledged/`](../../tests/policy/acknowledged/). Spike
-   S18 tried each deployed hosts role against the IAM policy simulator, case by case
+   S18 tried five deployed roles against the IAM policy simulator, case by case: the hosts API's,
+   the sweeper's, the host issuer's, and the image's execution and build roles
    ([`docs/measurements/s18.md`](../measurements/s18.md)).
 8. **Secrets and configuration.** Credentials live in Secrets Manager: the bearer secrets,
    `rhi/reporter/github-app`, `rhi/canary-key`, `rhi/spike-keys`. Every real value (domain,

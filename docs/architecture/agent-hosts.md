@@ -5,8 +5,9 @@ their coding agents run. `rhi host up` asks the hosts API, behind the public loa
 one. It is a plain EC2 instance from one launch template and one baked image, in a private subnet
 with no public address, and the student reaches it with SSH through Session Manager. A host
 belongs to the student who launched it: it reaches that student's other hosts and no one else's,
-and it calls the inference endpoint with a key of its own. It ends one hour after its launch
-unless the student moves that end, and eight hours after it at most; its disk goes with it.
+and it calls the inference endpoint with a key of its own. Its end is one hour after its
+launch unless the student moves it, and eight hours after the launch at most; the sweeper then
+terminates it within about two minutes, and its disk goes with it.
 Three small functions do the work, with one writer for each act: the hosts API is the only role
 that may launch a host, the sweeper the only one that may terminate one, and the host issuer the
 only one that issues a host's key. The reasons are in the
@@ -105,7 +106,7 @@ the defaults of the configuration's `[hosts]` table
 | The class cap, `max_vcpus` | 96 vCPUs of hosts at once | The launch's transaction; [`test_fleet_cap.py`](../../tests/policy/test_fleet_cap.py) holds it under a ceiling |
 | Seats | 48 | The stack; a first launch that finds none free is `class_limit` |
 | Launches per student | 6 a minute | The hosts API, answered `busy` |
-| Ready in time | 10 minutes, `ready_timeout` | The sweeper ends a host not ready by then |
+| Ready in time | 10 minutes, `ready_timeout_minutes` | The sweeper ends a host not ready by then |
 | The account | Its vCPU quota for standard On-Demand instances | AWS, whatever the functions do |
 
 ## How it works
@@ -132,8 +133,9 @@ the defaults of the configuration's `[hosts]` table
    launch back and answers `capacity_unavailable`. A call whose result it cannot read leaves the
    row as it is: the sweeper finds the instance, or takes the row back.
 5. The CLI reads `GET /hosts/<name>` every 3 seconds until the host is `ready`, and prints how long
-   the launch and the wait took. Spike S12 measured a median of about 30 seconds from the launch
-   call to an authenticated SSH prompt, and under 51 seconds at the 95th percentile, for each size
+   the launch and the wait took. Spike S12 measured, on its fixture, a median of about 30 seconds
+   from EC2's launch call to an authenticated SSH prompt, and under 51 seconds at the 95th
+   percentile, for each of the three sizes offered; the hosts API's own work comes on top
    ([`docs/measurements/s12.md`](../measurements/s12.md)).
 
 ### 2. The host enrols, and gets a key of its own
@@ -151,11 +153,14 @@ host is `launching`, each read of it asks the host issuer for an enrolment attem
    the key's SHA-256 and the host's SSH public host key.
 3. The host issuer accepts exactly those two lines. One transaction checks that the student is
    still on the roster and that their revocation generation has not moved since the launch,
-   records the key in the keys table under the student, of kind `host`, expiring at the host's
-   latest end, and moves the row to `ready` with the hash and the host key
+   records the key in the keys table under the student, of kind `host`, expiring at the earliest
+   of the host's latest end, eight hours after the launch time EC2 reports, and the course's key
+   expiry, and moves the row to `ready` with the hash and the host key
    ([`host_enrol.py`](../../services/issuer/rhi_issuer/host_enrol.py)).
 
-The key never leaves the host. It opens inference, the gateway's status and model list, and
+The key is made on the host, and only its hash and the host's public SSH key come back from the
+enrolment; the host sends the key only as the bearer of its own requests to the endpoint. It
+opens inference, the gateway's status and model list, and
 `GET /hosts/self`, nothing else; the gateway reads it as any key, logs its usage under the
 student, and counts its requests in the student's concurrency limit, beside the laptop's. A host
 that is `ready` is never enrolled again.
@@ -218,8 +223,8 @@ leaked one gives is bounded by SSH's authentication and the pinned host key
   OpenCode, and writes Codex's profile at the first login that finds none
   ([`rhi-host-login.sh`](../../services/hosts/image/rhi-host-login.sh)). A harness started on a
   new host talks to the course's model with nothing to set up. Before signing a harness in to a
-  subscription of their own, the student runs `rhi harness off <harness>`; `rhi harness on` writes
-  the course's entries back.
+  subscription of their own, the student runs `rhi harness off <harness>`; `rhi harness on <harness>`
+  writes the course's entries back.
 - **What it reaches.** Every port of the student's other hosts, which share its seat, and nothing
   of another seat. Any address of the internet, through the NAT gateway: egress is open and
   unfiltered. The endpoint, by its public name, through the NAT gateway and the public load
@@ -244,12 +249,13 @@ leaked one gives is bounded by SSH's authentication and the pinned host key
 2. The sweeper runs every minute and after each command, one invocation at a time. It reads the
    hosts table and EC2's instances tagged `rhi-host` completely, and `decide`, a pure function of
    what it read, marks `ending` each host whose end, or latest end, has passed; that was created
-   before the instructor's cutoff; that was not ready within `ready_timeout`; whose student's
+   before the instructor's cutoff; that was not ready within `ready_timeout_minutes`; whose student's
    revocation generation moved, or whose key is missing, revoked or expired; or whose instance is
    stopping or gone.
 3. For an `ending` row it asks the host issuer to revoke the host's key and terminates the
-   instance. Once EC2 shows the instance shutting down, one transaction deletes the row and gives
-   back the student's count and the class's vCPUs.
+   instance. Once the key is revoked, or was never issued, and EC2 shows the instance shutting
+   down or gone, one transaction deletes the row and gives back the student's count and the
+   class's vCPUs.
 4. Apart from the rows it terminates any instance tagged `rhi-host` that no row names after the
    2-minute launch grace, and any launched more than eight hours ago, whatever its row says. It
    frees a draining seat once two complete reads, 10 minutes apart, show it empty. A read that did
@@ -268,9 +274,11 @@ starts a build instance that runs `install.sh`, then a test instance from the ne
 baked in, and each harness starting. The launch template moves to the new image only once it has
 passed, and a running host keeps the image it started from. A build that fails fails the
 execution after the endpoint's stacks have changed, so a pull request that changes the image
-changes nothing else, and such a deployment takes an estimated 20 to 60 minutes longer. After each
-run, once the stack has settled, the sweeper deregisters every AMI of the hosts' recipe that the
-launch template's latest version does not name, with its snapshots. A pin in `versions.toml`
+changes nothing else, and such a deployment takes an estimated 20 to 60 minutes longer. After a
+complete run, once the stack has settled, the sweeper deregisters the available AMIs of the hosts'
+recipe that the launch template's latest version does not name, with their snapshots; it skips an
+image still pending, changes nothing when a read was incomplete, and tries again at its next run
+what failed. A pin in `versions.toml`
 moved by a pull request is how a host is patched.
 
 ### 7. Delivery and the switches
@@ -282,7 +290,8 @@ moved by a pull request is how a host is patched.
   record reads as `closed`, no deployment writes it, and the instructor opens launches with
   `rhi_admin host open`.
 - **The hold.** On a deployment that parks, the pipeline's hold also waits while the hosts table
-  holds a host row ([`deploy_hold.py`](../../scripts/pipeline/deploy_hold.py)).
+  holds a host row; it reads the table, not EC2, and closes nothing, so the runbook closes
+  launches before parking ([`deploy_hold.py`](../../scripts/pipeline/deploy_hold.py)).
 - **Parked.** The stack keeps the hosts table, the seats and the log groups, and nothing that
   acts: no function, schedule, alarm, listener rule, document, launch template, role or image.
   Unparking builds the image again.
@@ -291,7 +300,7 @@ moved by a pull request is how a host is patched.
   student does, calls the mock pool from the host with the host's key, removes it and sees it gone
   ([`tests/smoke/deployed/test_hosts.py`](../../tests/smoke/deployed/test_hosts.py)). A run that
   could not launch says why, `hosts-closed`, `class-limit` or `no-capacity`, and is never taken for
-  a pass.
+  a pass. A parked stage runs no test at all.
 
 ### 8. The instructor
 
@@ -303,7 +312,7 @@ anything: it writes the hosts table and asks the sweeper for a run.
 | --- | --- |
 | `host ls` | Every host by alias, name, size, state and time left; the vCPUs in use against the cap; the seats held and draining; the setting of launches |
 | `host rm <alias> [<name>]`, or `--all` | Ends a student's hosts, one of them, or every host |
-| `host close [--now]` | Refuses new launches; with `--now`, also ends every host by a cutoff that reopening does not undo |
+| `host close [--now]` | Refuses new launches; with `--now`, also ends every host created before that moment, by a cutoff that reopening does not undo |
 | `host open [--canary]` | Accepts launches again, from the class or from the canary only |
 | `host check` | Compares the rows, the counts, the seats, the hosts' keys and EC2's instances, prints each difference, and changes nothing ([`host_check.py`](../../admin/rhi_admin/host_check.py)) |
 
@@ -330,7 +339,7 @@ to do with each ([section 12](../student-guide.md#12-agent-hosts)).
 | `class_limit` | 503 | | The class is at its cap, or no seat is free |
 | `hosts_closed` | 503 | | Launches are closed |
 | `capacity_unavailable` | 503 | 60 s | AWS has no instance of that size in any zone, or the account's quota is reached |
-| `busy` | 503 | 10 s | A throttled or unanswered call, a seat still draining, or too many launches in a minute; the same command can be repeated |
+| `busy` | 503 | 10 s | A throttled or unanswered call, a seat still draining, or too many launches in a minute. `rhi host up` repeats a launch with the same launch ID; once it gives up, a new `rhi host up` is a new launch, so the student checks `rhi host ls` first. The other commands can be repeated |
 
 The proxy maps every failure of the plugin to one of the CLI's own sentences, and relays none of
 the plugin's diagnostics.
@@ -341,15 +350,15 @@ the plugin's diagnostics.
 | --- | --- |
 | The sweeper stops running | Hosts outlive their end. The alarm `SweeperRunCompleted` fires after 5 minutes without a completed run; each host still powers itself off 8 hours and 5 minutes after its launch. Runbook [a sweeper that does not run](../runbooks/sweeper-not-running.md) |
 | The sweeper runs and cannot end | The alarm `OldestInstanceAge` fires once an instance tagged `rhi-host` is older than 8 hours and 15 minutes. Runbook [an emergency drain](../runbooks/hosts-emergency-drain.md), with the owner's own credentials |
-| A host never becomes ready | The sweeper ends it at `ready_timeout` and counts a failed start; `rhi host up` stops waiting and says so. Runbook [hosts that will not start](../runbooks/hosts-will-not-start.md) |
+| A host never becomes ready | The sweeper ends it after `ready_timeout_minutes` and counts a failed start; `rhi host up` stops waiting and says so. Runbook [hosts that will not start](../runbooks/hosts-will-not-start.md) |
 | AWS has no capacity for the size | The launch tries the next zone, then is taken back: `capacity_unavailable`. A launch never waits in a queue |
 | The class fills up | `class_limit` at the cap or with no seat free. The alarm `VcpusInUse` fires when the vCPUs in use, averaged over 24 hours, pass half the cap |
 | A launch's answer is lost | The CLI sends it again with the same launch ID. An instance that appears with no row is terminated after the launch grace |
 | A student's API key leaks | Whoever holds it can command that student's hosts. `rhi revoke --all`, `key revoke` or a removal from the roster ends them within about two minutes; then the student revokes upstream what was signed in on them. Runbook [a leaked key](../runbooks/leaked-key.md) |
 | A host misbehaves on the internet | Every host leaves from the NAT gateway's address; the hosts' records say who had hosts at that time. Runbook [an abuse report](../runbooks/hosts-abuse-report.md) |
-| Hosts must stop now | `rhi_admin host close --now` ends every host within about two minutes. Runbook [close and drain every host](../runbooks/hosts-close-and-drain.md) |
-| A deployment parks while hosts run | The hold waits, and fails at its own limit: the stage stays unparked. Runbook [park and unpark](../runbooks/park-and-unpark.md) |
-| An image build fails | The execution fails after the endpoint's stacks changed, and its verification does not run; the launch template keeps the previous image, and the sweeper removes the failed build's AMI |
+| Hosts must stop now | `rhi_admin host close --now` ends every host created before that moment, within about two minutes; `host ls` and `host check` confirm it. Runbook [close and drain every host](../runbooks/hosts-close-and-drain.md) |
+| A deployment parks while hosts run | The hold waits while a host row remains, and fails at its own limit if one still does: the stage stays unparked. Runbook [park and unpark](../runbooks/park-and-unpark.md) |
+| An image build fails | The execution fails after the endpoint's stacks changed, and its verification does not run; the launch template keeps the previous image, and the sweeper's image cleanup removes the failed build's AMI at a later run |
 | The counts drift from the rows | The sweeper reports the difference as `rhi_hosts_count_difference`; `rhi_admin host check` prints it |
 | Session Manager refuses the hand-off one day | Each deployment's verification connects through the proxy and fails. The connect role, built and measured, is the fallback, taken by a decision of its own |
 

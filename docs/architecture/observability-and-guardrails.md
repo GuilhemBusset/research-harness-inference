@@ -141,7 +141,7 @@ Nothing discovers targets. An instance that exists reports, and one that is gone
 | Gateway, per student | `rhi_gateway_student_*`: requests, tokens in, cached and out, errors by cause, generations in flight | Roster alias and pool, in Prometheus only |
 | Gateway, experience | `rhi_gateway_time_to_first_token_seconds`, `rhi_gateway_stream_output_tokens_per_second` and others | Pool and wire format, never a student |
 | Scaler | Instances requested, asked of AWS, waiting, starting, in service; the session's window; decisions by reason | Pool |
-| Agent hosts | `rhi_hosts_*` ([`host_metrics.py`](../../services/common/rhi_common/host_metrics.py)): hosts by size and state, vCPUs in use against the cap, seats, launches, refusals by cause, connections, launch to ready, enrolment, the sweeper's runs | Size, state, cause or outcome; the roster alias on `rhi_hosts_student_hosts` alone, in Prometheus only |
+| Agent hosts | `rhi_hosts_*` ([`host_metrics.py`](../../services/common/rhi_common/host_metrics.py)): hosts by size and state, vCPUs in use against the cap, seats, launches, refusals by cause, connections, launch to ready, enrolment, the sweeper's runs | Size, state, cause, outcome or count; `process` on the hosts API's and the host issuer's, one per process; the roster alias on `rhi_hosts_student_hosts` alone, in Prometheus only |
 
 The per-student series exist only in the workspace, which keeps 90 days. CloudWatch metrics cannot
 be deleted for 15 months, so nothing that names a student goes there
@@ -215,13 +215,15 @@ The GPU time a course costs follows from the sessions the instructor books
 3. **Alarms on spend that serves nobody.** `OutsideSessions-<pool>`, `Running-<pool>` and
    `ScalerRunCompleted`, in the table above.
 4. **Agent hosts are bounded apart** ([agent hosts](agent-hosts.md#sizes-and-limits)). They run
-   outside sessions, on CPU, and every host ends, at most 8 hours after its launch: by the sweeper
-   and, failing it, by the host itself, which powers off and is terminated. A student's hosts stay
+   outside sessions, on CPU, and every host's end is at most 8 hours after its launch. The sweeper
+   terminates it then; failing the sweeper, the host powers itself off 8 hours and 5 minutes
+   after its launch, and powering off terminates it. A student's hosts stay
    within the maximums of each size and the class's within `max_vcpus`, both under ceilings that
    `test_fleet_cap.py` writes (96 vCPUs; 3, 2, 1 and 1 hosts); the account's quota holds whatever
    the functions do. `SweeperRunCompleted`, `OldestInstanceAge` and `VcpusInUse` watch them, and
-   `rhi_admin host close --now` ends every host. Data through the NAT gateway has no ceiling: the
-   hosts' egress is open, and the budget alert is the only sight on it.
+   `rhi_admin host close --now` ends every host launched before it. Data through the NAT gateway has no ceiling: the
+   hosts' egress is open. The Hosts dashboard shows the NAT gateway's bytes, an upper bound on the
+   hosts' share, and the budget alert is the only alert on it.
 5. **Account-level alerts.** A monthly AWS Budgets budget on actual cost, whose data AWS updates
    about once a day. Cost Anomaly Detection on the account's services, behind
    `cost_anomaly_detection`, because an account holds only one such monitor.
@@ -241,11 +243,12 @@ hosts alarm, since there is nothing to watch.
 | A node collector | The instance's series and log lines stop | The scaler reads heartbeats and Auto Scaling, never metrics, so the instance keeps serving. The collector refuses to start without the instance's metadata, and resumes the journal where it stopped |
 | The scaler's remote write | A gap in the fleet series | The decision is already applied; the run logs a warning |
 | A hosts function's remote write | A gap in the hosts' series | The launch, the enrolment or the run is already done; the push logs a fixed sentence |
-| The sweeper | `SweeperRunCompleted`, then `OldestInstanceAge` when a host outlives its end | No other role terminates a host. Each host powers itself off 8 hours and 5 minutes after its launch, and powering off terminates it. Runbook [a sweeper that does not run](../runbooks/sweeper-not-running.md) |
+| The sweeper stops running | `SweeperRunCompleted`; with no completed run there is no age to publish, so `OldestInstanceAge` stays as it was | No other role terminates a host. Each host powers itself off 8 hours and 5 minutes after its launch, and powering off terminates it. Runbook [a sweeper that does not run](../runbooks/sweeper-not-running.md) |
+| The sweeper runs and cannot end a host | `OldestInstanceAge`, once an instance tagged `rhi-host` is older than 8 hours and 15 minutes | Runbook [an emergency drain](../runbooks/hosts-emergency-drain.md) |
 | The scaler itself, or its CloudWatch publish | `ScalerRunCompleted` | The three alarms on the scaler's data points keep their state; `Running-<pool>` still reads Auto Scaling |
 | The gateway, with no task answering | The load balancer's own 5xx | They count in `ErrorRate`'s share, which reaches 100% when no request reaches a target |
 | The metrics path after a deployment | The pipeline's verification | It checks that the gateway's and the pool's series reach the workspace ([`tests/smoke/deployed/test_metrics.py`](../../tests/smoke/deployed/test_metrics.py)) |
-| The hosts' path after a deployment | The pipeline's verification | Its `host-lifecycle` test, in the run on the mock pool, launches a small host, waits for it to be ready, connects with `rhi host ssh`, calls the mock pool from it with the host's key, and removes it ([`tests/smoke/deployed/test_hosts.py`](../../tests/smoke/deployed/test_hosts.py)) |
+| The hosts' path after a deployment | The pipeline's verification | Its `host-lifecycle` test, in the run on the mock pool, launches a small host, waits for it to be ready, connects with `rhi host ssh`, calls the mock pool from it with the host's key, and removes it; launches closed, the class at its cap or no capacity skip it with that reason, and a skip with no reason fails the run ([`tests/smoke/deployed/test_hosts.py`](../../tests/smoke/deployed/test_hosts.py)) |
 | The alert e-mail | No alert arrives | The subscription works only once the owner confirms it from the e-mail it sends ([owner setup, step 5](../runbooks/owner-setup.md#5-turn-on-billing-alerts)) |
 
 ## Where to go next

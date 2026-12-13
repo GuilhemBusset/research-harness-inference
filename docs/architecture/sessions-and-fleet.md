@@ -158,12 +158,12 @@ bucket.
 9. **A deployment reaches the next session.** The release parameter and the launch template change
    only with a deployment, and the pipeline holds every deployment while a session is active on any
    pool ([design, section 8](../design/system-design.md#82-pipeline)); a deployment that parks also
-   waits until no agent host runs. An instance keeps the release it started with until it leaves,
+   waits until the hosts table holds no host row. An instance keeps the release it started with until it leaves,
    and its heartbeat says which one it serves; there is no instance refresh. After a deployment the
    pipeline's verification books the mock pool, and the coursework pool too when the deployment
    changed what it serves, runs its tests on the instance that arrives, and stops the session. The
    run on the mock pool also launches a small agent host, calls the mock pool from it and removes
-   it ([agent hosts](agent-hosts.md#7-delivery-and-the-switches)).
+   it, or records why it could not launch one ([agent hosts](agent-hosts.md#7-delivery-and-the-switches)).
 
 **The engine contract check.** The document `rhi-engine-contract` runs one script of the
 instance's own release, which runs the contract suite of [`tests/contract/`](../../tests/contract/)
