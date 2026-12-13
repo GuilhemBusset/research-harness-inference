@@ -95,8 +95,8 @@ the reporter for the time in the answer of Act, step 4.
    after it. The API writes that line only when it has read the instance back into the host's row:
    a launch whose write of the instance was lost has no line there, and the sweeper writes that
    instance to the row at a later run, in a line of its own, minutes after the launch. So read the
-   sweeper's log too, over the same hours: the instances it wrote to a row, then the instances it
-   terminated.
+   sweeper's log too, over the same hours: the instances it wrote to a row, the instances it
+   terminated, the rows it deleted, and the rows it ended because their instance was leaving.
 
    ```sh
    aws logs filter-log-events --log-group-name /rhi/hosts/sweeper \
@@ -110,14 +110,39 @@ the reporter for the time in the answer of Act, step 4.
        --filter-pattern '"sweeper_act" "termination" "applied"' --query 'events[].message' --output text
    ```
 
-   Each line is the runtime's prefix, then a JSON object: read in it `"act"`, `"outcome"`
-   (`"applied"`), `"instance_id"` and `"at"`, the time of the run in seconds since the epoch, and,
-   when the sweeper could name the host, `"alias"` and `"name"`. An `instance_write` line is a
-   launch the API did not log, by the alias it names: the instance was launched before its `at`,
-   but the line does not say how long before, so it bounds the launch on one side only. A
-   `termination` line is an instance's end; its `"reason"` says why, and `no_row` is an instance
-   that no host's row named, which the line may not attribute to anyone. Neither line holds the
-   instance's launch time. `date -u -d @<seconds>` turns a line's time into a date.
+   ```sh
+   aws logs filter-log-events --log-group-name /rhi/hosts/sweeper \
+       --start-time "$(date -u -d '<time> 9 hours ago' +%s000)" --end-time "$(date -u -d '<time> 9 hours' +%s000)" \
+       --filter-pattern '"sweeper_act" "deletion" "applied"' --query 'events[].message' --output text
+   ```
+
+   ```sh
+   aws logs filter-log-events --log-group-name /rhi/hosts/sweeper \
+       --start-time "$(date -u -d '<time> 9 hours ago' +%s000)" --end-time "$(date -u -d '<time> 9 hours' +%s000)" \
+       --filter-pattern '"sweeper_act" "instance_leaving" "applied"' --query 'events[].message' --output text
+   ```
+
+   Each line is the runtime's prefix, then a JSON object with `"event": "sweeper_act"`: read in it
+   `"act"`, `"outcome"` (`"applied"`), `"at"`, the time of the run in seconds since the epoch, and,
+   when the sweeper could name the host, the host's `"alias"`, `"name"` and `"size"`, with its
+   `"instance_id"` and `"private_address"` when the host's row names an instance. An
+   `instance_write` line is a launch the API did not log, by the alias it names: the instance was
+   launched before its `at`, but the line does not say how long before, so it bounds the launch on
+   one side only. A `termination` line is an instance's end; its `"reason"` says why, and `no_row`
+   is an instance that no host's row named, which the line may not attribute to anyone.
+
+   Two paths end an instance without the sweeper's termination (section 5.1): a shutdown from
+   inside the host, its own power-off at eight hours and five minutes among them (section 4.3), and
+   the owner's emergency drain. The sweeper then ends the host's row with the reason
+   `instance_leaving` (its reason for an instance stopping, stopped, shutting down or terminated),
+   terminates nothing of an instance already shutting down or terminated, and at a later run
+   deletes the row. An end line has
+   `"act": "end"` and a `"reason"`; the last read keeps those whose reason is `instance_leaving`,
+   a word no other `sweeper_act` line holds (the run's summary, `sweeper_run`, counts ends by
+   reason, but it is not a `sweeper_act` line). A deletion line has `"act": "deletion"` and a
+   `"reason"`: `ended`, for a row that was ending, or `taken_back`, for a row still launching whose
+   instance never came, which names no instance. None of these lines holds the instance's launch
+   time. `date -u -d @<seconds>` turns a line's time into a date.
 
    Match the lines by the instance's ID, and sort each instance into one of three lists. A host is
    kept as having run at the reported time only on evidence that it was launched before the time
@@ -125,17 +150,26 @@ the reporter for the time in the answer of Act, step 4.
 
    - **Ran then (confirmed):** a launch line with its `"time"` before the reported time, or an
      `instance_write` line with its `at` before it, since the instance existed when the sweeper
-     wrote it; and no termination line of that instance before the reported time. Such an instance
+     wrote it; and no termination line, no `instance_leaving` end line and no deletion line of that
+     instance before the reported time, and none of the inconclusive cases below. Such an instance
      with no termination line at all may run still: Check, step 4, and Verify read
      `rhi_admin host ls` for it.
    - **Did not run then:** a launch line with its `"time"` after the reported time, or a
-     termination line of the instance before it.
+     termination line, an `instance_leaving` end line or a deletion line of the instance with its
+     `at` before it (each says the instance had left by that run).
    - **Inconclusive:** every other instance the lines name, among them an `instance_write` line
      whose `at` is after the reported time, even by a minute (the sweeper writes an instance at a
      run minutes after its launch, so the launch may have come just after the reported time), and a
      termination line after the time of an instance that no launch line and no `instance_write`
      line before the time names (it may have been launched after the time, and its launch line
-     lost). Neither shows that the instance ran then.
+     lost). Neither shows that the instance ran then. Two more cases, of an instance launched
+     before the time, are inconclusive too:
+     - its `instance_leaving` end line comes after the time. That end says the instance had left
+       by that run, not when it left: a sweeper that did not run for a while ends it late;
+     - its deletion line comes after the time, and no termination line names it. It left without
+       the sweeper's termination, at a time that no line gives.
+
+   A line that names no instance, a `taken_back` deletion among them, is matched to none.
 
    Write the three lists down for yourself, never anywhere public: for each instance, the alias and
    the host's name when a line gives them, and the instance's ID. Only the distinct aliases of the
