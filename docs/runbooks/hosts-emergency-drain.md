@@ -13,9 +13,10 @@ It rests on two facts:
 - **Every host's instance carries the tag `rhi-host`,** set at its creation by the hosts API, and
   nothing else of the account carries it. The pools' instances, the image's build and test
   instances, and anything else are left alone by a filter on that tag.
-- **The rows follow EC2 once the sweeper runs again.** At its first run after the repair, it ends
-  each row whose instance EC2 reports terminated, as for a host that powered itself off, and gives
-  back its counts (section 5.1).
+- **The rows follow EC2 once the sweeper runs again,** over several of its runs, not at one
+  (section 5.1). Its first completed run after the repair marks `ending` each row whose instance
+  EC2 reports terminated, or that the cutoff of Act covers. Later runs have each such row's key
+  revoked, and delete the row with its counts once its key is revoked and its instance terminated.
 
 **Who acts, with which credentials.** The owner, with their own AWS credentials, which may
 describe and terminate EC2's instances. No role of the system holds that right outside the
@@ -26,7 +27,14 @@ It is tested once, with test hosts, before the first student launches a host (se
 the repository) is in a code block and is checked by `tests/unit/test_runbooks.py`. A step on EC2
 is the `aws` command you run with your own credentials, in the region of the endpoint; it is tested
 only by walking through the runbook. `<instance-id>` is an instance's ID, as Check prints it. No
-step connects to a host or runs a command on one.
+step connects to a host or runs a command on one. What happened to a host is read afterwards from
+the rows, EC2, and the logs of the three functions, each in a log group of a fixed name: the
+sweeper's, `/rhi/hosts/sweeper` (`LOG_GROUP_NAME` in `src/rhi/hosts/sweeper.py`), which says why it
+did not end the host; the hosts API's, `/rhi/hosts/api` (in `src/rhi/hosts/api.py`), which says
+when the host was launched; and the host issuer's, `/rhi/hosts/issuer` (in
+`src/rhi/hosts/issuer.py`), which says when its key was enrolled and revoked. None of them is
+needed to drain: the runbook [the sweeper is not running](sweeper-not-running.md) reads them for
+the cause.
 
 The admin CLI is run from the repository's root. The code blocks call it `rhi_admin`; define that
 name once in your shell:
@@ -41,7 +49,8 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
   [the sweeper is not running](sweeper-not-running.md) found that it fails, and the hosts that run
   cost money or are the subject of a report, so they cannot wait for the repair or for their own
   power-off.
-- **The alarm on the oldest instance:** an e-mail from the alerts topic for the alarm that says an
+- **The alarm on the oldest instance,** `OldestInstanceAge` in `src/rhi/hosts/alarms.py`: an
+  e-mail from the alerts topic for the alarm that says an
   instance tagged `rhi-host` has been running for more than 8 hours and 15 minutes. The sweeper
   ends every host at eight hours, and the host powers itself off five minutes later: an instance
   past both is one that the sweeper did not end and whose power-off did not happen. Drain first,
@@ -75,21 +84,33 @@ When the sweeper works, this is not the runbook: the runbook
    rhi_admin host close --now
    ```
 
-   It writes the class record, then asks the sweeper for a run. Its write lands whether or not that
-   run succeeds:
+   It writes the class record, then asks the sweeper for a run. The write and the run are two
+   things, and the output says which of them failed:
 
    - `Launches are closed.`, then `Every host created before` a time `ends.` (or
      `A later cutoff stays:` a time): the record and its cutoff are written. The hosts API refuses
      every new launch from now on.
    - Then, here, most likely a line that starts `Refused:` and says the sweeper's run failed, did
-     not complete, or that an act of it failed: that is the broken sweeper, and it is expected. The
-     two lines above it say the record is written: go on.
+     not complete, or that an act of it failed, naming its log group, `/rhi/hosts/sweeper`: that is
+     the broken sweeper, and it is expected. The command reports a failed run, and the two lines
+     above it say the record is written all the same: launches are closed.
    - `The sweeper has run: the change applies now.`: a run completed with no act failing. If the
      alarm on the oldest instance brought you here, the sweeper runs and the instance stays all the
-     same: go on.
-   - No `Launches are closed.` line: nothing was written, and launches stay as they were. Go on
-     all the same, and repeat Act until Check lists nothing, since a new launch can then add an
-     instance.
+     same: launches are closed, and the drain continues.
+   - A `Refused:` line and no `Launches are closed.` line: the write itself failed, the class record
+     is as it was, and launches may still be open. Do not terminate yet: a launch can add an
+     instance as fast as you end one. The line says why, as that the class record kept changing:
+     run the command again until it prints `Launches are closed.`. If it is refused every time,
+     fix what it names first; nothing else closes launches.
+
+   Then read the setting the record holds:
+
+   ```sh
+   rhi_admin host ls
+   ```
+
+   Its last line reads `launches: closed`, with the cutoff. Only then go to step 2. A listing of
+   rows above it is what Act leaves to the sweeper (What it leaves, below).
 
 2. **Terminate every instance Check listed,** with your own credentials. Give the IDs of its first
    column, separated by spaces:
@@ -118,6 +139,16 @@ When the sweeper works, this is not the runbook: the runbook
 
    It prints nothing. Nothing of a host is billed any more.
 
+2. **Launches are still closed.**
+
+   ```sh
+   rhi_admin host ls
+   ```
+
+   Its last line reads `launches: closed`, with the cutoff of Act, step 1. They stay so until the
+   sweeper runs again: nobody opens them in the meantime. Another reading means someone opened
+   them: close them again with Act, step 1, and run Verify, step 1, again.
+
 **What it leaves.** The hosts table is the sweeper's to bring into line, and nothing here writes
 it. Until the sweeper runs again:
 
@@ -128,8 +159,13 @@ it. Until the sweeper runs again:
   terminated;
 - launches stay closed, as Act, step 1, wrote.
 
-The sweeper's first completed run after the repair ends each row whose instance EC2 reports
-terminated, and gives back its counts: the runbook [the sweeper is not running](sweeper-not-running.md),
-Verify, sees it done, and reopens launches as they were.
+Once the sweeper completes runs again, it reconciles them over several runs. The first marks each
+row `ending`, for the cutoff of Act, step 1. Later runs have its key revoked by the host issuer,
+and delete the row, which gives back its student's count and the class's vCPUs, once its key is
+revoked and EC2 reports its instance terminated. EC2 stops listing a terminated instance after
+about an hour; a row whose instance it no longer lists is deleted only `ending_row_hours` (2 by
+default) after the row was marked `ending`. The runbook
+[the sweeper is not running](sweeper-not-running.md), Verify, sees the rows and the counts agree,
+and reopens launches as they were.
 
 Walked through on the deployed system: not yet.

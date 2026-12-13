@@ -53,11 +53,13 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
 
 ## When
 
-- **The alarm on the sweeper:** an e-mail from the alerts topic for the alarm that says the sweeper
-  has completed no run for 5 minutes. The sweeper publishes, in the namespace `rhi/hosts`, one
-  `RunCompleted` data point at the end of each completed run and at no other time, and the alarm
-  fires when five whole minutes in a row have none: a missing data point counts as no run. It is
-  sent once, and nothing is sent when it clears.
+- **The alarm on the sweeper,** `SweeperRunCompleted` in `src/rhi/hosts/alarms.py`: an e-mail
+  from the alerts topic for the alarm that says the sweeper has completed no run for 5 minutes.
+  The sweeper publishes, in the namespace `rhi/hosts` and with no dimension, one `RunCompleted`
+  data point at the end of each completed run and at no other time, and the alarm fires when five
+  whole minutes in a row (`sweeper_alarm_minutes`) have none: a missing data point counts as no
+  run. It is sent once, and nothing is sent when it clears. What it sees is the data points, not
+  the runs: a run that completed and could not publish is missing to it as well (Check, step 3).
 - **A command of `rhi_admin host` says so.** `host close`, `host open` and `host rm` write, then ask
   the sweeper for a run, and fail with a line that starts `Refused:` and says that the sweeper's run
   failed, did not complete, or that an act of it failed, naming its log group. The write is made
@@ -65,7 +67,8 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
 - **`rhi_admin host ls` shows hosts past their end:** a host whose `minutes_left` reads 0 and whose
   state is not `ending`, minutes after its end or after a `close --now`, or a host older than its
   lifetime allowed.
-- **The alarm on the oldest instance:** an e-mail for the alarm that says an instance tagged
+- **The alarm on the oldest instance,** `OldestInstanceAge`: an e-mail for the alarm that says an
+  instance tagged
   `rhi-host` has been running for more than 8 hours and 15 minutes. It catches a sweeper that runs
   and fails to end hosts. Its instance is past its power-off: end it first with the runbook
   [an emergency drain](hosts-emergency-drain.md), then come back here for the cause.
@@ -77,8 +80,13 @@ no sweeper, and this runbook does not apply.
 ## Check
 
 1. **Whether the sweeper runs now.** The admin CLI has no command of its own for a run: every
-   command of `rhi_admin host` asks for one after it writes. Ask for one run, which writes nothing,
-   by invoking the sweeper's function. Its name first: the hosts stack's resource whose logical ID
+   command of `rhi_admin host` asks for one after it writes. Ask for one run by invoking the
+   sweeper's function. It is a run like the schedule's, with every effect of one: it ends the hosts
+   past their end or the cutoff, has keys revoked and hosts enrolled, terminates instances, deletes
+   the rows of ended hosts with their counts and frees the seats that drain. That is what the
+   sweeper is there to do, and what it has not done meanwhile; the reads that change nothing are
+   `rhi_admin host check` and `rhi_admin host ls`, in step 5. Its name first: the hosts stack's
+   resource whose logical ID
    is `SWEEPER_FUNCTION_LOGICAL_ID` in `admin/rhi_admin/main.py`, the one the admin CLI invokes.
    This prints it, `<sweeper-function>` below:
 
@@ -120,18 +128,20 @@ no sweeper, and this runbook does not apply.
        --query 'MetricAlarms[].[StateValue,StateUpdatedTimestamp]' --output text
    ```
 
-   `ALARM` since a time: no run completed in the five minutes before it, and none has since.
+   `ALARM` since a time: no `RunCompleted` data point was published in the five minutes before it,
+   and none has been since. That is no completed run, or completed runs that could not publish
+   their numbers: the alarm cannot tell them apart, and the sweeper's log can (below, and step 3).
 
-   `OK` says less. The alarm fires only when none of its five minutes has a completed run, so one
-   run is enough to clear it, a run someone asked for included: the run of step 1, the run of an
-   `rhi_admin host` command, or the run a student's command asks for. After such a run the alarm
-   reads `OK` within a minute or two and stays so for five minutes, whether or not anything starts
-   the sweeper again. `OK` shows that a run completed in the last five minutes. It does not show
-   that the sweeper runs every minute.
+   `OK` says less. The alarm fires only when none of its five minutes has a data point, so one
+   completed run is enough to clear it, a run someone asked for included: the run of step 1, the
+   run of a command of `rhi_admin`, or the run a student's command asks for. After such a run the
+   alarm reads `OK` within a minute or two and stays so for five minutes, whether or not anything
+   starts the sweeper again. `OK` shows that a run completed and published in the last five
+   minutes. It does not show that the sweeper runs every minute.
 
-   What shows that is the completed runs themselves. Those of the last half hour, one line for each
-   minute that has one, with the number of runs that completed in it, and no line for a minute
-   without one:
+   What shows that is the runs themselves. The data points of the last half hour, one line for each
+   minute that has one, with the number of runs that completed and published in it, and no line for
+   a minute without one:
 
    ```sh
    aws cloudwatch get-metric-statistics --namespace rhi/hosts --metric-name RunCompleted \
@@ -141,16 +151,38 @@ no sweeper, and this runbook does not apply.
        --query 'sort_by(Datapoints, &Timestamp)[].[Timestamp,Sum]' --output text
    ```
 
-   The last minute with a line before the gap is when the sweeper last completed a run. To tell the
-   schedule's runs from those someone asked for, invoke nothing and run no command of
-   `rhi_admin host` for five minutes, then read the list again. A student's command that writes
-   also asks for a run, so a minute can count more than one:
+   The last minute with a line before the gap is when a run last completed and published. The
+   sweeper's log says what ran meanwhile, published or not: one `sweeper_run` line for each run
+   that reached its summary, with `"completed"`, and a `sweeper_publication` line after the summary
+   of a completed run whose numbers CloudWatch did not take:
 
-   | The minutes in which you asked for no run | What it is |
+   ```sh
+   aws logs tail /rhi/hosts/sweeper --since 30m --filter-pattern '?"sweeper_run" ?"sweeper_publication"'
+   ```
+
+   A run is asked for by more than the schedule: by anyone who invokes the function, by every
+   command of `rhi_admin` that writes on hosts (a command of `rhi_admin host`, and a student's
+   removal or erase), and by the hosts API after each student's `set` or `rm`. To tell the
+   schedule's runs from the others, watch at least five minutes in which nobody asks for one: you
+   invoke nothing, and nobody, you or another owner or instructor, runs a command of `rhi_admin`
+   that writes. The students' requests are in the hosts API's log, one line for each change, with
+   its `"act"`:
+
+   ```sh
+   aws logs tail /rhi/hosts/api --since 10m --filter-pattern '{ ($.act = "set") || ($.act = "rm") }'
+   ```
+
+   A minute with such a line, or with a command of `rhi_admin` in it, proves nothing about the
+   schedule: leave it out, and watch longer. Then read the data points and the sweeper's log again,
+   for the minutes in which nobody asked:
+
+   | In the minutes nobody asked for a run | What it is |
    | --- | --- |
-   | A line for each | The schedule starts the sweeper and its runs complete: the fault is over. Go to Verify |
-   | No line, while the run of step 1 completed | The sweeper works when it is asked and its schedule no longer starts it. The alarm fires again five minutes after the last run someone asked for |
-   | No line, and the run of step 1 did not complete | The sweeper runs and fails, or is not started at all: step 3 |
+   | A data point and a `sweeper_run` line with `"completed": true` for each | The schedule starts the sweeper and its runs complete and publish: the fault is over. Go to Verify |
+   | A `sweeper_run` line with `"completed": true` for each, a `sweeper_publication` line after each, and no data point | The schedule starts the sweeper and its runs complete; their numbers are not published, so the alarm sees no run. Step 3, the row of `sweeper_publication` |
+   | `sweeper_run` lines with `"completed": false`, or `"failed_acts"` above 0 | The schedule starts the sweeper, and its runs fail: step 3 |
+   | No `sweeper_run` line, while the run of step 1 completed | Nothing started the sweeper, and it works when asked: its schedule no longer starts it. Step 3, the row of nothing at all |
+   | No `sweeper_run` line, and the run of step 1 did not complete | The sweeper is not started, or fails before its summary: step 3 |
 
 3. **Why it fails.** The sweeper's log group, `/rhi/hosts/sweeper`, holds what each run logged.
    `LOG_GROUP_NAME` in `src/rhi/hosts/sweeper.py` fixes the name, and the failed command of
@@ -170,7 +202,8 @@ no sweeper, and this runbook does not apply.
    | An error before any `sweeper_run` line, about a variable of the function or the hosts' settings | A deployment gave the function settings it cannot read | The runbook [a bad deployment](bad-deployment.md) |
    | `sweeper_run` with `"completed": false`, the same reads incomplete run after run | A deployment changed the function's role, or a table, if it began with one; AWS's fault otherwise | The runbook [a bad deployment](bad-deployment.md), if a deployment preceded it; Act, step 4, otherwise |
    | `"failed_acts"` above 0 for `termination`, run after run | The sweeper cannot end instances: a deployment that changed its role, if it began with one | The runbook [a bad deployment](bad-deployment.md); [an emergency drain](hosts-emergency-drain.md) for the hosts that must end now |
-   | `"failed_acts"` above 0 for `revocation` or `enrolment`, or `ending` rows that stay while their instances are terminated | The host issuer does not answer the sweeper's requests: its own log group, `/rhi/hosts/issuer`, says why | The runbook [a bad deployment](bad-deployment.md), if a deployment preceded it |
+   | `"failed_acts"` above 0 for `revocation` or `enrolment`: `sweeper_act` lines of that act with `"outcome": "failed"` and the class of the error | The sweeper's request to start the host issuer was refused, before the issuer received it: the sweeper asks without waiting for an answer, so the issuer's log holds nothing of it. The class of the error says why, as a role that may no longer invoke the issuer | The runbook [a bad deployment](bad-deployment.md), if a deployment preceded it; Act, step 4, for a throttled request |
+   | `sweeper_act` lines of `revocation` or `enrolment` with `"outcome": "applied"`, and `ending` rows that stay while their instances are terminated | The issuer was started, and its work failed there: its own log group, `/rhi/hosts/issuer`, has one `"event": "revocation"` or `"event": "enrolment"` line for each request, with its outcome and the class of its error | The runbook [a bad deployment](bad-deployment.md), if a deployment preceded it |
    | `"event": "sweeper_publication"` after the summary | The run completed and could not publish what the alarms read: the hosts are right, and the alarm is not | AWS's fault if it passes; a deployment's if it began with one |
    | A run cut at its time limit, 50 seconds | Too much to do in one run, or AWS slow to answer | Act, step 4: the next runs go on from what they read |
    | Nothing at all for the minutes of the alarm | The function is not started: its schedule is disabled or gone | The runbook [a bad deployment](bad-deployment.md), if a deployment preceded it |
@@ -221,8 +254,11 @@ no sweeper, and this runbook does not apply.
 
 3. **Repair the sweeper,** with the cause Check, step 3, found. A deployment that caused it is
    repaired through the runbook [a bad deployment](bad-deployment.md). The rows of the hosts that
-   ended meanwhile need nothing by hand: the first completed run ends each row whose instance EC2
-   reports terminated, and gives back its counts.
+   ended meanwhile need nothing by hand, and come back over several runs. The first completed run
+   marks `ending` each row past its end or the cutoff, or whose instance EC2 reports terminated.
+   Later runs have its key revoked, and delete it with its counts once its key is revoked and its
+   instance terminated. A row whose instance EC2 no longer lists, about an hour after its
+   termination, is deleted only `ending_row_hours` (2 by default) after it was marked `ending`.
 
 4. **A cause that passes,** an error of AWS or a run cut at its time limit: ask for a run again, as
    in Check, step 1, a minute later. A run that completes goes to Verify.
@@ -237,9 +273,25 @@ no sweeper, and this runbook does not apply.
    ```
 
 2. **The sweeper runs by itself again.** The run of step 1 does not show it, and neither does the
-   alarm: one completed run, yours included, turns the alarm to `OK` for five minutes (Check, step
-   2). Invoke nothing and run no command of `rhi_admin host` for five minutes, then read the
-   completed runs. The list has a line for each of those minutes, a minute apart:
+   alarm: one completed run, a requested one included, turns the alarm to `OK` for five minutes
+   (Check, step 2). Watch at least five minutes in which nobody asks for a run: you invoke nothing,
+   nobody, you or another owner or instructor, runs a command of `rhi_admin` that writes, and no
+   student changes a host. The students' changes are the hosts API's `set` and `rm` lines; this
+   prints none for those minutes, or the minute that has one is left out and you watch longer:
+
+   ```sh
+   aws logs tail /rhi/hosts/api --since 10m --filter-pattern '{ ($.act = "set") || ($.act = "rm") }'
+   ```
+
+   In those minutes, which only the schedule can have started, the sweeper's log has one
+   `sweeper_run` line a minute with `"completed": true`, and no `sweeper_publication` line:
+
+   ```sh
+   aws logs tail /rhi/hosts/sweeper --since 10m --filter-pattern '?"sweeper_run" ?"sweeper_publication"'
+   ```
+
+   And the data points have a line for each of those minutes, a minute apart, so the alarm sees
+   them:
 
    ```sh
    aws cloudwatch get-metric-statistics --namespace rhi/hosts --metric-name RunCompleted \
@@ -256,8 +308,8 @@ no sweeper, and this runbook does not apply.
        --query 'MetricAlarms[].[StateValue,StateUpdatedTimestamp]' --output text
    ```
 
-   A list with a gap in those minutes is a sweeper that still does not run by itself, whatever the
-   alarm reads now: go back to Check, step 2.
+   A gap in those minutes, in the log or in the data points, is a sweeper that still does not run
+   by itself or does not publish, whatever the alarm reads now: go back to Check, step 2.
 
 3. **The rows, the counts, the seats, the keys and the instances agree.**
 

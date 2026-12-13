@@ -29,7 +29,14 @@ ends an instance by hand: that is the owner's alone, in the runbook
 the repository) is in a code block and is checked by `tests/unit/test_runbooks.py`. A step that
 reads the account directly is the `aws` command you run with your own credentials, in the region of
 the endpoint; it is tested only by walking through the runbook. No step connects to a host or runs
-a command on one: what happened to a host is read from the rows, the logs and EC2.
+a command on one: what happened to a host is read from the rows, EC2, and the logs of the three
+functions, each in a log group of a fixed name: the sweeper's, `/rhi/hosts/sweeper`
+(`LOG_GROUP_NAME` in `src/rhi/hosts/sweeper.py`), which says what each run ended, terminated and
+deleted; the hosts API's, `/rhi/hosts/api` (in `src/rhi/hosts/api.py`), which says what it launched
+and what the students changed; and the host issuer's, `/rhi/hosts/issuer` (in
+`src/rhi/hosts/issuer.py`), which says which keys it enrolled and revoked. Each is read with
+`aws logs tail` and its name. The lines hold students' aliases and hosts' addresses: read them in
+your terminal, and paste them nowhere.
 
 The admin CLI is run from the repository's root. The code blocks call it `rhi_admin`; define that
 name once in your shell:
@@ -45,7 +52,8 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
   parked only when it holds none (section 8.5; runbook [park and unpark](park-and-unpark.md)).
 - **An abuse report** against the account's address: every host leaves through the same address,
   so ending them all stops whatever the report is about while it is looked into.
-- **The alert on the vCPUs in use:** an e-mail from the alerts topic for the alarm that says the
+- **The alert on the vCPUs in use,** `VcpusInUse` in `src/rhi/hosts/alarms.py`: an e-mail from
+  the alerts topic for the alarm that says the
   hosts' vCPUs in use, averaged over 24 hours, are above half the class cap. It reads a day's
   average, so it says that hosts have run long, not that one runs now: Check says whether any does,
   and the instructor decides whether to drain them.
@@ -68,8 +76,9 @@ says the hosts stack holds no sweeper, having written nothing, and this runbook 
    (`closed`, `canary` or `open`) and the cutoff when there is one. Note the setting: reopening
    (Verify, step 4) comes back to it, or stays closed.
 
-   No host listed and `vCPUs in use: 0`: there is nothing to drain. Go to Verify, step 3, to see
-   that EC2 agrees.
+   No host listed and `vCPUs in use: 0`: no row runs now. Act is still the next step all the same:
+   launches may be open, and a host launched in the meantime would run on. Act closes them, and
+   Verify sees that the rows, the counts and EC2 agree.
 
 ## Act
 
@@ -90,10 +99,13 @@ says the hosts stack holds no sweeper, having written nothing, and this runbook 
      ending, and asked for their ends.
    - `The sweeper is already running: its next run, within a minute, applies the change.`: no run
      was made for this command; the next one, within a minute, does the same.
-   - A line that starts `Refused:` and says the sweeper's run failed, did not complete, or that
-     an act of it failed, naming its log group: the record and the cutoff are written all the
-     same, and the sweeper does not apply them. Go to the runbook
-     [the sweeper is not running](sweeper-not-running.md).
+   - After those lines, a line that starts `Refused:` and says the sweeper's run failed, did not
+     complete, or that an act of it failed, naming its log group, `/rhi/hosts/sweeper`: the record
+     and the cutoff are written all the same, and the sweeper does not apply them. Go to the
+     runbook [the sweeper is not running](sweeper-not-running.md).
+   - A `Refused:` line and no `Launches are closed.` line: nothing was written, and launches stay
+     as they were. The line says why, as that the class record kept changing: run the command
+     again, until it prints `Launches are closed.`. Verify is for a record that is written.
 
    Nothing is undone by running the command again: launches stay closed, and the cutoff never
    moves back.
