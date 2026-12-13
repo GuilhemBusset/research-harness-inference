@@ -6,3 +6,9 @@
 # the line was named SECRET, which the generic-api-key rule reads as a credential. Later
 # commits name it PLANTED.
 065819b384dd2997677b701436d1486a0ed61b66:tests/unit/issuer/test_host_command.py:generic-api-key:32
+#
+# The host harnesses' test marker, a made-up value beside the example.com endpoint that the test
+# asserts is never printed, on the branch test/host-harnesses-exercise; the line is named KEY,
+# which the generic-api-key rule reads as a credential. The scan reads every ref, so it reads
+# that branch too. (The value is not quoted here: quoted, this comment is a finding itself.)
+17a621f44f14a96e286b9337c5690ad986600498:tests/unit/spikes/test_host_harnesses.py:generic-api-key:27
