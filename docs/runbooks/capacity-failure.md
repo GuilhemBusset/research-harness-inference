@@ -369,19 +369,34 @@ A session is active and has fewer instances in service than it asks for:
 
         **The healthy instances by type come from the serving metrics only.** The lifecycle agent
         of an instance reports its release, `rhi_lifecycle_release_info`, once the instance
-        serves, and its collector labels the series with the instance's `instance_type`. In
-        Grafana's Explore, on the Prometheus data source, count the instances by type that
-        reported in the last minute, with the release each serves:
+        serves, and its collector labels every series with the instance's `instance` and
+        `instance_type`. The release alone does not show that the engine serves now. The agent
+        keeps that gauge while it restarts an engine that stopped answering, and during the
+        reload the engine answers nothing. The agent's `rhi_lifecycle_launch_info` does show it.
+        It names the engine's settings fingerprint only after the engine has answered a
+        completion. It names `unavailable` from the moment a restart begins until the reloaded
+        engine answers again. In Grafana's Explore, on the Prometheus data source, count by type
+        and release the instances that reported their release in the last minute, named a
+        fingerprint, and did not name `unavailable` in that minute:
 
         ```text
-        count by (instance_type, image_digest, model_revision) (last_over_time(rhi_lifecycle_release_info{pool="coursework"}[1m]))
+        count by (instance_type, image_digest, model_revision) (
+          last_over_time(rhi_lifecycle_release_info{pool="coursework"}[1m])
+            and on (instance) rhi_lifecycle_launch_info{pool="coursework", settings_fingerprint!="unavailable"}
+            unless on (instance) last_over_time(rhi_lifecycle_launch_info{pool="coursework", settings_fingerprint="unavailable"}[1m])
+        )
         ```
 
         Count a row only when its `image_digest` and `model_revision` are those of the pool's
         release parameter (runbook [an image or engine upgrade](image-and-engine-upgrade.md),
         Verify, step 3, prints them): an instance on any other release is not serving the pool's
         release, whatever its type. A type with no row has no instance serving, whatever the group
-        holds. The group's members, with `<group>` as Act, step 4, prints it, say only which types
+        holds. Then reconcile the rows with the scaler. Read `rhi_admin session status` at the
+        same time and compare the sum of the counted rows with the pool's `in_service`, the
+        instances the load balancer finds healthy. When the two agree, record the counts by type.
+        When they disagree, read both again a minute later. A disagreement that lasts is not a
+        healthy count: record the booking's counts by type as unverified, with both figures, until
+        the cause is found. The group's members, with `<group>` as Act, step 4, prints it, say only which types
         the group launched and how far each got, never that one serves: an instance can be
         `InService` and healthy in the group while the load balancer has not yet found it healthy,
         and the scaler does not count it in service then.

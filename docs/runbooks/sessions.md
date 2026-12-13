@@ -86,30 +86,47 @@ Do these the day before the class.
    `P/OnDemand`. Instances of this endpoint's own pools that are in service now count in it. A
    number, `0` included, is a measurement. `None` is not a zero: it means the hour holds no
    sample, and a metric can lack samples while instances run, so it tells you nothing about what
-   runs. Whatever the metric printed, count what runs now under the same quota yourself, in the
-   same region: the G and VT instances that are pending or running, by type, whoever started
-   them,
+   runs. Whatever the metric printed, count what holds the same quota now yourself, in the same
+   region, whoever started it. First, the On-Demand G and VT instances that run, by type:
 
    ```sh
-   aws ec2 describe-instances --filters Name=instance-state-name,Values=pending,running --query "Reservations[].Instances[?starts_with(InstanceType, 'g') || starts_with(InstanceType, 'vt')][].InstanceType" --output text | tr '\t' '\n' | sort | uniq -c
+   aws ec2 describe-instances --filters Name=instance-state-name,Values=running --query "Reservations[].Instances[?(starts_with(InstanceType, 'g') || starts_with(InstanceType, 'vt')) && InstanceLifecycle != 'spot'][].InstanceType" --output text | tr '\t' '\n' | sort | uniq -c
    ```
 
-   and each type's vCPUs, with the type in place of `<type>`:
+   A Spot instance names `spot` as its `InstanceLifecycle` and is left out: Spot has quotas of
+   its own and takes nothing from the On-Demand one. Second, the instances still pending, which
+   hold nothing yet but will as soon as they run, by type:
+
+   ```sh
+   aws ec2 describe-instances --filters Name=instance-state-name,Values=pending --query "Reservations[].Instances[?(starts_with(InstanceType, 'g') || starts_with(InstanceType, 'vt')) && InstanceLifecycle != 'spot'][].InstanceType" --output text | tr '\t' '\n' | sort | uniq -c
+   ```
+
+   Third, the active Capacity Reservations of G and VT types, with the instances each could still
+   hold. An unused slot of a reservation holds the On-Demand quota as an instance would, whoever
+   it was made for. A slot an instance runs in is already in the first count. So take only the
+   unused slots, the `AvailableInstanceCount`, and the occupied slot is not counted twice:
+
+   ```sh
+   aws ec2 describe-capacity-reservations --filters Name=state,Values=active --query "CapacityReservations[?starts_with(InstanceType, 'g') || starts_with(InstanceType, 'vt')].[InstanceType,AvailableInstanceCount]" --output text
+   ```
+
+   Then each type's vCPUs, with the type in place of `<type>`:
 
    ```sh
    aws ec2 describe-instance-types --instance-types <type> --query 'InstanceTypes[].VCpuInfo.DefaultVCpus' --output text
    ```
 
-   The sum over the types of their count times their vCPUs is what runs now, in vCPUs (for the
-   P quota, the types that start with `p`). The **reading** is the larger of that sum and the
-   metric's number; when the metric printed `None`, the reading is the sum alone, and when the
-   count itself could not be read, there is no reading, and you do not book on the quota's
-   strength. The **spare headroom** is the applied quota less the reading. It must cover this booking's need,
-   plus what else will start before the session ends: another pool booked at the same time, a
-   rehearsal, or any other G or VT instance you know is planned in the account. A pool that is in
-   service now and that the booking replaces is part of the reading, so take its share out of the
-   reading rather than counting it twice. Book only when the headroom covers all of it; otherwise
-   free some of that use or request more.
+   For each type, multiply the running instances and the unused reserved slots by its vCPUs, and
+   add the products over the types. The sum is what holds the quota now, in vCPUs. For the P
+   quota, use the types that start with `p`. The **reading** is the larger of that sum and the
+   metric's number. When the metric printed `None`, the reading is the sum alone. When the
+   instances or the reservations could not be listed, there is no reading, and you do not book on
+   the quota's strength. The **spare headroom** is the applied quota less the reading. It must
+   cover this booking's need, plus the pending instances, plus what else will start before the
+   session ends: another pool booked at the same time, a rehearsal, or any other G or VT instance
+   you know is planned in the account. A pool that is in service now and that the booking replaces
+   is part of the reading, so take its share out of the reading rather than counting it twice.
+   Book only when the headroom covers all of it; otherwise free some of that use or request more.
 
    For a coursework pool that lists a choice of sizes (the runbook
    [a session short of capacity](capacity-failure.md), Act, step 7), the need is that of its

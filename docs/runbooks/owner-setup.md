@@ -117,14 +117,17 @@ open or was refused leaves it as it was. Done when it is at least the figure the
 The figure is these pools' need, and the G and VT quota is not theirs alone: every G-family and
 VT-family On-Demand instance of the account in the region counts against it, a rehearsal, another
 project's instance, or a pool already in service. Before a booking, and whenever the coursework
-pool's list of types changes, check the spare headroom: the applied quota less what runs under it
-now, the larger of what the account's usage metric counts and the vCPUs of the G and VT
-instances pending or running in the region, counted by type (the runbook
-[a session booked, changed and stopped](sessions.md), Check, step 1, gives both commands, with
-the metric's class `G/OnDemand`). A metric with no sample is no reading of zero: then the count
-alone is the reading. The headroom must cover the booking's pools, at their largest listed
-type, and every other G or VT instance planned for the same hours. If it does not, request the
-applied quota you need, the pools' needs plus that other use, rather than the step's figure.
+pool's list of types changes, check the spare headroom: the applied quota less what holds it
+now. That is the larger of two figures. One is what the account's usage metric counts. The other
+is the vCPUs of the On-Demand G and VT instances running in the region, counted by type, plus the
+unused capacity of the region's active G and VT Capacity Reservations. A Spot instance is left
+out, since Spot has quotas of its own. An instance that runs in a reservation is counted once,
+as an instance. The runbook [a session booked, changed and stopped](sessions.md), Check, step 1,
+gives the commands, with the metric's class `G/OnDemand`. A metric with no sample is no reading
+of zero: then the count alone is the reading. Instances still pending are demand about to hold
+the quota. The headroom must cover them, the booking's pools at their largest listed type, and
+every other G or VT instance planned for the same hours. If it does not, request the applied
+quota you need, which is the pools' needs plus that other use, rather than the step's figure.
 
 **Decision.** 5, class size: it sets `max_instances`, and with it the quota. The defaults of
 section 4.2, 2 instances, fit a class of twenty working hands-on. 3, for the upgrade pool. 9, for
