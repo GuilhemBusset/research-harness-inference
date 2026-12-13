@@ -34,8 +34,8 @@ class World:
     EC2's launch time, and EC2 reports the instance ended `ended_after` seconds after that time,
     or never; a termination ends it at once."""
 
-    def __init__(self, ended_after: float | None) -> None:
-        self.ended_after = ended_after
+    def __init__(self, ended_after: float | None, *, taken: bool = True) -> None:
+        self.ended_after, self.taken = ended_after, taken
         self.wall = LAUNCHED.timestamp() + 5
         self.terminated: list[str] = []
         self.clients = SimpleNamespace(ec2=self, ssm=Parameters())
@@ -57,8 +57,9 @@ class World:
         return hosts_fixture.Host(size, 1, launch_id="spike-s17-" + "0" * 32, instance=INSTANCE, subnet="", group="")
 
     def terminate(self, instance: str) -> bool:
-        self.terminated.append(instance)
-        return True
+        if self.taken:
+            self.terminated.append(instance)
+        return self.taken
 
     # EC2.
 
@@ -83,8 +84,8 @@ class World:
         self.wall += seconds
 
 
-def run(ended_after: float | None) -> tuple[int, World, list[str]]:
-    world, lines = World(ended_after), []
+def run(ended_after: float | None, *, taken: bool = True) -> tuple[int, World, list[str]]:
+    world, lines = World(ended_after, taken=taken), []
     code = s17_orphan.main([], script=world, out=lines.append, clock=world.clock, wall=world.clock, sleep=world.sleep)
     printed = "\n".join(lines)
     assert INSTANCE not in printed and ADDRESS not in printed
@@ -108,3 +109,8 @@ def test_an_instance_still_running_is_terminated_by_the_script_which_fails() -> 
     assert (code, world.terminated, lines[-1]) == (1, [INSTANCE], s17_orphan.TERMINATED)
     # A minute after the bound, counted from EC2's launch time.
     assert world.wall - LAUNCHED.timestamp() == pytest.approx(BOUND + s17_orphan.LATE_SECONDS)
+
+
+def test_a_termination_ec2_does_not_take_is_told_apart() -> None:
+    code, _, lines = run(ended_after=None, taken=False)
+    assert (code, lines[-1]) == (1, s17_orphan.NOT_TAKEN)

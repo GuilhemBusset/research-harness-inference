@@ -20,7 +20,8 @@ credentials, before anything is launched. Then it launches the host, and reads t
 every `POLL_SECONDS` seconds until EC2 reports it `shutting-down` or `terminated`. The seconds it
 prints are from the instance's launch time, as EC2 reports it, to the read that showed it ended, on
 the machine's clock: the sweeper counts the instance's age from the same launch time. A host still
-running `LATE_SECONDS` after the bound is terminated by the script itself, and the run fails. When
+running `LATE_SECONDS` after the bound is terminated by the script itself, and the run fails; when
+EC2 does not take that termination, the script says so, since the instance may still be running. When
 EC2 never gives the launch time, the bound and the minute are counted from the launch's answer, on
 the machine's monotonic clock, and the run fails as well. The shared module ends what is left when
 its block ends, after an error and on a signal.
@@ -74,6 +75,9 @@ UNREAD = (
     "EC2 never gave the instance's launch time: the script terminated it at the minute after the bound,"
     " counted from the launch's answer, and the run fails."
 )
+NOT_TAKEN = (
+    "EC2 did not take the script's termination of the instance: it may still be running, end it by hand; the run fails."
+)
 NO_ARGUMENT = "s17_orphan takes no argument: run it with none, or with --help."
 
 
@@ -123,12 +127,10 @@ def watch(
                 out(LATE)
                 return False
             if age >= bound + LATE_SECONDS:
-                run.terminate(host.instance)
-                out(TERMINATED)
+                out(TERMINATED if run.terminate(host.instance) else NOT_TAKEN)
                 return False
         elif clock() - answered >= bound + LATE_SECONDS:
-            run.terminate(host.instance)
-            out(UNREAD)
+            out(UNREAD if run.terminate(host.instance) else NOT_TAKEN)
             return False
         sleep(POLL_SECONDS)
 
