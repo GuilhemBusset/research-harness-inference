@@ -1,7 +1,7 @@
 """The hosts API of the hosts stack (`rhi.hosts.api`; agent hosts design, sections 2, 5.1, 8.3, 8.4
 and 8.5): one function of the hosts' package on arm64, its concurrency the hosts' setting, its
-environment; its role, which holds section 8.4's row without the connection and nothing else; its
-route on the public HTTPS listener, read through the network stack's output, with the listener on
+environment; its role, which holds section 8.4's row, the route `connect`'s grants among it, and
+nothing else; its route on the public HTTPS listener, read through the network stack's output, with the listener on
 and none with it off; and, parked, its log group alone.
 
 The CDK is imported inside the tests, after `app_module` has started jsii (see conftest.py).
@@ -45,7 +45,7 @@ VARIABLES = {
 READS = {"dynamodb:BatchGetItem", "dynamodb:ConditionCheckItem", "dynamodb:GetItem", "dynamodb:Query", "dynamodb:Scan"}
 WRITES = {"dynamodb:BatchWriteItem", "dynamodb:DeleteItem", "dynamodb:PutItem", "dynamodb:UpdateItem"}
 TAG_KEYS = ["rhi-host", "rhi-seat"]
-# Section 8.4's "May not" of the hosts API, and the connection the access work adds later.
+# Section 8.4's "May not" of the hosts API, and the session calls beside the connection's.
 MAY_NOT = (
     "ec2:TerminateInstances",
     "ec2:StopInstances",
@@ -53,9 +53,9 @@ MAY_NOT = (
     "ec2:ModifyInstanceAttribute",
     "ec2:DeleteTags",
     "ec2:AuthorizeSecurityGroupIngress",
-    "ec2-instance-connect:SendSSHPublicKey",
-    "ssm:StartSession",
     "ssm:SendCommand",
+    "ssm:ResumeSession",
+    "ssm:TerminateSession",
 )
 TABLE_WRITES = (*WRITES, "dynamodb:PartiQLInsert", "dynamodb:PartiQLUpdate", "dynamodb:PartiQLDelete")
 ELB = "AWS::ElasticLoadBalancingV2::"
@@ -225,7 +225,7 @@ def test_the_environment_is_the_ten_variables_the_handler_reads(example: Stage) 
     }
 
 
-def test_the_role_holds_section_8_4_s_row_without_the_connection(example: Stage) -> None:
+def test_the_role_holds_section_8_4_s_row(example: Stage) -> None:
     hosts_stack = example.stage.hosts
     role = example.hosts["Resources"][example.logical_id(hosts_stack.api.role)]["Properties"]
     (trust,) = role["AssumeRolePolicyDocument"]["Statement"]
@@ -247,9 +247,12 @@ def test_the_role_holds_section_8_4_s_row_without_the_connection(example: Stage)
     keys = HERE.format(service="dynamodb") + f":table/<Rhi-Access/{example.logical_id(example.stage.access.tables.keys)}>"
     workspace = example.logical_id(example.stage.observability.prometheus.workspace)
     run = {"ec2:RunInstances"}
+    ssm = HERE.format(service="ssm")
     assert granted == {
         template: run,
-        f"{ec2}:instance/*": run | {"ec2:CreateTags"},
+        f"{ec2}:instance/*": run | {"ec2:CreateTags", "ec2-instance-connect:SendSSHPublicKey", "ssm:StartSession"},
+        f"{ssm}:document/rhi-host-ssh": {"ssm:StartSession"},
+        f"{ssm}:session/*": {"ssmmessages:OpenDataChannel"},
         f"{ec2}:volume/*": run,
         f"{ec2}:network-interface/*": run,
         **{f"{ec2}:subnet/<{NETWORK}/{subnet}>": run for subnet in private_subnets(example)},
@@ -329,6 +332,40 @@ def test_the_launch_is_the_hosts_launch_only(example: Stage) -> None:
     assert conditions(passes) == {"StringEquals": {"iam:PassedToService": "ec2.amazonaws.com"}}
     tags_of_the_role = example.hosts["Resources"][instance_role]["Properties"]["Tags"]
     assert {"Key": "rhi-instance-role", "Value": "hosts"} in tags_of_the_role
+
+
+def test_the_role_connects_only_as_section_8_4_grants(example: Stage) -> None:
+    from rhi.hosts.connect import DOCUMENT_NAME
+
+    instances = HERE.format(service="ec2") + ":instance/*"
+    document = HERE.format(service="ssm") + f":document/{DOCUMENT_NAME}"
+    connecting = ["ec2-instance-connect:*", "ssm:*session*", "ssmmessages:*"]
+    found = sorted(
+        (
+            as_list(s["Action"]),
+            [example.text(r) for r in as_list(s["Resource"])],
+            s.get("Condition", {}),
+        )
+        for s in example.statements()
+        if any(matches(action, connecting) for action in as_list(s["Action"]))
+    )
+    # One action each, one resource each: the instances and the stack's document of a session start
+    # are two statements, and no other document is named.
+    assert DOCUMENT_NAME == "rhi-host-ssh"
+    assert found == [
+        (
+            ["ec2-instance-connect:SendSSHPublicKey"],
+            [instances],
+            {"Null": {"aws:ResourceTag/rhi-host": "false"}, "StringEquals": {"ec2:osuser": "ubuntu"}},
+        ),
+        (["ssm:StartSession"], [instances], {"Null": {"ssm:resourceTag/rhi-host": "false"}}),
+        (["ssm:StartSession"], [document], {}),
+        (
+            ["ssmmessages:OpenDataChannel"],
+            [HERE.format(service="ssm") + ":session/*"],
+            {"StringEquals": {"ssm:resourceTag/aws:ssmmessages:session-id": "${aws:userid}"}},
+        ),
+    ]
 
 
 def test_the_api_holds_nothing_it_may_not(example: Stage) -> None:
