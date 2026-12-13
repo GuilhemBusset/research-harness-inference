@@ -82,17 +82,21 @@ Rules hold those two, and every action:
   of `VERIFICATION_MAY`, each on resources of its kind only, read as the reporter's are, so no
   action of Auto Scaling, the describing of groups and of instance refreshes included, no action
   of SSM but `ssm:GetParameter` and no other action of CodePipeline, on any resource;
-- the role of the hold, the project of a CodeBuild action named `Hold` (sections 5.6 and 8.2), which
-  passes once the session switch reads off, may read the one stack resource that names the stage's
-  pool-state table, `cloudformation:DescribeStackResource` on a stack that the stage the action is
-  in deploys and whose template holds the pool-state table, by its name, `stack/<name>/*`; and read
-  that table's items, `dynamodb:GetItem` on the pool-state table of that stack and of no other
-  stack, named as CloudFormation names a table that has no name of its own, the stack's name, a
+- the role of the hold, the project of a CodeBuild action named `Hold` (sections 5.6 and 8.2; agent
+  hosts design, sections 8.2 and 8.3), which passes once the session switch reads off and, on a
+  deployment that parks, once the hosts table holds no host row, may read the one stack resource
+  that names the stage's pool-state table or its hosts table, `cloudformation:DescribeStackResource`
+  on a stack that the stage the action is in deploys and whose template holds the pool-state table
+  or the hosts table, by its name, `stack/<name>/*`; read the pool-state table's items,
+  `dynamodb:GetItem` on the pool-state table of such a stack and of no other stack; and read the
+  hosts table whole, `dynamodb:Scan` on the hosts table of such a stack and of no other stack. Each
+  table is named as CloudFormation names a table that has no name of its own, the stack's name, a
   hyphen, the table's logical ID, a hyphen and a wildcard for the suffix it generates, in the
   deploying account and region. Beside those it holds what CDK Pipelines gives every project: a
   read of the artifact bucket, and its own log group and report groups. Nothing else: every action
   it is allowed is one of `HOLD_MAY`, each on resources of its kind only, read as the reporter's
-  are;
+  are, so no write of either table, no scan of the pool-state table and no read of an item of the
+  hosts table;
 - no role of any template but the reporter's may read the reporter's secret (section 8.4): the
   App's key is the only GitHub credential in the account. A statement reaches the secret when one
   of its actions matches a read of a secret (`SECRET_READS`) and one of its resources may name the
@@ -444,8 +448,9 @@ VERIFICATION_MAY = {
 # resource it may be allowed on. The last three groups are what CDK Pipelines gives every project.
 HOLD_ACTION = "Hold"
 HOLD_MAY = {
-    "cloudformation:DescribeStackResource": "pools stack",
+    "cloudformation:DescribeStackResource": "stage stacks",
     "dynamodb:GetItem": "pool-state",
+    "dynamodb:Scan": "hosts table",
     "s3:GetBucket*": "artifacts",
     "s3:GetObject*": "artifacts",
     "s3:List*": "artifacts",
@@ -512,8 +517,8 @@ VERIFIES_MORE = (
     " and list its own pipeline's executions"
 )
 HOLDS_MORE = (
-    "a hold's role that may do more than read the stage's pools stack's resources and the session switch of its"
-    " pool-state table"
+    "a hold's role that may do more than read the stage's pools and hosts stacks' resources, the session switch of"
+    " its pool-state table and the whole of its hosts table"
 )
 SECRET_ELSEWHERE = "a role other than the reporter function's that may read the reporter's secret"
 MEASURES_AND_READS = "a role that may put events on the measurement bus and read the reporter's secret"
@@ -618,6 +623,9 @@ DYNAMIC = "{{resolve:"
 RUNS_A_SPIKE = re.compile(r"(^|\s)spikes/[\w./-]+")
 SPIKE_SECRET = "rhi/spike-keys"
 POOL_STATE = "PoolState"
+# The construct ID of the hosts table, which its logical ID begins with after its parents'
+# (`src/rhi/hosts/table.py`).
+HOSTS_TABLE = "Hosts"
 MOCK_POOL_ITEMS = "mock pool's items"
 CONTRACT_CHECK = "contract check"
 CONTRACT_DOCUMENT = "rhi-engine-contract"
@@ -1422,13 +1430,29 @@ def stage_pool_state(templates: Templates, actions: list[dict[str, Any]]) -> lis
     return sorted(set(found))
 
 
+def stage_hosts_table(templates: Templates, actions: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    """The hosts tables of the stacks a stage's CloudFormation actions deploy, each as `(the stack's
+    name, the table's logical ID)`: a table with no name of its own whose logical ID begins with the
+    hosts table's construct ID, after its parents'."""
+    found = []
+    deployments = [action for action in actions if type_of(action) == CLOUDFORMATION]
+    for stack in sorted({str(action["Configuration"].get("StackName")) for action in deployments}):
+        of_the_stack = [action for action in deployments if action["Configuration"].get("StackName") == stack]
+        for template in deployed_by(of_the_stack, templates):
+            for _, logical_id, table, _ in resources({"": template}, "AWS::DynamoDB::Table"):
+                if "TableName" not in table and re.fullmatch(rf"\w*{HOSTS_TABLE}[0-9A-F]{{8}}", logical_id):
+                    found.append((stack, logical_id))
+    return sorted(set(found))
+
+
 def hold_resources(
     templates: Templates, actions: list[dict[str, Any]], pipeline: Mapping[str, Any], project: str
 ) -> dict[str, list[re.Pattern[str]]]:
     """For each kind of resource of `HOLD_MAY`, what the role of the hold of a stage may name, as
-    `arn_text` writes it: the stacks of the stage that hold its pool-state table, that table, the
-    pipeline's artifact bucket and its objects, and the project's own log group and report groups."""
-    tables = stage_pool_state(templates, actions)
+    `arn_text` writes it: the stacks of the stage that hold its pool-state table or its hosts table,
+    each of those tables, the pipeline's artifact bucket and its objects, and the project's own log
+    group and report groups."""
+    tables, hosts = stage_pool_state(templates, actions), stage_hosts_table(templates, actions)
     stores = [
         re.escape(store["Ref"])
         for store in [pipeline.get("ArtifactStore", {}).get("Location")]
@@ -1437,13 +1461,17 @@ def hold_resources(
     ]
     own = rf"\$\{{{re.escape(project)}\}}"
     return {
-        "pools stack": [
+        "stage stacks": [
             re.compile(rf"{PARTITION}:cloudformation:{HERE}:stack/{re.escape(stack)}/\*")
-            for stack in sorted({stack for stack, _ in tables})
+            for stack in sorted({stack for stack, _ in [*tables, *hosts]})
         ],
         "pool-state": [
             re.compile(rf"{PARTITION}:dynamodb:{HERE}:table/{re.escape(f'{stack}-{logical_id}')}-\*")
             for stack, logical_id in tables
+        ],
+        "hosts table": [
+            re.compile(rf"{PARTITION}:dynamodb:{HERE}:table/{re.escape(f'{stack}-{logical_id}')}-\*")
+            for stack, logical_id in hosts
         ],
         "artifacts": [re.compile(rf"\$\{{{store}\.Arn\}}(/\*)?") for store in stores],
         "logs": [re.compile(rf"{PARTITION}:logs:{HERE}:log-group:/aws/codebuild/{own}(:\*)?")],
@@ -2771,8 +2799,9 @@ def built(
       parameter of the pool `mock`, the table `Heartbeats`, whose name the stack declares as
       an output that the step is given, and a pool-state table, `PoolState`. Its role holds what
       CDK Pipelines gives it, until `change`;
-    - a hold: a CodeBuild step named `Hold` before the stage's deployment, and in the stage's stack
-      a pool-state table, `PoolState`. Its role holds what CDK Pipelines gives it, until `change`;
+    - a hold: a CodeBuild step named `Hold` before the stage's deployment, in the stage's stack a
+      pool-state table, `PoolState`, and in a second stack of the stage, `Hosts`, a hosts table,
+      `Hosts`. Its role holds what CDK Pipelines gives it, until `change`;
     - anything `change` does to the pipeline's stack and to the pipeline once it is built.
     """
     pipelines, iam = cdk.pipelines, cdk.aws_iam
@@ -2819,6 +2848,11 @@ def built(
     if hold or verification:
         pool = cdk.aws_dynamodb.Attribute(name="pool", type=cdk.aws_dynamodb.AttributeType.STRING)
         cdk.aws_dynamodb.Table(endpoint, POOL_STATE, partition_key=pool)
+    if hold:
+        hosts = cdk.Stack(stage, "Hosts")
+        bounded(hosts, boundary)
+        partition = cdk.aws_dynamodb.Attribute(name="partition", type=cdk.aws_dynamodb.AttributeType.STRING)
+        cdk.aws_dynamodb.Table(hosts, HOSTS_TABLE, partition_key=partition)
     if stack_with_an_asset is not None:
         other = cdk.Stack(stage, "Other")
         (folder / "asset.txt").write_text("An asset.\n", encoding="utf-8")
@@ -3766,37 +3800,60 @@ def test_refuses_a_verification_that_writes_to_every_resource(cdk: ModuleType, t
 
 
 def test_the_hold_s_role_is_the_one_held(templates: dict[str, dict[str, Any]]) -> None:
-    # The rule holds a role only once it finds it: the app's hold is found, with its role, and so is
-    # the stage's pool-state table, by the logical ID recorded for it.
+    # The rule holds a role only once it finds it: the app's hold is found, with its role, and so are
+    # the stage's pool-state table and its hosts table, each by the logical ID recorded for it.
     (found,) = [found for template in templates.values() for found in holds(template)]
     actions, pipeline, project, role = found
     assert role is not None
     recorded = json.loads((Path(__file__).resolve().parent / "stateful_logical_ids.json").read_text(encoding="utf-8"))
     ((stack, logical_id),) = stage_pool_state(templates, actions)
     assert logical_id in recorded[stack]
-    # Its role reads that one stack's resources and that one table's items, and nothing else of
-    # CloudFormation or DynamoDB.
+    ((hosts, hosts_id),) = stage_hosts_table(templates, actions)
+    assert hosts_id in recorded[hosts]
+    # Its role reads those two stacks' resources, the one table's items and the other table whole,
+    # and nothing else of CloudFormation or DynamoDB.
     allowed = hold_resources(templates, actions, pipeline, project)
     (template,) = [template for template in templates.values() if role in template["Resources"]]
 
     def of(service: str) -> list[tuple[Any, str]]:
+        """Each action of the service the role is allowed, with each resource it is allowed on."""
         return [
-            (s["Action"], arn_text(s["Resource"]) or "")
+            (action, arn_text(resource) or "")
             for s in statements_of(template, role) or []
-            if any(str(action).lower().startswith(f"{service}:") for action in as_list(s.get("Action")))
+            for action in as_list(s.get("Action"))
+            if str(action).lower().startswith(f"{service}:")
+            for resource in as_list(s.get("Resource"))
         ]
 
-    ((stacks,), (tables,)) = allowed["pools stack"], allowed["pool-state"]
-    ((action, resource),) = of("cloudformation")
-    assert action == "cloudformation:DescribeStackResource" and stacks.fullmatch(resource)
-    ((action, resource),) = of("dynamodb")
-    assert action == "dynamodb:GetItem" and tables.fullmatch(resource)
+    stacks, (tables,), (scanned,) = allowed["stage stacks"], allowed["pool-state"], allowed["hosts table"]
+    assert len(stacks) == 2
+    described = of("cloudformation")
+    assert [action for action, _ in described] == ["cloudformation:DescribeStackResource"] * 2
+    assert sorted(next(i for i, shape in enumerate(stacks) if shape.fullmatch(r)) for _, r in described) == [0, 1]
+    read = of("dynamodb")
+    assert sorted(action for action, _ in read) == ["dynamodb:GetItem", "dynamodb:Scan"]
+    assert tables.fullmatch(dict(read)["dynamodb:GetItem"]) and scanned.fullmatch(dict(read)["dynamodb:Scan"])
+
+
+def the_hosts_table(suffix: str = "-*") -> Names:
+    """The hosts table of the stage of `built`, by the name CloudFormation gives it, with `suffix`
+    after its logical ID."""
+
+    def arn(cdk: ModuleType, stack: Any, _pipeline: Any) -> str:
+        hosts = stack.node.find_child("Rhi").node.find_child("Hosts")
+        table = hosts.node.find_child(HOSTS_TABLE).node.default_child
+        name = f"Rhi-Hosts-{hosts.resolve(table.logical_id)}{suffix}"
+        return stack.format_arn(service="dynamodb", resource="table", resource_name=name)
+
+    return arn
 
 
 # The narrow role: what the hold of the stage of `built` reads.
 HOLDS: list[tuple[str, Names]] = [
     ("cloudformation:DescribeStackResource", the_stack("Rhi-Endpoint")),
     ("dynamodb:GetItem", the_pool_state()),
+    ("cloudformation:DescribeStackResource", the_stack("Rhi-Hosts")),
+    ("dynamodb:Scan", the_hosts_table()),
 ]
 
 
@@ -3834,6 +3891,16 @@ def test_keeps_a_hold_with_the_narrow_role(cdk: ModuleType, tmp_path: Path) -> N
         pytest.param(("dynamodb:GetItem", the_pool_state("*")), id="every table whose name starts as the table's"),
         pytest.param(("dynamodb:PutItem", the_pool_state()), id="a write to the table"),
         pytest.param(("dynamodb:Scan", the_pool_state()), id="a scan of the table"),
+        pytest.param(("dynamodb:Scan", the_table("Rhi-Endpoint-Other-*")), id="a scan of another table"),
+        pytest.param(
+            ("dynamodb:Scan", the_hosts_table("*")), id="a scan of every table whose name starts as the hosts table's"
+        ),
+        pytest.param(("dynamodb:PutItem", the_hosts_table()), id="a write to the hosts table"),
+        pytest.param(("dynamodb:DeleteItem", the_hosts_table()), id="a deletion from the hosts table"),
+        pytest.param(("dynamodb:GetItem", the_hosts_table()), id="an item of the hosts table"),
+        pytest.param(
+            ("cloudformation:DescribeStacks", the_stack("Rhi-Hosts")), id="another action on the hosts stack"
+        ),
         pytest.param(("secretsmanager:GetSecretValue", the_secret(f"{CANARY_SECRET}-??????")), id="a secret"),
     ],
 )
