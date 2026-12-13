@@ -54,6 +54,7 @@ no number, and the job then fails as it would have. No error raised here repeats
 
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import os
@@ -267,7 +268,7 @@ class Gateway:
         try:
             pools = self._ask("GET", "/status")["pools"]
             return next(str(record["state"]) for record in pools if record["model"] == self.pool)
-        except (OSError, ValueError, KeyError, TypeError, StopIteration):
+        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, StopIteration):
             return ""
 
 
