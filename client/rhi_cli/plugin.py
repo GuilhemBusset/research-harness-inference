@@ -13,7 +13,9 @@ sentence:
    there counts, whatever it holds. The file is the student's: the check never opens, changes or
    removes it, and says which one to remove.
 3. It reads the version the plugin prints for `--version`, four numbers, and refuses one it cannot
-   read and one below `MINIMUM_PLUGIN`.
+   read and one below `MINIMUM_PLUGIN`. The plugin is started in `environ` without any variable
+   whose name begins with `AWS_` (`without_aws`): a student's own AWS credentials never reach it
+   (section 6.2).
 
 No sentence carries an address, a path of the student's machine, or anything the plugin printed.
 """
@@ -66,6 +68,8 @@ LOGGING_INSTALLER = _LOGS.format(
 )
 
 WINDOWS = "win32"
+# The variables the plugin is never given: a student's own AWS credentials and configuration.
+AWS_VARIABLES = "AWS_"
 
 
 class PluginRefused(Exception):
@@ -103,11 +107,18 @@ def logging_places(
     return places
 
 
-def version(found: Path) -> tuple[int, ...]:
-    """The four numbers the plugin prints for `--version`; refused when it prints anything else."""
+def without_aws(environ: Mapping[str, str]) -> dict[str, str]:
+    """`environ` without any variable whose name begins with `AWS_`, as the plugin is given it."""
+    return {name: value for name, value in environ.items() if not name.startswith(AWS_VARIABLES)}
+
+
+def version(found: Path, environ: Mapping[str, str] = os.environ) -> tuple[int, ...]:
+    """The four numbers the plugin prints for `--version`, started in `environ` without its `AWS_`
+    variables; refused when it prints anything else."""
     try:
         printed = subprocess.run(
             [str(found), "--version"],
+            env=without_aws(environ),
             capture_output=True,
             text=True,
             timeout=PLUGIN_TIMEOUT,
@@ -134,6 +145,6 @@ def check(
     for place, sentence in logging_places(found, platform, environ, logging):
         if os.path.lexists(place):
             raise PluginRefused(sentence)
-    if version(found) < MINIMUM_PLUGIN:
+    if version(found, environ) < MINIMUM_PLUGIN:
         raise PluginRefused(BELOW)
     return found

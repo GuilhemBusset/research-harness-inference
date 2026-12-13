@@ -29,7 +29,17 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from hosts_record import Refused, Row, Run, Spike, record_run, record_runs, require_committed
+from hosts_record import (
+    SECTION_END,
+    SECTION_START,
+    Refused,
+    Row,
+    Run,
+    Spike,
+    record_run,
+    record_runs,
+    require_committed,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -221,6 +231,38 @@ def test_a_run_is_replaced(checkout: Path) -> None:
     path.write_bytes(path.read_bytes().replace(b'verdict = "pass"\n', b'verdict = "waived"\nwaiver = "#1"\n', 1))
     record = replaced("fail", [Row("scp", False)])
     assert (record["verdict"], record["waiver"]) == ("waived", "#1")
+
+
+def test_the_script_s_prose_is_written_again_and_the_owner_s_stays(checkout: Path) -> None:
+    def section(text: str) -> bytes:
+        return f"{SECTION_START}\n{text}\n{SECTION_END}\n".encode()
+
+    def prose_of(path: Path) -> bytes:
+        return path.read_bytes().partition(b"+++\n")[2].partition(b"+++\n")[2]
+
+    # A prose the owner wrote first stays, and the script's text follows it.
+    path = record_run(SPIKE, "macos", "pass", checkout=checkout)
+    path.write_bytes(path.read_bytes() + PROSE)
+    record_run(SPIKE, "macos", "pass", checkout=checkout, prose="What the first run does not try.")
+    assert measurement_format().file_problems(path.read_text(encoding="utf-8"), path.name) == []
+    assert prose_of(path) == PROSE + b"\n" + section("What the first run does not try.")
+    # What the owner writes after the script's text stays too, and a run writes its own again.
+    path.write_bytes(path.read_bytes() + PROSE)
+    record_run(SPIKE, "linux", "pass", checkout=checkout, prose="What the second run does not try.")
+    assert prose_of(path) == PROSE + b"\n" + section("What the second run does not try.") + PROSE
+    assert [run["run"] for run in record_of(path)["runs"]] == ["macos", "linux"]
+    # A prose that is no text, blank or holds a line that bounds it, and a record whose prose holds
+    # those lines out of order, are refused with nothing written.
+    written = path.read_bytes()
+    for refused in ("  \n", b"bytes", f"Before.\n{SECTION_END}\nAfter."):
+        with pytest.raises(Refused):
+            record_run(SPIKE, "linux", "fail", checkout=checkout, prose=refused)  # ty: ignore[invalid-argument-type] - what is refused
+        assert path.read_bytes() == written
+    path.write_bytes(written + f"{SECTION_START}\n".encode())
+    written = path.read_bytes()
+    with pytest.raises(Refused):
+        record_run(SPIKE, "linux", "fail", checkout=checkout, prose="Again.")
+    assert path.read_bytes() == written
 
 
 def test_a_record_stays_pending_while_a_run_its_spike_waits_for_is_not_taken(checkout: Path) -> None:
