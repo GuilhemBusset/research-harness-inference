@@ -44,8 +44,8 @@ flowchart LR
 | Component | AWS resource | Code | Role |
 | --- | --- | --- | --- |
 | Name and certificate | Route 53 alias record, ACM certificate validated by DNS | [`src/rhi/network/edge.py`](../../src/rhi/network/edge.py) | The endpoint's name on the owner's domain (`example.com` in this repository) and its TLS certificate |
-| Web ACL | WAFv2 web ACL on the public load balancer | [`src/rhi/network/waf.py`](../../src/rhi/network/waf.py) | The AWS reputation list and three rate limits per source address |
-| Public load balancer | Internet-facing ALB, HTTPS listener on 443, idle timeout 1200 s | [`src/rhi/network/edge.py`](../../src/rhi/network/edge.py) | Terminates TLS and routes by path to the gateway, the issuer and Grafana |
+| Web ACL | WAFv2 web ACL on the public load balancer | [`src/rhi/network/waf.py`](../../src/rhi/network/waf.py) | The AWS reputation list and four rate limits per source address, one of them for the NAT gateway's address alone |
+| Public load balancer | Internet-facing ALB, HTTPS listener on 443, idle timeout 1200 s | [`src/rhi/network/edge.py`](../../src/rhi/network/edge.py) | Terminates TLS and routes by path to the gateway, the issuer, Grafana and the hosts API |
 | Gateway | ECS Fargate service, container `Gateway` | [`services/gateway/rhi_gateway/`](../../services/gateway/rhi_gateway/), [`src/rhi/gateway/service.py`](../../src/rhi/gateway/service.py) | Authenticates, checks the pool, filters the body, forwards, streams back, logs |
 | Collector | Container `Collector` in the gateway's task, not essential | [`services/gateway/collector/config.yaml`](../../services/gateway/collector/config.yaml) | Scrapes the gateway's metrics and pushes them to the Prometheus workspace |
 | Keys table | DynamoDB table `keys`, keyed by `key_hash` | [`services/gateway/rhi_gateway/keystore.py`](../../services/gateway/rhi_gateway/keystore.py) | One record per key: alias, concurrency limit, expiry, revocation |
@@ -57,7 +57,7 @@ flowchart LR
 
 ## The edge
 
-The public load balancer's HTTPS listener has three rules. A path no rule takes gets the load
+The public load balancer's HTTPS listener has four rules. A path no rule takes gets the load
 balancer's fixed 404, and nothing listens on port 80: a redirect would mean the key already crossed
 in cleartext.
 
@@ -66,6 +66,11 @@ in cleartext.
 | 10 | `/v1/*`, `/status`, `/api/hello` | The gateway's target group, port 8080 |
 | 20 | `/auth/*` | The key issuer (see [access and security](access-and-security.md)) |
 | 30 | `/oauth2/idpresponse`, `/grafana/*` | Cognito sign-in, then Grafana (see [observability and guardrails](observability-and-guardrails.md)) |
+| 40 | `/hosts`, `/hosts/*` | The hosts API, a Lambda function (see [agent hosts](agent-hosts.md)) |
+
+A harness on an agent host takes the same path as one on a laptop, with the host's own key: the
+host has no public address, so its requests leave through the NAT gateway and come back in through
+the public load balancer, under the NAT gateway's address.
 
 The web ACL applies five rules in this order: `ip-reputation` (the AWS managed list),
 `issuer-rate` (under `/auth/`), `grafana-rate` (under `/grafana/`), `per-address-rate`, a
@@ -246,8 +251,9 @@ the gateway, and a fault of the gateway itself is a 500 with no body, logged wit
   [6.1](../design/system-design.md#61-wire-formats), [6.2](../design/system-design.md#62-what-the-gateway-does),
   [6.3](../design/system-design.md#63-why-a-custom-gateway-and-not-litellm) and [6.5](../design/system-design.md#65-edge-and-network).
 - The other pages: [sessions and the fleet](sessions-and-fleet.md) (how instances come and what
-  they run), [access and security](access-and-security.md) (keys, login, the trust boundary)
-  and [observability and guardrails](observability-and-guardrails.md).
+  they run), [access and security](access-and-security.md) (keys, login, the trust boundary),
+  [agent hosts](agent-hosts.md) (the machines whose harnesses send requests from inside the VPC,
+  through the NAT gateway) and [observability and guardrails](observability-and-guardrails.md).
 - The tests: [`tests/unit/gateway/`](../../tests/unit/gateway/), the replayed harness traffic in
   [`tests/replay/`](../../tests/replay/) and its captures in [`tests/captures/`](../../tests/captures/).
 - What students are told: [the student guide](../student-guide.md).

@@ -2,8 +2,9 @@
 
 During class sessions, the course runs an open-weight model on its own GPU machines. You reach it
 from Claude Code, Codex, OpenCode, Pi or a script of your own, through one small command, `rhi`. This guide
-covers installing `rhi`, logging in, pointing your tools at the endpoint, and what to do when a
-request fails.
+covers installing `rhi`, logging in, pointing your tools at the endpoint, what to do when a
+request fails, and launching an agent host, a machine of your own on AWS to run agents on
+([section 12](#12-agent-hosts)).
 
 ## 1. Install the CLI
 

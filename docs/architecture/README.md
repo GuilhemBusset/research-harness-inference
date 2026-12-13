@@ -7,20 +7,23 @@ into the [system design](../design/system-design.md).
 
 ![Architecture at a glance: students, the instructor and GitHub on the left; inside AWS, the edge,
 the gateway, the internal load balancer and the fleet on the serving path, the key issuer, the
-scaler and DynamoDB beneath them, CloudWatch, Grafana and Prometheus for signals, and the
-CodePipeline delivery band at the bottom](overview.png)
+scaler and DynamoDB beneath them, the agent hosts with the hosts API, the sweeper and the host
+issuer below, CloudWatch, Grafana and Prometheus for signals, and the CodePipeline delivery band
+at the bottom](overview.png)
 
 ## The system in one paragraph
 
-Students point their coding-agent harnesses (Claude Code, Codex CLI, their own SDK scripts) at
-one HTTPS endpoint. A gateway checks each request's key and the pool's session, then forwards the
-request to one open-weight model served by vLLM on GPU instances, and streams the answer back.
-GPU instances exist only while a session the instructor booked is active: no request starts a
-machine, and outside a session none runs. Everything else is small and always on. The whole
-account is described by a Python CDK app in this repository and is changed only by AWS
-CodePipeline, after a pull request merges to `main`.
+Students point their coding-agent harnesses (Claude Code, Codex CLI, OpenCode, Pi, their own SDK
+scripts) at one HTTPS endpoint. A gateway checks each request's key and the pool's session, then
+forwards the request to one open-weight model served by vLLM on GPU instances, and streams the
+answer back. GPU instances exist only while a session the instructor booked is active: no request
+starts one, and outside a session none runs. A student can also launch an **agent host**, a
+machine without a GPU on which their agents run, reached with SSH and ended at most eight hours
+after its launch; its harnesses call the same endpoint with a key of the host's own. Everything
+else is small and always on. The whole account is described by a Python CDK app in this
+repository and is changed only by AWS CodePipeline, after a pull request merges to `main`.
 
-## The four flows
+## The five flows
 
 The numbers match the badges in the picture.
 
@@ -46,13 +49,23 @@ The numbers match the badges in the picture.
 4. **Merge to main.** Work arrives as GitHub issues, is built by the implement loop and lands as
    a pull request whose `required` check is green. The merge starts CodePipeline: mirror the
    pinned images, synthesize with cdk-nag, publish assets, copy weights, hold while any session
-   is active, deploy the seven stacks in order, then verify against the live endpoint. A reporter
-   posts `deploy/<stage>` and `verify/<stage>` back as commit statuses.
-   [Design, section 8](../design/system-design.md#8-delivery).
+   is active, deploy the seven stacks in order, then verify against the live endpoint, a host
+   launched, reached and removed included. A reporter posts `deploy/<stage>` and
+   `verify/<stage>` back as commit statuses. [Design, section 8](../design/system-design.md#8-delivery).
+5. **Launch a host.** `rhi host up` sends the student's key to the hosts API, a Lambda behind the
+   public load balancer under `/hosts`. One DynamoDB transaction checks the student's maximum per
+   size and the class's cap, and the API launches one EC2 instance from the hosts' baked image
+   into the student's seat, a security group that admits only that student's hosts. The host
+   issuer enrols it through Run Command: the host makes an inference key of its own, and only its
+   hash is recorded. `rhi host ssh` then asks the API for a connection: it pushes the student's SSH
+   key for 60 seconds and hands over one Session Manager session to port 22, so a host needs no
+   public address and no inbound rule. The sweeper, a Lambda run every minute, is the only thing
+   that ends a host, at the end the student chose. [Agent hosts](agent-hosts.md).
 
-Signals run beside all four: the gateway, the instances and the scaler send metrics to Managed
-Prometheus, which Grafana shows; CloudWatch alarms, an AWS budget and cost anomaly detection
-alert the instructor through SNS. [Observability and guardrails](observability-and-guardrails.md).
+Signals run beside all five: the gateway, the instances, the scaler and the hosts' three functions
+send metrics to Managed Prometheus, which Grafana shows; CloudWatch alarms, an AWS budget and cost
+anomaly detection alert the instructor through SNS.
+[Observability and guardrails](observability-and-guardrails.md).
 
 ## What runs where
 
@@ -67,7 +80,7 @@ pipeline deploys them in the order below; each later stack may use what an earli
 | `Rhi-Pools` | Per pool: an Auto Scaling group, its launch template, lifecycle hooks, release parameter and bearer secret. Shared: the internal load balancer, the model-store bucket, the scaler (Lambda and its one-minute schedule), the pool-state and heartbeats tables, the engine contract document | [`src/rhi/pools/`](../../src/rhi/pools/) | [`services/scaler/`](../../services/scaler/), [`services/engine/`](../../services/engine/) |
 | `Rhi-Gateway` | The gateway on ECS Fargate, with an OpenTelemetry collector beside it | [`src/rhi/gateway/`](../../src/rhi/gateway/) | [`services/gateway/`](../../services/gateway/) |
 | `Rhi-Guardrails` | CloudWatch alarms on the fleet, the scaler and the gateway; the SNS alert topic; the AWS budget; cost anomaly detection | [`src/rhi/guardrails/`](../../src/rhi/guardrails/) | none |
-| `Rhi-Hosts` | The agent hosts' seats: two security groups of the VPC, each admitting only itself, with nothing in them yet. The last stack the pipeline deploys | [`src/rhi/hosts/`](../../src/rhi/hosts/) | none |
+| `Rhi-Hosts` | The agent hosts: the hosts API (Lambda behind the public load balancer under `/hosts`), the sweeper (Lambda and its one-minute schedule), the host issuer (Lambda behind no route), the hosts table, the seats (one security group per student, each admitting only itself), the launch template, the image that EC2 Image Builder builds and tests in the deployment, the enrolment and SSH documents, the hosts' alarms. The last stack the pipeline deploys; nothing reads from it | [`src/rhi/hosts/`](../../src/rhi/hosts/) | [`services/hosts/`](../../services/hosts/), the host issuer in [`services/issuer/`](../../services/issuer/), the image in [`services/hosts/image/`](../../services/hosts/image/) |
 | `RhiPipeline` | CodePipeline, its CodeBuild steps, the ECR mirror of upstream images, the reporter of commit statuses | [`src/rhi/pipeline/`](../../src/rhi/pipeline/) | [`scripts/pipeline/`](../../scripts/pipeline/), [`services/reporter/`](../../services/reporter/) |
 
 Code shared by the services is in [`services/common/`](../../services/common/). The stacks name
@@ -87,12 +100,22 @@ A pool is one model on one kind of instance, with its own Auto Scaling group, ro
 Both pools sit at zero instances outside sessions. Each has a hard cap on its size in the
 configuration.
 
+## The agent hosts
+
+A host is not a pool: nothing books it, and no session bounds when it runs. A student launches
+one whenever the instructor has opened launches, during a session or outside one; what its agents
+ask of the endpoint is served, as for any client, only during a session.
+
+| Hosts | Instances | Bounded by |
+| --- | --- | --- |
+| A student's own, by name: one, or several that reach each other | `m7i-flex` with 2, 4 or 8 vCPUs (a fourth size, 16, has a maximum of 0), from one Ubuntu 24.04 image with the harnesses, git, Docker and the toolchains baked in | An end one hour after the launch by default, eight hours at most; a maximum per student and per size; the class's cap of 96 vCPUs; the account's vCPU quota |
+
 ## The tools people use
 
 | Who | Tool | Code | Guide |
 | --- | --- | --- | --- |
-| Students | `rhi`: `login`, `token`, `wait`, `revoke`, `status` | [`client/`](../../client/) | [Student guide](../student-guide.md) |
-| Instructor | `rhi_admin`: `roster`, `key`, `session`, `pool`, `privacy` | [`admin/`](../../admin/) | [Sessions runbook](../runbooks/sessions.md) |
+| Students | `rhi`: `login`, `token`, `wait`, `revoke`, `status`; `host` (`up`, `ls`, `set`, `rm`, `ssh`, `ssh-config`); `harness` (`on`, `off`) | [`client/`](../../client/) | [Student guide](../student-guide.md), section 12 for hosts |
+| Instructor | `rhi_admin`: `roster`, `key`, `session`, `pool`, `privacy`, `host` | [`admin/`](../../admin/) | [Sessions runbook](../runbooks/sessions.md), [close and drain every host](../runbooks/hosts-close-and-drain.md) |
 | Instructor | Grafana dashboards, defined as Python | [`dashboards/`](../../dashboards/) | [Observability and guardrails](observability-and-guardrails.md) |
 | Owner | The implement loop, `scripts/check.sh`, the backlog | [`tools/`](../../tools/), [`scripts/`](../../scripts/) | [Operating the factory](../factory/operating.md) |
 
@@ -104,15 +127,16 @@ configuration.
 | [Sessions and the fleet](sessions-and-fleet.md) | How a booked session becomes running GPU instances, what an instance does at boot, and how it drains at the end |
 | [Access and security](access-and-security.md) | How students, the instructor and each service are authorised, and the network and IAM boundary around the fleet |
 | [Observability and guardrails](observability-and-guardrails.md) | What is measured, where it is shown, which alarms fire, and what caps the cost |
+| [Agent hosts](agent-hosts.md) | How a student's host is launched, enrolled with a key of its own, reached with SSH and ended, and what bounds it |
 
 ## Updating the picture
 
 [`overview.png`](overview.png) is rendered from [`overview.svg`](overview.svg), which is the source
-to edit. Keep it high level: a box per component a newcomer must know, and the four flows. Render
+to edit. Keep it high level: a box per component a newcomer must know, and the five flows. Render
 it with any headless Chromium at twice its size, from the repository's root:
 
 ```sh
-chromium --headless --hide-scrollbars --force-device-scale-factor=2 --window-size=1530,970 \
+chromium --headless --hide-scrollbars --force-device-scale-factor=2 --window-size=1560,1140 \
   --screenshot=docs/architecture/overview.png docs/architecture/overview.svg
 ```
 
