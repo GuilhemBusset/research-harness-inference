@@ -14,10 +14,17 @@ fixes it.
 - **A start that fails** is a host that stays `launching`. A host that is not `ready` within
   `ready_timeout`, 10 minutes by default (the configuration's `hosts` table,
   `ready_timeout_minutes`), is ended by the sweeper and counted as a failed start. `rhi host up`
-  stops waiting at the same time and says so. Nothing is left to clean up: the sweeper deletes the
-  row, gives back the counts and terminates the instance, and the student launches again.
-- **A new image that fails its build or its test** leaves the launch template on the image it had,
-  so hosts go on starting from the previous image (section 4.2).
+  waits a fixed 10 minutes from its launch, whatever the setting, then stops waiting and says that
+  the platform ends the host: with a setting other than 10, the command's wait and the sweeper's
+  timeout are not the same moment. Nothing is left for anyone to clean up, and the cleanup is
+  automatic, over the sweeper's next runs, a minute apart: the run that counts the failed start
+  marks the host `ending`; the runs after it terminate the instance, then delete the row and give
+  back the counts once the instance is shutting down. `rhi host ls` lists the host `ending` until
+  then, a few minutes.
+- **A new image that fails its build or its test,** on a stage that runs, leaves the launch
+  template on the image it had, so hosts go on starting from the previous image (section 4.2). On
+  the execution that unparks there is no previous image: parking removed the image and the launch
+  template, and no host starts until an image has passed its build and its test (Check 4).
 
 **Who acts, with which credentials.** The instructor reads what the students and the dashboard show,
 and runs `rhi_admin host ls` and `rhi_admin host check` with their own AWS credentials, as for
@@ -55,12 +62,16 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
 
 - **A student's `rhi host up` names a cause** in place of a host: one of the causes of the table
   below.
-- **A student's host stays `launching`,** and `rhi host up` stops waiting after `ready_timeout`.
+- **A student's host stays `launching`,** and `rhi host up` stops waiting after its 10 minutes.
 - **The Hosts dashboard in Grafana** shows it, after a class or while one runs (section 8.6):
-  - the panel "Launches and refusals, dashboard's range": refusals by cause beside the launches;
+  - the panel "Launches and refusals, dashboard's range": refusals by cause beside the launches,
+    by cause only and with no size;
   - the panel "Failures, dashboard's range": failed starts by size, and the host issuer's enrolment
-    attempts by outcome, where every outcome but `enrolled` is a failed attempt
-    (`rhi_hosts_enrolment_attempts_total`);
+    attempts by outcome (`rhi_hosts_enrolment_attempts_total`). Every outcome is a failed attempt
+    except `enrolled`, `not_launching` (the host was no longer `launching`, so no attempt was
+    made) and `instance_refused` (EC2 does not show the instance running with the row's launch
+    ID): the three of `NOT_FAILED` in `services/common/rhi_common/host_metrics.py`, which the
+    metric of failed enrolment attempts leaves out;
   - the panel "Launch to ready": starts that take far longer than the estimated 30 to 50 seconds.
 - **An execution of the pipeline failed in the hosts stack,** on a change to the image's files.
 
@@ -69,9 +80,10 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
 | `capacity_unavailable` | Capacity (sections 5.4 and 8.6): AWS has no instance of that size in any zone of the private subnets, or the account's quota is reached. The quota can refuse below its figure: instances that have just been terminated count against it for a while | Check 2, then Act 1 |
 | A host that stays `launching`, then a failed start | Enrolment (sections 4.3, 5.1 and 5.2): the instance did not boot, its agent did not register, or the enrolment command did not give two lines of the expected shapes | Check 3, then Act 2 |
 | Enrolment attempts `send_refused`, then `enrolled`, and the host `ready` | The first commands were sent before the agent had registered | None: the next attempt sends again |
-| A failed execution of the pipeline, in the hosts stack | The image (section 4.2): its build or its test failed, and hosts start from the previous image | Check 4, then Act 3 |
+| A failed execution of the pipeline, in the hosts stack | The image (section 4.2): its build or its test failed. On a stage that runs, hosts start from the previous image; on an unpark, no host starts | Check 4, then Act 3 |
 | `hosts_closed`, `class_limit`, `host_limit`, `lifetime_limit`, `name_taken` | A rule, not a fault | Check 1: what the instructor tells the student |
-| `busy` | A throttled or unanswered call, the limit of launches a minute, or a seat still draining | Check 1: the same command, repeated |
+| `invalid_key`, `request_refused` | The student's key, or the launch's arguments | Check 1: what the instructor tells the student |
+| `busy`, after `rhi host up` has stopped repeating it | A throttled or unanswered call, the limit of launches a minute, or a seat still draining | Check 1: `rhi host ls`, then a new launch |
 
 ## Check
 
@@ -87,13 +99,25 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
    | Cause | What it is | What the instructor tells the student |
    | --- | --- | --- |
    | `hosts_closed` | Launches are closed, or open to the `canary` only (`launches:` in the output above) | Launches are closed for now: wait until they are opened |
-   | `class_limit` | The class's vCPUs are at the cap (`vCPUs in use:` against it), or no seat is free at a first launch | The class is at its cap: wait until other hosts end, or end a host of your own and use a smaller size |
+   | `class_limit`, the vCPUs | The class's vCPUs are at the cap: `vCPUs in use:` at the cap, or within the size's vCPUs of it | The class's hosts use every vCPU it may: wait until other hosts end, or end a host of your own, or launch a smaller size |
+   | `class_limit`, the seats | A student's first launch found no free seat: `seats:` shows every seat of the configuration's `seats`, 48 by default, held or draining. A seat stays its student's with no host running (section 6.5), so other students ending hosts frees none | Ending hosts does not help: the student tells the instructor. A draining seat is freed by the sweeper once it has been seen empty twice, `seat_drain_minutes` apart, then the student launches again. With every seat held by students on the roster, the class has outgrown the seats: the owner raises `seats` in the configuration's `hosts` table, as Act 1 changes `family` |
    | `host_limit` | The student is at their maximum of hosts of that size | Remove a host of that size with `rhi host rm`, or launch another size |
    | `lifetime_limit` | The length asked for is under the shortest, 10 minutes by default, or past eight hours after the launch | Ask for a length between the shortest and eight hours, with `--for` |
    | `name_taken` | The student already has a host of that name, from another launch | Choose another name with `--name`, or leave it out for the first free one |
-   | `busy` | A call to EC2 throttled or left unanswered, the student's limit of launches a minute, or, for a student enrolled again, their old seat still draining (section 6.5) | Repeat the same command in a moment: repeated, it carries the same launch ID (section 5.4), and charges nothing twice |
+   | `invalid_key` | The key `rhi host up` sends is missing or not valid (revoked, expired, never issued), or a key that does not open launches, such as a host's own inference key | Run `rhi host up` from your own machine, after `rhi login` for a new key |
+   | `request_refused` | A malformed launch: a size that is not `small`, `medium`, `large` or `xlarge`, a name that is not 1 to 63 lower-case letters, digits and hyphens beginning and ending with a letter or a digit, or a length the API does not take | Correct the command's `--size`, `--name` or `--for`, as `rhi host up --help` gives them |
+   | `busy` | A call to EC2 throttled or left unanswered, the student's limit of launches a minute, or, for a student enrolled again, their old seat still draining (section 6.5) | See below: first `rhi host ls`, then a new launch only if no host of the last one is listed |
 
-   None of the first five is a fault, and none needs the owner. A `busy` that every student meets
+   **`busy`.** `rhi host up` repeats a launch answered `busy` by itself, every ten seconds, with
+   the same launch ID, for its 10 minutes: those repeats charge nothing twice (section 5.4). A
+   student sees `busy` only once the command has stopped, in its line that the launch was not
+   accepted within 10 minutes. Running `rhi host up` again is a new launch, with a new launch ID:
+   it does not repeat the first, and could start a second host beside one the first started. So
+   the student first runs `rhi host ls`. A host listed `launching` or `ready` with the name asked
+   for is the first launch's: they wait for it or use it, or remove it with `rhi host rm`. Only
+   with no such host listed do they launch again.
+
+   None of the rules is a fault, and none needs the owner. A `busy` that every student meets
    for many minutes is the hosts API's or EC2's: read the hosts API's log for its launches, and the
    runbook [the sweeper is not running](sweeper-not-running.md) if launches that were left
    unanswered stay charged.
@@ -141,9 +165,15 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
    ```
 
    `<zones>` is the first command's zones, separated by commas. Each zone should list each type. A
-   type a zone does not offer is never launched there; a type offered in every zone and still
-   refused is a zone with no capacity at that moment, which no command shows ahead. Read on the
-   dashboard whether the refusals are of one size, and how long they lasted.
+   type a zone does not offer is never launched there. A type offered in every zone and still
+   refused is one of two, which the answer `capacity_unavailable` does not tell apart: the quota,
+   which can refuse below its figure as above, or no instance of that type in those zones at that
+   moment, which no command shows ahead. Keep both in mind for Act 1.
+
+   The dashboard's panel "Launches and refusals, dashboard's range" counts the refusals by cause
+   only: it shows how many `capacity_unavailable` there were and over which time, not of which
+   size. The size refused is the one the student asked for, `--size` in their `rhi host up`
+   command, `small` when left out: ask the students which sizes they launched.
 
 3. **Enrolment, told apart without connecting to the host,** with the owner's credentials. Read
    the steps in order: each tells one cause from the next.
@@ -178,12 +208,24 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
      | `execution_timed_out`, `script_failed` | The enrolment script ran and did not end, or failed |
      | `malformed` | The script ended and printed something other than the two lines |
      | `no_result` | The result was not there within the attempt's wait: the next attempt reads it |
-     | `instance_refused` | EC2 does not show the instance running with the row's launch ID |
+     | `instance_refused` | EC2 does not show the instance running with the row's launch ID; the metric does not count it as a failed attempt |
      | `send_failed`, `other` | A call that failed, throttled or in error: the line names the error's class |
      | `not_on_roster`, `generation_moved` | The student left the roster or revoked their keys: the host is ended on purpose |
 
-   - **Systems Manager lists the instance's agent, or does not.** One line when the agent has
-     registered, with its ping status and its version; nothing when it never did:
+   - **What is kept after the host has ended, and what is not.** The issuer's lines above and
+     Run Command's record below are kept after the instance is terminated. Systems Manager's list
+     of agents and the console output are not to be relied on then: Systems Manager lists no
+     stopped or terminated instance, whether its agent had registered or not, and EC2 may keep no
+     console output of a terminated instance. So read those two while a host is still
+     `launching`: for a start that fails again and again, the next launch, its instance's ID taken
+     from the issuer's lines of the last minutes (`--filter-pattern '"enrolment"'`, by the
+     student's alias and the host's name). For a host already ended, an empty answer from either
+     is inconclusive: judge from the issuer's outcomes and Run Command's record, and look again on
+     the next affected launch before deciding that the image is at fault.
+
+   - **Systems Manager lists the instance's agent, or does not,** read while the host is
+     `launching`. One line when the agent has registered, with its ping status and its version;
+     nothing when it has not registered yet, or no longer runs:
 
      ```sh
      aws ssm describe-instance-information --filters Key=InstanceIds,Values=<instance-id> \
@@ -213,26 +255,25 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
      other shapes. The output's first line is a hash and its second a public key, neither a
      secret: still, paste them nowhere. Run Command keeps its record of a command for 30 days.
 
-   - **The instance's console output shows that the boot reached its end, or not.** Read it as
-     soon after the failed start as you can: the sweeper terminates the instance at the failed
-     start, and what EC2 keeps of a terminated instance does not last. For a start that fails
-     again and again, read it while the next host is still `launching`, its instance's ID taken
-     from the issuer's lines of the last minutes (`--filter-pattern '"enrolment"'`, by the
-     student's alias and the host's name):
+   - **The instance's console output shows that the boot reached its end, or not,** read while
+     the host is `launching`, a few minutes after its launch:
 
      ```sh
      aws ec2 get-console-output --instance-id <instance-id> --latest --output text
      ```
 
      A boot that reached its end ends with cloud-init's line that it finished, then the login
-     prompt. A boot that stops before, or no output at all, is an instance that did not boot.
+     prompt. An output that stops before that is a boot that did not reach its end. No output at
+     all proves nothing: EC2 may have none yet in the first minutes of a boot, and may keep none of
+     a terminated instance. Read it again a few minutes later, or on the next affected launch.
 
    What the steps say together:
 
    | What the steps show | Cause | Act |
    | --- | --- | --- |
-   | The console output stops before the end of the boot | The image does not boot | Act 2: the image |
-   | The boot ended, Systems Manager lists no agent, the attempts are all `send_refused` | The agent never registers: a fault of the image | Act 2: the image |
+   | The console output, read while the host is `launching`, stops before the end of the boot | The image does not boot | Act 2: the image |
+   | The boot ended, Systems Manager lists no agent while the host is still `launching` near its timeout, the attempts are all `send_refused` | The agent never registers: a fault of the image | Act 2: the image |
+   | The host has already ended: Systems Manager lists nothing and the console output is empty | Inconclusive: neither is kept after the end | Judge from the issuer's outcomes and Run Command's record, as the rows below; confirm on the next affected launch, while it is `launching`, before Act 2 |
    | The agent is listed, the command ended `Failed`, or `Success` with an output of other shapes; the attempts `script_failed` or `malformed` | The enrolment script fails or prints something else: a fault of the image | Act 2: the image |
    | A few attempts `send_refused`, then the agent listed and later attempts `no_result` or `enrolled` | The command was sent too early | None: the next attempt retries |
    | Attempts `send_failed` or `other` only | The issuer's calls failed | Act 2: the issuer |
@@ -251,8 +292,16 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
    aws logs tail /rhi/hosts/image --since 3h
    ```
 
-   The launch template keeps the image it had, so hosts still start, from the previous image. A
-   host that will not start after such an execution is not the new image's: read Check 3.
+   What hosts start from then depends on the execution:
+
+   - **A replacement build, on a stage that runs.** The launch template keeps the image it had, so
+     hosts still start, from the previous image. A host that will not start after such an
+     execution is not the new image's: read Check 3.
+   - **The execution that unparks.** Parking removed the image and the launch template (section
+     8.5), so there is no previous image to fall back on: the hosts stack rolls back to what it
+     was parked, and no host can start until an execution builds and tests an image that passes.
+     Launches stay closed meanwhile, as the runbook [park and unpark](park-and-unpark.md) left
+     them, and are not opened until that execution has succeeded.
 
 ## Act
 
@@ -320,13 +369,20 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
      the outcome and the error's class from the issuer's log, never AWS's text. A sweeper that does
      not ask for attempts is the runbook [the sweeper is not running](sweeper-not-running.md).
 
-   A failed start leaves nothing to end: the sweeper has already deleted the row and terminated
-   the instance. The student launches again.
+   A failed start leaves nothing for anyone to end: the cleanup is automatic, over the sweeper's
+   next runs. The run that counts the failed start marks the host `ending`; the runs after it, a
+   minute apart, terminate the instance, then delete the row and give back the student's count and
+   the class's vCPUs once the instance is shutting down. The student waits until `rhi host ls` no
+   longer lists the host, a few minutes, then launches again: before that, the same name is still
+   taken and the count still charged.
 
 3. **The image.** A failed build or test is the runbook [a bad deployment](bad-deployment.md), its
    Act: fix forward with a pull request that changes the image's files, or revert the change. The
    endpoint's stacks of that execution are deployed and unverified until the next execution
-   passes. Hosts start from the previous image meanwhile, so the class can go on.
+   passes. On a stage that runs, hosts start from the previous image meanwhile, so the class can go
+   on. After an unpark, no host starts until that next execution has built and tested an image
+   that passes: launches stay closed until then, and the canary's are opened as the runbook
+   [park and unpark](park-and-unpark.md) does in its Verify.
 
 ## Verify
 

@@ -249,8 +249,11 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
    **Unparking builds the hosts' image again** (agent hosts design, sections 4.2 and 8.5): parking
    removed it, and the hosts stack, which deploys last, waits for its build and its test. That
    deployment takes an estimated 20 to 60 minutes longer. A build or a test that fails, fails the
-   execution after the endpoint's other stacks have changed: it is the runbook
-   [hosts will not start](hosts-will-not-start.md), Check, step 4. The deployment also brings back
+   execution after the endpoint's other stacks have changed, and here there is no previous image
+   to fall back on: parking removed it with the launch template, so no host can start until an
+   execution builds and tests an image that passes. Launches stay closed until then, and Verify,
+   steps 6 and 7 wait for it. The execution and the image's logs are read as the runbook
+   [hosts will not start](hosts-will-not-start.md), Check, step 4 says. The deployment also brings back
    the hosts' three functions, the sweeper's schedule, the alarms, the listener rule, the enrolment
    document and the launch template; launches stay closed, as the class record kept them.
 
