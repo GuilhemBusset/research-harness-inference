@@ -105,11 +105,13 @@ def test_requests_are_sent_as_claude_code_sends_them() -> None:
     assert mapped == ["xhigh", "medium"]
 
 
-def statuses(label: str, verdict: Verdict, numbers: Mapping[str, float], at: str) -> list[dict[str, str]]:
+def statuses(
+    label: str, verdict: Verdict, numbers: Mapping[str, float], at: str, commit: str = COMMIT
+) -> list[dict[str, str]]:
     """The statuses of one posting, as GitHub's API lists them."""
     return [
         {"context": one.context, "state": str(one.state), "description": one.description, "created_at": at}
-        for one in encode("S5", label, verdict, numbers, names=[n.value for n in s5.Number], commit=COMMIT)
+        for one in encode("S5", label, verdict, numbers, names=[n.value for n in s5.Number], commit=commit)
     ]
 
 
@@ -161,3 +163,46 @@ def test_the_runs_of_each_instance_type_are_written_apart(record: Path) -> None:
         "baseline": "g7e.2xlarge",
         "larger-instance": "g7e.4xlarge",
     }
+
+
+def test_a_paired_run_on_another_type_stays_pending_until_whole_and_leaves_the_others_alone(record: Path) -> None:
+    def held(label: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        front = tomllib.loads(record.read_text(encoding="utf-8").split("+++")[1])
+        rows = [row for row in front.get("rows", []) if row["labels"]["run"] == label]
+        return [run for run in front["runs"] if run["run"] == label], rows
+
+    numbers = {**{s5.name_of(figure, shape, 8): 1.5 for figure in s5.Figure for shape in s5.Shape}, **class_numbers()}
+    numbers[s5.POSTED] = len(numbers) + 1  # as the job posts it: how many numbers the posting holds
+    historical = statuses("8bit-baseline-1", Verdict.FAIL, numbers, "2026-11-20T10:00:00Z", commit="b" * 40)
+    s5.record_statuses(historical, "b" * 40, pool="coursework", instance_type="g7e.2xlarge", path=record)
+    baseline = held("8bit-baseline-1")
+
+    # One commit holds the control, whole, and the trial, whose last part is not listed yet.
+    control = statuses("8bit-p5-control-1", Verdict.FAIL, numbers, "2026-12-01T10:00:00Z")
+    trial = statuses("8bit-p5-trial-1", Verdict.PASS, numbers, "2026-12-02T10:00:00Z")
+    listed = control + trial[:-1]
+    s5.record_statuses(listed, COMMIT, pool="coursework", instance_type="g7e.2xlarge", path=record,
+                       only=["8bit-p5-control-1"])  # fmt: skip
+    reference = held("8bit-p5-control-1")
+    assert [run["verdict"] for run in reference[0]] == ["fail"]
+    assert {row["labels"]["instance_type"] for row in reference[1]} == {"g7e.2xlarge"}
+    # Every run of the commit, written as the trial's type, would relabel the control: refused.
+    before = record.read_text(encoding="utf-8")
+    with pytest.raises(ValueError, match="instance type"):
+        s5.record_statuses(listed, COMMIT, pool="coursework", instance_type="p5.4xlarge", path=record)
+    assert record.read_text(encoding="utf-8") == before
+
+    s5.record_statuses(listed, COMMIT, pool="coursework", instance_type="p5.4xlarge", path=record,
+                       only=["8bit-p5-trial-1"])  # fmt: skip
+    runs, rows = held("8bit-p5-trial-1")
+    assert [(run["verdict"], run["reason"]) for run in runs] == [("pending", s5.INCOMPLETE)]
+    assert 0 < len(rows) < len(reference[1])
+
+    s5.record_statuses(control + trial, COMMIT, pool="coursework", instance_type="p5.4xlarge", path=record,
+                       only=["8bit-p5-trial-1"])  # fmt: skip
+    runs, rows = held("8bit-p5-trial-1")
+    assert [(run["verdict"], "reason" in run) for run in runs] == [("pass", False)]
+    assert len(rows) == len(reference[1])
+    assert {(row["labels"]["instance_type"], row["labels"]["lever"]) for row in rows} == {("p5.4xlarge", "p5-trial")}
+    assert held("8bit-p5-control-1") == reference
+    assert held("8bit-baseline-1") == baseline
