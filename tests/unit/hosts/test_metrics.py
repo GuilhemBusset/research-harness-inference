@@ -1,12 +1,19 @@
 """The sweeper's series, from what a run read and decided and its time, and the hosts API's counters
-for one process: built from values, with no AWS."""
+for one process: built from values, and from the route `connect` served against moto's tables and
+the doubles of tests/unit/hosts/conftest.py, with no AWS."""
 
 from __future__ import annotations
 
+import base64
 import dataclasses
+import json
+import secrets
+from collections.abc import Callable, Iterable
 from types import MappingProxyType
+from typing import Any
 
 import pytest
+from botocore.exceptions import ClientError
 
 from rhi_common import host_metrics
 from rhi_common.host_causes import HostCause
@@ -14,6 +21,8 @@ from rhi_common.host_metrics import Counters
 from rhi_common.host_records import ClassRecord, HostRow, HostState, Launches, Seat, SeatState
 from rhi_common.host_settings import HostSettings
 from rhi_common.remote_write import Series
+from rhi_common.students import KeyKind
+from rhi_hosts import handler, metrics
 from rhi_hosts.api import LaunchOutcome
 from rhi_hosts.decide import Decision, Inputs, Instance, InstanceState, Reads
 from rhi_hosts.metrics import api_series, sweeper_series
@@ -213,6 +222,8 @@ def test_every_label_is_of_its_vocabulary_and_only_one_names_a_student() -> None
     counters = Counters()
     series = sweeper_series(a_run(), counters, MS, seat_numbers=range(1, 5))
     series += api_series(LaunchOutcome("medium", HostCause.NAME_TAKEN), Counters(), MS)
+    series += api_series(LaunchOutcome(None, None, connected_size="large"), Counters(), MS)
+    assert host_metrics.CONNECTIONS in {one.name for one in series}
     for one in series:
         spec = host_metrics.SPECS[one.name]
         assert tuple(name for name, _ in one.labels) == spec.labels
@@ -225,3 +236,94 @@ def test_every_label_is_of_its_vocabulary_and_only_one_names_a_student() -> None
                 assert (name, value) == ("process", host_metrics.PROCESS)
         aliases = {value for name, value in one.labels if name != "alias"} & set(ALIASES)
         assert not aliases
+
+
+# The route `connect`, served by the function's entry point with the world of tests/unit/hosts/conftest.py.
+
+
+def student_key() -> str:
+    """A student's public key in the form the route takes."""
+    wire = (11).to_bytes(4) + b"ssh-ed25519" + (32).to_bytes(4) + secrets.token_bytes(32)
+    return "ssh-ed25519 " + base64.b64encode(wire).decode()
+
+
+class Writer:
+    """A remote writer that records each push."""
+
+    def __init__(self) -> None:
+        self.pushed: list[list[Series]] = []
+
+    def push(self, series: Iterable[Series]) -> None:
+        self.pushed.append(list(series))
+
+
+def connected(
+    world: Any, monkeypatch: pytest.MonkeyPatch, *, key: str | None = None, name: str = "h1", public: str | None = None
+) -> tuple[Any, list[list[Series]]]:
+    """The answer of the handler to a connect, and what it pushed."""
+    monkeypatch.setattr(handler, "from_environment", world.api)
+    writer = Writer()
+    body = {"public_key": public or student_key()}
+    event = world.event("POST", f"/hosts/{name}/connect", world.key() if key is None else key, body)
+    return handler.handler(event, None, writer=lambda: writer, clock=world.clock), writer.pushed
+
+
+@pytest.fixture
+def hosts(world: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """The world with the student's ready medium host `h1`, a launching `h2` and an ending `h4`."""
+    monkeypatch.setattr(metrics, "API_COUNTERS", Counters())
+    for name, one in {"h1": ROWS[2], "h2": ROWS[1], "h4": ROWS[3]}.items():
+        put = dataclasses.replace(one, github_id=world.student, alias=world.alias, name=name)
+        world.hosts.put_item(Item=put.to_item())
+    return world
+
+
+def test_a_connection_opened_counts_one_of_its_hosts_size_from_zero(
+    hosts: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    answer, pushed = connected(hosts, monkeypatch)
+    assert answer["statusCode"] == 200
+    labels = (("size", "medium"), ("process", host_metrics.PROCESS))
+    ms = hosts.now * 1000
+    assert pushed == [[Series(host_metrics.CONNECTIONS, labels, ((0.0, ms - 1), (1.0, ms)))]]
+
+
+def test_a_connection_carries_only_its_size_and_process(hosts: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    public = student_key()
+    answer, pushed = connected(hosts, monkeypatch, public=public)
+    (series,) = pushed[0]
+    assert tuple(label for label, _ in series.labels) == ("size", "process")
+    assert host_metrics.SPECS[host_metrics.CONNECTIONS].labels == ("size", "process")
+    assert dict(series.labels)["size"] in host_metrics.SIZES
+    row, body = hosts.row("h1"), json.loads(answer["body"])
+    secret = {row.alias, row.name, row.instance_id, row.private_address, row.ssh_host_key, row.launch_id, public}
+    secret |= set(body["session"].values())
+    assert not {value for _, value in series.labels} & secret
+
+
+# Each connect refused: its cause, and the keyword arguments of `connected`.
+REFUSED: dict[str, tuple[HostCause, Callable[[Any], dict[str, Any]]]] = {
+    "body": (HostCause.REQUEST_REFUSED, lambda world: {"public": "ssh-rsa AAAA"}),
+    "malformed key": (HostCause.INVALID_KEY, lambda world: {"key": "not-a-key"}),
+    "host's key": (HostCause.INVALID_KEY, lambda world: {"key": world.key(kind=KeyKind.HOST)}),
+    "no such host": (HostCause.NOT_FOUND, lambda world: {"name": "unknown"}),
+    "launching": (HostCause.NOT_READY, lambda world: {"name": "h2"}),
+    "ending": (HostCause.NOT_READY, lambda world: {"name": "h4"}),
+}
+
+
+@pytest.mark.parametrize("refusal", sorted(REFUSED))
+def test_a_refusal_counts_no_connection(hosts: Any, monkeypatch: pytest.MonkeyPatch, refusal: str) -> None:
+    cause, asked = REFUSED[refusal]
+    answer, pushed = connected(hosts, monkeypatch, **asked(hosts))
+    assert (json.loads(answer["body"])["error"]["code"], pushed) == (cause.value, [])
+
+
+def test_a_busy_answer_and_a_raised_error_count_no_connection(hosts: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    hosts.connect.refuse = {"StartSession": "ThrottlingException"}
+    answer, pushed = connected(hosts, monkeypatch)
+    assert (answer["statusCode"], pushed) == (503, [])
+    hosts.connect.refuse = {"StartSession": "AccessDeniedException"}
+    with pytest.raises(ClientError):
+        connected(hosts, monkeypatch)
+    assert metrics.API_COUNTERS.counts == {}
