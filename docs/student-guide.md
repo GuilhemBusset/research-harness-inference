@@ -348,3 +348,182 @@ installation you still use.
 What the endpoint records about you, where, for how long, and how to ask for a copy or for deletion
 is in the [privacy notice](privacy-notice.md). The instructor gives you the signed copy. Your
 prompts and the model's answers are not stored.
+
+## 12. Agent hosts
+
+An agent host is a machine of the course's, in the cloud, that you launch for a few hours to run
+coding agents on, away from your laptop. You launch it, connect to it with SSH and work on it as on
+a new Linux machine, with the harnesses already set up for the course's endpoint. It ends at a time
+you choose, and everything on it ends with it.
+
+Run the hosts commands, `rhi host up` and the others below, on your laptop. On a host they are
+refused: the host's own key opens the endpoint, not the hosts.
+
+### Install AWS's Session Manager plugin
+
+A connection to a host, `rhi host ssh demo` say, goes through AWS's Session Manager plugin, which
+is not a Python package, so `rhi` cannot install it for you. Install it once, from AWS's own
+installers for Windows, macOS or Linux, which AWS's documentation of the Session Manager plugin
+gives. You need version 1.2.896.0 or later. Before each connection, `rhi` checks the plugin and its
+version, and says so when it is missing or too old.
+
+Do not give the plugin a logging configuration. With one, the plugin writes the address of your
+connection to its log file, so `rhi` refuses to start it, connects nothing, and names the file to
+remove.
+
+### The commands
+
+| Command | What it does |
+| --- | --- |
+| `rhi host up` | Launches a host and waits until it is ready. It prints the host's name once the launch is accepted, then its end once it is ready: connect to it with `rhi host ssh <name>`, with that name. `--name` names it, `--size` chooses its size (`small` by default), `--for` sets how long it lasts, and `--count` launches several |
+| `rhi host ls` | Lists your hosts: name, size, state, private address and time left |
+| `rhi host set demo --for 2h` | Moves the end of the host `demo` to two hours from now. `--max` moves it to the latest end allowed, and `--all` moves every host's |
+| `rhi host rm demo` | Ends the host `demo` now. `--all` ends every host you have |
+| `rhi host ssh demo` | Connects to the host `demo`. Words after `--` are one command to run on it instead |
+| `rhi host ssh-config` | Writes the CLI's SSH settings for your hosts, and prints the line that includes them |
+
+For example:
+
+```sh
+rhi host up --name demo --for 2h
+rhi host ssh demo
+rhi host ssh demo -- git status
+```
+
+**Ordinary SSH.** To use `ssh rhi-demo`, `scp`, port forwarding, or an editor that works over
+SSH, run this once:
+
+```sh
+rhi host ssh-config
+```
+
+It writes a stanza for every host alias `rhi-<name>` into a file of the CLI's, and prints one line
+that starts with `Include` and names that file. Add that line at the top of your own SSH
+configuration, `~/.ssh/config` (on Windows, the file `config` in the `.ssh` folder of your user
+folder). `rhi` edits no file of yours. From then on `ssh rhi-demo` connects to the host `demo`, and
+so does every tool that runs your system's `ssh`.
+
+The stanza's proxy command runs rhi host proxy for each connection. `ssh` runs it: do not type
+it by hand.
+
+### The host's key
+
+Before each connection, the CLI writes the host's own SSH key, which the host reported when it
+started, into the file the stanza names, and `ssh` checks the host against it. So you are never
+asked to trust a key, and two rules follow:
+
+- **Never accept a changed key.** If `ssh` warns that a host's key has changed, stop and tell the
+  instructor.
+- **Never connect to a host without the stanza:** use `rhi host ssh <name>` or `ssh rhi-<name>`,
+  never `ssh` to an address of your own.
+
+A student who bypasses the pinned key can be given a false shell, where whatever they type can be
+read.
+
+### The end of a host
+
+Every host has an end, set when you launch it:
+
+- **One hour by default.** `--for` at the launch sets another length, as `90m`, `2h` or `1h30m`,
+  of ten minutes at least unless the instructor tells you otherwise.
+- **You can move the end** with `rhi host set demo --for 30m`: `--for` puts it that length from
+  now, sooner or later than it was, and `--max` puts it at the latest end allowed.
+- **The latest end is eight hours after the launch**, whatever you do: no command moves an end past
+  it. For longer work, launch a second host.
+- **The host warns you** ten minutes and two minutes before its end, with a message in every
+  terminal on it. `rhi host ls` shows the time left, and each connection prints it.
+
+**The end is the end.** Nothing is saved and nothing waits: the host's disk is deleted with it.
+What you or your agents had not pushed is lost. Commit and push often, and before the end.
+
+### Long work
+
+Run your agents in `tmux` on the host. A terminal can close: your laptop sleeps, the network
+drops, or a connection stays quiet longer than the course's account allows. An agent in `tmux`
+goes on, and you return to it with a new connection and `tmux attach`. The stanza also sets a
+keepalive, which sends a little traffic every minute to keep a quiet connection open.
+
+### Signing in on a host
+
+A host comes with the course's endpoint set up and nothing else. Sign in to GitHub on it and, if
+you wish, to your own model subscription, with the tools' own device flows (the tool prints a code,
+and you confirm it in your browser), as on a new laptop.
+
+For GitHub, prefer a **fine-grained token** limited to the repositories of the task and with an
+expiry. A forwarded SSH agent stops working when you disconnect, and your agents keep running
+without it.
+
+A new host is a new machine: when a host ends, its sign-ins end with it, and you sign in again on
+the next one.
+
+**A harness on a personal subscription.** A harness set up for the course sends what you give it to
+the course's endpoint. Before signing a harness in to a subscription of your own, take the
+course's entries out of it, then write them back when you want the course's endpoint again:
+
+```sh
+rhi harness off claude
+rhi harness on claude
+```
+
+Name the harness by the command that starts it: `claude`, `codex`, `opencode` or `pi`. Both
+commands work on your laptop as on a host.
+
+### Between your hosts
+
+Your hosts reach each other on every port over their private addresses, which `rhi host ls`
+prints. No one else's hosts can reach yours. There is no login from one host to another by default.
+To `ssh` from the host `web` to the host `db`, add a key yourself, with three lines. On `web`, make
+a key and print its public half:
+
+```sh
+ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519
+cat ~/.ssh/id_ed25519.pub
+```
+
+On `db`, add the line that `cat` printed, between the quotes:
+
+```sh
+echo "the line cat printed" >> ~/.ssh/authorized_keys
+```
+
+Then, on `web`, `ssh` to `db`'s private address.
+
+### Images
+
+Every host leaves for the internet from the same address, so services that limit by address count
+the whole class as one client. Docker Hub does: run `docker login` with an account of your own
+before you pull images, and prefer base images from AWS's public gallery of container images.
+
+### A leaked key
+
+Whoever holds your `rhi` key can launch hosts in your name and open a shell on the ones that run.
+If your key leaks, run this at once:
+
+```sh
+rhi revoke --all
+```
+
+It revokes every key of yours (section 10), and ends every host you have within about two minutes.
+Then revoke, at its issuer, everything you signed in to on those hosts: the GitHub token, and the
+session of your model subscription. Whoever held your key could reach them.
+
+### When a hosts command fails: the causes
+
+When the hosts API refuses a request, the error names one cause from this list, with a fixed
+sentence. When you ask for help, give the cause's name. Never paste your key. A problem on your own
+machine, such as a missing or too old plugin or a logging configuration for it (above), is not one
+of these causes: `rhi` says what to fix before it asks the hosts API anything.
+
+| Cause | What it means | What to do |
+| --- | --- | --- |
+| `invalid_key` | The key is missing or not valid, or it does not open this command: a host's own key opens no hosts command | Run the hosts commands on your laptop. If that fails too, run `rhi login` |
+| `not_found` | You have no host of that name, or the command went to an address the endpoint does not serve | Run `rhi host ls` for your hosts' names: a host that has ended is gone. If `rhi host ls` fails the same way, check the endpoint's address with `rhi login` |
+| `request_refused` | The request was malformed: a name, a size, a length or a launch ID | Check the command. A name is lower-case letters, digits and hyphens. A length is written as `90m`, `2h` or `1h30m`. Ask the instructor which sizes are open |
+| `lifetime_limit` | The length asked for is under the shortest allowed (ten minutes unless the instructor tells you otherwise), or the end asked for is past eight hours after the launch | For a length that is too short, ask for more, as `--for 10m`, or leave `--for` out for the default hour. For an end that is too late, ask for less: on a host that runs, `rhi host set demo --max` puts the end at the latest allowed. For longer work, launch a second host and push before the first ends |
+| `name_taken` | You already have a host of that name, from another launch | Choose another name with `--name`, or end the old host first with `rhi host rm <name>` |
+| `not_ready` | The host is not ready yet, or it is ending | Wait a moment and run the command again. A host that is ending cannot be moved or reached: launch a new one |
+| `host_limit` | You already have as many hosts of that size as you may, or that size is not offered to you at all. Unless the instructor tells you otherwise, you may have three `small`, two `medium` and one `large`, and no `xlarge` | Only ending a host of the same size makes room: run `rhi host ls`, end one of that size you no longer need with `rhi host rm <name>`, then launch again. Or launch a size you still have room for, as `rhi host up --size small` |
+| `class_limit` | The hosts the whole class runs leave too little room for a host of the size you asked for, or no seat, the network group that holds all your hosts, is free for your first host | Try a smaller size, as `rhi host up --size small`. Otherwise try again later, when classmates' hosts have ended. If it lasts, tell the instructor |
+| `hosts_closed` | The instructor has closed launches of hosts. When closing them, the instructor may also have ended every host at once | Wait until the instructor opens launches again. Run `rhi host ls` to see which of your hosts still run, and push now what you need from them |
+| `capacity_unavailable` | AWS has no machine of that size free, or the course's account has reached its limit | Try again in a minute or two, or with a smaller size |
+| `busy` | The platform could not complete the request now | Run `rhi host ls`, then the same command again in a moment. `rhi host up` already repeats a launch by itself without doubling it |
