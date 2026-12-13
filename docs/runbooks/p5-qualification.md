@@ -47,8 +47,11 @@ A name or an ID the account gives appears below as a placeholder, never as the n
 | `<release-parameter>`, `<image-parameter>` | The pool's release and machine image parameters | The same runbook's placeholders |
 | `<region>` | The endpoint's region | Your credentials' configuration |
 | `<zone>` | A zone of the coursework pool's `zones` | Your configuration file |
-| `<earliest>`, `<latest>` | The range of block start times to search, in UTC | The session you would cover |
-| `<hours>` | A block's length in hours: whole days, so 24, 48 and so on | Check, step 8 |
+| `<earliest-start>`, `<latest-end>` | The earliest start and the latest end that a block may have, in UTC | Check, step 8, from the session you would cover |
+| `<hours>` | The block's length to search for, in hours: whole days, so 24, 48 and so on | Check, step 8 |
+| `<heartbeats-table>` | The stage's heartbeats table | Runbook [machine image and engine upgrade](image-and-engine-upgrade.md), Verify, step 3 |
+| `<build>` | A build of one of the spike jobs, by its ID | Act, step 3 |
+| `<instance>` | The one instance a run's session has in service, noted on your machine only | Act, step 2 |
 
 The admin CLI is run from the repository's root, with your own AWS credentials. Define its name
 once in your shell:
@@ -93,30 +96,51 @@ recorded as a failure of either type.
    git rev-parse origin/main
    ```
 
-   Copy your configuration file, outside the working tree, to a file you name the previous
-   configuration. Then write down the pool's release as it stands now:
+   Copy your configuration file, outside the working tree, to the previous configuration,
+   `previous.toml` beside it, and leave that copy alone until Verify, step 2. Check that SSM holds what that file holds: the plan reads SSM and writes nothing,
+   and every line must read `unchanged`. A `changed` or `kept` line means SSM was changed by other
+   means. Bring the file up to date first (runbook [owner setup](owner-setup.md), "When SSM was
+   changed directly"), or the restoration would put back something other than what runs now:
+
+   ```sh
+   env PYTHONPATH=src:services/common uv run --locked --no-dev python -m rhi.owner_config plan "$HOME/.config/rhi/previous.toml"
+   ```
+
+   Then save, beside that file and outside the working tree, the pool's release and its group's
+   placement as they stand now:
 
    ```sh
    aws ssm get-parameter --name <release-parameter> --query Parameter.Value --output text \
-       | jq -S '{engine_image, model_revision, engine_flags}'
+       | jq -S '{engine_image, model_revision, engine_flags}' > "$HOME/.config/rhi/previous-release.json"
+   aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names rhi-pool-coursework --output json \
+       --query 'AutoScalingGroups[0].{max: MaxSize, zones: AvailabilityZones, subnets: VPCZoneIdentifier, types: MixedInstancesPolicy.LaunchTemplate.Overrides[].InstanceType}' \
+       | jq -S '.zones |= sort | .subnets |= (split(",") | sort)' > "$HOME/.config/rhi/previous-group.json"
    ```
 
-   These three keys are the release the two runs must share. They are also what Verify, step 2
-   compares after restoration.
+   The release's three keys are what the two runs must share. The release, the group's placement
+   and the previous configuration are what Verify, step 2 compares after restoration. These files
+   hold identifiers of the account: they stay on your machine and are never published.
 
-3. **The fixed settings.** The pool's `model` and `revision` are the manifest's. The engine image
-   is the digest the Dockerfile pins. Its `context_length`, `largest_output`, `kv_cache_bits`,
-   `prefix_caching`, `step_budget_tokens`, parsers, `request_profile` and `reasoning_effort` are
-   those of `config.example.toml` for the coursework pool. `cache_salt_scope` is left out, so each
-   student has their own salt.
+3. **The fixed settings.** The pool's `model` and `revision` are the manifest's. Its
+   `context_length`, `largest_output`, `kv_cache_bits`, `prefix_caching`, `step_budget_tokens`,
+   parsers, `request_profile` and `reasoning_effort` are those of `config.example.toml` for the
+   coursework pool. `cache_salt_scope` is left out, so each student has their own salt.
 
    ```sh
    jq -r '.repository, .revision' models/manifests/qwen--qwen3.8-27b-fp8.json
-   grep '^FROM' services/engine/vllm/Dockerfile
    ```
 
-   Neither run changes any of these. Only `instance_types`, `prices`, `zones` and `max_instances`
-   differ from the previous configuration (Act, step 1).
+   **The engine's identity is the deployed release's `engine_image`**, saved above: the pool's
+   image repository at the digest after the `@`. The Dockerfile's `FROM` line pins only the
+   upstream base. The pipeline builds the pool's image from it, adding the project's files and
+   the entrypoint, so the built image has a digest of its own, which is the one the release names
+   (`src/rhi/pools/release.py`). Both runs deploy `<sha>`, so both build from the same base and
+   their releases name the same digest. What an instance serves is checked against the release's
+   digest (Act, step 2), never against the `FROM` line.
+
+   Neither run changes any of these. Only `instance_types`, `prices`, `zones`, `max_instances`
+   and, when your file gives it, `allowed_instance_types` differ from the previous configuration
+   (Act, step 1).
 
 4. **The P-family On-Demand quota.** On-Demand launches of `p5.4xlarge` count against the quota
    "Running On-Demand P instances", in vCPUs. That is a different quota from the G quota the
@@ -141,9 +165,11 @@ recorded as a failure of either type.
        --filters Name=instance-type,Values=p5.4xlarge --query 'InstanceTypeOfferings[].Location' --output text
    ```
 
-   For the trial, the pool lists only the zones it already has that also appear here. When none of
-   its zones appears, the trial cannot run without a change to the network, which is out of scope:
-   the comparison is `inconclusive`, with the cause `preflight`.
+   For the trial, the pool lists only the zones it already spans that also appear here: its own
+   `zones`, or, when it gives none, the first three of the configuration's key `zones`. A pool may
+   give zones only when that key is in your file. When none of its zones appears, the trial cannot
+   run without a change to the network, which is out of scope: the comparison is `inconclusive`,
+   with the cause `preflight`.
 
 6. **A supported image.** The pool's machine image is the one its image parameter names. AWS's
    release notes for that image must list the P5 family. The image in use now:
@@ -180,40 +206,63 @@ recorded as a failure of either type.
    ([EC2 Capacity Blocks](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-capacity-blocks.html),
    read on 2026-12-13) says the following, and the owner confirms it on the day:
 
-   - a block lasts whole days, in steps of one day up to 14 days and of 7 days beyond. It ends at
-     11:30 UTC, and EC2 begins terminating its instances 30 minutes before that end, at 11:00 UTC
-     on its last day. It can start up to 8 weeks ahead;
-   - its price is charged up front, for the whole window, when it is reserved, and a block cannot
-     be cancelled;
+   - a search asks for a length in whole days, in steps of one day up to 14 days and of 7 days
+     beyond. Every block ends at 11:30 UTC, so an offer's actual length can be a little shorter or
+     longer than the one asked for;
+   - EC2 begins terminating a block's instances 30 minutes before its end, at 11:00 UTC on its
+     last day ([how Capacity Blocks work](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/capacity-blocks-how.html));
+   - a block can start up to 8 weeks ahead. Its price is charged up front, for the whole window,
+     when it is reserved, and a block cannot be cancelled;
    - `p5.4xlarge` is offered in some regions only.
 
-   **The offer check.** One instance, for the shortest window that covers the session (24 hours
-   unless the session crosses an 11:30 UTC boundary), with start times from `<earliest>` to
-   `<latest>`:
+   **The interval the block must hold.** For a session from S to E, in UTC:
+
+   - **the latest acceptable block start**, `L`, is S minus the boot to serving the trial
+     measured, minus a margin of at least 30 minutes. Until the trial has measured boot to
+     serving, use S1's budget of 13 minutes. The instance must be launched inside the block, so
+     the block must have begun by then;
+   - **the session's end with its departure**, `D`, is E plus the pool's `drain_seconds`, plus
+     the time the released instances take to leave (within about eleven minutes, section 5.1 of
+     the design), plus a margin of at least 15 minutes. By `D` the group must be empty;
+   - **the block's end** must be at least 30 minutes after `D`, since EC2's termination begins
+     30 minutes before the end. The block's end is therefore the first 11:30 UTC at or after
+     `D` plus 30 minutes. For a session ending at 10:50 UTC, with a 5-minute drain, `D` is at
+     11:21 at the earliest: past 11:00, so the block must run until 11:30 UTC on the next day.
+
+   **The length to search for**, `<hours>`, is the time from `L` to the block's end, rounded up to
+   whole days. Because every block ends at 11:30 UTC, the offers are close to the length asked
+   for, not equal to it: search again with one more day when no offer of that length covers the
+   interval.
+
+   **The search's bounds.** `--start-date-range` is the earliest start you would pay for,
+   `<earliest-start>`, and `--end-date-range` is the latest end, `<latest-end>`, the block's end
+   computed above or later. AWS returns only blocks that start at or after the first and end at
+   or before the second, so the two must be at least `<hours>` apart, or no offer can match.
+   Take `<earliest-start>` as `<latest-end>` minus `<hours>`, minus a day of slack:
 
    ```sh
    aws ec2 describe-capacity-block-offerings --instance-type p5.4xlarge --instance-count 1 \
-       --capacity-duration-hours <hours> --start-date-range <earliest> --end-date-range <latest> \
+       --capacity-duration-hours <hours> --start-date-range <earliest-start> --end-date-range <latest-end> \
        --query 'CapacityBlockOfferings[].[AvailabilityZone,StartDate,EndDate,CapacityBlockDurationHours,UpfrontFee,CurrencyCode]' \
        --output text
    ```
+
+   Then read each offer's `StartDate`, B, and `EndDate`, F, against the interval.
 
    **Allowed locations.** An offer is usable only in a zone of the coursework pool's `zones` (the
    subnets its group spans) in the endpoint's region. An offer in any other zone, or in a Local
    Zone, would need a change to the network, so it counts as no matching offer.
 
-   **Coverage.** For a session from S to E, an offer from B to F (F being the block's end) covers
-   it when all three hold:
+   **Coverage.** An offer from B to F covers the session when all three hold:
 
-   - **launch:** B is at or before S minus the boot-to-serving time the trial measured, plus a
-     margin. Until the trial has measured it, use S1's budget of 13 minutes;
+   - **launch:** B is at or before `L`, the latest acceptable block start;
    - **the session:** the session runs from S to E inside the block;
    - **the drain, before forced termination:** the **latest safe drain start** is F minus 30
-     minutes (EC2's termination start), minus the pool's `drain_seconds`, minus the time the
-     released instances take to leave (within about eleven minutes, section 5.1 of the design),
-     minus a margin. The session must end, by its own end or by `rhi_admin session stop`, no later
-     than that time. A session whose end comes later loses its instances to EC2's termination while
-     requests are still running.
+     minutes (EC2's termination start), minus the pool's `drain_seconds`, minus the eleven
+     minutes the released instances take to leave, minus the margin. E is at or before it. The
+     session must end, by its own end or by `rhi_admin session stop`, no later than that time. A
+     session whose end comes later loses its instance to EC2's termination while requests are
+     still running.
 
    **The cost of the full paid window.** The upfront fee pays for the whole window, whatever share
    of it the session uses. Compare the fee with the On-Demand rate of step 7 times the session's
@@ -256,7 +305,7 @@ name, so neither overwrites the S5 baseline `8bit-baseline-1` or the other run:
 1. **Deploy the run's single-type configuration.** In your configuration file, for the coursework
    pool only, set `instance_types` to the run's type, `prices` to that type's rate from Check,
    step 7, `max_instances = 1`, and, for the trial, `zones` to the pool's zones that offer
-   `p5.4xlarge` (Check, step 5). Change nothing else. For the trial:
+   `p5.4xlarge` (Check, step 5). For the trial:
 
    ```toml
    instance_types = ["p5.4xlarge"]
@@ -264,7 +313,33 @@ name, so neither overwrites the S5 baseline `8bit-baseline-1` or the other run:
    max_instances = 1
    ```
 
-   with the price-list rate in place of `1.0`, which is a placeholder. Write the file to SSM:
+   with the price-list rate in place of `1.0`, which is a placeholder.
+
+   **The list of allowed types, the configuration's cap on types** (section 11.3). Look for the
+   top-level key `allowed_instance_types` in your file. Left out, it is the types the pools list,
+   and nothing more is needed. Given, as in `config.example.toml`, a pool that lists a type it
+   lacks is refused, and the trial's pool would be. Add `p5.4xlarge` to the list for the trial,
+   keeping every type already there, since another pool may list them:
+
+   ```toml
+   allowed_instance_types = ["t4g.small", "g7e.2xlarge", "p5.4xlarge"]
+   ```
+
+   with your own list in place of the example's two first types. The control run needs no such
+   change. The restoration (step 5) puts back the list as the previous configuration holds it.
+   The other caps stay as they are: `max_instances = 1` is under the fleet cap of `tests/policy/`,
+   and the P quota of Check, step 4 bounds what AWS will launch. Change nothing else: not another
+   pool, and not `config.example.toml`, whose defaults stay as committed.
+
+   Check that the file loads before you write it. The loader refuses a type the list lacks, a
+   zone the key `zones` lacks, and a price that is missing:
+
+   ```sh
+   env PYTHONPATH=src:services/common uv run --locked --no-dev python -m rhi.owner_config check "$HOME/.config/rhi/config.toml"
+   ```
+
+   Write the file to SSM. Its plan must show a `changed` line for `pools/coursework`, another for
+   `allowed_instance_types` when you changed it, and `unchanged` for every other parameter:
 
    ```sh
    setup/owner-setup.sh --step configuration --config "$HOME/.config/rhi/config.toml"
@@ -297,24 +372,60 @@ name, so neither overwrites the S5 baseline `8bit-baseline-1` or the other run:
    rhi_admin session status
    ```
 
-   **Readiness, throughout the run.** Note when the session started. Then note when the group's
-   launch succeeded: the **launch wait** is the time between those two moments. **Boot to
-   serving** is the sum of the launch's stages, `rhi_lifecycle_stage_seconds` with
-   `transition="cold-launch"` (the fleet dashboard draws them). The group's instance, with its
-   type, state and health:
+   **The launch wait and boot to serving are two separate numbers.** The launch's hook holds the
+   group's launch activity open while the engine loads and warms up, so the activity's end
+   includes the boot. Do not measure the wait from it.
+
+   - **The launch wait** is the time AWS took to give the instance: from the moment the scaler
+     asked, `waiting_since` in `rhi_admin session status`, to the first status that reads
+     `starting` above zero, with `waiting` back at zero. The dashboard "Fleet and scaling" draws
+     it in its panel "Waiting for capacity: seconds waited, and the cause of the last failed
+     launch": `rhi_scaler_waiting_seconds` rises from zero and falls back when the instance is
+     launched, and its last value before the fall is the launch wait. The scaler runs once a
+     minute, so the wait is known to the minute.
+   - **Boot to serving** is the sum of the launch's stages, `rhi_lifecycle_stage_seconds` with
+     `transition="cold-launch"`, which the same dashboard draws. The stages run from the kernel's
+     start to the completed hook. The minute or so between the launch and the kernel's start is in
+     neither number: say so beside them.
+
+   **One healthy instance, of the run's type, serving the run's release, throughout each job.** A
+   snapshot before and after a job misses an instance that left service and was replaced in
+   between. Note the instance in service once the session reads one, as `<instance>`, on your
+   machine only, with its type:
 
    ```sh
-   aws autoscaling describe-scaling-activities --auto-scaling-group-name rhi-pool-coursework --max-items 5 \
-       --query 'Activities[].[StatusCode,StartTime,EndTime]' --output text
    aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names rhi-pool-coursework \
-       --query 'AutoScalingGroups[].Instances[].[InstanceType,LifecycleState,HealthStatus]' --output text
+       --query 'AutoScalingGroups[].Instances[].[InstanceId,InstanceType,LifecycleState,HealthStatus]' --output text
    ```
 
-   The run is valid only while this prints one line, with the run's type, `InService` and
-   `Healthy`, and `rhi_admin session status` counts one instance in service. The instance must
-   also serve the release of step 1, which you check through its heartbeat row (runbook
-   [machine image and engine upgrade](image-and-engine-upgrade.md), Verify, step 3). Read all
-   three before each job and after the last one.
+   It prints one line, with the run's type, `InService` and `Healthy`. An instance's type never
+   changes, so the type and the release hold over the whole run when the instance does. After each
+   job, read the three things that cover the job's whole interval, from its start to its end
+   (step 3 gives both):
+
+   - **no replacement:** the group's activities since the session's start hold one launch, that of
+     `<instance>`, and no termination. A second launch, or any termination before the session's
+     stop, is a replacement:
+
+     ```sh
+     aws autoscaling describe-scaling-activities --auto-scaling-group-name rhi-pool-coursework --max-items 20 \
+         --query 'Activities[].[StartTime,StatusCode,Description]' --output text
+     ```
+
+   - **in service at every minute:** in the panel "Instances: requested, asked of AWS, waiting for
+     capacity, starting, in service" of "Fleet and scaling", over the job's interval, in service
+     reads 1 at every point, and starting reads 0. A dip, even of one point, is a loss of service
+     during the job;
+   - **the release served:** in the dashboard "Deployments and releases", the panel "Release each
+     instance serves: image digest and model revision" shows, over the job's interval, one
+     instance only, serving the digest after the `@` of the release's `engine_image` (Check,
+     step 2) and the manifest's revision. The heartbeats table holds the same, row by row (runbook
+     [machine image and engine upgrade](image-and-engine-upgrade.md), Verify, step 3): the row of
+     `<instance>` reads `serving`, with that digest and revision, and was written within the last
+     minute.
+
+   A gap in any of the three, a missing point included, during a job makes that job's evidence
+   incomplete: the job is run again on a healthy instance, or the run counts as `incomplete`.
 
 3. **Run the jobs, one at a time, while nothing else sends to the pool.** Each is a build of its
    project on `main` at `<sha>`, given the variables its script describes. Each needs
@@ -322,8 +433,20 @@ name, so neither overwrites the S5 baseline `8bit-baseline-1` or the other run:
    `RHI_SPIKE_RUN_MINUTES`, and the pools stack's pool-state table. The S3 and S5 jobs also need
    the gateway's endpoint and the workspace's address:
 
-   1. **The engine contract** (section 4.1), `rhi-spike-engine_contract`. It passes when every
-      test of the instance reads `pass`.
+   1. **The engine contract** (section 4.1), `rhi-spike-engine_contract`. Its log holds one JSON
+      line a record (`spikes/engine_contract.py`). The contract passes when the build succeeded,
+      no line has the kind `job_failed`, and one `instance_check` line, for the run's one
+      instance, has the `status` `Success` and each of its four `tests`, `test_inference`,
+      `test_health`, `test_metrics` and `test_bearer_secret`, reading `passed`. The rest is
+      classified so:
+
+      - **a measured contract failure:** an `instance_check` reports a test `failed` or `error`,
+        with its reason's three words. Record the test and its reason's words;
+      - **incomplete evidence, not a failure:** a `job_failed` line (the session refused the run,
+        `IncompleteListing`, `RunElapsed`, `RunOutlastsBuild`, `AmbiguousSend` or another error's
+        type), no `instance_check` line, a status other than `Success` with no test `failed` or
+        `error`, a test `null`, `skipped` or `missing`, or a build that was stopped. Run the job
+        again in the same session, or count the run as `incomplete`.
    2. **Both S3 exercises**, `rhi-spike-s3_harness_task` and then `rhi-spike-s3_second_session`.
       Section 12's pass condition for S3, applied to this build: Claude Code, Codex, OpenCode, Pi
       and the SDK script each complete the task, or the owner waives one in writing (name the
@@ -341,7 +464,14 @@ name, so neither overwrites the S5 baseline `8bit-baseline-1` or the other run:
        --environment-variables-override '[{"name": "RHI_S5_LEVER", "value": "p5-trial"}, {"name": "RHI_S5_BUILD", "value": "8bit"}, {"name": "RHI_S5_STREAMS", "value": "1,4,8,16"}]'
    ```
 
-   with every other variable of the job added to the list. Then stop the session:
+   with every other variable of the job added to the list. Note each build's ID as `<build>`. Its
+   start and end bound the job's interval, which step 2 reads after the job:
+
+   ```sh
+   aws codebuild batch-get-builds --ids <build> --query 'builds[].[startTime,endTime,buildStatus]' --output text
+   ```
+
+   Once the last job has ended and step 2 has read it, stop the session:
 
    ```sh
    rhi_admin session stop --pool coursework
@@ -356,16 +486,20 @@ name, so neither overwrites the S5 baseline `8bit-baseline-1` or the other run:
    - no instance is in service after the launch wait you set aside, 45 minutes by default. This is
      missing capacity, and the comparison is `inconclusive`;
    - the group's instance is of another type, serves another release, or is not one healthy
-     instance in service. That run's evidence counts as incomplete;
+     instance in service at some point of a job, or was replaced (step 2). That run's evidence
+     counts as incomplete;
    - a pipeline execution fails, a merge reaches `main` before the second run is recorded, or the
      release's keys differ from Check, step 2. The settings differ;
-   - the engine contract fails on the trial's type. That is a measured failure for that type, and
-     the S3 and S5 jobs need not run;
+   - the engine contract reports a test `failed` or `error` on the trial's type (step 3). That is
+     a measured failure for that type, and the S3 and S5 jobs need not run. A contract job that
+     ended without its four outcomes is not this: it is run again;
    - the paid instance-hours you set yourself for the trial are spent.
 
 5. **Restore the previous coursework configuration and its release,** after the second run or
    after a stop, whichever comes first. Copy the saved previous configuration (Check, step 2) back
-   in place of your configuration file, write it to SSM, and start an execution:
+   in place of your configuration file. It puts back the pool's types, prices, zones and
+   `max_instances`, and `allowed_instance_types` as it was, given or left out. Write it to SSM, and
+   start an execution:
 
    ```sh
    setup/owner-setup.sh --step configuration --config "$HOME/.config/rhi/config.toml"
@@ -386,8 +520,11 @@ name, so neither overwrites the S5 baseline `8bit-baseline-1` or the other run:
        uv run --locked python spikes/s5_capacity.py record --commit <sha> --instance-type p5.4xlarge --run 8bit-p5-trial-1
    ```
 
-   A run whose posting lacks a part is written pending. Write it again once every part is listed,
-   and never by hand.
+   Give `--instance-type` and `--run` on every writing, the first included. The recorder labels
+   what it writes with the type it is given and catches a wrong type only against rows it already
+   holds, so a first writing without `--run` would label both runs with one type. A run whose
+   posting lacks a part is written pending. Write it again once every part is listed, and never by
+   hand.
 
 ## Verify
 
@@ -406,31 +543,62 @@ name, so neither overwrites the S5 baseline `8bit-baseline-1` or the other run:
    [a session booked, changed and stopped](sessions.md), Verify, step 3). A group that still lists
    an instance after twenty minutes is the runbook [a scaler that does not run](scaler-not-running.md).
 
-2. **The restored settings and release, once CodePipeline has succeeded.** Every action of the
-   restoring `<execution>` must read `Succeeded` at its latest attempt (runbook
-   [machine image and engine upgrade](image-and-engine-upgrade.md), Verify, step 1). The commit's
-   statuses must show that deployment and its verification:
+2. **The restored settings and release, once CodePipeline has succeeded.** Five checks, each
+   recorded by name as `restored`, `differs` or `unverified`:
 
-   ```sh
-   gh api "repos/OWNER/REPOSITORY/commits/<sha>/statuses" --jq '.[] | select(.context | test("^(deploy|verify)/")) | [.context, .state] | @tsv'
-   ```
+   1. **The pipeline.** Every action of the restoring `<execution>` reads `Succeeded` at its
+      latest attempt (runbook [machine image and engine upgrade](image-and-engine-upgrade.md),
+      Verify, step 1). The commit's newest `deploy/<stage>` and `verify/<stage>` statuses read
+      `success`, but they may be another execution's, and a `success` of `verify/<stage>` is also
+      what a Verify that ran no GPU test posts. They are read, and decide nothing on their own:
 
-   The newest `deploy/<stage>` and `verify/<stage>` of `<sha>` must read `success`. They may be
-   another execution's, so step 1 of that runbook decides. Then compare the group's types and the
-   pool's release with what Check, step 2 saved:
+      ```sh
+      gh api "repos/OWNER/REPOSITORY/commits/<sha>/statuses" --jq '.[] | select(.context | test("^(deploy|verify)/")) | [.context, .state, .description] | @tsv'
+      ```
 
-   ```sh
-   aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names rhi-pool-coursework \
-       --query 'AutoScalingGroups[].[MaxSize,MixedInstancesPolicy.LaunchTemplate.Overrides[].InstanceType]' --output text
-   aws ssm get-parameter --name <release-parameter> --query Parameter.Value --output text \
-       | jq -S '{engine_image, model_revision, engine_flags}'
-   ```
+   2. **The whole configuration.** SSM holds the previous configuration, every key of it: the
+      pool's types, prices, zones and `max_instances`, and `allowed_instance_types`. The plan of
+      the saved file prints `unchanged` on every line. A `changed` or `kept` line is a setting the
+      restoration missed:
 
-   The group lists the previous configuration's types and `max_instances`. The release's three
-   keys equal those saved. `rhi_admin session status` and `rhi_admin pool status` read as in Check,
-   step 1. Both of these checks need the deployed environment (needs aws:deployed-environment).
-   **Any of them you could not run is recorded as `unverified`**, by name, wherever the trial is
-   reported, never as restored.
+      ```sh
+      env PYTHONPATH=src:services/common uv run --locked --no-dev python -m rhi.owner_config plan "$HOME/.config/rhi/previous.toml"
+      ```
+
+   3. **The deployed group, its placement included.** The group's maximum, its types, its zones
+      and its subnets equal what Check, step 2 saved. The command prints nothing when they do:
+
+      ```sh
+      aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names rhi-pool-coursework --output json \
+          --query 'AutoScalingGroups[0].{max: MaxSize, zones: AvailabilityZones, subnets: VPCZoneIdentifier, types: MixedInstancesPolicy.LaunchTemplate.Overrides[].InstanceType}' \
+          | jq -S '.zones |= sort | .subnets |= (split(",") | sort)' | diff "$HOME/.config/rhi/previous-group.json" -
+      ```
+
+   4. **The release parameter.** Its three keys equal those saved:
+
+      ```sh
+      aws ssm get-parameter --name <release-parameter> --query Parameter.Value --output text \
+          | jq -S '{engine_image, model_revision, engine_flags}' | diff "$HOME/.config/rhi/previous-release.json" -
+      ```
+
+   5. **The release served on the restored type: live verification.** A parameter that holds the
+      release does not show that an instance of the restored type serves it. Read the log of the
+      restoring execution's Verify, at its latest attempt, as runbook
+      [machine image and engine upgrade](image-and-engine-upgrade.md), Verify, step 2 does. A
+      restoration changes no key of the release, so its Verify normally reads
+      `gpu-verification: the smoke tests run on no GPU pool` and books no GPU instance, and the
+      commit's status then reads `success` all the same. Any Verify end other than a summary of
+      the run on the coursework pool with tests `passed` leaves this check `unverified`. It
+      becomes `restored` at the pool's next session, when the heartbeat row of its first
+      instance, of the restored type, reads `serving` with the saved digest and revision (that
+      runbook's Verify, step 3). Until then the trial's report says the restored release is
+      deployed and not verified live.
+
+   `rhi_admin session status` and `rhi_admin pool status` read as in Check, step 1. Every check
+   of this step needs the deployed environment (needs aws:deployed-environment). **Any of them you
+   could not run, or whose live part did not run, is recorded as `unverified`**, by name, wherever
+   the trial is reported, never as restored, even when the pipeline and the configuration checks
+   succeeded.
 
 3. **The evidence of each run is recorded side by side.** For each type, and for each shape: the
    launch wait, boot to serving, the cache capacity the engine reported, the first turns' and the
@@ -444,13 +612,14 @@ name, so neither overwrites the S5 baseline `8bit-baseline-1` or the other run:
 4. **A verdict for each workload, hands-on and several agents,** for the FP8 build on
    `p5.4xlarge`:
 
-   - `qualified`: the contract passes, S3's criteria are met, and the trial's S5 run at the class
-     size meets the configured floors for that shape;
-   - `not-qualified`: the comparison is complete with the same settings, and the trial misses the
-     contract, an S3 criterion or a configured floor for that shape. A measured miss is a valid
-     negative result;
+   - `qualified`: the contract passed (Act, step 3), S3's criteria are met, and the trial's S5 run
+     at the class size meets the configured floors for that shape;
+   - `not-qualified`: the comparison is complete with the same settings, and the trial has a
+     measured contract failure (a test `failed` or `error`), misses an S3 criterion or misses a
+     configured floor for that shape. A measured miss is a valid negative result;
    - `inconclusive`: capacity was missing, evidence is incomplete (a pending S5 run, a job not
-     run, a harness without a result or a waiver), or the settings differed. This is kept separate
+     run, a contract job without its four outcomes, a harness without a result or a waiver, a loss
+     of service or a replacement during a job), or the settings differed. This is kept separate
      from a measured miss.
 
    Beside the configured verdict, report the design's separate objective for several agents, a
