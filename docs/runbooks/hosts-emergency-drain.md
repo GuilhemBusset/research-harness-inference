@@ -180,4 +180,4 @@ default) after the row was marked `ending`. The runbook
 [the sweeper is not running](sweeper-not-running.md), Verify, sees the rows and the counts agree,
 and reopens launches as they were.
 
-Walked through on the deployed system: not yet.
+Walked through on the deployed system: 2026-12-13, during an induced outage of the sweeper's schedule, with one test host running past its end: Check, Act 1 (whose run of the sweeper completed, since only the schedule was off), Act 2 with credentials of the account, not the sweeper's (the instance answered `shutting-down`), Act 3, and Verify 1 and 2; the rows it leaves were deleted by the sweeper's own runs once its schedule was enabled again.

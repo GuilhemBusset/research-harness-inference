@@ -265,4 +265,4 @@ the reporter for the time in the answer of Act, step 4.
    to another workload of the VPC, or to a host launched since: start again from Check with the
    new time.
 
-Walked through on the deployed system: not yet.
+Walked through on the deployed system: 2026-12-13, Check 1 to 3 on a made-up report against the account's address at a time when a test host ran, whose alias the hosts API's launch lines named; Check 4 and Act were not walked, the report being made up.

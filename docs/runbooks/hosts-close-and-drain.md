@@ -162,4 +162,4 @@ Within about two minutes of Act. A host still listed after that sends you to the
    it comes back. Opening launches to the class is the instructor's decision, once phase H2 is done
    (section 8.5), and is not a step of this runbook.
 
-Walked through on the deployed system: not yet.
+Walked through on the deployed system: 2026-12-13, with launches open to the canary and one test host that a spikes' student launched: Check, Act and Verify 1 to 4; the host left the rows within about two minutes and EC2 listed none.
