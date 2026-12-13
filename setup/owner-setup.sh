@@ -43,6 +43,8 @@ usage: setup/owner-setup.sh [--dry-run] [--step <name>] [options]
   --dry-run            print every step and every command; call neither AWS nor GitHub
   --step <name>        run one step on its own: ${steps[*]}
   --max-instances <n>  quotas: the coursework pool's max_instances (asked for when not given)
+  --coursework-type <type>  quotas: the largest type the coursework pool lists, one of
+                       g7e.2xlarge (the default), g7e.4xlarge, g7e.8xlarge
   --upgrade-pool       quotas: the upgrade pool is wanted (96 more G-family vCPUs)
   --xl-pool            quotas: the xl pool is wanted (a P-family quota)
   --config <file>      configuration, values: the owner's file, kept outside the working tree
@@ -59,6 +61,7 @@ die() {
 dry_run=0
 only=""
 max_instances=""
+coursework_type=""
 upgrade_pool=""
 xl_pool=""
 config_file=""
@@ -69,11 +72,12 @@ while [ "$#" -gt 0 ]; do
     --dry-run) dry_run=1 ;;
     --upgrade-pool) upgrade_pool=1 ;;
     --xl-pool) xl_pool=1 ;;
-    --step | --max-instances | --config | --reporter-key | --factory-key)
+    --step | --max-instances | --coursework-type | --config | --reporter-key | --factory-key)
       [ "$#" -ge 2 ] || { usage >&2; exit 2; }
       case "$1" in
         --step) only="$2" ;;
         --max-instances) max_instances="$2" ;;
+        --coursework-type) coursework_type="$2" ;;
         --config) config_file="$2" ;;
         --reporter-key) reporter_key="$2" ;;
         --factory-key) factory_key="$2" ;;
@@ -89,6 +93,12 @@ if [ -n "$only" ] && [[ " ${steps[*]} " != *" $only "* ]]; then
   usage >&2
   exit 2
 fi
+# The coursework sizes with one GPU, and their vCPUs. The pool may list a choice of them in order
+# (docs/runbooks/capacity-failure.md): the quotas step sizes the request for the largest it lists.
+declare -A coursework_vcpus=([g7e.2xlarge]=8 [g7e.4xlarge]=16 [g7e.8xlarge]=32)
+coursework_type="${coursework_type:-g7e.2xlarge}"
+[ -n "${coursework_vcpus[$coursework_type]:-}" ] ||
+  die "--coursework-type must be g7e.2xlarge, g7e.4xlarge or g7e.8xlarge: the largest type the coursework pool lists."
 
 # --- The region the AWS CLI and the AWS SDK read ---------------------------------------------
 
@@ -230,6 +240,7 @@ A new account may run no GPU instance: its vCPU quotas for the G and the P famil
 nobody documents how long a request takes, so this is the first step (system design, sections 5.4
 and 14). A quota belongs to one region: the requests below go to the region of your credentials.
 EOF
+  local type="$coursework_type" vcpus="${coursework_vcpus[$coursework_type]}"
   local instances="$max_instances" answer=""
   if [ -z "$instances" ]; then
     instances=2
@@ -247,12 +258,12 @@ EOF
     [ -n "$xl_pool" ] || ! confirm "Is the optional xl pool wanted?" || xl_pool=1
   fi
 
-  # One coursework instance (g7e.2xlarge) has 8 vCPUs, and the quota leaves room for one instance
-  # more than max_instances: a draining instance and a cold launch can overlap. One upgrade
-  # instance (g7e.24xlarge) has 96.
-  local g_family=$((8 * (instances + 1)))
+  # The quota leaves room for one coursework instance more than max_instances, each of the largest
+  # type the pool lists: a draining instance and a cold launch can overlap. One upgrade instance
+  # (g7e.24xlarge) has 96.
+  local g_family=$((vcpus * (instances + 1)))
   say ""
-  say "The G-family request: 8 vCPUs x ($instances instances + 1) = $g_family vCPUs"
+  say "The G-family request: $vcpus vCPUs of one $type x ($instances instances + 1) = $g_family vCPUs"
   if [ -n "$upgrade_pool" ]; then
     g_family=$((g_family + 96))
     say "  and 96 vCPUs for the upgrade pool: $g_family vCPUs"

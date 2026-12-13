@@ -147,11 +147,13 @@ A session is active and has fewer instances in service than it asks for:
      launches the quota refused then pass.
    - **For the next class:** request the increase, which can take days. The quota must cover one
      instance more than each pool's `max_instances` (section 5.4). The runbook
-     [a session booked, changed and stopped](sessions.md), Check, step 1, computes it; for a
-     coursework pool of `g7e.2xlarge` alone, with the pool's `max_instances` as `N`:
+     [a session booked, changed and stopped](sessions.md), Check, step 1, computes it, with what
+     else runs under the same quota; for a coursework pool of `g7e.2xlarge` alone, with the pool's
+     `max_instances` as `N`, and for one whose list of sizes ends at `g7e.4xlarge` (step 7):
 
      ```sh
      setup/owner-setup.sh --step quotas --max-instances N
+     setup/owner-setup.sh --step quotas --max-instances N --coursework-type g7e.4xlarge
      ```
 
    Meanwhile the class runs on what the quota allows (step 5).
@@ -260,6 +262,121 @@ A session is active and has fewer instances in service than it asks for:
      Check that execution, by its ID, as the runbook
      [a session booked, changed and stopped](sessions.md) says in its Check, step 2. More zones and
      more types make a wait rarer and shorter. They do not remove it.
+
+   - **A worked example: a choice of single-GPU sizes for the coursework pool.** `g7e.2xlarge`,
+     `g7e.4xlarge` and `g7e.8xlarge` each have one GPU of 96 GiB, the same model and engine
+     settings serve on each, and each counts as one instance of the pool: the session's
+     `instances`, the pool's `max_instances` and the fleet cap count instances, never sizes. They
+     have 8, 16 and 32 vCPUs. Listing the larger sizes after `g7e.2xlarge` gives EC2 more
+     capacity to place an instance from; it costs more an hour when a larger size is the one
+     launched, and it guarantees no capacity. Nothing here changes by itself: you opt in between
+     sessions, in your configuration file, and roll back the same way. It reserves no capacity
+     and raises no quota.
+
+     1. **The zones that offer each size.** An offering says that a type exists in a zone, not
+        that it has free capacity. Each command prints the zones of one type, sorted, on one line:
+
+        ```sh
+        for type in g7e.2xlarge g7e.4xlarge g7e.8xlarge; do
+          printf '%s: ' "$type"
+          aws ec2 describe-instance-type-offerings --location-type availability-zone \
+            --filters Name=instance-type,Values="$type" --query 'InstanceTypeOfferings[].Location' \
+            --output text | tr '\t' '\n' | sort | paste -sd ' '
+        done
+        ```
+
+        The AWS CLI follows every page of the answer. Compare three sets: the zones of
+        `g7e.2xlarge` alone, the zones common to `g7e.2xlarge` and `g7e.4xlarge`, and those common
+        to all three. A pool's zones must offer every type it lists: the owner's tool refuses,
+        before it writes anything to SSM, a pool zone that lacks any of them, the last fallback
+        included. So a size that leaves out a zone the first size has costs the pool that zone.
+        Choose the list whose common set keeps the zones you want: here, with placeholder zones,
+        `example-zone-a`, `example-zone-b` and `example-zone-d` offer all three, and
+        `example-zone-c` lacks `g7e.8xlarge`. If the common set of all three is smaller than that
+        of the first two, list the first two only; `g7e.8xlarge` is optional.
+
+     2. **The VPC's zones, appended only.** The key `zones` names the VPC's zones in the order of
+        its subnets. A common zone it does not list yet is added at its end; no zone is ever moved
+        or removed, since each subnet is named after its zone's position and a moved one would
+        replace subnets of the deployed VPC. In this example `example-zone-d` is already the
+        fourth, so the key is unchanged:
+
+        ```toml
+        zones = ["example-zone-a", "example-zone-b", "example-zone-c", "example-zone-d"]
+        ```
+
+     3. **The allow-list, the ordered types and a price for each.** `allowed_instance_types` is
+        the hard cap on what any pool may list: add the two sizes to it. The pool lists its types
+        in the order Auto Scaling tries them, `g7e.2xlarge` first, with no weights and On-Demand
+        only, and prices each one: the cost of a session is counted at the price of the type
+        each instance actually runs as. Write each price in dollars an hour as AWS's On-Demand
+        price list gives it for the region and for Linux; the `<…>` prices below are
+        placeholders, not values to copy. The pool's `zones` is the common set of step 1. The
+        model, its revision and every serving setting stay as they are.
+
+        ```toml
+        allowed_instance_types = ["t4g.small", "g7e.2xlarge", "g7e.4xlarge", "g7e.8xlarge"]
+
+        [pools.coursework]
+        instance_types = ["g7e.2xlarge", "g7e.4xlarge", "g7e.8xlarge"]
+        prices = { "g7e.2xlarge" = 3.36, "g7e.4xlarge" = <price of g7e.4xlarge>, "g7e.8xlarge" = <price of g7e.8xlarge> }
+        zones = ["example-zone-a", "example-zone-b", "example-zone-d"]
+        ```
+
+        Without `g7e.8xlarge`, the list stops at `g7e.4xlarge`, and neither the allow-list nor the
+        prices name it.
+
+     4. **The quota, for the largest size listed.** The G and VT quota must cover
+        (`max_instances` + 1) times the vCPUs of the largest listed size, whichever the group
+        launches, plus everything else that runs under it (Act, step 2). With the list ending at
+        `g7e.8xlarge` and `max_instances` as `N`:
+
+        ```sh
+        setup/owner-setup.sh --step quotas --max-instances N --coursework-type g7e.8xlarge
+        ```
+
+        Read the applied quota and the spare headroom as the runbook
+        [a session booked, changed and stopped](sessions.md), Check, step 1, says, before you
+        book. A request that is still open does not count.
+
+     5. **Deploy, between sessions.** Validate the file and write it to SSM: the configuration
+        step runs the zone check of step 1 and writes nothing if a pool zone lacks a listed type.
+
+        ```sh
+        setup/owner-setup.sh --step configuration --config "$HOME/.config/rhi/config.toml"
+        ```
+
+        Then, with no session active, start an execution of the pipeline and check it by its ID,
+        as above. The pool's group then lists the three types in order, on the subnets of the
+        pool's zones; the scaler alone still sets how many instances it asks for.
+
+     6. **Rehearse each size alone before a class relies on it.** Spike S5 refuses a run whose
+        instances are of more than one type, so each size is proven in a configuration that lists
+        it alone, in its own short booking: list one size, deploy, book one instance, and see the
+        instance serve as that type, with the release the pool serves, and the spike job
+        `engine_contract` pass in the same session (system design, section 12). Then stop the
+        session and read the pool back to zero. Next, book the ordered list and record, for
+        each booking: the `requested` total and the causes that `rhi_admin session status` shows
+        while it waits, the healthy instances by type, from the serving metrics of the
+        workspace or from the group, `<group>` as Act, step 4, prints it, how long each took to enter
+        service, and that `in_service` returns to zero after the stop. A size that AWS had no
+        capacity for during the rehearsal stays unverified: say so where you record the result,
+        and do not count on it.
+
+        ```sh
+        rhi_admin session status
+        aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names <group> \
+            --query 'AutoScalingGroups[].Instances[].[InstanceType,LifecycleState,HealthStatus]' --output text
+        rhi_admin session stop --pool coursework
+        ```
+
+     7. **Roll back** the same way, between sessions: restore the pool's previous
+        `instance_types`, `prices` and `zones` and the previous `allowed_instance_types`, here
+        `instance_types = ["g7e.2xlarge"]`, `prices = { "g7e.2xlarge" = 3.36 }`, the pool's zones
+        as they were and `allowed_instance_types = ["t4g.small", "g7e.2xlarge"]`, then write the
+        file to SSM and start an execution of the pipeline, as in step 5. Keep every zone that
+        step 2 appended to the key `zones`: removing it would replace the VPC's subnets. The
+        quota may stay as it is.
 
 ## Verify
 

@@ -66,9 +66,9 @@ sign-in needs. When the SDK cannot make a client, the step says so by the name o
 
 ## 1. Request the GPU quotas
 
-**Needs.** The coursework pool's `max_instances`, whether the upgrade pool is wanted, and whether
-the optional xl pool is. The quota is per region, so the credentials name the region the endpoint
-lives in.
+**Needs.** The coursework pool's `max_instances`, the largest instance type it lists, whether the
+upgrade pool is wanted, and whether the optional xl pool is. The quota is per region, so the
+credentials name the region the endpoint lives in.
 
 **Command.**
 
@@ -76,10 +76,20 @@ lives in.
 setup/owner-setup.sh --step quotas --max-instances 2          # add --upgrade-pool, --xl-pool
 ```
 
-The G-family request is 8 vCPUs for each coursework instance, for one instance more than
-`max_instances`: a draining instance and a cold launch can overlap (system design, section 5.4).
-The upgrade pool adds 96 vCPUs. So `max_instances = 2` asks for 24 vCPUs, and 120 with the
-upgrade pool. A P-family quota, 192 vCPUs for one xl instance, is requested only with `--xl-pool`.
+The G-family request is the vCPUs of one coursework instance of the largest type the pool lists,
+for one instance more than `max_instances`: a draining instance and a cold launch can overlap
+(system design, section 5.4), and a fallback type may be the one launched. The example's pool lists
+`g7e.2xlarge` alone, 8 vCPUs, the default. A pool that lists a choice of single-GPU sizes (the
+runbook [a session short of capacity](capacity-failure.md), Act, step 7) names its largest with
+`--coursework-type`: `g7e.4xlarge` has 16 vCPUs and `g7e.8xlarge` 32, and the script refuses any
+other type before it asks anything. The upgrade pool adds 96 vCPUs. So `max_instances = 2` asks for
+24 vCPUs, and 120 with the upgrade pool; `max_instances = 12` asks for 104, 208 with
+`g7e.4xlarge`, 304 with `g7e.4xlarge` and the upgrade pool, and 416 with `g7e.8xlarge`. A P-family
+quota, 192 vCPUs for one xl instance, is requested only with `--xl-pool`.
+
+```sh
+setup/owner-setup.sh --step quotas --max-instances 12 --coursework-type g7e.4xlarge --upgrade-pool
+```
 The step looks up each quota's code by its name, then asks before it sends the request:
 
 ```sh
@@ -100,6 +110,19 @@ aws service-quotas list-requested-service-quota-change-history-by-quota --servic
   --quota-code <quota code> --query 'RequestedQuotas[].[Status,DesiredValue]' --output text
 aws service-quotas get-service-quota --service-code ec2 --quota-code <quota code> --query Quota.Value
 ```
+
+The second command prints the **applied** quota, the value launches are held to; a request that is
+open or was refused leaves it as it was. Done when it is at least the figure the step printed.
+
+The figure is these pools' need, and the G and VT quota is not theirs alone: every G-family and
+VT-family On-Demand instance of the account in the region counts against it, a rehearsal, another
+project's instance, or a pool already in service. Before a booking, and whenever the coursework
+pool's list of types changes, check the spare headroom: the applied quota less what runs under it
+now, as the account's usage metric counts it (the runbook
+[a session booked, changed and stopped](sessions.md), Check, step 1, gives the command, with the
+metric's class `G/OnDemand`). The headroom must cover the booking's pools, at their largest listed
+type, and every other G or VT instance planned for the same hours. If it does not, request the
+applied quota you need, the pools' needs plus that other use, rather than the step's figure.
 
 **Decision.** 5, class size: it sets `max_instances`, and with it the quota. The defaults of
 section 4.2, 2 instances, fit a class of twenty working hands-on. 3, for the upgrade pool. 9, for
