@@ -155,9 +155,9 @@ A key that only expired at the course end is not a leak: there is nothing to rev
 
    What the key did since the leak is in the hosts API's log, `/rhi/hosts/api` (in
    `src/rhi/hosts/api.py`): one line for each launch (`"act": "launch"`), each change of end
-   (`"act": "set"`) and each removal (`"act": "rm"`). Each line holds the alias, the host's name,
-   the size, the instance's ID, the private address and the time, in seconds since the epoch
-   (agent hosts design, section 6.6); a `set` or `rm` line holds the instance's ID and the private
+   (`"act": "set"`), each removal (`"act": "rm"`) and each connection (`"act": "connect"`). Each
+   line holds the alias, the host's name, the size, the instance's ID, the private address and the
+   time, in seconds since the epoch (agent hosts design, section 6.6); a `set` or `rm` line holds the instance's ID and the private
    address only once the host has them, and has neither for a host still `launching` without an
    instance. A `set` line says that the end changed, and when: it does not hold the new end, so it
    does not say whether the end was moved later or earlier; `rhi_admin host ls` shows the minutes
@@ -167,12 +167,22 @@ A key that only expired at the course end is not a leak: there is nothing to rev
 
    ```sh
    aws logs tail /rhi/hosts/api --since <since> \
-       --filter-pattern '{ ($.alias = "<alias>") && (($.act = "launch") || ($.act = "set") || ($.act = "rm")) }'
+       --filter-pattern '{ ($.alias = "<alias>") && (($.act = "launch") || ($.act = "set") || ($.act = "rm") || ($.act = "connect")) }'
    ```
 
-   Launches the student did not make, changes of end they did not make, or removals they did not
-   ask for are signs of the key's use, never proof of who sent them: the API knows the key, not the
-   person. The lines name the student and their hosts' addresses: read them in your terminal, and
+   A `connect` line says that, at that time, for whoever presented the student's key, the hosts
+   API pushed the caller's SSH key to that host and started a session to it: a key push and a
+   session start. The API writes the line before it signs the session's address and answers
+   (`services/hosts/rhi_hosts/api.py`), so the line alone proves neither that the caller received
+   the session nor that a login followed, and nothing records what was typed or run (section
+   6.6). A connection is opened by the key alone, with no confirmation before it (decision 18,
+   answered by the owner on 2026-12-10: the key alone): so a `connect` line at an hour the student
+   did not connect means that someone else may have had a shell on that host, where whatever the
+   student had signed in to was within reach (Act, step 3).
+
+   Launches the student did not make, changes of end they did not make, removals they did not ask
+   for, or connections they did not open are signs of the key's use, never proof of who sent them:
+   the API knows the key, not the person. The lines name the student and their hosts' addresses: read them in your terminal, and
    paste them nowhere, the student's message included. The log group keeps each line for 90 days
    (section 6.6): older acts are no longer in it.
 
@@ -263,6 +273,24 @@ A key that only expired at the course end is not a leak: there is nothing to rev
      rhi revoke --all
      ```
 
+3. **Then the student revokes what was signed in on those hosts, a GitHub token or a model
+   subscription's session, at its issuer: whoever held the key could open a shell where those
+   were** (agent hosts design, sections 6.4 and 9). Tell the student so in the message of step 2,
+   whatever Check, step 3, showed: no `connect` line of a stranger is not proof that none came,
+   since the API knows the key and not the person, and a token read on a host outlives the host
+   that the revocation ended.
+
+   - **GitHub:** the student deletes, in their GitHub account's settings, each token they used on
+     those hosts (a fine-grained token, as the student guide recommends, or any other), and revokes,
+     under their authorized applications, each tool they signed in with a device flow there. A new
+     host gets a new token.
+   - **A model subscription:** the student signs out, at the provider's own account page, every
+     session they signed in to from those hosts, or every session when they cannot tell which.
+
+   None of these is in the course's account: the platform brokers no GitHub or model credential
+   (decision 4), so only the student can revoke them. Ask the student to confirm, in the private
+   channel, that it is done.
+
 ## Verify
 
 1. **The keys are revoked, and the replacement key is not.** This check writes nothing, so it
@@ -309,4 +337,4 @@ A key that only expired at the course end is not a leak: there is nothing to rev
 4. **The student is back.** The student confirms that `rhi login` succeeded on each of their
    installations and that their harness works during the next session.
 
-Walked through on the deployed system: 2026-11-27, with a test roster entry and keys the admin CLI issued to it, in place of a student's login; Check 2's dashboard and Verify 4 were not walked; the hosts' steps (Check 3, Act 1's end of the hosts, Verify 1's host keys and Verify 2), on a test roster entry with a test host: not yet.
+Walked through on the deployed system: 2026-11-27, with a test roster entry and keys the admin CLI issued to it, in place of a student's login; Check 2's dashboard and Verify 4 were not walked; the hosts' steps (Check 3, Act 1's end of the hosts, Verify 1's host keys and Verify 2), on a test roster entry with a test host: not yet; Check 3's connection lines and Act 3, the revocation upstream, with a host launched with launches open to the canary: not yet.
