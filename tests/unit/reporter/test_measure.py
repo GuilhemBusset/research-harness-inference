@@ -7,12 +7,13 @@ and names of a fixed shape, and numbers. No number here is a measurement.
 from __future__ import annotations
 
 import dataclasses
+import json
 from enum import StrEnum
 from typing import Any
 
 import pytest
 
-from rhi_reporter.measure import IDS, Run, Verdict, context_parts, decode, encode
+from rhi_reporter.measure import IDS, Run, Verdict, context_parts, decode, encode, measurement_event, read_event
 from rhi_reporter.status import DESCRIPTION_LIMIT, CommitStatus, State
 
 SHA = "1a2b3c4d" * 5
@@ -101,10 +102,20 @@ def test_two_runs_of_one_measurement_have_contexts_that_differ() -> None:
     runs = decode([*by_build["8bit"], *by_build["4bit"]])
     assert [(run.label, run.numbers) for run in runs] == [("8bit", MATRIX), ("4bit", MATRIX)]
     # Every id of the list gives a context that reads back.
-    assert len(IDS) == 13
+    assert len(IDS) == 14
     assert [
         context_parts(encode(each, "warm", Verdict.PASS, {}, names=(), commit=SHA)[0].context)[0] for each in IDS
     ] == list(IDS)
+
+
+def test_an_event_of_s17_is_accepted() -> None:
+    # One round of the launch race, under its own label, with more numbers than one description holds.
+    names = [f"refused_cause_{n}" for n in range(30)]
+    numbers = dict.fromkeys(names, 0)
+    entry = measurement_event("S17", "s17-class-cap", Verdict.PASS, numbers, names=names, commit=SHA, bus="bus")
+    statuses = read_event({"detail": json.loads(entry["Detail"])})
+    assert {context_parts(status.context)[:2] for status in statuses} == {("S17", "s17-class-cap")}
+    assert decode(statuses) == [Run("S17", "s17-class-cap", Verdict.PASS, numbers)]
 
 
 def test_refuses_what_is_not_of_the_fixed_shapes() -> None:
