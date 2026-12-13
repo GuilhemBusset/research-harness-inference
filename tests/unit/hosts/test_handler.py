@@ -4,9 +4,13 @@ moto creates and the doubles of tests/unit/hosts/conftest.py, and no AWS credent
 from __future__ import annotations
 
 import json
+import os
+from collections.abc import Iterator, Mapping
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from botocore.credentials import ReadOnlyCredentials
 
 from rhi_common.host_settings import HostSettings, parse_host_settings
 from rhi_hosts import handler
@@ -16,9 +20,10 @@ SETTINGS_TABLE = {"retry_after_busy_seconds": 17, "student_launches_per_minute":
 
 
 @pytest.fixture
-def environment(world: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
-    handler._dynamodb.cache_clear()
-    handler._client.cache_clear()
+def environment(world: Any, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+    caches = (handler._dynamodb, handler._client, handler._runtime, handler._sessions)
+    for cache in caches:
+        cache.cache_clear()
     values = {
         "RHI_HOSTS_TABLE": world.hosts.name,
         "RHI_KEYS_TABLE": world.keys.name,
@@ -33,8 +38,8 @@ def environment(world: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
     for name, value in values.items():
         monkeypatch.setenv(name, value)
     yield world
-    handler._dynamodb.cache_clear()
-    handler._client.cache_clear()
+    for cache in caches:
+        cache.cache_clear()
 
 
 def test_the_settings_reach_the_routes(environment: Any) -> None:
@@ -55,6 +60,54 @@ def test_the_settings_reach_the_routes(environment: Any) -> None:
     assert (second["statusCode"], second["headers"]["Retry-After"]) == (503, "17")
     # The entry point answers a request with no key without any call.
     assert handler.handler(world.event("GET", "/hosts/web"), None)["statusCode"] == 401
+
+
+class Recording:
+    """The environment, each variable read recorded."""
+
+    def __init__(self, values: Mapping[str, str]) -> None:
+        self.values, self.read = dict(values), set[str]()
+
+    def __getitem__(self, name: str) -> str:
+        self.read.add(name)
+        return self.values[name]
+
+    def get(self, name: str, default: str | None = None) -> str | None:
+        self.read.add(name)
+        return self.values.get(name, default)
+
+
+def test_the_connect_clients_come_from_the_runtime(environment: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    variables = Recording(os.environ)
+    monkeypatch.setattr(handler, "os", SimpleNamespace(environ=variables))
+    api = from_environment(clock=environment.clock)
+    # The handler reads the variables it read before the route, and no other.
+    assert variables.read == {
+        "RHI_HOSTS_TABLE",
+        "RHI_KEYS_TABLE",
+        "RHI_COURSE_END",
+        "RHI_HOST_LAUNCH_TEMPLATE",
+        "RHI_HOST_SEATS",
+        "RHI_HOST_SUBNETS",
+        "RHI_HOST_ISSUER_FUNCTION",
+        "RHI_SWEEPER_FUNCTION",
+        "RHI_HOSTS_SETTINGS",
+    }
+    assert api.instance_connect.meta.service_model.service_name == "ec2-instance-connect"
+    assert api.instance_connect.meta.region_name == api.region == environment.region
+    # The credentials are the runtime's, read once per call, and the session client is made of a set.
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "example-token")
+    handler._runtime.cache_clear()
+    found = api.credentials()
+    assert found == ReadOnlyCredentials(
+        "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "example-token"
+    )
+    ssm = api.sessions(found)
+    assert ssm.meta.service_model.service_name == "ssm"
+    assert ssm.meta.region_name == environment.region
+    assert ssm._request_signer._credentials.get_frozen_credentials() == found
 
 
 def test_read_seats_reads_every_seat() -> None:
