@@ -37,9 +37,12 @@ class Hosts:
     launch IDs kept as the API keeps them, or broken where a test asks: `past_maximum` and
     `past_cap` launches admitted past the rule, a repeat that makes a second host (`double`),
     `hosts_closed` after `closed_after` launches, `busy` for the first ones, the two limits' causes
-    swapped (`swapped`), hosts held under another name (`renamed`), the host of a timed-out send
+    swapped (`swapped`), hosts listed under another name than the one they were launched and
+    answered with (`listed_renamed`), answers that name another host than the one launched
+    (`answered_renamed`), a launch of the name `never_sent` that never leaves, the host of a timed-out send
     held under another name, so that its repeat makes a second one (`moved`), a small host more once the
-    first removal comes (`late_host`), removals that take only after `removed_after` seconds, and
+    first removal comes (`late_host`), or for a student who held none (`late_elsewhere`), removals
+    that each take `removal_takes` seconds, removals that take only after `removed_after` seconds, and
     launches whose host is listed a second after it was made, their answer lost (`slow`). An
     answer waited for less than a call's whole time comes too late, unless `at_once`, or does not
     leave with `unsent`; a removed host is listed once, ending, then is gone."""
@@ -58,17 +61,23 @@ class Hosts:
         swapped: bool = False,
         at_once: bool = False,
         unsent: bool = False,
-        renamed: bool = False,
+        listed_renamed: bool = False,
+        answered_renamed: bool = False,
+        never_sent: str | None = None,
         moved: bool = False,
         late_host: bool = False,
+        late_elsewhere: bool = False,
+        removal_takes: float = 0.0,
         removed_after: float | None = None,
         slow: bool = False,
     ) -> None:
         self.settings, self.clock = settings, clock
         self.past_maximum, self.past_cap, self.double = past_maximum, past_cap, double
         self.closed_after, self.busy, self.during_launch = closed_after, busy, during_launch
-        self.swapped, self.at_once, self.unsent, self.renamed, self.moved = swapped, at_once, unsent, renamed, moved
-        self.late_host, self.removed_after, self.slow = late_host, removed_after, slow
+        self.swapped, self.at_once, self.unsent, self.moved = swapped, at_once, unsent, moved
+        self.listed_renamed, self.answered_renamed, self.never_sent = listed_renamed, answered_renamed, never_sent
+        self.late_host, self.late_elsewhere, self.removal_takes = late_host, late_elsewhere, removal_takes
+        self.removed_after, self.slow = removed_after, slow
         self.lock = threading.Lock()
         self.rows: dict[str, list[Listed]] = {}
         # The time from which each launch ID's host is listed, for `slow`.
@@ -79,6 +88,8 @@ class Hosts:
         self.times: dict[str, list[float]] = {}
         self.lists = 0
         self.removals = 0
+        # Each removal's time.
+        self.removed_at: list[float] = []
 
     @staticmethod
     def _answer(host: Listed) -> Answer:
@@ -106,7 +117,6 @@ class Hosts:
                 return dataclasses.replace(busy, retry_after=self.settings.retry_after_busy_seconds)
             rows = self.rows.setdefault(key, [])
             name, size, launch_id = fields["name"], fields["size"], fields["launch_id"]
-            name = "other" if self.renamed else name
             same = [host for host in rows if host.name == name]
             if same and not (self.double and same[0].launch_id == launch_id):
                 return self._answer(same[0]) if same[0].launch_id == launch_id else self._refused(HostCause.NAME_TAKEN)
@@ -125,9 +135,11 @@ class Hosts:
             return self._answer(host)
 
     def launch(self, key: str, fields: Mapping[str, Any], *, wait: float) -> Answer:
-        if self.unsent and wait < race.CALL_TIMEOUT:
+        if (self.unsent and wait < race.CALL_TIMEOUT) or fields["name"] == self.never_sent:
             raise race.NotSent
         answer = self._launch(key, fields, dropped=False)
+        if self.answered_renamed and answer.status == 200:
+            answer = dataclasses.replace(answer, body={**answer.body, "name": "other"})
         if self.slow or (wait < race.CALL_TIMEOUT and not self.at_once):
             if self.moved:
                 with self.lock:
@@ -148,18 +160,26 @@ class Hosts:
             self.rows[key] = [
                 host for host in self.rows.get(key, []) if host not in listed or host.state != race.ENDING
             ]
+            if self.listed_renamed:
+                return [dataclasses.replace(host, name="other") for host in listed]
             return listed
 
     def remove(self, key: str, name: str, launch_id: str) -> Answer:
         with self.lock:
             self.removals += 1
+            self.removed_at.append(self.clock())
+            self.clock.sleep(self.removal_takes)
             rows = self.rows.setdefault(key, [])
-            if self.late_host and self.removals == 1:
-                rows.append(Listed("late", "small", "launching", secrets.token_hex(16)))
-                self.shown[rows[-1].launch_id] = self.clock()
+            if self.removals == 1 and (self.late_host or self.late_elsewhere):
+                late = rows if self.late_host else next(held for held in self.rows.values() if not held)
+                late.append(Listed("late", "small", "launching", secrets.token_hex(16)))
+                self.shown[late[-1].launch_id] = self.clock()
             if self.removed_after is None or self.clock() > self.removed_after:
+                # A host listed under another name is removed by its launch ID.
                 self.rows[key] = [
-                    dataclasses.replace(h, state=race.ENDING) if (h.name, h.launch_id) == (name, launch_id) else h
+                    dataclasses.replace(h, state=race.ENDING)
+                    if h.launch_id == launch_id and (h.name == name or self.listed_renamed)
+                    else h
                     for h in rows
                 ]
             return Answer(200, {})
@@ -363,12 +383,14 @@ def test_a_limit_round_refused_for_the_other_limit_fails(played: str) -> None:
     [
         ("repeated-launch", {"at_once": True}, Number.FIRST_TIMED_OUT),
         ("repeated-launch", {"unsent": True}, Number.FIRST_TIMED_OUT),
-        ("repeated-launch", {"renamed": True}, Number.ANSWER_NAMED_HOST),
+        ("repeated-launch", {"listed_renamed": True}, Number.ANSWER_NAMED_HOST),
+        ("repeated-launch", {"answered_renamed": True}, Number.ANSWER_NAMED_HOST),
         ("dropped-answer", {"unsent": True}, Number.DROP_SENT),
     ],
 )
 def test_a_round_that_did_not_make_its_subject_fails(played: str, broken: dict[str, Any], number: Number) -> None:
-    # A first send answered at once or never sent, a listed host of another name, a drop never sent.
+    # A first send answered at once or never sent, a listed host of another name than the one
+    # launched and answered, an answer that names another host than the listed one, a drop never sent.
     ran = run_round(played, **broken)
     run = ran.run()
     assert (run.verdict, run.numbers[number], run.numbers[Number.REMOVED_IN_TIME]) == (Verdict.FAIL, 0, 1)
@@ -389,6 +411,32 @@ def test_one_list_past_the_cap_seen_while_removing_fails() -> None:
     ran = run_round("class-cap", settings=settings, late_host=True)
     run = ran.run()
     assert (run.verdict, run.numbers[Number.MOST_VCPUS], ran.hosts.left()) == (Verdict.FAIL, 4, 0)
+
+
+@pytest.mark.parametrize("played", ["student-maximum", "class-cap"])
+def test_a_limit_round_with_a_planned_launch_never_sent_fails(played: str) -> None:
+    run = run_round(played, never_sent="s17-small-1").run()
+    numbers = run.numbers
+    assert run.verdict is Verdict.FAIL and numbers[Number.LAUNCHES_SENT] < numbers[Number.LAUNCHES_PLANNED]
+
+
+def test_hosts_two_reads_in_a_row_list_past_the_cap_across_students_fail() -> None:
+    # Four students hold one small host each, the cap; a fifth's appears at the first removal, and the
+    # five stay listed for two reads in a row before any removal takes.
+    settings = HostSettings(max_vcpus=8, max_per_student={"small": 1, "medium": 0, "large": 0, "xlarge": 0})
+    ran = run_round("class-cap", settings=settings, late_elsewhere=True, removed_after=10)
+    run = ran.run()
+    assert (run.verdict, run.numbers[Number.MOST_VCPUS], ran.hosts.left()) == (Verdict.FAIL, 10, 0)
+
+
+def test_no_removal_is_sent_past_five_minutes() -> None:
+    hosts = Hosts(HostSettings(), Clock(), removed_after=float("inf"), removal_takes=60)
+    keys = tuple(generate_key() for _ in range(5))
+    for key in keys:
+        hosts.rows[key] = [Listed("one", "small", "launching", race.new_launch_id())]
+    played = race.Race(race.Round.CLASS_CAP, keys, hosts.settings, hosts, clock=hosts.clock, sleep=hosts.clock.sleep)
+    assert not played.clear(after=True)
+    assert hosts.removed_at and max(hosts.removed_at) < race.CLEAR_SECONDS
 
 
 def test_a_second_host_of_the_repeated_launch_under_another_name_fails() -> None:

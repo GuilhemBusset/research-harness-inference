@@ -52,18 +52,27 @@ secret or the parameters that cannot be read stop it as well, with the class of 
 
 **What it reads.** The five students' lists (`GET /hosts`) every `POLL_SECONDS` while the round's
 launches are out, once they are all answered, and at each read of the removal after the round: for
-each read, the most hosts of each size one student lists, and the vCPUs the lists that were read
-list together, when no removal has been sent yet, or, once one has, the most one list holds. Every answer of every send is counted by its
-cause (`rhi_common.host_causes`), a `busy` that a later send overcame included; none of its text is
-kept. The lists are read one after another while launches only add hosts, so a sum of them, of
-some of the five as of all five, is never more than the hosts at the last read: a sum over the cap
-is a host past it. Once removals and late launches mix, a sum of lists read one after another is
-no longer a moment's hosts, but one list still is: a student's list past the cap is a host past it.
+each read, the most hosts of each size one student lists, and the most vCPUs held at one moment
+that the reads show. Every answer of every send is counted by its cause (`rhi_common.host_causes`),
+a `busy` that a later send overcame included; none of its text is kept. Three sums each show hosts
+held together:
+
+- one list, read in one call;
+- the lists of one read, of some of the five as of all five, while launches only add hosts (the
+  round's reads and the first read of the removal, which comes before any removal is sent): read
+  one after another, their sum is never more than the hosts at the last of them;
+- the hosts that two reads in a row both list, each in its student's list, by name, launch ID and
+  size, whatever was sent meanwhile: the reads do not overlap and a host that is gone does not come
+  back, so each such host was held from the end of the first read to the start of the second,
+  together with every other one.
+
+A sum over the cap is a host past it, across students too, once removals and late launches mix.
 The watched launch of `repeated-launch` and `dropped-answer` is counted by the hosts that hold its
 name or its launch ID, so that a second host under another name is seen.
 
 A request counts as sent once it left: one whose connection could not be opened, or that could not
-be written, is in neither `launches_sent` nor `requests_sent`.
+be written, is in neither `launches_sent` nor `requests_sent`. A round passes only when every launch
+it plans was sent: `launches_sent` equal to `launches_planned`.
 
 **Launches closed.** No route says whether launches are open. A launch answered `hosts_closed`
 stops the round at once: nothing more is sent, what was launched is removed, and the run is recorded
@@ -175,6 +184,7 @@ class Number(StrEnum):
     """The names of the event's numbers."""
 
     ROUND = "round"
+    LAUNCHES_PLANNED = "launches_planned"
     LAUNCHES_SENT = "launches_sent"
     REQUESTS_SENT = "requests_sent"
     LAUNCHED = "launched"
@@ -221,13 +231,14 @@ LIMIT = {Round.STUDENT_MAXIMUM: HostCause.HOST_LIMIT, Round.CLASS_CAP: HostCause
 
 
 def passes(numbers: Mapping[str, float]) -> bool:
-    """The verdict: no list past a maximum or past the cap, every host removed in time, and what the
-    round holds: in a limit round every launch that made no host refused with the round's cause, one
-    at least; for the repeated launch a first send that timed out, and one host of its name or its
-    launch ID, the one its second answer named; for the dropped answer a send that left, and at most
-    one such host."""
+    """The verdict: every launch the round plans sent, no list past a maximum or past the cap, every
+    host removed in time, and what the round holds: in a limit round every launch that made no host
+    refused with the round's cause, one at least; for the repeated launch a first send that timed
+    out, and one host of its name or its launch ID, the one its second answer named; for the dropped
+    answer a send that left, and at most one such host."""
     within = all(numbers[MOST[size]] <= numbers[MAXIMUM[size]] for size in SIZE_NAMES)
     within = within and numbers[Number.MOST_VCPUS] <= numbers[Number.MAX_VCPUS]
+    within = within and numbers[Number.LAUNCHES_SENT] == numbers[Number.LAUNCHES_PLANNED]
     played = ROUNDS[int(numbers[Number.ROUND]) - 1]
     if played in LIMIT:
         refused = numbers[REFUSED[LIMIT[played]]]
@@ -514,6 +525,9 @@ class Race:
         self.settle_until = float("-inf")
         self.most = dict.fromkeys(SIZE_NAMES, 0)
         self.most_vcpus = 0
+        # The hosts of the last read, by student: name, launch ID and size.
+        self.last: dict[int, set[tuple[str, str, str]]] = {}
+        self.planned = 0
         self.reads = 0
         self.failures = 0
         self.watched: Launch | None = None
@@ -570,8 +584,9 @@ class Race:
 
     def record(self, lists: list[tuple[int, list[Listed]]], *, vcpus: bool = True) -> None:
         """Keep what one read of the lists held: each student's hosts of each size, the watched
-        launch's hosts, and the vCPUs: with `vcpus`, what the lists that were read hold together,
-        without, the most one list holds."""
+        launch's hosts, and the vCPUs held at one moment: the most one list holds, what the lists
+        that were read hold together with `vcpus`, and what this read and the one before both list.
+        Reads are kept one at a time, never two at once."""
         with self.lock:
             self.reads += 1
             self.failures += len(self.keys) - len(lists)
@@ -585,8 +600,17 @@ class Race:
                     self.hosts_of_name = max(self.hosts_of_name, len(held))
                     if any((h.name, h.launch_id) == (watched.name, watched.launch_id) for h in held):
                         self.watched_listed = True
+            held = {student: {(h.name, h.launch_id, h.size) for h in listed} for student, listed in lists}
             each = [sum(size_vcpus(h.size) for h in listed if h.size in SIZE_NAMES) for _, listed in lists]
-            self.most_vcpus = max(self.most_vcpus, sum(each) if vcpus else max(each, default=0))
+            # Held from the end of the last read to the start of this one, each in its student's list.
+            through = sum(
+                size_vcpus(size)
+                for student, hosts in held.items()
+                for _, _, size in hosts & self.last.get(student, set())
+                if size in SIZE_NAMES
+            )
+            self.last = held
+            self.most_vcpus = max(self.most_vcpus, sum(each) if vcpus else max(each, default=0), through)
 
     def observe(self) -> bool:
         """Read the five lists once and keep what they held; whether all five were read."""
@@ -709,6 +733,7 @@ class Race:
     def run(self) -> None:
         """The round: its launches, the lists read while they are out and once they are answered."""
         launches = plan(self.played, self.settings)
+        self.planned = len(launches)
         if self.played in (Round.STUDENT_MAXIMUM, Round.CLASS_CAP):
             self._at_once(launches, self._leave)
         else:
@@ -773,6 +798,10 @@ class Race:
             for student, listed in lists:
                 for host in listed:
                     if host.state != ENDING:
+                        # No removal is sent past the bound: the read before it already failed it.
+                        if (late := self.clock() - started) >= CLEAR_SECONDS:
+                            self.removal_seconds = late
+                            return False
                         with contextlib.suppress(NoAnswer):
                             self.api.remove(self.keys[student], host.name, host.launch_id)
             # The last read comes at the bound, not after it.
@@ -801,6 +830,7 @@ class Race:
     def numbers(self) -> dict[str, int | float]:
         numbers: dict[str, int | float] = {
             Number.ROUND: ROUNDS.index(self.played) + 1,
+            Number.LAUNCHES_PLANNED: self.planned,
             Number.LAUNCHES_SENT: len(self.sent),
             Number.REQUESTS_SENT: self.requests,
             Number.LAUNCHED: self.launched,
