@@ -11,6 +11,8 @@ for time: its `sleep` moves it forward.
 
 from __future__ import annotations
 
+import io
+import sys
 from typing import Any
 
 import pytest
@@ -324,6 +326,34 @@ def test_parking_a_host_row_holds_the_deployment_until_it_is_gone(capsys: pytest
     assert "1 host row" in printed.out
     for text in (str(GITHUB_ID), HOST_NAME, ALIAS):
         assert text not in printed.out + printed.err
+
+
+def test_parking_each_read_s_lines_reach_the_log_before_the_job_waits(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The build's output is a pipe: what the job prints must be written through before it sleeps,
+    # so that a parking deployment shows why it waits while it waits.
+    log = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(log, encoding="utf-8"))
+    hosts, clock = HostsTable([HOST_ROW]), Clock()
+    seen: list[str] = []
+
+    def sleep(seconds: float) -> None:
+        seen.append(log.getvalue().decode("utf-8"))
+        clock.sleep(seconds)
+        hosts.pages = [[]]
+
+    assert (
+        deploy_hold.main(
+            ENVIRON | PARKING,
+            cloudformation=CloudFormation(),
+            dynamodb=DynamoDB(hosts=hosts),
+            sleep=sleep,
+            clock=clock.time,
+        )
+        == 0
+    )
+    assert len(seen) == 1
+    assert "1 host row" in seen[0]
+    assert "the parking deployment waits" in seen[0]
 
 
 def test_parking_every_read_of_the_hosts_table_prints_its_count_none_included(
