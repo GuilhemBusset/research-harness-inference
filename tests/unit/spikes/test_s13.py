@@ -68,6 +68,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import tomllib
 import warnings
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -3076,13 +3077,17 @@ def test_on_linux_the_editor_is_the_run_linux_editor(
     )
     path = checkout / s13_hand_off.RECORD
 
-    def of_linux(text: str) -> tuple[list[Any], list[Any]]:
-        record, _ = hosts_record._FORMAT.read(text)
-        runs = [run for run in record["runs"] if run["run"] == "linux"]
-        return runs, [row for row in record["rows"] if row["labels"]["run"] == "linux"]
+    def of_linux(text: str) -> tuple[list[str], list[str]]:
+        # The run `linux`'s table and its rows, each as the text the record holds: the front
+        # matter's tables are the blocks between its blank lines.
+        tables = text.split("+++\n", 2)[1].rstrip("\n").split("\n\n")
+        held = [(table, tomllib.loads(table)) for table in tables]
+        runs = [table for table, data in held if data.get("runs", [{}])[0].get("run") == "linux"]
+        rows = [table for table, data in held if data.get("rows", [{"labels": {}}])[0]["labels"].get("run") == "linux"]
+        return runs, rows
 
     before = of_linux(path.read_text(encoding="utf-8"))
-    assert before[0] and before[1]
+    assert len(before[0]) == 1 and len(before[1]) == 2
 
     # On Linux, `client --editor` answered yes: one small host in seat 1, the client's cases, then
     # the editor's trial.
