@@ -154,6 +154,7 @@ JOBS: tuple[SpikeJob, ...] = (
     SpikeJob("s3_second_session", "s3_second_session.py"),
     SpikeJob("dry_run_class", "dry_run_class.py"),
     SpikeJob("engine_contract", "engine_contract.py"),
+    SpikeJob("s17_launch_race", "s17_launch_race.py"),
 )
 
 
