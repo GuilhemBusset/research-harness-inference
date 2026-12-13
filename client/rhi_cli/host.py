@@ -637,10 +637,17 @@ def register(commands: argparse._SubParsersAction) -> None:
     names.add_argument("--all", action="store_true", help="every host you have")
     ending.set_defaults(run=_run_rm)
 
-    connecting = acts.add_parser("ssh", help="connect to a host with the system's ssh, or run one command on it")
-    connecting.add_argument("name", metavar="NAME", help="the host's name")
+    connecting = acts.add_parser(
+        "ssh",
+        help="connect to a host with the system's ssh, or run one command on it",
+        usage="%(prog)s [-h] NAME [-- COMMAND ...]",
+    )
     connecting.add_argument(
-        "command", nargs=argparse.REMAINDER, metavar="-- COMMAND", help="the command to run on the host, after --"
+        "words",
+        nargs=argparse.REMAINDER,
+        action=host_ssh.NameAndCommand,
+        metavar="NAME [-- COMMAND ...]",
+        help="the host's name, then the command to run on it after --, if any",
     )
     connecting.set_defaults(run=host_ssh.run_ssh)
 

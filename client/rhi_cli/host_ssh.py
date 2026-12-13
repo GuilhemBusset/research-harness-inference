@@ -54,16 +54,23 @@ KEEPALIVE_SECONDS = 60
 # What the proxy command runs after the interpreter, and the token `ssh` replaces with the alias.
 PROXY_WORDS = ("-m", "rhi_cli", "host", "proxy")
 ALIAS_TOKEN = "%n"
+# What ends the options of `rhi host ssh`: the words after it are the host's command.
+SEPARATOR = "--"
+HELP = ("-h", "--help")
 
 # The fixed sentences.
 NOT_A_NAME = "That is not a host's name: nothing was run."
 NOT_AN_ALIAS = "That is not a host's alias, rhi- and the host's name: no connection was asked for."
 NO_SSH = "ssh was not found: install OpenSSH's client, then run the command again."
 NOT_STARTED = "ssh could not be started."
+NO_NAME = "the host's name is required"
+NO_SEPARATOR = "the command to run on the host goes after --"
 INCLUDE_HINT = "Add this line at the top of your own SSH configuration, ~/.ssh/config, to use ssh rhi-<name>:"
 
 # A host's name as the hosts API gives it (`rhi_common.hosts`).
 _NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.ASCII)
+# What the pattern of an `Include` reads as its own: the escape and the wildcards.
+_GLOB = re.compile(r"[\\*?\[\]]")
 
 
 def _is_windows(platform: str) -> bool:
@@ -129,9 +136,16 @@ def stanza(platform: str = sys.platform, executable: str = sys.executable) -> st
     return "\n".join(lines) + "\n"
 
 
-def include_line(path: Path | None = None) -> str:
-    """The line that includes the stanza from the student's SSH configuration."""
-    return f"Include {config_word(path or config_path())}"
+def include_line(path: Path | None = None, platform: str = sys.platform) -> str:
+    """The line that includes the stanza from the student's SSH configuration. `ssh` reads the
+    path of an `Include` as a pattern of files, so a backslash and each of `*`, `?`, `[` and `]`
+    are escaped for it first, and the path names the file itself; on Windows the path's
+    backslashes, its separators, are written as slashes, which its OpenSSH also reads."""
+    text = str(path or config_path())
+    if _is_windows(platform):
+        text = text.replace("\\", "/")
+    pattern = _GLOB.sub(r"\\\g<0>", text)
+    return f"Include {config_word(pattern)}"
 
 
 def write_config(
@@ -210,7 +224,7 @@ def ssh_config(*, platform: str = sys.platform, out: TextIO | None = None, err: 
         _say(err, "rhi host ssh-config: ", str(error))
         return 1
     print(INCLUDE_HINT, file=out)
-    print(include_line(path), file=out)
+    print(include_line(path, platform), file=out)
     return 0
 
 
@@ -232,11 +246,40 @@ def proxy(alias: str, *, err: TextIO | None = None) -> int:
     return proxy_module.run(name)
 
 
+class NameAndCommand(argparse.Action):
+    """The words of `rhi host ssh`, the host's name and the command after `--`, if any, into
+    `name` and `command`. argparse is given them whole (`nargs=argparse.REMAINDER`) because it
+    drops a `--` before a positional's words, after which a command typed without one would look
+    the same; only the words after `--` are the host's command, and a help request before it
+    prints the help, so `ssh` never starts for either."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: str | Sequence[object] | None,
+        option_string: str | None = None,
+    ) -> None:
+        words = [str(word) for word in values or ()]
+        if words[:1] == [SEPARATOR]:  # `rhi host ssh -- web`: the name after the separator
+            words = words[1:]
+        name, rest = (words[0], words[1:]) if words else (None, [])
+        if rest[:1] == [SEPARATOR]:
+            rest, command = [], rest[1:]
+        else:
+            command = []
+        if name in HELP or any(word in HELP for word in rest):
+            parser.print_help()
+            parser.exit()
+        if name is None:
+            parser.error(NO_NAME)
+        if rest:
+            parser.error(NO_SEPARATOR)
+        namespace.name, namespace.command = name, command
+
+
 def run_ssh(arguments: argparse.Namespace) -> int:
-    command = list(arguments.command)
-    if command[:1] == ["--"]:  # Python 3.12's argparse keeps the `--` in what it leaves
-        command = command[1:]
-    return ssh(arguments.name, command)
+    return ssh(arguments.name, arguments.command)
 
 
 def run_ssh_config(arguments: argparse.Namespace) -> int:

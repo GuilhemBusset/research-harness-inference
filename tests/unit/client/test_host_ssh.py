@@ -84,6 +84,21 @@ def test_ssh_config_replaces_the_file_whole_and_prints_the_include_line(
     assert [line for line in out if line.startswith("Include")] == [f'Include "{path}"']
 
 
+@pytest.mark.parametrize(
+    ("platform", "path", "expected"),
+    [
+        (
+            "linux",
+            '/opt/Class [1]/a*b?\\c%"d/ssh_config',
+            r'Include "/opt/Class \\[1\\]/a\\*b\\?\\\\c%%\"d/ssh_config"',
+        ),
+        ("win32", "C:\\Program Files [x86]\\rhi\\ssh_config", r'Include "C:/Program Files \\[x86\\]/rhi/ssh_config"'),
+    ],
+)
+def test_the_include_line_names_the_file_itself_not_a_pattern(platform: str, path: str, expected: str) -> None:
+    assert host_ssh.include_line(Path(path), platform) == expected
+
+
 def test_ssh_config_writes_no_file_outside_the_clis_folder(home: Path) -> None:
     (home / "home" / ".ssh").mkdir(parents=True)
     (home / "home" / ".ssh" / "config").write_text("Host *\n")
@@ -152,6 +167,13 @@ def test_rhi_host_ssh_runs_ssh_with_every_setting_as_an_option(system: Ssh) -> N
 def test_rhi_host_ssh_passes_the_command_after_the_alias(system: Ssh) -> None:
     assert main.main(["host", "ssh", "web", "--", "true"]) == 7
     assert system.commands[0][-3:] == ["--", "rhi-web", "true"]
+
+
+@pytest.mark.parametrize("words", [["web", "true"], ["web", "--help"], ["web", "-x", "--", "true"], []])
+def test_only_the_words_after_the_separator_are_the_hosts_command(words: list[str], system: Ssh) -> None:
+    with pytest.raises(SystemExit):
+        main.main(["host", "ssh", *words])
+    assert system.commands == []
 
 
 def test_rhi_host_ssh_makes_the_key_pair_first(monkeypatch: pytest.MonkeyPatch, system: Ssh) -> None:
