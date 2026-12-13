@@ -31,8 +31,9 @@ skipped, the pool-state table not looked up; when the deployment does not park e
 passes before any call to AWS. `RHI_HOLD_SESSION_MAX_HOURS` is the configuration's
 `session_max_hours`, a whole number above zero, and `RHI_HOLD_PARKING` is `true` or `false`. A
 variable that is missing, a stack's name or a logical ID that CloudFormation would not take, a
-pool's name that is empty beside others, hours that are not such a number, or parking that is
-neither, fail the job before it reads anything, whether or not it parks.
+pool's name that the configuration would not take (empty beside others, a space in it), hours
+that are not such a number, or parking that is neither, fail the job before it reads anything,
+whether or not it parks.
 
 **What holds nothing.** No session active, which is also how a pool with no session item reads,
 and no host row. A stack, or its table, that does not exist yet, as before the stage's first
@@ -52,8 +53,8 @@ students still launching fails there, and the stage stays unparked. A host launc
 read is not the job's: the runbook closes launches before it parks, and a host powers itself off
 eight hours and five minutes after its launch.
 
-It prints its own lines, never a message of AWS, and of the hosts table only how many host rows
-it found: nothing of a row, no name, no student. Run by the pipeline's step `Hold`, with PYTHONPATH
+It prints its own lines, never a message of AWS, and of the hosts table, on every read of it, only
+how many host rows it found, none included: nothing of a row, no name, no student. Run by the pipeline's step `Hold`, with PYTHONPATH
 holding the import path of `pyproject.toml`:
 
     uv run --locked python scripts/pipeline/deploy_hold.py
@@ -93,6 +94,8 @@ INTERVAL = 60
 # A stack's name and a logical ID as CloudFormation takes them.
 _STACK_NAME = re.compile(r"[A-Za-z][-A-Za-z0-9]{0,127}")
 _LOGICAL_ID = re.compile(r"[A-Za-z0-9]{1,255}")
+# A pool's name as the configuration takes it (`rhi_common.pool_config`): the session's key.
+_POOL_NAME = re.compile(r"[a-z0-9-]+", re.ASCII)
 
 
 class NotDeployed(Exception):
@@ -213,23 +216,27 @@ def hold(
             except NotDeployed:
                 print(f"{NAME}: the hosts table does not exist: no host can be running")
                 rows = None
+            else:
+                # Every read of the hosts table says how many host rows it found, none included, and nothing of a row.
+                print(f"{NAME}: the hosts table holds {held} host row{'' if held == 1 else 's'}")
         if not active and not held:
             break
         if active:
             print(f"{NAME}: a session is active on {', '.join(active)}: the deployment waits")
         if held:
-            print(f"{NAME}: the hosts table holds {held} host rows: the parking deployment waits")
+            print(f"{NAME}: a host row is left: the parking deployment waits")
         print(f"{NAME}: reads again in {INTERVAL} s")
         sleep(INTERVAL)
     print(f"{NAME}: no session is active and no host holds the deployment: it goes ahead")
 
 
 def _pools(text: str | None) -> list[str] | None:
-    """The pools the variable names: none when it is empty. `None` when it is missing, or names a pool by nothing."""
+    """The pools the variable names: none when it is empty. `None` when it is missing, or names a
+    pool by anything but a name the configuration takes: nothing, a space or a capital among them."""
     if text is None:
         return None
     pools = text.split(",") if text else []
-    return pools if all(pools) else None
+    return pools if all(_POOL_NAME.fullmatch(pool) for pool in pools) else None
 
 
 def _hours(text: str | None) -> int | None:

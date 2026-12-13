@@ -272,6 +272,8 @@ def test_a_stage_with_no_pool_passes_at_once_and_asks_aws_nothing() -> None:
     [
         pytest.param(deploy_hold.POOLS_VARIABLE, None, id="no pools named"),
         pytest.param(deploy_hold.POOLS_VARIABLE, "coursework,,mock", id="a pool with no name"),
+        pytest.param(deploy_hold.POOLS_VARIABLE, "coursework, mock", id="a pool's name with a space"),
+        pytest.param(deploy_hold.POOLS_VARIABLE, "Mock", id="a pool's name the configuration refuses"),
         pytest.param(deploy_hold.SESSION_MAX_HOURS_VARIABLE, None, id="no hours"),
         pytest.param(deploy_hold.SESSION_MAX_HOURS_VARIABLE, "0", id="zero hours"),
         pytest.param(deploy_hold.SESSION_MAX_HOURS_VARIABLE, "twelve", id="hours that are no number"),
@@ -322,6 +324,15 @@ def test_parking_a_host_row_holds_the_deployment_until_it_is_gone(capsys: pytest
     assert "1 host row" in printed.out
     for text in (str(GITHUB_ID), HOST_NAME, ALIAS):
         assert text not in printed.out + printed.err
+
+
+def test_parking_every_read_of_the_hosts_table_prints_its_count_none_included(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The session holds until 90 s, and the hosts table holds no host row.
+    dynamodb, clock = DynamoDB(sessions={"mock": session("mock", 0, 90)}, hosts=HostsTable([])), Clock()
+    assert run(CloudFormation(), dynamodb, clock, **PARKING) == 0
+    assert capsys.readouterr().out.count("the hosts table holds 0 host rows") == 3
 
 
 def test_parking_a_host_row_on_a_later_page_holds_the_deployment() -> None:
