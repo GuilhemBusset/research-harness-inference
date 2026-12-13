@@ -403,8 +403,9 @@ def _cases() -> tuple[Case, ...]:
         Case(image, TERMINATE, "end_host", (TAGGED_INSTANCE,), NO_CONTEXT, False),
         # The build instance's role: the agent's channels, and nothing of the tables or the seats.
         Case(build, "ssm:UpdateInstanceInformation", "agent_registers", instance, NO_CONTEXT, True),
+        # Only the data channel has a resource type: the other three are granted, and tried, on all.
         *(
-            Case(build, action, name, (at(SESSION),) if action == CHANNEL else instance, NO_CONTEXT, True)
+            Case(build, action, name, (at(SESSION),) if action == CHANNEL else (at("*"),), NO_CONTEXT, True)
             for action, name in AGENT_CHANNELS.items()
         ),
         Case(build, GET_ITEM, "read_hosts_table", hosts_table, NO_CONTEXT, False),
@@ -626,6 +627,18 @@ class Unanswered(Exception):
     no next one."""
 
 
+def _decision(result: Mapping[str, Any], resource: str) -> str:
+    """IAM's decision on the resource in one result: the resource's own when the result lists it
+    among its resource-specific results, else the action's, which a request of one resource
+    makes the resource's (IAM may name the resource type's pattern rather than the resource)."""
+    own = [
+        str(specific.get("EvalResourceDecision"))
+        for specific in result.get("ResourceSpecificResults") or []
+        if specific.get("EvalResourceName") == resource
+    ]
+    return own[0] if len(own) == 1 else str(result.get("EvalDecision"))
+
+
 def decision_of(iam: Any, request: Mapping[str, Any]) -> list[str]:
     """IAM's decisions on a request's resource, from every page of its answer."""
     (action,), (resource,) = request["ActionNames"], request["ResourceArns"]
@@ -634,9 +647,9 @@ def decision_of(iam: Any, request: Mapping[str, Any]) -> list[str]:
     while True:
         answer = iam.simulate_principal_policy(**request, **({"Marker": marker} if marker else {}))
         decisions += [
-            str(result.get("EvalDecision"))
+            _decision(result, resource)
             for result in answer.get("EvaluationResults", [])
-            if result.get("EvalActionName") == action and result.get("EvalResourceName") == resource
+            if result.get("EvalActionName") == action
         ]
         if not answer.get("IsTruncated"):
             break

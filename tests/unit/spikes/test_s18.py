@@ -120,9 +120,17 @@ class Simulator:
         self.calls.append(request)
         decision = "allowed" if self.allowed is not None and identity(request) in self.allowed else "implicitDeny"
         (action,), (resource,) = request["ActionNames"], request["ResourceArns"]
-        return {
-            "EvaluationResults": [{"EvalActionName": action, "EvalResourceName": resource, "EvalDecision": decision}]
+        if resource == "*":
+            return {"EvaluationResults": [{"EvalActionName": action, "EvalResourceName": "*", "EvalDecision": decision}]}
+        # As IAM answers now: the resource type's pattern above, the resource's own decision below.
+        specific = {"EvalResourceName": resource, "EvalResourceDecision": decision}
+        result = {
+            "EvalActionName": action,
+            "EvalResourceName": "arn:${Partition}:example:${Region}:${Account}:${ResourceName}",
+            "EvalDecision": decision,
+            "ResourceSpecificResults": [specific],
         }
+        return {"EvaluationResults": [result]}
 
 
 class Session:
@@ -494,6 +502,30 @@ def test_a_decision_on_a_later_page_of_iam_s_answer_is_read(checkout: Path) -> N
     assert not (checkout / s18.RECORD).exists()
 
 
+@pytest.mark.parametrize("specific", [True, False], ids=["resource_specific", "action_only"])
+def test_the_decision_is_read_on_the_resource_whatever_iam_names_above_it(checkout: Path, specific: bool) -> None:
+    """IAM may name the resource type's pattern above its decisions, with the resource's own in its
+    resource-specific results, or give the action's decision alone: either reads as the resource's."""
+    roles = Simulator(as_the_table_says(deny=(s18.HOSTS_API, "pass_instance_role_to_ec2")))
+
+    class Answering(Simulator):
+        def simulate_principal_policy(self, **request: Any) -> dict[str, Any]:
+            answer = roles.simulate_principal_policy(**request)
+            for result in answer["EvaluationResults"]:
+                result["EvalResourceName"] = "arn:${Partition}:iam::${Account}:role/${RoleNameWithPath}"
+                if not specific:
+                    result.pop("ResourceSpecificResults", None)
+            return answer
+
+    status, _, _ = take(checkout, Stage(), Answering())
+    assert status == 1
+    record, _ = written(checkout)
+    assert record["verdict"] == "fail"
+    rows = {(row["labels"]["role"], row["labels"]["case"]): row["value"] for row in record["rows"]}
+    expected = {(case.role, case.name): case.allowed for case in s18.CASES}
+    assert rows == expected | {(s18.HOSTS_API, "pass_instance_role_to_ec2"): False}
+
+
 def test_each_resource_is_given_its_own_context() -> None:
     """A tag goes with the resource that carries it, and only what the template gives is its own."""
     where = found()
@@ -514,5 +546,15 @@ def test_each_resource_is_given_its_own_context() -> None:
 
 
 def test_the_build_instance_s_role_is_tried_on_each_of_the_agent_s_channels() -> None:
-    tried = {case.action for case in s18.CASES if case.role == s18.BUILD_INSTANCE and case.allowed}
-    assert {f"ssmmessages:{verb}{kind}Channel" for verb in ("Create", "Open") for kind in ("Control", "Data")} <= tried
+    where = found()
+    tried = {
+        case.action: [request["ResourceArns"] for request in s18.requests_of(case, where)]
+        for case in s18.CASES
+        if case.role == s18.BUILD_INSTANCE and case.allowed
+    }
+    channels = {f"ssmmessages:{verb}{kind}Channel" for verb in ("Create", "Open") for kind in ("Control", "Data")}
+    assert channels <= set(tried)
+    # Only the data channel has a resource type, a session: the other three are tried on all resources.
+    for action in channels - {s18.CHANNEL}:
+        assert tried[action] == [["*"]], action
+    assert all(":session/" in arn for (arn,) in tried[s18.CHANNEL])
