@@ -170,13 +170,15 @@ A key that only expired at the course end is not a leak: there is nothing to rev
        --filter-pattern '{ ($.alias = "<alias>") && (($.act = "launch") || ($.act = "set") || ($.act = "rm") || ($.act = "connect")) }'
    ```
 
-   A `connect` line says that the hosts API pushed the caller's SSH key to that host and started a
-   session to it, at that time, for whoever presented the student's key: a connection handed over.
-   It does not say that a login followed, nor what was typed or run, which nothing records
-   (section 6.6). A connection is opened by the key alone, with no confirmation before it (decision
-   18, answered by the owner on 2026-12-10: the key alone): so a `connect` line at an hour the
-   student did not connect means that someone else may have had a shell on that host, where
-   whatever the student had signed in to was within reach (Act, step 3).
+   A `connect` line says that, at that time, for whoever presented the student's key, the hosts
+   API pushed the caller's SSH key to that host and started a session to it: a key push and a
+   session start. The API writes the line before it signs the session's address and answers
+   (`services/hosts/rhi_hosts/api.py`), so the line alone proves neither that the caller received
+   the session nor that a login followed, and nothing records what was typed or run (section
+   6.6). A connection is opened by the key alone, with no confirmation before it (decision 18,
+   answered by the owner on 2026-12-10: the key alone): so a `connect` line at an hour the student
+   did not connect means that someone else may have had a shell on that host, where whatever the
+   student had signed in to was within reach (Act, step 3).
 
    Launches the student did not make, changes of end they did not make, removals they did not ask
    for, or connections they did not open are signs of the key's use, never proof of who sent them:

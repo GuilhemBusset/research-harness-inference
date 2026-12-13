@@ -87,7 +87,8 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
 - **A student cannot reach a host that `rhi host ls` lists `ready`:** `rhi host ssh` prints a
   sentence in place of a shell, or `ssh` refuses the login or closes the connection; or the alarm
   `ApiErrors` (the hosts API's function failed an invocation) notifies the owner; or every student
-  is refused at once and the commit's `verify/<stage>` status is a failure.
+  is refused at once and the commit's `verify/<stage>` status is a failure whose log shows the
+  hosts test's connection failing (Check 5, every student).
 
 | What the student or the dashboard shows | What is wrong, and where | Fix |
 | --- | --- | --- |
@@ -393,9 +394,15 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
      - **The hosts API's log, `/rhi/hosts/api`.** The runtime's error line for each failed
        invocation, with the error's class: `NotPushed` for a push the service answered as not
        done, or the SDK's error, with the call (`SendSSHPublicKey` or `StartSession`) and AWS's
-       text. A failed request has no `connect` line. A `connect` line of the student's alias and
-       host at that time means that the route did its part, and that the failure came after it,
-       in the plugin or on the host:
+       text. The route writes its `connect` line after the push and the session's start, and
+       before it signs the session's address and answers (`services/hosts/rhi_hosts/api.py`). So
+       a refused push or session start leaves an error line and no `connect` line. A `connect`
+       line of the student's alias and host at that time says that the push and the start
+       succeeded, not that the student received the session: the signing can still fail after
+       it, with an error line of the same request a moment later, and the answer can still be
+       lost on its way to the CLI. Read the two together: only a `connect` line with no error
+       line after it, and `ApiErrors` at `OK`, puts the failure after the route, in the plugin
+       or on the host:
 
        ```sh
        aws logs tail /rhi/hosts/api --since 30m --filter-pattern '?ERROR ?"Task timed out"'
@@ -436,9 +443,14 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
      host's `sshd` does not find the pushed key.
 
    - **The idle limit** (sections 6.1 and 8.6). Session Manager ends a session with no activity
-     after the account's idle limit, 20 minutes by default and 60 at most, whatever the stanza's
-     keepalive: the connection closes, and agents in `tmux` on the host go on. The account's
-     session preferences, with the owner's credentials:
+     after the account's idle limit, 20 minutes by default and 60 at most. Whether the stanza's
+     keepalive, every 60 seconds, counts as activity is not documented, and S13 measures it
+     (`quiet_connection_held_an_hour`, `docs/measurements/s13.md`): if it counts, a quiet
+     connection outlasts the limit, and the limit is not the cause; if it does not, a connection
+     left quiet for longer than the limit closes. Either way, agents in `tmux` on the host go on.
+     A connection that closed after a quiet spell about as long as the limit points to it; one
+     that closed while in use, or after a shorter quiet spell, does not. The account's session
+     preferences, with the owner's credentials:
 
      ```sh
      aws ssm get-document --name SSM-SessionManagerRunShell --query Content --output text
@@ -455,14 +467,30 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
      the plugin ended before the host's SSH server answered, or that it ended the connection with
      an error. The owner reads two things:
      - the latest merge commit's `verify/<stage>` status, as the runbook
-       [a bad deployment](bad-deployment.md) reads it in its Check, step 1. The verification
-       connects through the same proxy as a student (section 8.2), so a failure there, with launches
-       open to the canary, is the student's path failing:
+       [a bad deployment](bad-deployment.md) reads it in its Check, step 1:
 
        ```sh
        gh api repos/OWNER/REPOSITORY/commits/<sha>/statuses --paginate \
            --jq '.[] | "\(.created_at) \(.context) \(.state) \(.description)"'
        ```
+
+       The verification's hosts test launches a host with the canary's key and, once it is
+       `ready`, connects to it as a student does, with `rhi host ssh` through the proxy
+       (section 8.2, `tests/smoke/deployed/test_hosts.py`). The status alone does not say that it
+       did: a failure reads "The verification failed." whichever test failed, and a success that
+       reads "The other tests passed. The hosts test did not run: ..." made no connection at all,
+       as when launches are closed or the class is at its cap. Which test failed is at the end of
+       the action Verify's CodeBuild log, as the runbook [park and unpark](park-and-unpark.md)
+       reads it in its Verify, step 3. Only the hosts test's own line "the connection to the host
+       failed: rhi host ssh exited 255" (`ssh`'s own failure, which the proxy's refusals give
+       too), or "the connection to the host outlived two minutes", is a connection that was
+       tried and failed: that, beside every student refused, is this case. Another number after
+       "exited" is the command run on the host, after a connection that worked, or the CLI
+       refusing to start `ssh` at all; "the call from the host answered" is a connection that
+       worked and a call of the mock pool that did not. A verification that failed on another test, or before
+       the host was `ready`, says nothing on the access path. With launches closed, the hosts test does not run, and
+       the verification cannot show the access path until launches are open to the canary
+       (Verify 5).
 
      - the account's AWS Health dashboard, for a notice on Session Manager's signed data channel
        (section 8.6, step 3), and the date it gives.
@@ -564,10 +592,21 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
      that was not pushed is out of reach. When every new host shows the same, the agent does not
      keep its channel once enrolled: a fault of the image, Act 2. With the agent `Online` and the
      route still failing, the fault is in this repository's hosts API or its role: file it as an
-     issue, with the error's class and the call's name from the log, never AWS's text.
+     issue, with the error's class and the call's name from the log, never AWS's text. The
+     student removes the host:
 
      ```sh
      rhi host rm web
+     ```
+
+     The removal changes the host's end and asks the sweeper for a run; until the sweeper has
+     ended it, the old row still holds the name, and a launch of the same name is refused with
+     `name_taken`. As in Act 2, the student waits until `rhi host ls` no longer lists it, then
+     launches another of the same name; or, when the class's and their own limits leave room,
+     launches one of another name at once:
+
+     ```sh
+     rhi host ls
      rhi host up --name web
      ```
 
@@ -649,12 +688,26 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
    The hosts API's log holds one `connect` line of the student's alias for that host at that
    time, and no error line after it (Check 5, the route's failure, its two `aws logs tail`
    commands), and the alarm `ApiErrors` is back to `OK` (the same Check, its `describe-alarms`).
-   After every student had been refused at once, the next execution's `verify/<stage>` status is
-   a success, its connection included, as Check 5 reads it, and launches closed meanwhile are
-   opened again, to the canary first:
+   After every student had been refused at once, the access path is shown working again before
+   the class has launches back. If launches were closed meanwhile, the owner opens them to the
+   canary alone, so that the verification's hosts test can launch and connect:
 
    ```sh
    rhi_admin host open --canary
+   ```
+
+   It prints `Launches are open to the canary only.` Then, with no session active, the owner
+   starts an execution, as Act 1 does after an edit of SSM, and reads the merge commit's
+   `verify/<stage>` status as Check 5 does. It must read "The verification's tests ran and
+   passed." or "The mock pool's tests passed. The GPU tests did not run, for lack of capacity.":
+   the hosts test ran, its host connected, and the call from the host answered. A success that
+   reads "The hosts test did not run" proves nothing on the access path: find why from its
+   description (launches still closed, the class at its cap, no capacity), fix that, and start
+   another execution. A failure is read in the action Verify's log, as Check 5 reads it. Only
+   once the hosts test has connected, and, where a student still has a host running, their
+   `rhi host ssh` above gives a shell, are launches opened to the class again:
+
+   ```sh
    rhi_admin host open
    ```
 
