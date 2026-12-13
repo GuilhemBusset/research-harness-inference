@@ -16,6 +16,7 @@ and labels, for the three functions that send them and for the Hosts dashboard, 
 | `rhi_hosts_failed_starts_total` | counter | `size` | sweeper |
 | `rhi_hosts_launches_total` | counter | `size`, `process` | hosts API |
 | `rhi_hosts_refusals_total` | counter | `cause`, `process` | hosts API |
+| `rhi_hosts_connections_total` | counter | `size`, `process` | hosts API |
 | `rhi_hosts_launch_to_ready_seconds` | gauge | `size`, `process` | host issuer |
 | `rhi_hosts_enrolment_seconds` | gauge | `size`, `process` | host issuer |
 | `rhi_hosts_enrolment_attempts_total` | counter | `outcome`, `process` | host issuer |
@@ -71,6 +72,7 @@ INCOMPLETE_RUNS = "rhi_hosts_sweeper_incomplete_runs_total"
 FAILED_STARTS = "rhi_hosts_failed_starts_total"
 LAUNCHES = "rhi_hosts_launches_total"
 REFUSALS = "rhi_hosts_refusals_total"
+CONNECTIONS = "rhi_hosts_connections_total"
 LAUNCH_TO_READY = "rhi_hosts_launch_to_ready_seconds"
 ENROLMENT = "rhi_hosts_enrolment_seconds"
 ENROLMENT_ATTEMPTS = "rhi_hosts_enrolment_attempts_total"
@@ -173,6 +175,7 @@ SPECS: Mapping[str, Spec] = MappingProxyType(
             _spec(FAILED_STARTS, _COUNTER, _SWEEPER, size=SIZES),
             _spec(LAUNCHES, _COUNTER, _API, size=SIZES, process=None),
             _spec(REFUSALS, _COUNTER, _API, cause=CAUSES, process=None),
+            _spec(CONNECTIONS, _COUNTER, _API, size=SIZES, process=None),
             _spec(LAUNCH_TO_READY, _GAUGE, _ISSUER, size=SIZES, process=None),
             _spec(ENROLMENT, _GAUGE, _ISSUER, size=SIZES, process=None),
             _spec(ENROLMENT_ATTEMPTS, _COUNTER, _ISSUER, outcome=OUTCOMES, process=None),
