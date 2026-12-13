@@ -444,6 +444,13 @@ def family_outside_the_allow_list(document: dict[str, Any]) -> None:
     in_a_collapsed_row(document)["targets"].append(target)
 
 
+def series_of_hosts(document: dict[str, Any]) -> None:
+    """The class sees nothing of the agent hosts (agent hosts, section 6.6), even by a name."""
+    expr = 'sum by (alias) (rhi_hosts_student_hosts{alias!="", alias!~"canary|spike-[1-9][0-9]*"})'
+    target = {"refId": "Z", "datasource": PROMETHEUS, "expr": expr, "legendFormat": "{{alias}}"}
+    in_a_collapsed_row(document)["targets"].append(target)
+
+
 def unrestricted_picker(document: dict[str, Any]) -> None:
     variable = student_variable(document)
     variable["query"] = variable["query"].replace('alias!="", alias!~"canary|spike-[1-9][0-9]*"', 'alias=~".+"')
@@ -580,6 +587,7 @@ def data_link(document: dict[str, Any]) -> None:
     [
         hidden_cloudwatch_query,
         family_outside_the_allow_list,
+        series_of_hosts,
         unrestricted_picker,
         picker_offering_an_excluded_alias,
         query_of_an_annotation,
