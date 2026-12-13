@@ -69,10 +69,10 @@ DETAIL_TYPE = "Measurement"
 BUS_VARIABLE = "RHI_MEASUREMENT_BUS"
 _DETAIL_KEYS = ("commit", "measurement", "label", "verdict", "names", "numbers")
 
-# The validation spikes of the design's section 12, the weekly GPU canary of section 8.2 and the
-# dry-run class of section 14. A record is named after its id in lower case
-# (docs/measurements/README.md).
-IDS = (*(f"S{number}" for number in range(1, 12)), "gpu-canary", "dry-run-class")
+# The validation spikes of the design's section 12, the weekly GPU canary of section 8.2, the
+# dry-run class of section 14 and the agent hosts' spike S17, which runs as a job (agent hosts,
+# section 12). A record is named after its id in lower case (docs/measurements/README.md).
+IDS = (*(f"S{number}" for number in range(1, 12)), "gpu-canary", "dry-run-class", "S17")
 
 _RUN_LABEL = re.compile(r"[a-z0-9-]+")
 _NAME = re.compile(r"[a-z][a-z0-9_]*")

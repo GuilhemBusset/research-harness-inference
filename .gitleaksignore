@@ -7,11 +7,10 @@
 # commits name it PLANTED.
 065819b384dd2997677b701436d1486a0ed61b66:tests/unit/issuer/test_host_command.py:generic-api-key:32
 #
-# A test's planted key, "rhi_key_marker_" and a made-up suffix, that the test asserts never
-# comes back out of the harness's output; the line was named KEY, which the generic-api-key rule
-# reads as a credential.
+# The planted student's key of the host harnesses exercise's test, "rhi_key_marker_…", that the
+# test asserts never comes back out; the line was named KEY. Later commits name it PLANTED.
 17a621f44f14a96e286b9337c5690ad986600498:tests/unit/spikes/test_host_harnesses.py:generic-api-key:27
 #
-# The same planted key, quoted whole in this file's comment on another branch; the rule reads
-# the quoted value as a credential. Comments here name its prefix only.
+# The same placeholder key, quoted whole in a comment of this file on the branch feat/spike-s17
+# before the comment above replaced it with its prefix.
 367b1a94bdf2b4e440b0b282c5e031d7296f4025:.gitleaksignore:generic-api-key:10
