@@ -232,6 +232,44 @@ def test_the_g_family_request(walkthrough: Walkthrough, options: list[str], requ
     assert quota_requests(done.stdout) == requests  # and no P-family request: the xl pool is not wanted
 
 
+@pytest.mark.parametrize(
+    ("options", "vcpus"),
+    [([], 104), (["--coursework-type", "g7e.4xlarge"], 208), (["--coursework-type", "g7e.8xlarge"], 416)],
+)
+def test_the_g_family_request_is_sized_for_the_largest_coursework_type(
+    walkthrough: Walkthrough, options: list[str], vcpus: int
+) -> None:
+    done = walkthrough.run("--dry-run", "--step", "quotas", "--max-instances", "12", *options)
+
+    assert done.returncode == 0, done.stderr
+    assert quota_requests(done.stdout) == {"G and VT": vcpus}
+    assert walkthrough.called("aws", "gh", "cdk", "npm", "uv") == []
+
+
+def test_an_unsupported_coursework_type_is_refused_before_any_request(walkthrough: Walkthrough) -> None:
+    done = walkthrough.run("--coursework-type", "g7e.12xlarge", "--max-instances", "12", answers="y\n" * 20)
+
+    assert done.returncode != 0
+    assert "--coursework-type must be" in done.stderr
+    assert "request-service-quota-increase" not in done.stdout
+    assert walkthrough.called("aws", "gh", "cdk", "npm", "uv") == []
+
+
+def test_the_confirmed_request_for_a_larger_coursework_type(walkthrough: Walkthrough) -> None:
+    options = ("--step", "quotas", "--max-instances", "12", "--coursework-type", "g7e.4xlarge", "--upgrade-pool")
+    # The xl pool is declined, then the two commands are run.
+    done = walkthrough.run(*options, answers="n\ny\ny\n")
+    assert done.returncode == 0, done.stderr
+    asked, requested = walkthrough.called("aws")
+    assert "list-service-quotas" in asked
+    assert requested.endswith("request-service-quota-increase --service-code ec2 --quota-code L-EXAMPLE --desired-value 304")
+
+    # The request itself is declined: nothing is asked of AWS but the quota's code.
+    done = walkthrough.run(*options, answers="n\ny\nn\n")
+    assert done.returncode == 0, done.stderr
+    assert [call.split()[2] for call in walkthrough.called("aws")] == ["list-service-quotas"]
+
+
 def test_a_p_family_quota_only_for_the_xl_pool(walkthrough: Walkthrough) -> None:
     done = walkthrough.run("--dry-run", "--step", "quotas", "--max-instances", "2", "--xl-pool")
 
