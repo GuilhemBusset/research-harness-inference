@@ -375,7 +375,7 @@ remove.
 
 | Command | What it does |
 | --- | --- |
-| `rhi host up` | Launches a host and waits until it is ready. It prints the host's name, its end and how to connect. `--name` names it, `--size` chooses its size (`small` by default), `--for` sets how long it lasts, and `--count` launches several |
+| `rhi host up` | Launches a host and waits until it is ready. It prints the host's name once the launch is accepted, then its end once it is ready: connect to it with `rhi host ssh <name>`, with that name. `--name` names it, `--size` chooses its size (`small` by default), `--for` sets how long it lasts, and `--count` launches several |
 | `rhi host ls` | Lists your hosts: name, size, state, private address and time left |
 | `rhi host set demo --for 2h` | Moves the end of the host `demo` to two hours from now. `--max` moves it to the latest end allowed, and `--all` moves every host's |
 | `rhi host rm demo` | Ends the host `demo` now. `--all` ends every host you have |
@@ -424,7 +424,8 @@ read.
 
 Every host has an end, set when you launch it:
 
-- **One hour by default.** `--for` at the launch sets another length, as `90m`, `2h` or `1h30m`.
+- **One hour by default.** `--for` at the launch sets another length, as `90m`, `2h` or `1h30m`,
+  of ten minutes at least unless the instructor tells you otherwise.
 - **You can move the end** with `rhi host set demo --for 30m`: `--for` puts it that length from
   now, sooner or later than it was, and `--max` puts it at the latest end allowed.
 - **The latest end is eight hours after the launch**, whatever you do: no command moves an end past
@@ -508,19 +509,21 @@ session of your model subscription. Whoever held your key could reach them.
 
 ### When a hosts command fails: the causes
 
-A hosts command that fails names one cause from this list, with a fixed sentence. When you ask
-for help, give the cause's name. Never paste your key.
+When the hosts API refuses a request, the error names one cause from this list, with a fixed
+sentence. When you ask for help, give the cause's name. Never paste your key. A problem on your own
+machine, such as a missing or too old plugin or a logging configuration for it (above), is not one
+of these causes: `rhi` says what to fix before it asks the hosts API anything.
 
 | Cause | What it means | What to do |
 | --- | --- | --- |
 | `invalid_key` | The key is missing or not valid, or it does not open this command: a host's own key opens no hosts command | Run the hosts commands on your laptop. If that fails too, run `rhi login` |
 | `not_found` | You have no host of that name, or the command went to an address the endpoint does not serve | Run `rhi host ls` for your hosts' names: a host that has ended is gone. If `rhi host ls` fails the same way, check the endpoint's address with `rhi login` |
 | `request_refused` | The request was malformed: a name, a size, a length or a launch ID | Check the command. A name is lower-case letters, digits and hyphens. A length is written as `90m`, `2h` or `1h30m`. Ask the instructor which sizes are open |
-| `lifetime_limit` | The end asked for is past eight hours after the launch, or the length is under the shortest allowed | Ask for less: `rhi host set demo --max` puts the end at the latest allowed. For longer work, launch a second host and push before the first ends |
+| `lifetime_limit` | The length asked for is under the shortest allowed (ten minutes unless the instructor tells you otherwise), or the end asked for is past eight hours after the launch | For a length that is too short, ask for more, as `--for 10m`, or leave `--for` out for the default hour. For an end that is too late, ask for less: on a host that runs, `rhi host set demo --max` puts the end at the latest allowed. For longer work, launch a second host and push before the first ends |
 | `name_taken` | You already have a host of that name, from another launch | Choose another name with `--name`, or end the old host first with `rhi host rm <name>` |
 | `not_ready` | The host is not ready yet, or it is ending | Wait a moment and run the command again. A host that is ending cannot be moved or reached: launch a new one |
-| `host_limit` | You already have as many hosts of that size as you may | Run `rhi host ls`, end one you no longer need with `rhi host rm <name>`, then launch again |
-| `class_limit` | The class has as many hosts as it may run at once, or no place is free for your first host | Try again later, when classmates' hosts have ended. If it lasts, tell the instructor |
-| `hosts_closed` | Launches of hosts are closed | Wait until the instructor opens them. Hosts you already have run until their end |
+| `host_limit` | You already have as many hosts of that size as you may, or that size is not offered to you at all. Unless the instructor tells you otherwise, you may have three `small`, two `medium` and one `large`, and no `xlarge` | Only ending a host of the same size makes room: run `rhi host ls`, end one of that size you no longer need with `rhi host rm <name>`, then launch again. Or launch a size you still have room for, as `rhi host up --size small` |
+| `class_limit` | The hosts the whole class runs leave too little room for a host of the size you asked for, or no seat, the network group that holds all your hosts, is free for your first host | Try a smaller size, as `rhi host up --size small`. Otherwise try again later, when classmates' hosts have ended. If it lasts, tell the instructor |
+| `hosts_closed` | The instructor has closed launches of hosts. When closing them, the instructor may also have ended every host at once | Wait until the instructor opens launches again. Run `rhi host ls` to see which of your hosts still run, and push now what you need from them |
 | `capacity_unavailable` | AWS has no machine of that size free, or the course's account has reached its limit | Try again in a minute or two, or with a smaller size |
 | `busy` | The platform could not complete the request now | Run `rhi host ls`, then the same command again in a moment. `rhi host up` already repeats a launch by itself without doubling it |

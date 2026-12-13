@@ -119,9 +119,16 @@ def guide_section(text: str, number: int) -> str:
     return text.split(f"\n## {number}. ", 1)[1].split("\n## ", 1)[0]
 
 
-def cause_rows(section: str) -> list[str]:
-    """The cause of each row of a three-column table that names one: the cause, what it means, what to do."""
-    return re.findall(r"^\| `([a-z_]+)` \|\s*\S[^|]*\|\s*\S[^|]*\|$", section, re.MULTILINE)
+CAUSE_TABLE_HEAD = "\n| Cause | What it means | What to do |\n| --- | --- | --- |\n"
+
+
+def check_cause_table(section: str, causes: set[str]) -> None:
+    """The section's cause table has one row for each cause, and no other row of any shape: each row
+    names its cause in code, then says what it means and what to do."""
+    rows = section.split(CAUSE_TABLE_HEAD, 1)[1].split("\n\n", 1)[0].splitlines()
+    named = [re.fullmatch(r"\| `([a-z_]+)` \|\s*\S[^|]*\|\s*\S[^|]*\|", row) for row in rows]
+    assert all(named), [row for row, match in zip(rows, named, strict=True) if not match]
+    assert sorted(match[1] for match in named if match) == sorted(causes)
 
 
 def test_guide_explains_every_cause() -> None:
@@ -130,12 +137,12 @@ def test_guide_explains_every_cause() -> None:
     design = design_causes()
     assert "no_session" in design
     assert design == {cause.value for cause in Cause}
-    assert sorted(cause_rows(guide_section(GUIDE.read_text(encoding="utf-8"), 8))) == sorted(design)
+    check_cause_table(guide_section(GUIDE.read_text(encoding="utf-8"), 8), design)
 
 
 def check_host_causes(text: str) -> None:
     """The hosts section's table names every cause of the hosts API once, and no other."""
-    assert sorted(cause_rows(guide_section(text, HOSTS_SECTION))) == sorted(cause.value for cause in HostCause)
+    check_cause_table(guide_section(text, HOSTS_SECTION), {cause.value for cause in HostCause})
 
 
 def test_guide_explains_every_host_cause() -> None:
@@ -143,14 +150,20 @@ def test_guide_explains_every_host_cause() -> None:
 
 
 def _drop_a_cause(section: str) -> str:
-    return section.replace(f"\n| `{HostCause.BUSY.value}` |", "\n| busy |", 1)
+    return re.sub(rf"^\| `{HostCause.BUSY.value}` \|.*\n?", "", section, count=1, flags=re.MULTILINE)
 
 
 def _add_a_cause(section: str) -> str:
     return section.rstrip("\n") + "\n| `no_session` | Not a cause of the hosts API | Nothing |\n"
 
 
-@pytest.mark.parametrize("breaks", [_drop_a_cause, _add_a_cause])
+def _add_a_plain_cause(section: str) -> str:
+    return section.replace(
+        f"\n| `{HostCause.BUSY.value}` |", "\n| no_session | No session is on | Wait |\n| `busy` |", 1
+    )
+
+
+@pytest.mark.parametrize("breaks", [_drop_a_cause, _add_a_cause, _add_a_plain_cause])
 def test_a_hosts_table_with_a_cause_too_few_or_too_many_is_refused(breaks: Callable[[str], str]) -> None:
     text = GUIDE.read_text(encoding="utf-8")
     section = guide_section(text, HOSTS_SECTION)
