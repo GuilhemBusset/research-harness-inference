@@ -38,10 +38,13 @@ hosts go with that home.
    `SIGTERM` or `SIGHUP`), including one that arrives during the first removal.
 
 **What it prints**, on its standard output: one line per harness, its name and `pass` or `fail`,
-then `verdict pass` when the four passed and `verdict fail` otherwise; a run that cannot go on
-prints one fixed sentence instead. Nothing a harness, the CLI or the host printed is shown: each
-command's output is captured and only its emptiness read. No key and no address of the deployment
-is printed. It exits 0 on a pass, 1 on a fail, 2 when it could not start and 130 when interrupted.
+then `verdict pass` when the four passed and `verdict fail` otherwise, on every path once a launch
+was tried: a harness that did not run (the host never became ready, a command could not start, the
+run was interrupted) fails, and a removal that fails is not said, since the host ends by itself.
+A run stopped before any launch prints one fixed sentence instead. Nothing a harness, the CLI or
+the host printed is shown: each command's output is captured and only its emptiness read. No key
+and no address of the deployment is printed. It exits 0 on a pass, 1 on a fail, 2 when it could
+not start and 130 when interrupted.
 """
 
 from __future__ import annotations
@@ -100,9 +103,6 @@ FAIL = "fail"
 NOT_AN_ENDPOINT = "The endpoint is not a host name or an https address: nothing was run."
 NO_KEY = "The spikes' students' keys cannot be read: run the exercise with the owner's credentials."
 NOT_SERVING = "The mock pool cannot serve: book a session of it, then run the exercise again."
-NOT_READY = "The host did not become ready: no harness was run."
-NOT_REMOVED = "The host could not be removed: it ends by itself ten minutes after its launch."
-INTERRUPTED = "Interrupted: the host was asked to end."
 
 # One command's run: its exit status and what it printed on its standard output.
 type Ran = tuple[int, str]
@@ -185,31 +185,34 @@ def run_quietly(argv: Sequence[str], environment: Mapping[str, str], seconds: fl
     return process.returncode, printed
 
 
+def ran(run: Runner, argv: Sequence[str], environment: Mapping[str, str], seconds: float) -> Ran | None:
+    """`argv`'s status and output, or `None` when it could not start or outlived `seconds`."""
+    try:
+        return run(argv, environment, seconds)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def passed(run: Runner, environment: Mapping[str, str], name: str, harness: str) -> bool:
     """Whether `harness` on the host exits 0 with a non-empty answer within `HARNESS_SECONDS`."""
-    try:
-        status, answer = run(ssh_of(name, harness), environment, HARNESS_SECONDS)
-    except subprocess.TimeoutExpired:
-        return False
-    return status == 0 and bool(answer.strip())
+    result = ran(run, ssh_of(name, harness), environment, HARNESS_SECONDS)
+    return result is not None and result[0] == 0 and bool(result[1].strip())
 
 
-def remove(run: Runner, environment: Mapping[str, str], name: str, *, again: bool) -> tuple[bool, bool]:
+def remove(run: Runner, environment: Mapping[str, str], name: str, *, again: bool) -> bool:
     """`rhi host rm <name>`, and once more when `again` or when an interruption cuts the first: whether
-    one removal succeeded, and whether an interruption arrived during them."""
-    removed = interrupted = False
+    an interruption arrived during them. A removal that fails is not said: the host ends by itself
+    at the end of its `LIFETIME`."""
+    interrupted = False
     tries = 2 if again else 1
     made = 0
     while made < tries:
         made += 1
         try:
-            status, _ = run(rhi("host", "rm", name), environment, RM_SECONDS)
-            removed = removed or status == 0
+            ran(run, rhi("host", "rm", name), environment, RM_SECONDS)
         except KeyboardInterrupt:
             interrupted, tries = True, 2
-        except (OSError, subprocess.SubprocessError):
-            pass
-    return removed, interrupted
+    return interrupted
 
 
 def exercise(
@@ -239,35 +242,29 @@ def exercise(
     if state_of(address, key) != READY:
         say(NOT_SERVING)
         return 2
+    # From the launch on, the output is one line per harness and the verdict, whatever happens: a
+    # harness that did not run, because the host never became ready or the run was cut, fails.
+    results: list[bool] = []
     with tempfile.TemporaryDirectory(prefix="rhi-harnesses-") as home:
         environment = make_home(Path(home), address, key)
         name = new_name()
-        results: list[bool] = []
-        ready = finished = False
+        finished = False
         try:
-            status, _ = run(
-                rhi("host", "up", "--size", SIZE, "--for", LIFETIME, "--name", name), environment, UP_SECONDS
-            )
-            ready = status == 0
-            for harness in HARNESSES if ready else ():
+            up = ran(run, rhi("host", "up", "--size", SIZE, "--for", LIFETIME, "--name", name), environment, UP_SECONDS)
+            for harness in HARNESSES if up is not None and up[0] == 0 else ():
                 results.append(passed(run, environment, name, harness))
                 say(f"{harness} {PASS if results[-1] else FAIL}")
-            finished = True
-        except subprocess.TimeoutExpired:
             finished = True
         except KeyboardInterrupt:
             pass
         finally:
-            removed, cut = remove(run, environment, name, again=not finished)
-    if not finished or cut:
-        say(INTERRUPTED)
-        return 130
-    if not ready:
-        say(NOT_READY)
-    if not removed:
-        say(NOT_REMOVED)
+            cut = remove(run, environment, name, again=not finished)
+    for harness in HARNESSES[len(results) :]:
+        say(f"{harness} {FAIL}")
     verdict = len(results) == len(HARNESSES) and all(results)
     say(f"verdict {PASS if verdict else FAIL}")
+    if not finished or cut:
+        return 130
     return 0 if verdict else 1
 
 

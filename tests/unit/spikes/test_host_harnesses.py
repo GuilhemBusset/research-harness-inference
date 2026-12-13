@@ -6,6 +6,7 @@ and the gateway and the spikes' secret by two functions: nothing leaves the proc
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import os
@@ -14,8 +15,9 @@ import stat
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
 import pytest
 
@@ -148,44 +150,68 @@ def test_a_non_zero_exit_an_empty_answer_or_three_minutes_fail_that_harness_and_
     assert cli.steps()[-1] == "rm" and cli.steps().count("rm") == 1
 
 
-def test_a_host_that_does_not_become_ready_runs_no_harness_and_is_removed() -> None:
-    cli = Cli(up=(1, PRINTED))
-    status, lines, _ = run(cli)
-    assert (status, lines) == (1, [exercise.NOT_READY, "verdict fail"])
-    assert cli.steps() == ["up", "rm"]
-
-
-def test_a_removal_that_fails_is_said() -> None:
-    cli = Cli(rm=(1, PRINTED))
-    status, lines, _ = run(cli)
-    assert (status, lines) == (0, [*ALL_PASS[:4], exercise.NOT_REMOVED, "verdict pass"])
-
-
-def test_an_error_in_a_step_still_removes_the_host() -> None:
-    cli = Cli(codex=OSError("cannot start"))
-    with pytest.raises(OSError, match="cannot start"):
-        run(cli)
-    assert cli.steps() == ["up", "claude", "codex", "rm", "rm"]
+HARNESSES = list(EXPECTED)
+CUT = KeyboardInterrupt()
 
 
 @pytest.mark.parametrize(
-    ("step", "before"),
-    [("up", ["up"]), ("claude", ["up", "claude"]), ("pi", ["up", "claude", "codex", "opencode", "pi"])],
+    ("answers", "steps", "status", "failing"),
+    [
+        ({"up": (1, PRINTED)}, ["up", "rm"], 1, HARNESSES),
+        ({"up": OSError("cannot start")}, ["up", "rm"], 1, HARNESSES),
+        ({"up": subprocess.TimeoutExpired(["rhi"], 900.0)}, ["up", "rm"], 1, HARNESSES),
+        ({"codex": OSError("cannot start")}, ["up", *HARNESSES, "rm"], 1, ["codex"]),
+        ({"rm": (1, PRINTED)}, ["up", *HARNESSES, "rm"], 0, []),
+        ({"rm": OSError("cannot start")}, ["up", *HARNESSES, "rm"], 0, []),
+        ({"up": CUT}, ["up", "rm", "rm"], 130, HARNESSES),
+        ({"claude": CUT}, ["up", "claude", "rm", "rm"], 130, HARNESSES),
+        ({"pi": CUT}, ["up", *HARNESSES, "rm", "rm"], 130, ["pi"]),
+        ({"rm": [CUT, (0, "")]}, ["up", *HARNESSES, "rm", "rm"], 130, []),
+    ],
+    ids=[
+        "up-fails",
+        "up-cannot-start",
+        "up-outlives",
+        "ssh-cannot-start",
+        "rm-fails",
+        "rm-cannot-start",
+        "cut-in-up",
+        "cut-in-a-harness",
+        "cut-in-the-last-harness",
+        "cut-in-rm",
+    ],
 )
-def test_an_interruption_removes_the_host_twice(step: str, before: list[str]) -> None:
-    cli = Cli(**{step: KeyboardInterrupt()})
-    status, lines, _ = run(cli)
-    assert cli.steps() == [*before, "rm", "rm"]
-    assert status == 130 and lines[-1] == exercise.INTERRUPTED
+def test_after_a_launch_the_host_is_removed_and_the_output_is_the_four_lines_and_the_verdict(
+    answers: dict, steps: list[str], status: int, failing: list[str]
+) -> None:
+    cli = Cli(**answers)
+    got, lines, _ = run(cli)
+    assert cli.steps() == steps
     name = cli.calls[0][0][-1]
-    assert all(argv[-1] == name for argv, _, _ in cli.calls if argv[-2] == "rm")
+    assert all(argv[len(CLI) :] == ["host", "rm", name] for argv, _, _ in cli.calls if "rm" in argv)
+    verdict = "fail" if failing else "pass"
+    assert (got, lines) == (
+        status,
+        [*(f"{h} {'fail' if h in failing else 'pass'}" for h in EXPECTED), f"verdict {verdict}"],
+    )
 
 
-def test_an_interruption_during_the_removal_removes_the_host_once_more() -> None:
-    cli = Cli(rm=[KeyboardInterrupt(), (0, "")])
-    status, lines, _ = run(cli)
-    assert cli.steps() == ["up", "claude", "codex", "opencode", "pi", "rm", "rm"]
-    assert (status, lines) == (130, [*ALL_PASS[:4], exercise.INTERRUPTED])
+def test_a_truncated_status_is_a_pool_that_cannot_serve(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Truncated:
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            raise http.client.IncompleteRead(b"{", 40)
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *_, **__: Truncated())
+    cli = Cli()
+    out = io.StringIO()
+    status = exercise.exercise(ENDPOINT, read_key=lambda: KEY, state_of=exercise.pool_state, run=cli, out=out)
+    assert (status, out.getvalue().splitlines(), cli.calls) == (2, [exercise.NOT_SERVING], [])
 
 
 def test_the_output_holds_the_four_lines_and_the_verdict_alone() -> None:
