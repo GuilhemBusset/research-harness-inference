@@ -36,6 +36,7 @@ exec </dev/null 2>/dev/null
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 versions="$here/versions.toml"
 root="${RHI_IMAGE_TEST_ROOT:-}"
+[ -n "$root" ] || exit 1   # spike S15, failed-test: the image's test fails on an instance; reverted at once
 
 # The two users of a host, root and the one a student logs in as. The home of each is the one the
 # instance holds for the account, read below: it is where sshd and the rhi CLI look for its keys.
