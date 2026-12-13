@@ -1,6 +1,7 @@
 """The students' documents: the privacy notice carries the sections the design names (section 6.6),
 and the student guide shows only rhi commands the CLI accepts, addresses on example.com, every
-cause of the shared enumeration, and OpenCode and Pi entries that hold no key (sections 6.1, 6.2
+cause of the shared enumeration in its section 8 and every cause of the hosts API in its section on
+hosts (agent hosts, section 5.3), and OpenCode and Pi entries that hold no key (sections 6.1, 6.2
 and 8.1)."""
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import pytest
 
 from rhi_cli import main
 from rhi_common.causes import Cause
+from rhi_common.host_causes import HostCause
 from rhi_common.keys import KEY_PATTERN, generate_key
 
 if TYPE_CHECKING:
@@ -31,6 +33,8 @@ GUIDE = ROOT / "docs" / "student-guide.md"
 # The repository students install the client from, as GitHub names it.
 REPOSITORY = "GuilhemBusset/research-harness-inference"
 DESIGN = ROOT / "docs" / "design" / "system-design.md"
+# The guide's section on agent hosts, whose table holds the hosts API's causes.
+HOSTS_SECTION = 12
 
 HEADINGS = {
     "who is responsible",
@@ -110,13 +114,50 @@ def design_causes() -> set[str]:
     return set(re.findall(r"^\s*\| `([a-z_]+)` \|", section, re.MULTILINE))
 
 
+def guide_section(text: str, number: int) -> str:
+    """The guide's section `## <number>.`, up to the next section of the same level."""
+    return text.split(f"\n## {number}. ", 1)[1].split("\n## ", 1)[0]
+
+
+def cause_rows(section: str) -> list[str]:
+    """The cause of each row of a three-column table that names one: the cause, what it means, what to do."""
+    return re.findall(r"^\| `([a-z_]+)` \|\s*\S[^|]*\|\s*\S[^|]*\|$", section, re.MULTILINE)
+
+
 def test_guide_explains_every_cause() -> None:
-    """Every cause the gateway can answer, which are the causes of the design's table, and no other."""
+    """Every cause the gateway can answer, which are the causes of the design's table, and no other,
+    in the guide's section 8."""
     design = design_causes()
     assert "no_session" in design
     assert design == {cause.value for cause in Cause}
-    rows = re.findall(r"^\| `([a-z_]+)` \|\s*\S[^|]*\|\s*\S[^|]*\|$", GUIDE.read_text(encoding="utf-8"), re.MULTILINE)
-    assert sorted(rows) == sorted(design)
+    assert sorted(cause_rows(guide_section(GUIDE.read_text(encoding="utf-8"), 8))) == sorted(design)
+
+
+def check_host_causes(text: str) -> None:
+    """The hosts section's table names every cause of the hosts API once, and no other."""
+    assert sorted(cause_rows(guide_section(text, HOSTS_SECTION))) == sorted(cause.value for cause in HostCause)
+
+
+def test_guide_explains_every_host_cause() -> None:
+    check_host_causes(GUIDE.read_text(encoding="utf-8"))
+
+
+def _drop_a_cause(section: str) -> str:
+    return section.replace(f"\n| `{HostCause.BUSY.value}` |", "\n| busy |", 1)
+
+
+def _add_a_cause(section: str) -> str:
+    return section.rstrip("\n") + "\n| `no_session` | Not a cause of the hosts API | Nothing |\n"
+
+
+@pytest.mark.parametrize("breaks", [_drop_a_cause, _add_a_cause])
+def test_a_hosts_table_with_a_cause_too_few_or_too_many_is_refused(breaks: Callable[[str], str]) -> None:
+    text = GUIDE.read_text(encoding="utf-8")
+    section = guide_section(text, HOSTS_SECTION)
+    broken = breaks(section)
+    assert broken != section
+    with pytest.raises(AssertionError):
+        check_host_causes(text.replace(section, broken, 1))
 
 
 def provider_entries(text: str) -> dict[str, tuple[str, str]]:
