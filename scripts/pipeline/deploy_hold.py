@@ -269,6 +269,10 @@ def main(
     """0 once no session is active and, on a deployment that parks, no host row is left. `cloudformation` is a client and
     `dynamodb` a resource of the AWS SDK; without them, the build's own credentials and region make
     them. `sleep` waits that many seconds, and `clock` gives the time, in seconds since the epoch."""
+    # The build's output is a pipe, which Python buffers in blocks: line by line, each read's lines
+    # reach the log while the deployment waits, not all at once when it goes ahead.
+    if callable(reconfigure := getattr(sys.stdout, "reconfigure", None)):
+        reconfigure(line_buffering=True)
     env = os.environ if environ is None else environ
     pools_table = _names(env.get(STACK_VARIABLE), env.get(LOGICAL_ID_VARIABLE))
     hosts_table = _names(env.get(HOSTS_STACK_VARIABLE), env.get(HOSTS_LOGICAL_ID_VARIABLE))
