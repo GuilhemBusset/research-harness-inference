@@ -20,8 +20,8 @@ every other stack (`rhi.hosts.stack`).
 its role, its target group, its permission and its rule go, and the log group stays under its
 logical ID (`log_group`).
 
-**Its role** is section 8.4's row without the connection, every statement written out in
-`statements`, with no managed policy. The launch follows the promotion job's
+**Its role** is section 8.4's row, every statement written out in `statements`, with no managed
+policy. The launch follows the promotion job's
 (`rhi.pipeline.image_promotion`): the template named, the tags required in the request, tagging
 only within the launch, one role passed to one service.
 
@@ -35,13 +35,19 @@ only within the launch, one role passed to one service.
 - `iam:PassRole` on the hosts' instance role alone, to EC2 alone;
 - the hosts table's items read and written, and the keys table's items read only;
 - `lambda:InvokeFunction` on the host issuer's function and the sweeper's;
-- writing to its own log group, and `aps:RemoteWrite` on the metrics workspace alone.
+- writing to its own log group, and `aps:RemoteWrite` on the metrics workspace alone;
+- for the route `connect` (sections 6.1 and 6.2), as the connect role writes them
+  (`rhi.hosts.connect`): `ec2-instance-connect:SendSSHPublicKey` on instances that carry the tag
+  `rhi-host`, for the operating-system user `ubuntu` alone (`ec2:osuser`); `ssm:StartSession` in
+  two statements, on instances that carry the tag `rhi-host` and on the stack's document
+  `rhi-host-ssh` alone, by its name (`DOCUMENT_NAME`), never AWS's `AWS-StartSSHSession`; and
+  `ssmmessages:OpenDataChannel` on a session only while its tag `aws:ssmmessages:session-id` is
+  the caller's own user ID, so that the address the route signs is one IAM allows.
 
 It may not terminate, stop, start or modify an instance, change a tag outside a launch or a
-security group, write the keys table, or send a command. The route `connect`, with its grants to
-push a key through EC2 Instance Connect and to start a session, is the access work's (the epic,
-"What the epic leaves out"). IAM cannot restrict user data: the launch template sets none and the
-API passes none. Whether EC2 enforces each condition as written is spike S18's.
+security group, write the keys table, send a command, or resume or terminate a session. IAM cannot
+restrict user data: the launch template sets none and the API passes none. Whether EC2 and Systems
+Manager enforce each condition as written is spike S18's.
 
 **Its environment** is what `rhi_hosts.handler` reads, under the names it gives:
 
@@ -68,7 +74,7 @@ from constructs import Construct
 
 from rhi import packaging
 from rhi.access.issuer import LOAD_BALANCER_PRINCIPAL, READ_ACTIONS, WRITE_ACTIONS, _AccountScopedTarget
-from rhi.hosts.connect import HOST_TAG
+from rhi.hosts.connect import DOCUMENT_NAME, HOST_TAG, OPEN_DATA_CHANNEL, SESSION_OWNER_TAG, START_SESSION
 from rhi.hosts.issuer import REMOTE_WRITE_URL_VARIABLE
 from rhi.hosts.seats import SEAT_TAG
 from rhi.hosts.sweeper import seats_text, settings_text
@@ -111,6 +117,9 @@ PASS_ROLE = ("iam:PassRole",)
 EC2_SERVICE = "ec2.amazonaws.com"
 INVOKE = ("lambda:InvokeFunction",)
 LOG_ACTIONS = ("logs:CreateLogStream", "logs:PutLogEvents")
+KEY_PUSH = "ec2-instance-connect:SendSSHPublicKey"
+# The one user a key is pushed for: the user the hosts' image logs in (section 6.1).
+HOST_USER = "ubuntu"
 
 
 def log_group(scope: Construct) -> logs.LogGroup:
@@ -214,6 +223,33 @@ def statements(
         iam.PolicyStatement(actions=list(INVOKE), resources=functions),
         iam.PolicyStatement(actions=list(LOG_ACTIONS), resources=[logs_arn]),
         iam.PolicyStatement(actions=list(prometheus.WRITE_ACTIONS), resources=[workspace_arn]),
+        # The route `connect`: a key pushed to a host, for ubuntu alone.
+        iam.PolicyStatement(
+            actions=[KEY_PUSH],
+            resources=[ec2_arn("instance", "*")],
+            conditions={
+                "Null": {f"aws:ResourceTag/{HOST_TAG}": "false"},
+                "StringEquals": {"ec2:osuser": HOST_USER},
+            },
+        ),
+        # A session started on a host, and on the stack's document alone: two statements, as the
+        # connect role writes them, since a document carries no host's tag.
+        iam.PolicyStatement(
+            actions=[START_SESSION],
+            resources=[ec2_arn("instance", "*")],
+            conditions={"Null": {f"ssm:resourceTag/{HOST_TAG}": "false"}},
+        ),
+        iam.PolicyStatement(
+            actions=[START_SESSION],
+            resources=[stack.format_arn(service="ssm", resource="document", resource_name=DOCUMENT_NAME)],
+        ),
+        # The data channel of a session the role itself started. `${aws:userid}` is IAM's policy
+        # variable, resolved when the call is made.
+        iam.PolicyStatement(
+            actions=[OPEN_DATA_CHANNEL],
+            resources=[stack.format_arn(service="ssm", resource="session", resource_name="*")],
+            conditions={"StringEquals": {f"ssm:resourceTag/{SESSION_OWNER_TAG}": "${aws:userid}"}},
+        ),
     ]
 
 
