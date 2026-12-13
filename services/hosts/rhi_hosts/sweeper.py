@@ -9,7 +9,8 @@ invokes it, a run does the same thing, and the event is never read:
    to the next run, which reads the world again, and stops no other act;
 4. log one line per act and one for the run;
 5. publish to CloudWatch, when the run completed, the three numbers the alarms read
-   (`rhi_hosts.cloudwatch`), and return what the run read and decided (`SweeperRun`).
+   (`rhi_hosts.cloudwatch`), and return what the run read and decided (`SweeperRun`);
+6. push, at the entry and at every run, the run's series to Managed Prometheus (`rhi_hosts.metrics`).
 
 **The acts**, each a write with the conditions the decision gives, in this order: a row's marks
 before its end, as a mark carries the state the run read.
@@ -53,9 +54,14 @@ AWS error appears as its class.
 | `RHI_HOST_ISSUER_FUNCTION` | The name of the host issuer's function |
 | `RHI_HOST_SEATS` | Each seat's number and its security group's ID (`rhi_hosts.handler.read_seats`) |
 | `RHI_HOSTS_SETTINGS` | The JSON form of the configuration's `hosts` table (`rhi_common.host_settings`) |
+| `RHI_REMOTE_WRITE_URL` | The workspace's remote-write address, read only to push the metrics |
 
 A variable that is absent or malformed, or settings the module refuses, raises before any read: the
-run then publishes nothing, and the alarm on completed runs sees it.
+run then publishes nothing, and the alarm on completed runs sees it. The remote-write address is
+not among them: the entry pushes the run's series to Managed Prometheus at the end of every run,
+completed or not (`rhi_hosts.metrics.sweeper_series`), and a push that fails, the address absent
+included, is logged with one fixed line (`rhi_common.host_metrics.push`) and changes nothing of
+the run or of its answer.
 """
 
 from __future__ import annotations
@@ -74,11 +80,12 @@ from typing import Any
 
 from botocore.exceptions import ClientError
 
+from rhi_common import host_metrics
 from rhi_common.host_counts import compare
 from rhi_common.host_records import HostRow, HostState, SeatState, seat_key, student_key
 from rhi_common.host_requests import HostRequest, to_event
 from rhi_common.host_settings import HostSettings
-from rhi_hosts import cloudwatch
+from rhi_hosts import cloudwatch, metrics
 from rhi_hosts import handler as api_handler
 from rhi_hosts.decide import (
     Decision,
@@ -557,10 +564,17 @@ def handler(
     *,
     connector: Callable[[Environment], tuple[Clients, Tables]] = connect,
     clock: Callable[[], float] = time.time,
+    writer: Callable[[], host_metrics.Writer] = api_handler.remote_writer,
 ) -> dict[str, Any]:
-    """The Lambda entry point: one run per invocation. The caller's event and context change nothing."""
+    """The Lambda entry point: one run per invocation, its series pushed at its end. The caller's
+    event and context change nothing."""
     del event, context
     environment = read_environment(os.environ if environ is None else environ)
     clients, tables = connector(environment)
-    run = run_once(clients, tables, environment.settings, int(clock()), seat_groups=environment.seat_groups)
+    started = clock()
+    run = run_once(clients, tables, environment.settings, int(started), seat_groups=environment.seat_groups)
+    series = metrics.sweeper_series(
+        run, metrics.SWEEPER_COUNTERS, int(started * 1000), seat_numbers=environment.seat_groups.keys()
+    )
+    host_metrics.push(series, writer, metrics.SWEEPER_COUNTERS)
     return run.summary()
