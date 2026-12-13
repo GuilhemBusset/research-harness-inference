@@ -62,7 +62,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, TextIO
 
-from rhi_cli import login, store
+from rhi_cli import host_ssh, login, store
 
 # The routes the client calls, as the hosts API's table writes them; `<name>` is a host's name.
 LAUNCH_ROUTE = ("POST", "/hosts")
@@ -599,7 +599,7 @@ def _run_rm(arguments: argparse.Namespace) -> int:
 
 
 def register(commands: argparse._SubParsersAction) -> None:
-    """Add `rhi host up`, `ls`, `set` and `rm` to the CLI's commands."""
+    """Add `rhi host up`, `ls`, `set`, `rm`, `ssh`, `ssh-config` and `proxy` to the CLI's commands."""
     parser = commands.add_parser("host", help="launch hosts to run coding agents on")
     acts = parser.add_subparsers(dest="act", metavar="act", required=True)
     one = acts.add_parser("up", help="launch a host, or several, and wait until each is ready")
@@ -636,3 +636,26 @@ def register(commands: argparse._SubParsersAction) -> None:
     names.add_argument("names", nargs="*", default=[], metavar="NAME", help="the hosts' names")
     names.add_argument("--all", action="store_true", help="every host you have")
     ending.set_defaults(run=_run_rm)
+
+    connecting = acts.add_parser(
+        "ssh",
+        help="connect to a host with the system's ssh, or run one command on it",
+        usage="%(prog)s [-h] NAME [-- COMMAND ...]",
+    )
+    connecting.add_argument(
+        "words",
+        nargs=argparse.REMAINDER,
+        action=host_ssh.NameAndCommand,
+        metavar="NAME [-- COMMAND ...]",
+        help="the host's name, then the command to run on it after --, if any",
+    )
+    connecting.set_defaults(run=host_ssh.run_ssh)
+
+    configuring = acts.add_parser(
+        "ssh-config", help="write the CLI's ssh stanza for rhi-* and print the line that includes it"
+    )
+    configuring.set_defaults(run=host_ssh.run_ssh_config)
+
+    proxying = acts.add_parser("proxy", help="what ssh runs to open the connection to a host; not typed by hand")
+    proxying.add_argument("alias", metavar="ALIAS", help="the host's alias, rhi-<name>, as ssh gives it")
+    proxying.set_defaults(run=host_ssh.run_proxy)
