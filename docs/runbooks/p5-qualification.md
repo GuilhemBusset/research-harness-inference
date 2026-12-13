@@ -440,13 +440,18 @@ name, so neither overwrites the S5 baseline `8bit-baseline-1` or the other run:
       `test_health`, `test_metrics` and `test_bearer_secret`, reading `passed`. The rest is
       classified so:
 
-      - **a measured contract failure:** an `instance_check` reports a test `failed` or `error`,
-        with its reason's three words. Record the test and its reason's words;
-      - **incomplete evidence, not a failure:** a `job_failed` line (the session refused the run,
+      - **a measured contract failure:** an `instance_check` reports a test `failed`. That
+        outcome is a test whose call ran against the engine and failed, and only it carries a
+        reason: the test's three words in `reasons`, `none unexplained none` when the failure
+        named none of the vocabulary. Record the test and those words;
+      - **incomplete evidence, not a failure:** a test `error`, which is a setup or teardown that
+        failed, so the test's call against the engine may never have run, and which carries no
+        reason (its `reasons` entry is `null`); a `job_failed` line (the session refused the run,
         `IncompleteListing`, `RunElapsed`, `RunOutlastsBuild`, `AmbiguousSend` or another error's
-        type), no `instance_check` line, a status other than `Success` with no test `failed` or
-        `error`, a test `null`, `skipped` or `missing`, or a build that was stopped. Run the job
-        again in the same session, or count the run as `incomplete`.
+        type); no `instance_check` line; a status other than `Success` with no test `failed`; a
+        test `null`, `skipped` or `missing`; or a build that was stopped. Record which of these it
+        was, with no reason words. Run the job again in the same session; a run whose contract
+        never reaches its four outcomes, or a `failed`, counts as `incomplete`.
    2. **Both S3 exercises**, `rhi-spike-s3_harness_task` and then `rhi-spike-s3_second_session`.
       Section 12's pass condition for S3, applied to this build: Claude Code, Codex, OpenCode, Pi
       and the SDK script each complete the task, or the owner waives one in writing (name the
@@ -490,9 +495,11 @@ name, so neither overwrites the S5 baseline `8bit-baseline-1` or the other run:
      counts as incomplete;
    - a pipeline execution fails, a merge reaches `main` before the second run is recorded, or the
      release's keys differ from Check, step 2. The settings differ;
-   - the engine contract reports a test `failed` or `error` on the trial's type (step 3). That is
-     a measured failure for that type, and the S3 and S5 jobs need not run. A contract job that
-     ended without its four outcomes is not this: it is run again;
+   - the engine contract reports a test `failed` on the trial's type (step 3). That is a measured
+     contract failure for that type. You may stop there, without running the trial's S3 and S5
+     jobs: the trial cannot be `qualified` for either workload, and Verify, step 4 says how its
+     verdict reads. A test `error`, or a contract job that ended without its four outcomes, is not
+     this: it is incomplete evidence, and the job is run again;
    - the paid instance-hours you set yourself for the trial are spent.
 
 5. **Restore the previous coursework configuration and its release,** after the second run or
@@ -508,8 +515,21 @@ name, so neither overwrites the S5 baseline `8bit-baseline-1` or the other run:
 
    Note that execution as `<execution>`. Verify, step 2 decides whether the restoration worked.
 
-6. **Write both runs into the S5 record,** each with its own type, as
-   `docs/measurements/s5.md`, "A paired qualification", says:
+6. **Write into the S5 record each run whose S5 job posted,** each with its own type, as
+   `docs/measurements/s5.md`, "A paired qualification", says. First list the S5 runs that posted
+   on `<sha>`:
+
+   ```sh
+   gh api --paginate "repos/{owner}/{repo}/commits/<sha>/statuses" \
+       --jq '.[].context | select(startswith("measure/S5/")) | split("/")[2]' | sort -u
+   ```
+
+   Write only the labels it prints, with the two commands below, one per label. A run that did not
+   post, because its S5 job never ran (a stop of step 4, a measured contract failure included) or
+   ended before its first part, has nothing to write: the recorder refuses a run the statuses lack,
+   and writes nothing. Leave that side's S5 line `pending` in the measurement file, with the
+   cause of the stop beside it, and never write it from the other run or by hand. After a stop,
+   the run that did post is still written, so the control's measurements are kept:
 
    ```sh
    gh api --paginate "repos/{owner}/{repo}/commits/<sha>/statuses" |
@@ -614,13 +634,22 @@ name, so neither overwrites the S5 baseline `8bit-baseline-1` or the other run:
 
    - `qualified`: the contract passed (Act, step 3), S3's criteria are met, and the trial's S5 run
      at the class size meets the configured floors for that shape;
-   - `not-qualified`: the comparison is complete with the same settings, and the trial has a
-     measured contract failure (a test `failed` or `error`), misses an S3 criterion or misses a
-     configured floor for that shape. A measured miss is a valid negative result;
-   - `inconclusive`: capacity was missing, evidence is incomplete (a pending S5 run, a job not
-     run, a contract job without its four outcomes, a harness without a result or a waiver, a loss
-     of service or a replacement during a job), or the settings differed. This is kept separate
-     from a measured miss.
+   - `not-qualified`, with the settings held the same, in either of two cases, each recorded with
+     its cause:
+     - **the contract:** the trial's contract reported a test `failed` (Act, step 3). This
+       decides both workloads by itself, since a positive verdict needs a passing contract, and it
+       needs neither S3 nor S5. When the trial stopped there (Act, step 4), its S3 and S5 lines
+       stay `pending`, not measured, and the report says so: the verdict is `not-qualified` with
+       the cause `contract <test>`, and the workload comparison of S3 and S5 is not made, which is
+       not a measured S5 miss;
+     - **a measured miss:** the comparison is complete, both runs' S5 records written and not
+       pending, and the trial misses an S3 criterion or a configured floor for that shape. A
+       measured miss is a valid negative result;
+   - `inconclusive`: capacity was missing, evidence is incomplete (a pending S5 run or a job not
+     run, other than the trial's S3 and S5 after a measured contract failure; a contract test
+     `error` or a contract job without its four outcomes; a harness without a result or a waiver; a
+     loss of service or a replacement during a job), or the settings differed. This is kept
+     separate from a measured miss and from a contract failure.
 
    Beside the configured verdict, report the design's separate objective for several agents, a
    95th-percentile time to first token under 10 seconds (section 12, S5), as met or missed for each

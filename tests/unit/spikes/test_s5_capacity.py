@@ -206,3 +206,17 @@ def test_a_paired_run_on_another_type_stays_pending_until_whole_and_leaves_the_o
     assert {(row["labels"]["instance_type"], row["labels"]["lever"]) for row in rows} == {("p5.4xlarge", "p5-trial")}
     assert held("8bit-p5-control-1") == reference
     assert held("8bit-baseline-1") == baseline
+
+
+def test_a_run_that_never_posted_is_not_written_and_the_run_that_did_is_kept(record: Path) -> None:
+    # The trial stopped before its S5 job: the commit holds the control's posting alone.
+    control = statuses("8bit-p5-control-1", Verdict.PASS, class_numbers(), "2026-12-01T10:00:00Z")
+    s5.record_statuses(control, COMMIT, pool="coursework", instance_type="g7e.2xlarge", path=record,
+                       only=["8bit-p5-control-1"])  # fmt: skip
+    before = record.read_text(encoding="utf-8")
+    with pytest.raises(ValueError, match="no run"):
+        s5.record_statuses(control, COMMIT, pool="coursework", instance_type="p5.4xlarge", path=record,
+                           only=["8bit-p5-trial-1"])  # fmt: skip
+    assert record.read_text(encoding="utf-8") == before
+    runs = tomllib.loads(before.split("+++")[1])["runs"]
+    assert [run["run"] for run in runs if run["run"].startswith("8bit-p5-")] == ["8bit-p5-control-1"]
