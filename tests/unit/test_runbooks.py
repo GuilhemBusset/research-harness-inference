@@ -39,6 +39,7 @@ RUNBOOKS = [
     "hosts-close-and-drain.md",
     "hosts-emergency-drain.md",
     "sweeper-not-running.md",
+    "hosts-abuse-report.md",
 ]
 SECTIONS = ["when", "check", "act", "verify"]
 SHELLS = {"sh", "bash", "shell", "console"}  # a fence's info string, or none, that marks commands
