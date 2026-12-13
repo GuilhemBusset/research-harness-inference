@@ -1,10 +1,10 @@
-"""The hosts API's route table (`rhi_hosts.routes`): six entries, compared as the client sent them."""
+"""The hosts API's route table (`rhi_hosts.routes`): seven entries, compared as the client sent them."""
 
 from __future__ import annotations
 
 import pytest
 
-from rhi_hosts.routes import LAUNCH, LIST, READ, RM, SELF, SET, TABLE, match
+from rhi_hosts.routes import CONNECT, LAUNCH, LIST, READ, RM, SELF, SET, TABLE, Act, match
 
 
 @pytest.mark.parametrize(
@@ -16,14 +16,16 @@ from rhi_hosts.routes import LAUNCH, LIST, READ, RM, SELF, SET, TABLE, match
         ("GET", "/hosts/web-1", READ, "web-1"),
         ("POST", "/hosts/web-1/set", SET, "web-1"),
         ("POST", "/hosts/h2/rm", RM, "h2"),
+        ("POST", "/hosts/web/connect", CONNECT, "web"),
     ],
 )
 def test_each_entry_is_found_with_its_name(method: str, path: str, route: object, name: str | None) -> None:
     assert match(method, path) == (route, name)
 
 
-def test_the_table_has_six_entries_and_only_self_opens_to_a_host_key() -> None:
-    assert len(TABLE) == 6
+def test_the_table_has_seven_entries_and_only_self_opens_to_a_host_key() -> None:
+    assert len(TABLE) == 7
+    assert CONNECT.act is Act.CONNECT == "connect"
     assert [route for route in TABLE if route.host_key_opens] == [SELF]
 
 
@@ -43,7 +45,9 @@ def test_the_table_has_six_entries_and_only_self_opens_to_a_host_key() -> None:
         ("get", "/hosts"),
         ("POST", "/hosts/self/rm"),
         ("GET", "/hosts/self/"),
-        ("POST", "/hosts/web/connect"),
+        ("GET", "/hosts/web/connect"),
+        ("POST", "/hosts/web/connect/"),
+        ("POST", "/hosts/self/connect"),
         ("GET", "/hosts?all=1"),
         ("GET", None),
     ],

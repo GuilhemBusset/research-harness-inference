@@ -1,6 +1,7 @@
 """The world of the hosts API's tests: the hosts and keys tables that moto creates with the schemas
-of `rhi_common.tables`, doubles of the EC2 and Lambda clients that record their calls, a clock
-that moves only when told to, and the load balancer's events.
+of `rhi_common.tables`, doubles of the EC2, Lambda, EC2 Instance Connect and Systems Manager
+clients that record their calls, the function's credentials and region, a clock that moves only
+when told to, and the load balancer's events.
 
 Nothing here reaches a network: moto answers the tables, and the doubles answer the rest.
 """
@@ -16,6 +17,7 @@ from typing import Any
 
 import boto3
 import pytest
+from botocore.credentials import ReadOnlyCredentials
 from botocore.exceptions import ClientError
 from moto import mock_aws
 
@@ -35,6 +37,7 @@ ZONES = (("us-east-1a", "subnet-1234567890abcdef0"), ("us-east-1b", "subnet-0abc
 TEMPLATE = "lt-1234567890abcdef0"
 HOST_ISSUER = "rhi-host-issuer"
 SWEEPER = "rhi-sweeper"
+REGION = "us-east-1"
 # Text of AWS's that no answer may carry.
 AWS_TEXT = "text-from-aws"
 
@@ -154,6 +157,50 @@ class LambdaDouble:
         return {"StatusCode": 202}
 
 
+@dataclass
+class ConnectDouble:
+    """EC2 Instance Connect's `send_ssh_public_key` and Systems Manager's `start_session`, recorded
+    in one list in the order they were called, each with the error `refuse` names for it. Each read
+    of `credentials` gives a new set, and `ssm` records the set each client is made from; each
+    session started has its own ID, address and token."""
+
+    refuse: dict[str, str] = field(default_factory=dict)
+    calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    reads: list[ReadOnlyCredentials] = field(default_factory=list)
+    made: list[ReadOnlyCredentials] = field(default_factory=list)
+    started: list[dict[str, str]] = field(default_factory=list)
+
+    def credentials(self) -> ReadOnlyCredentials:
+        n = len(self.reads) + 1
+        found = ReadOnlyCredentials(f"ASIA{n:016d}", secrets.token_urlsafe(30), f"token-{secrets.token_hex(8)}")
+        self.reads.append(found)
+        return found
+
+    def ssm(self, credentials: ReadOnlyCredentials) -> ConnectDouble:
+        self.made.append(credentials)
+        return self
+
+    def _call(self, operation: str, call: dict[str, Any]) -> None:
+        self.calls.append((operation, call))
+        if operation in self.refuse:
+            raise ClientError({"Error": {"Code": self.refuse[operation], "Message": AWS_TEXT}}, operation)
+
+    def send_ssh_public_key(self, **call: Any) -> dict[str, Any]:
+        self._call("SendSSHPublicKey", call)
+        return {"RequestId": secrets.token_hex(8), "Success": True}
+
+    def start_session(self, **call: Any) -> dict[str, Any]:
+        self._call("StartSession", call)
+        session = f"session-{secrets.token_hex(8)}"
+        answer = {
+            "SessionId": session,
+            "StreamUrl": f"wss://ssmmessages.example.com/v1/data-channel/{session}?role=publish_subscribe",
+            "TokenValue": secrets.token_urlsafe(40),
+        }
+        self.started.append(answer)
+        return dict(answer)
+
+
 def event(
     method: str, path: str, key: str | None = None, body: object = None, headers: Mapping[str, str] | None = None
 ) -> dict[str, Any]:
@@ -186,6 +233,7 @@ class World:
     clock: Clock
     ec2: Ec2Double
     functions: LambdaDouble
+    connect: ConnectDouble = field(default_factory=ConnectDouble)
 
     now = NOW
     student = STUDENT
@@ -196,6 +244,7 @@ class World:
     template = TEMPLATE
     host_issuer = HOST_ISSUER
     sweeper = SWEEPER
+    region = REGION
     aws_text = AWS_TEXT
     event = staticmethod(event)
     answered = staticmethod(answered)
@@ -219,6 +268,10 @@ class World:
             zones=ZONES,
             host_issuer_function=HOST_ISSUER,
             sweeper_function=SWEEPER,
+            instance_connect=self.connect,
+            sessions=self.connect.ssm,
+            credentials=self.connect.credentials,
+            region=REGION,
             clock=self.clock,
         )
 
@@ -259,7 +312,7 @@ class World:
 
 @pytest.fixture
 def world(monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
-    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", REGION)
     with mock_aws():
         dynamodb = boto3.resource("dynamodb")
         clock = Clock()

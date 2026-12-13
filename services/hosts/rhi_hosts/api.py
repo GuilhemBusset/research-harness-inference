@@ -18,7 +18,7 @@ Each refusal is `invalid_key`, which never says which step failed. A request the
 (`rhi_hosts.routes`) does not hold is then `not_found`, and so is a student's key on
 `GET /hosts/self`: a student has no host named `self`.
 
-**What is served.** The launch, the read, the list, `set`, `rm` and the host's own end.
+**What is served.** The launch, the read, the list, `set`, `rm`, `connect` and the host's own end.
 
 A launch takes a JSON object of `launch_id` and, optionally, `name`, `size` (`small` when absent)
 and `lifetime_minutes`, a whole number above zero; any other body is `request_refused` before any
@@ -62,6 +62,16 @@ after a write that landed, the API asks the sweeper for a run, asynchronously, w
 not read; an invocation that fails changes nothing in the answer, since the sweeper runs every
 minute anyway.
 
+`connect` takes a JSON object of `public_key` alone, the student's key in the form
+`rhi_hosts.connect` checks; any other body is `request_refused` before any read. The row of that
+name is read consistently; none is `not_found`. A row that is not `ready`, or whose end has passed
+by the API's clock, is `not_ready`, and nothing is called. For a `ready` row, one frozen set of the
+function's credentials is read; the key is pushed to the row's instance, a session is started with
+a client of that set, and its stream address is signed with the same set (`rhi_hosts.connect`).
+The answer is the host, as a read gives it, with `ssh_host_key`, the row's key, `session`, of
+`SessionId`, `StreamUrl` and `TokenValue`, and `region`, the function's. No row is written: a
+connection changes nothing of a host.
+
 **The answers.** Every answer is JSON, with `Cache-Control: no-store`, its headers in the event's
 form: `multiValueHeaders`, each a list of one value, for an event that carries them, else `headers`. A host is the object of
 `name`, `size`, `state`, `launch_id`, `created_at`, `ends_at`, `latest_end` and, once known,
@@ -77,7 +87,9 @@ one JSON line to the function's log; two requests of one launch racing under the
 may both write it, so that a placement is logged at least once: `act`, `alias`, `name`, `size`, `instance_id`, `private_address` and `time`, and no
 other field: no key, no hash, no launch ID, no GitHub ID, no text from AWS. A `set` or an `rm`
 that wrote writes one line of the same form, its `act` `set` or `rm`, `instance_id` and
-`private_address` only when the row names them.
+`private_address` only when the row names them. A session started writes one line of the same
+form, its `act` `connect`, as soon as `StartSession` answered: never the session's ID, its address
+or its token, nor the public key.
 """
 
 from __future__ import annotations
@@ -93,6 +105,7 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
 
+from botocore.credentials import ReadOnlyCredentials
 from botocore.exceptions import ClientError, HTTPClientError
 from botocore.exceptions import ConnectionError as SdkConnectionError
 
@@ -104,6 +117,7 @@ from rhi_common.hosts import Change, HostRefusal, is_launch_id, is_name, moved, 
 from rhi_common.keys import is_valid_key, key_hash
 from rhi_common.records import RecordError
 from rhi_common.students import KeyKind, StudentKey, generation_key, generation_of
+from rhi_hosts import connect
 from rhi_hosts import ec2 as ec2_launch
 from rhi_hosts.launch import begin
 from rhi_hosts.routes import SELF, Act, match
@@ -117,7 +131,8 @@ DEFAULT_SIZE = "small"
 # fails because the row changed in between, before it answers `busy`.
 CHANGE_ATTEMPTS = 5
 
-# The error codes of the AWS SDK that say a call was throttled: DynamoDB's and Lambda's.
+# The error codes of the AWS SDK that say a call was throttled: DynamoDB's, Lambda's, EC2 Instance
+# Connect's and Systems Manager's.
 THROTTLED = frozenset(
     {
         "ProvisionedThroughputExceededException",
@@ -354,11 +369,13 @@ def change_request(act: Act, event: Mapping[str, Any]) -> ChangeRequest:
 class HostsApi:
     """The hosts API, with what its environment gives it.
 
-    `hosts` and `keys` are the two tables, as table resources of the AWS SDK; `ec2` and `functions`
-    clients of the SDK for EC2 and Lambda. `seats` maps each seat's number to its security group's
-    ID, `zones` lists the zones in the VPC's order, each with its private subnet, and
-    `host_issuer_function` and `sweeper_function` name the two functions the API invokes. `clock`
-    gives the seconds since the epoch, and `log` takes each log line.
+    `hosts` and `keys` are the two tables, as table resources of the AWS SDK; `ec2`, `functions`
+    and `instance_connect` clients of the SDK for EC2, Lambda and EC2 Instance Connect. `seats` maps
+    each seat's number to its security group's ID, `zones` lists the zones in the VPC's order, each
+    with its private subnet, and `host_issuer_function` and `sweeper_function` name the two
+    functions the API invokes. `credentials` reads one frozen set of the function's credentials,
+    `sessions` makes a Systems Manager client of such a set, and `region` is the function's.
+    `clock` gives the seconds since the epoch, and `log` takes each log line.
     """
 
     hosts: Any
@@ -372,6 +389,10 @@ class HostsApi:
     zones: Sequence[tuple[str, str]]
     host_issuer_function: str
     sweeper_function: str
+    instance_connect: Any
+    sessions: Callable[[ReadOnlyCredentials], Any]
+    credentials: Callable[[], ReadOnlyCredentials]
+    region: str
     clock: Callable[[], float] = time.time
     log: Callable[[str], object] = field(default=lambda line: sys.stdout.write(line + "\n"))
 
@@ -432,6 +453,8 @@ class HostsApi:
             return self._read(student, name), None
         if route.act in (Act.SET, Act.RM) and name is not None:
             return self._change(student, route.act, name, event), None
+        if route.act is Act.CONNECT and name is not None:
+            return self._connect(student, name, event), None
         return self.error(HostCause.NOT_FOUND), None
 
     def _student(self, event: Mapping[str, Any]) -> StudentKey | None:
@@ -662,4 +685,37 @@ class HostsApi:
         if row.private_address is not None:
             line["private_address"] = row.private_address
         line["time"] = int(self.clock())
+        self.log(json.dumps(line))
+
+    def _connect(self, student: StudentKey, name: str, event: Mapping[str, Any]) -> Answer:
+        """The hand-off of one session to a `ready` host of the student: the key pushed, the
+        session started and its address signed with one set of credentials; no row written."""
+        try:
+            key = connect.public_key(_body(event))
+        except HostRefusal as refusal:
+            return self.error(refusal.cause)
+        item = self.hosts.get_item(Key=host_row_key(student.github_id, name), ConsistentRead=True).get("Item")
+        if item is None:
+            return self.error(HostCause.NOT_FOUND)
+        row = HostRow.from_item(item)
+        instance, host_key = row.instance_id, row.ssh_host_key
+        if row.state is not HostState.READY or row.ends_at <= self.clock() or instance is None or host_key is None:
+            return self.error(HostCause.NOT_READY)
+        credentials = self.credentials()
+        connect.push(self.instance_connect, instance, key)
+        started = connect.start(self.sessions(credentials), instance)
+        self._log_connect(row)
+        session = connect.handed(started, credentials, self.region)
+        return _answer(200, {**host_body(row), "ssh_host_key": host_key, "session": session, "region": self.region})
+
+    def _log_connect(self, row: HostRow) -> None:
+        line = {
+            "act": Act.CONNECT.value,
+            "alias": row.alias,
+            "name": row.name,
+            "size": row.size,
+            "instance_id": row.instance_id,
+            "private_address": row.private_address,
+            "time": int(self.clock()),
+        }
         self.log(json.dumps(line))
