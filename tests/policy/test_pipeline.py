@@ -176,6 +176,27 @@ Rules hold those two, and every action:
   whose statements the test cannot read. A statement that may
   start a stopped instance, `ec2:StartInstances`, is refused as for any role. The rule reads what
   a role is granted, not that EC2 enforces a condition as written;
+- the hosts API's role, known as above, connects only under the conditions of the trust boundary
+  (agent hosts design, sections 6.2, 8.3 and 8.4), so that in the wrong hands it opens sessions to
+  port 22 of a host only. Each statement it holds across the app that may name
+  `ec2-instance-connect:SendSSHPublicKey`, `ssm:StartSession` or `ssmmessages:OpenDataChannel`, an
+  action matched as above, holds no `NotAction` and no `NotResource`, names one of the three alone,
+  and holds only these, each resource an ARN in the deploying partition, region and account, each
+  a pseudo parameter: the key push on `instance/*` of EC2, under `Null` false on
+  `aws:ResourceTag/rhi-host` or `ec2:ResourceTag/rhi-host` and `ec2:osuser` equal to `ubuntu` by
+  `StringEquals`, alone; the session start either on `instance/*` of EC2 under `Null` false on
+  `ssm:resourceTag/rhi-host`, as the connect role writes it, or on the stack's document
+  `rhi-host-ssh` of Systems Manager by its name, alone, never on both in one statement, since IAM
+  reads a condition on each resource of a call and a document carries no host's tag; and the data
+  channel on `session/*` of Systems Manager under `StringEquals` on
+  `ssm:resourceTag/aws:ssmmessages:session-id` equal to `${aws:userid}`, alone. A condition is
+  required when its operator does not end in `IfExists`. The role holds no statement that may name
+  `ssm:ResumeSession` or `ssm:TerminateSession`, which the design does not grant. Anything else is
+  refused with `HOSTS_API_CONNECTS_MORE`: `*`, another kind or name, AWS's `AWS-StartSSHSession`,
+  `SSM-SessionManagerRunShell`, another document and `document/*` among them, a value the test
+  cannot read, and a managed policy no template holds, whose statements the test cannot read. The
+  rule reads the hosts API's role alone, not the connect role or any other, and what it is granted,
+  not that the services enforce a condition as written;
 - a spike job, a CodeBuild project whose build specification runs a script under `spikes/`
   (sections 8.4 and 12), is started by the owner and by nothing else, as the promotion job is: it
   has no webhook, no action of any pipeline runs it, and no EventBridge rule or schedule of any
@@ -560,6 +581,28 @@ LAUNCH_REQUIRES = {
 }
 HOSTS_API_LAUNCHES_MORE = (
     "the hosts API's role, which may launch, tag or pass a role outside the conditions of its launch"
+)
+# The hosts API's connection (agent hosts design, sections 6.2 and 8.4): the three actions it is
+# admitted, each with the resources each of its statements may name, as text read for the hosts
+# API in the deploying partition, region and account; the tag of a host, the one user a key is
+# pushed for, the stack's SSH document, the tag of a session's owner and its one value; and the
+# two actions on sessions that the design does not grant.
+KEY_PUSH, SESSION_START, DATA_CHANNEL = (
+    "ec2-instance-connect:SendSSHPublicKey",
+    "ssm:StartSession",
+    "ssmmessages:OpenDataChannel",
+)
+IN_THE_DEPLOYING_SSM = "arn:{}:ssm:{}:{}:".format(*DEPLOYING.values())
+HOST_INSTANCES = IN_THE_DEPLOYING + "instance/*"
+HOSTS_DOCUMENT = IN_THE_DEPLOYING_SSM + "document/rhi-host-ssh"
+OWN_SESSIONS = IN_THE_DEPLOYING_SSM + "session/*"
+HOST_USER = "ubuntu"
+SESSION_OWNER_KEY = "ssm:resourceTag/aws:ssmmessages:session-id"
+CALLER = "${aws:userid}"
+SESSION_CUTS = ("ssm:ResumeSession", "ssm:TerminateSession")
+HOSTS_API_CONNECTS_MORE = (
+    "the hosts API's role, which may push a key, start a session or open a data channel outside the"
+    " conditions of the trust boundary"
 )
 # The policies that give a role its statements, each with the property that names the role, and
 # what begins a value that CloudFormation reads from the account when it deploys.
@@ -2111,6 +2154,65 @@ def hosts_api_breaches(templates: Templates, path: str, role: str) -> list[str]:
     return found
 
 
+def connects_only_as_admitted(statement: Mapping[str, Any], path: str, templates: Templates) -> bool:
+    """Whether a statement of the hosts API's role, written in the template at `path`, names no
+    action on sessions the design does not grant and, when it may name one of the key push, the
+    session start and the data channel, as `may_name` reads an action, names it alone on the
+    resources and under the conditions of the trust boundary."""
+    if may_name(statement, SESSION_CUTS):
+        return False
+    named = [action for action in (KEY_PUSH, SESSION_START, DATA_CHANNEL) if may_name(statement, (action,))]
+    if not named:
+        return True
+    if "NotAction" in statement or "NotResource" in statement or "Resource" not in statement or len(named) != 1:
+        return False
+    (action,) = named
+    actions = as_list(statement["Action"])
+    if not all(isinstance(each, str) and each.lower() == action.lower() for each in actions):
+        return False
+    conditions = required_conditions(statement)
+    if conditions is None:
+        return False
+    read: list[str | None] = []
+    for resource in as_list(statement["Resource"]):
+        found: list[tuple[str, str, str | None]] = []
+        text = read_for_the_hosts_api(resource, path, templates, found)
+        read.append(None if found else text)
+    if not read or None in read:
+        return False
+    named_resources = set(read)
+    if action == KEY_PUSH:
+        tagged = any(
+            requires(conditions, ("null",), f"{prefix}:ResourceTag/rhi-host", is_false) for prefix in ("aws", "ec2")
+        )
+        for_ubuntu = requires(conditions, ("stringequals",), "ec2:osuser", lambda value: value == HOST_USER)
+        return named_resources == {HOST_INSTANCES} and tagged and for_ubuntu
+    if action == SESSION_START:
+        if named_resources == {HOSTS_DOCUMENT}:
+            return True
+        tagged = requires(conditions, ("null",), "ssm:resourceTag/rhi-host", is_false)
+        return named_resources == {HOST_INSTANCES} and tagged
+    own = requires(conditions, ("stringequals",), SESSION_OWNER_KEY, lambda value: value == CALLER)
+    return named_resources == {OWN_SESSIONS} and own
+
+
+def hosts_connect_breaches(
+    templates: Templates, created_by: Mapping[tuple[str, str], str] | None = None
+) -> list[tuple[str, str, str]]:
+    """The hosts API's role, by `created_by`, when a statement it holds across the app connects
+    outside the conditions of the trust boundary, as `connects_only_as_admitted` reads one. Every
+    managed policy that no template of the app holds is refused, AWS's own included: the test
+    cannot read it. No other role is read."""
+    if created_by is None:
+        return []
+    found = []
+    for path, role in sorted(hosts_api_roles(templates, created_by)):
+        held = held_by(templates, path, role, known=None)
+        if held is None or not all(connects_only_as_admitted(s, where, templates) for s, where in held):
+            found.append((path, role, HOSTS_API_CONNECTS_MORE))
+    return found
+
+
 def promotion_breaches(
     templates: Templates, created_by: Mapping[tuple[str, str], str] | None = None
 ) -> list[tuple[str, str, str]]:
@@ -2610,6 +2712,7 @@ def breaches(
             if role not in copies and writes_weights(template, role):
                 found.append((path, role, WRITES_WEIGHTS))
     found += promotion_breaches(templates, created_by)
+    found += hosts_connect_breaches(templates, created_by)
     found += spike_breaches(templates)
     found += canary_breaches(templates)
     return found
@@ -4732,6 +4835,221 @@ def test_admits_the_hosts_api_only_under_the_launch_conditions(change: HostsChan
     if change is not None:
         change(templates, created_by)
     assert set(promotion_breaches(templates, created_by)) == {(*API, reason) for reason in expected}
+
+
+def of_ssm(resource: str, account: str = "${AWS::AccountId}") -> dict[str, str]:
+    """The ARN of a resource of Systems Manager in the deploying region, of the deploying account
+    unless another is given."""
+    return {"Fn::Sub": f"arn:${{AWS::Partition}}:ssm:${{AWS::Region}}:{account}:{resource}"}
+
+
+OF_A_HOST = ("Null", "aws:ResourceTag/rhi-host")
+FOR_UBUNTU = ("StringEquals", "ec2:osuser")
+OF_A_HOST_S_SESSION = ("Null", "ssm:resourceTag/rhi-host")
+OF_THE_CALLER = ("StringEquals", SESSION_OWNER_KEY)
+# The hosts API's connection as section 8.4 grants it, one statement each.
+HOSTS_API_CONNECTION = [
+    (
+        "Push",
+        KEY_PUSH,
+        of_ec2("instance/*"),
+        {OF_A_HOST[0]: {OF_A_HOST[1]: "false"}, FOR_UBUNTU[0]: {FOR_UBUNTU[1]: "ubuntu"}},
+    ),
+    ("Hosts", SESSION_START, of_ec2("instance/*"), {OF_A_HOST_S_SESSION[0]: {OF_A_HOST_S_SESSION[1]: "false"}}),
+    ("Document", SESSION_START, of_ssm("document/rhi-host-ssh"), {}),
+    ("Channel", DATA_CHANNEL, of_ssm("session/*"), {OF_THE_CALLER[0]: {OF_THE_CALLER[1]: CALLER}}),
+]
+
+
+def granting(sid: str, action: Any, resource: Any, condition: dict[str, Any], where: str = "ApiPolicy") -> HostsChange:
+    """Adds a statement to the policy `where` of the hosts' stack."""
+
+    def change(templates: dict[str, dict[str, Any]], _created_by: dict[tuple[str, str], str]) -> None:
+        statement = {"Sid": sid, "Effect": "Allow", "Action": action, "Resource": resource, "Condition": condition}
+        templates[HOSTS]["Resources"][where]["Properties"]["PolicyDocument"]["Statement"].append(statement)
+
+    return change
+
+
+def a_module_s_role(
+    module: str, *statements: tuple[str, Any, Any, dict[str, Any]], function: bool = True
+) -> HostsChange:
+    """Adds a role of `module`, its policy holding `statements` and, unless told not to, a function
+    that holds the role."""
+    prefix = module.title().replace("_", "")
+
+    def change(templates: dict[str, dict[str, Any]], created_by: dict[tuple[str, str], str]) -> None:
+        resources = templates[HOSTS]["Resources"]
+        role = f"{prefix}Role"
+        resources[role] = {"Type": "AWS::IAM::Role", "Properties": {}}
+        resources[f"{prefix}Policy"] = {
+            "Type": "AWS::IAM::Policy",
+            "Properties": {"Roles": [{"Ref": role}], "PolicyDocument": {"Statement": []}},
+        }
+        if function:
+            resources[f"{prefix}Function"] = {
+                "Type": "AWS::Lambda::Function",
+                "Properties": {"Role": {"Fn::GetAtt": [role, "Arn"]}},
+            }
+        created_by.update({(HOSTS, f"{prefix}{kind}"): module for kind in ("Role", "Policy", "Function")})
+        for statement in statements:
+            granting(*statement, where=f"{prefix}Policy")(templates, created_by)
+
+    return change
+
+
+def the_connection(templates: dict[str, dict[str, Any]], created_by: dict[tuple[str, str], str]) -> None:
+    for statement in HOSTS_API_CONNECTION:
+        granting(*copy.deepcopy(statement))(templates, created_by)
+
+
+# The connect role of `rhi.hosts.connect`, AWS's SSH document beside the stack's among its statements.
+THE_CONNECT_ROLE = a_module_s_role(
+    "hosts_connect",
+    HOSTS_API_CONNECTION[1],
+    ("Documents", SESSION_START, [of_ssm("document/AWS-StartSSHSession", ""), of_ssm("document/rhi-host-ssh")], {}),
+    HOSTS_API_CONNECTION[3],
+    function=False,
+)
+EVERY_SESSION = ("Every", "ssm:*", "*", {})
+
+
+@pytest.mark.parametrize(
+    ("change", "connects_more"),
+    [
+        pytest.param(None, False, id="the grants of section 8.4"),
+        pytest.param(
+            both(conditioned("Push", *OF_A_HOST), conditioned("Push", "Null", "ec2:ResourceTag/rhi-host", "false")),
+            False,
+            id="the key push under the host's tag read by EC2",
+        ),
+        pytest.param(
+            setting("Push", Resource=of_ec2_around("instance", "*")), False, id="instances as the CDK writes them"
+        ),
+        # Wider than one action alone, on its resources.
+        pytest.param(setting("Push", Resource="*"), True, id="the key push on every resource"),
+        pytest.param(setting("Channel", Resource="*"), True, id="the data channel on every resource"),
+        pytest.param(setting("Hosts", Action=None, NotAction="ssm:SendCommand"), True, id="a NotAction"),
+        pytest.param(
+            setting("Channel", Resource=None, NotResource=of_ssm("session/other-*")), True, id="a NotResource"
+        ),
+        pytest.param(setting("Hosts", Action=[SESSION_START, DATA_CHANNEL]), True, id="two of the three actions"),
+        pytest.param(
+            setting("Channel", Action=[DATA_CHANNEL, "ssmmessages:CreateDataChannel"]),
+            True,
+            id="the data channel with another action",
+        ),
+        pytest.param(setting("Hosts", Action="ssm:*"), True, id="the session start by ssm:*"),
+        pytest.param(setting("Document", Action="*"), True, id="the session start by *"),
+        pytest.param(setting("Push", Resource=of_ec2("volume/*")), True, id="the key push on another kind"),
+        pytest.param(setting("Channel", Resource=of_ssm("session/other-*")), True, id="sessions of another name"),
+        pytest.param(
+            setting("Channel", Resource=of_ssm("session/*", "111122223333")), True, id="sessions of another account"
+        ),
+        pytest.param(
+            setting("Document", Resource={"Fn::Sub": "arn:aws:ssm:us-east-1:${AWS::AccountId}:document/rhi-host-ssh"}),
+            True,
+            id="the document in a region written out",
+        ),
+        pytest.param(setting("Document", Resource={"Ref": "DocumentArn"}), True, id="a document the test cannot read"),
+        pytest.param(conditioned("Push", *FOR_UBUNTU, {"Ref": "OsUser"}), True, id="a user the test cannot read"),
+        pytest.param(
+            managed("arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"),
+            True,
+            id="a managed policy whose statements the test cannot read",
+        ),
+        # The key push.
+        pytest.param(conditioned("Push", *FOR_UBUNTU), True, id="the key push without the condition on ec2:osuser"),
+        pytest.param(conditioned("Push", *FOR_UBUNTU, "root"), True, id="the key push for root"),
+        pytest.param(conditioned("Push", *FOR_UBUNTU, ["ubuntu", "root"]), True, id="the key push for ubuntu and root"),
+        pytest.param(conditioned("Push", *OF_A_HOST), True, id="the key push without the host's tag required"),
+        pytest.param(conditioned("Push", *OF_A_HOST, "true"), True, id="the key push to instances without the tag"),
+        # The session start.
+        pytest.param(
+            setting("Document", Resource=of_ssm("document/AWS-StartSSHSession", "")),
+            True,
+            id="the session start with AWS-StartSSHSession",
+        ),
+        pytest.param(
+            setting("Document", Resource=of_ssm("document/SSM-SessionManagerRunShell")),
+            True,
+            id="the session start with SSM-SessionManagerRunShell",
+        ),
+        pytest.param(setting("Document", Resource=of_ssm("document/*")), True, id="the session start on document/*"),
+        pytest.param(naming("Document", of_ssm("document/other")), True, id="the session start with a second document"),
+        pytest.param(
+            conditioned("Hosts", *OF_A_HOST_S_SESSION), True, id="the session start on instances without the tag"
+        ),
+        pytest.param(
+            naming("Hosts", of_ssm("document/rhi-host-ssh")), True, id="the session start on instances and the document"
+        ),
+        # The data channel, and the actions on sessions the design does not grant.
+        pytest.param(conditioned("Channel", *OF_THE_CALLER), True, id="the data channel without its condition"),
+        pytest.param(
+            both(
+                conditioned("Channel", *OF_THE_CALLER), conditioned("Channel", "StringLike", OF_THE_CALLER[1], CALLER)
+            ),
+            True,
+            id="the data channel under StringLike",
+        ),
+        pytest.param(
+            both(
+                conditioned("Channel", *OF_THE_CALLER),
+                conditioned("Channel", "StringEqualsIfExists", OF_THE_CALLER[1], CALLER),
+            ),
+            True,
+            id="the data channel under an IfExists operator",
+        ),
+        pytest.param(
+            conditioned("Channel", *OF_THE_CALLER, [CALLER, "*"]), True, id="the data channel for a second value"
+        ),
+        pytest.param(
+            granting(
+                "Resume", "ssm:ResumeSession", of_ssm("session/*"), {OF_THE_CALLER[0]: {OF_THE_CALLER[1]: CALLER}}
+            ),
+            True,
+            id="a grant of ssm:ResumeSession",
+        ),
+        pytest.param(
+            granting(
+                "End", "ssm:TerminateSession", of_ssm("session/*"), {OF_THE_CALLER[0]: {OF_THE_CALLER[1]: CALLER}}
+            ),
+            True,
+            id="a grant of ssm:TerminateSession",
+        ),
+        # The hosts API's role alone.
+        pytest.param(THE_CONNECT_ROLE, False, id="the connect role with AWS-StartSSHSession"),
+        pytest.param(
+            a_module_s_role("hosts_connect", EVERY_SESSION, function=False), False, id="the connect role with ssm:*"
+        ),
+        pytest.param(a_module_s_role("hosts_sweeper", EVERY_SESSION), False, id="another module's function's role"),
+        pytest.param(
+            both(
+                setting("Hosts", Resource="*"),
+                created_by_module("hosts_sweeper", "ApiRole", "ApiPolicy", "ApiFunction"),
+            ),
+            False,
+            id="the same statements, held by another module's function's role",
+        ),
+    ],
+)
+def test_admits_the_hosts_api_s_connect_only_under_the_trust_boundary(
+    change: HostsChange | None, connects_more: bool
+) -> None:
+    templates, created_by = a_hosts_api()
+    the_connection(templates, created_by)
+    if change is not None:
+        change(templates, created_by)
+    assert (HOSTS_API_CONNECTS_MORE in refused(templates, created_by)) is connects_more
+
+
+def test_the_connect_grants_are_on_the_hosts_api_s_role_and_leave_its_launch_admitted() -> None:
+    templates, created_by = a_hosts_api()
+    the_connection(templates, created_by)
+    assert hosts_connect_breaches(templates, created_by) == []
+    assert promotion_breaches(templates, created_by) == []
+    setting("Push", Resource="*")(templates, created_by)
+    assert hosts_connect_breaches(templates, created_by) == [(*API, HOSTS_API_CONNECTS_MORE)]
 
 
 # Two spike jobs, as their issues add them to the list of `src/rhi/pipeline/spikes.py`.
