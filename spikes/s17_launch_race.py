@@ -54,17 +54,16 @@ secret or the parameters that cannot be read stop it as well, with the class of 
 launches are out, once they are all answered, and at each read of the removal after the round: for
 each read, the most hosts of each size one student lists, and the most vCPUs held at one moment
 that the reads show. Every answer of every send is counted by its cause (`rhi_common.host_causes`),
-a `busy` that a later send overcame included; none of its text is kept. Three sums each show hosts
-held together:
+a `busy` that a later send overcame included; none of its text is kept. The lists are read one
+after another, never two at once, so each list read is one moment, in the order they were asked
+for. At each such moment the job counts the vCPUs known held then:
 
-- one list, read in one call;
-- the lists of one read, of some of the five as of all five, while launches only add hosts (the
-  round's reads and the first read of the removal, which comes before any removal is sent): read
-  one after another, their sum is never more than the hosts at the last of them;
-- the hosts that two reads in a row both list, each in its student's list, by name, launch ID and
-  size, whatever was sent meanwhile: the reads do not overlap and a host that is gone does not come
-  back, so each such host was held from the end of the first read to the start of the second,
-  together with every other one.
+- the hosts that list holds;
+- the hosts another list of the same student held at an earlier moment and holds again at a later
+  one, by name, launch ID and size, whatever was sent meanwhile: a host that is gone does not come
+  back, so it was held all along;
+- while launches only add hosts (the round's reads and the first read of the removal, which comes
+  before any removal is sent), the hosts an earlier list of the same read holds.
 
 A sum over the cap is a host past it, across students too, once removals and late launches mix.
 The watched launch of `repeated-launch` and `dropped-answer` is counted by the hosts that hold its
@@ -525,8 +524,13 @@ class Race:
         self.settle_until = float("-inf")
         self.most = dict.fromkeys(SIZE_NAMES, 0)
         self.most_vcpus = 0
-        # The hosts of the last read, by student: name, launch ID and size.
-        self.last: dict[int, set[tuple[str, str, str]]] = {}
+        # Each list read is a moment, numbered in the order the lists were asked for. By student, the
+        # hosts of its last list read (name, launch ID and size) and the last moment each is known held;
+        # the moment of that read; and the vCPUs known held at each moment that a later read may add to.
+        self.moment = 0
+        self.last: dict[int, dict[tuple[str, str, str], int]] = {}
+        self.read_at: dict[int, int] = {}
+        self.held: dict[int, int] = {}
         self.planned = 0
         self.reads = 0
         self.failures = 0
@@ -584,9 +588,9 @@ class Race:
 
     def record(self, lists: list[tuple[int, list[Listed]]], *, vcpus: bool = True) -> None:
         """Keep what one read of the lists held: each student's hosts of each size, the watched
-        launch's hosts, and the vCPUs held at one moment: the most one list holds, what the lists
-        that were read hold together with `vcpus`, and what this read and the one before both list.
-        Reads are kept one at a time, never two at once."""
+        launch's hosts, and the vCPUs held at one moment: at each list's moment, the hosts it holds,
+        those its student listed before and lists again later, and with `vcpus` those an earlier
+        list of the same read holds. Reads are kept one at a time, never two at once."""
         with self.lock:
             self.reads += 1
             self.failures += len(self.keys) - len(lists)
@@ -600,17 +604,28 @@ class Race:
                     self.hosts_of_name = max(self.hosts_of_name, len(held))
                     if any((h.name, h.launch_id) == (watched.name, watched.launch_id) for h in held):
                         self.watched_listed = True
-            held = {student: {(h.name, h.launch_id, h.size) for h in listed} for student, listed in lists}
-            each = [sum(size_vcpus(h.size) for h in listed if h.size in SIZE_NAMES) for _, listed in lists]
-            # Held from the end of the last read to the start of this one, each in its student's list.
-            through = sum(
-                size_vcpus(size)
-                for student, hosts in held.items()
-                for _, _, size in hosts & self.last.get(student, set())
-                if size in SIZE_NAMES
-            )
-            self.last = held
-            self.most_vcpus = max(self.most_vcpus, sum(each) if vcpus else max(each, default=0), through)
+            # Each list of this read is one moment, in the order the lists were asked for.
+            base = self.moment
+            self.moment += len(self.keys)
+            end = base + len(self.keys) - 1
+            for student, listed in lists:
+                at = base + student
+                before = self.last.get(student, {})
+                now: dict[tuple[str, str, str], int] = {}
+                for host in {(h.name, h.launch_id, h.size) for h in listed if h.size in SIZE_NAMES}:
+                    # A host its student listed before was held from then to now; with `vcpus`, a host
+                    # listed is held until the read's last list.
+                    until = end if vcpus else at
+                    for moment in range(before[host] + 1 if host in before else at, until + 1):
+                        self.held[moment] = self.held.get(moment, 0) + size_vcpus(host[2])
+                        self.most_vcpus = max(self.most_vcpus, self.held[moment])
+                    now[host] = until
+                self.last[student] = now
+                self.read_at[student] = at
+            # A moment no student's next read can reach back to holds what it will ever hold.
+            final = min((self.read_at.get(student, -1) for student in range(len(self.keys))), default=-1)
+            for moment in [moment for moment in self.held if moment <= final]:
+                del self.held[moment]
 
     def observe(self) -> bool:
         """Read the five lists once and keep what they held; whether all five were read."""
@@ -781,6 +796,10 @@ class Race:
             if not after:
                 self.check()
             began = self.clock()
+            # No read starts past the bound: it could not end within it.
+            if not first and began - started > CLEAR_SECONDS:
+                self.removal_seconds = began - started
+                return False
             lists, complete = self.read_lists()
             # A read is as late as its last answer: a read that ends past the bound proves nothing in time.
             elapsed = self.clock() - started

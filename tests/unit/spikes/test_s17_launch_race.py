@@ -429,14 +429,35 @@ def test_hosts_two_reads_in_a_row_list_past_the_cap_across_students_fail() -> No
     assert (run.verdict, run.numbers[Number.MOST_VCPUS], ran.hosts.left()) == (Verdict.FAIL, 10, 0)
 
 
-def test_no_removal_is_sent_past_five_minutes() -> None:
-    hosts = Hosts(HostSettings(), Clock(), removed_after=float("inf"), removal_takes=60)
+def test_a_host_read_before_others_still_listed_from_the_read_before_counts_with_them() -> None:
+    # Four students hold one small host each, the cap. The first student's host appears at the first
+    # removal; the next read finds it first, then the four others still listed, ending.
+    settings = HostSettings(max_vcpus=8, max_per_student={"small": 1, "medium": 0, "large": 0, "xlarge": 0})
+    hosts = Hosts(settings, Clock(), late_elsewhere=True)
+    keys = tuple(generate_key() for _ in range(5))
+    hosts.rows[keys[0]] = []
+    for key in keys[1:]:
+        hosts.rows[key] = [Listed("one", "small", "launching", race.new_launch_id())]
+    played = race.Race(race.Round.CLASS_CAP, keys, settings, hosts, clock=hosts.clock, sleep=hosts.clock.sleep)
+    assert played.clear(after=True) and played.numbers()[Number.MOST_VCPUS] == 10
+
+
+def test_no_removal_is_sent_and_no_list_asked_for_past_five_minutes() -> None:
+    hosts = Hosts(HostSettings(), Clock(), removed_after=float("inf"), removal_takes=70)
     keys = tuple(generate_key() for _ in range(5))
     for key in keys:
         hosts.rows[key] = [Listed("one", "small", "launching", race.new_launch_id())]
+    unread, asked = hosts.hosts, []
+
+    def read(key: str) -> list[Listed]:
+        asked.append(hosts.clock())
+        return unread(key)
+
+    hosts.hosts = read
     played = race.Race(race.Round.CLASS_CAP, keys, hosts.settings, hosts, clock=hosts.clock, sleep=hosts.clock.sleep)
     assert not played.clear(after=True)
     assert hosts.removed_at and max(hosts.removed_at) < race.CLEAR_SECONDS
+    assert max(asked) <= race.CLEAR_SECONDS
 
 
 def test_a_second_host_of_the_repeated_launch_under_another_name_fails() -> None:
