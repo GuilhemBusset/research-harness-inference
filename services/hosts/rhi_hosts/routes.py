@@ -8,11 +8,12 @@
 | `GET /hosts/<name>` | Read one host | A student's key |
 | `POST /hosts/<name>/set` | Move its end | A student's key |
 | `POST /hosts/<name>/rm` | End it now | A student's key |
+| `POST /hosts/<name>/connect` | Hand over one session to it | A student's key |
 
 The design names four routes and gives no method or path for list, set and rm: the table follows
-the issuer's precedent of a POST to a path that names the act (`POST /auth/revoke`). `connect` is
-not in it: the access path it depends on is not settled yet, and the change that adds it adds one
-entry. The client's copy of these paths is held to this module by a test of its own.
+the issuer's precedent of a POST to a path that names the act (`POST /auth/revoke`), and so does
+`connect`, the hand-off of one session that decision 14 settled (sections 6.1 and 6.2). The
+client's copy of these paths is held to this module by a test of its own.
 
 A request is in the table when its method equals an entry's and its path equals the entry's path,
 compared as the client sent it, segment by segment: `<name>` stands for one segment that is a
@@ -43,6 +44,7 @@ class Act(StrEnum):
     READ = "read"
     SET = "set"
     RM = "rm"
+    CONNECT = "connect"
 
 
 @dataclass(frozen=True)
@@ -62,8 +64,9 @@ SELF = Route(Act.SELF, "GET", "/hosts/self", host_key_opens=True)
 READ = Route(Act.READ, "GET", f"/hosts/{NAME}")
 SET = Route(Act.SET, "POST", f"/hosts/{NAME}/set")
 RM = Route(Act.RM, "POST", f"/hosts/{NAME}/rm")
+CONNECT = Route(Act.CONNECT, "POST", f"/hosts/{NAME}/connect")
 
-TABLE: tuple[Route, ...] = (LAUNCH, LIST, SELF, READ, SET, RM)
+TABLE: tuple[Route, ...] = (LAUNCH, LIST, SELF, READ, SET, RM, CONNECT)
 
 
 def _name_in(pattern: str, path: str) -> tuple[bool, str | None]:

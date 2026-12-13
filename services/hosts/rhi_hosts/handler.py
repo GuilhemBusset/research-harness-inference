@@ -17,6 +17,10 @@ a JSON object's key there. A variable that is absent or malformed raises, and th
 answers nothing: a misconfigured deployment fails loudly, and its errors raise the API's alarm.
 The sweeper reads the same seats and settings with `read_seats` and `read_settings`.
 
+The route `connect` needs no variable more: its EC2 Instance Connect client, its region and its
+credentials are the function's runtime's, as the SDK's own chain finds them, and its Systems
+Manager client is made from one frozen set of those credentials for each session it starts.
+
 The function is the target of a load balancer: `handler` takes its event (`httpMethod`, `path`,
 `multiValueHeaders` or `headers`, `body`, `isBase64Encoded`) and returns its answer (`statusCode`,
 `multiValueHeaders` or `headers` as the event had them, `body`, `isBase64Encoded`). Its target
@@ -37,6 +41,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 import boto3
+from botocore.credentials import ReadOnlyCredentials
 
 from rhi_common.host_settings import HostSettings, parse_host_settings
 from rhi_hosts.api import Answer, HostsApi
@@ -136,6 +141,40 @@ def _client(service: str) -> Any:
     return boto3.client(service)
 
 
+@functools.cache
+def _runtime() -> boto3.session.Session:
+    """The AWS SDK's session of the execution environment: its region and its credentials."""
+    return boto3.session.Session()
+
+
+def _region() -> str:
+    """The function's region, as the runtime gives it."""
+    region = _runtime().region_name
+    if not region:
+        raise ConfigurationError("region", "is not given by the runtime")
+    return region
+
+
+def _credentials() -> ReadOnlyCredentials:
+    """One frozen set of the function's credentials: the SDK renews them near their end, so what
+    must be of one set takes it from one reading."""
+    found = _runtime().get_credentials()
+    if found is None:
+        raise ConfigurationError("credentials", "are not given by the runtime")
+    return found.get_frozen_credentials()
+
+
+@functools.lru_cache(maxsize=2)
+def _sessions(credentials: ReadOnlyCredentials) -> Any:
+    """A Systems Manager client of one set of credentials, kept while the set is the runtime's."""
+    return _runtime().client(
+        "ssm",
+        aws_access_key_id=credentials.access_key,
+        aws_secret_access_key=credentials.secret_key,
+        aws_session_token=credentials.token,
+    )
+
+
 # What the sweeper's entry shares with the API's (`rhi_hosts.sweeper`): the forms of a table's and a
 # function's names, and the SDK's resource and clients of the execution environment.
 TABLE_NAME = _TABLE
@@ -144,8 +183,18 @@ dynamodb = _dynamodb
 client = _client
 
 
-def from_environment(*, ec2: Any = None, functions: Any = None, clock: Callable[[], float] = time.time) -> HostsApi:
-    """The API its environment describes; a variable that is absent or malformed raises."""
+def from_environment(
+    *,
+    ec2: Any = None,
+    functions: Any = None,
+    instance_connect: Any = None,
+    sessions: Callable[[ReadOnlyCredentials], Any] | None = None,
+    credentials: Callable[[], ReadOnlyCredentials] | None = None,
+    region: str | None = None,
+    clock: Callable[[], float] = time.time,
+) -> HostsApi:
+    """The API its environment describes; a variable that is absent or malformed raises. The
+    credentials are read for each session a connection starts, never here."""
     hosts_table = _named(HOSTS_TABLE_VARIABLE, _TABLE, "a table's name")
     keys_table = _named(KEYS_TABLE_VARIABLE, _TABLE, "a table's name")
     course_end = datetime.date.fromisoformat(os.environ[COURSE_END_VARIABLE])
@@ -168,6 +217,10 @@ def from_environment(*, ec2: Any = None, functions: Any = None, clock: Callable[
         zones=zones,
         host_issuer_function=host_issuer,
         sweeper_function=sweeper,
+        instance_connect=instance_connect if instance_connect is not None else _client("ec2-instance-connect"),
+        sessions=sessions if sessions is not None else _sessions,
+        credentials=credentials if credentials is not None else _credentials,
+        region=region if region is not None else _region(),
         clock=clock,
     )
 

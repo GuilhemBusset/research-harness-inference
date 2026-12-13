@@ -544,7 +544,8 @@ def test_the_client_holds_to_the_api(run) -> None:
     assert err.getvalue() == ""
     matched = [routes.match(sent.method, sent.path) for sent in api.calls]
     assert None not in matched
-    assert {each[0] for each in matched if each is not None} == set(routes.TABLE) - {routes.SELF}
+    # The client sends every route but the host's own and `connect`, which it does not use yet.
+    assert {each[0] for each in matched if each is not None} == set(routes.TABLE) - {routes.SELF, routes.CONNECT}
     for sent in api.launches():
         assert set(sent.body) <= LAUNCH_MEMBERS
         assert is_launch_id(sent.body["launch_id"])
