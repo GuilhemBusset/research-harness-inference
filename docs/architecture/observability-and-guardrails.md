@@ -75,11 +75,18 @@ flowchart LR
 
 Every alarm acts on the alerts topic when it fires, and sends nothing when it clears. A pool's
 alarms carry the pool's name in their construct id. Their metrics carry a group's or a pool's name
-and nothing that identifies a student.
+and nothing that identifies a student. The agent hosts' four alarms
+([`src/rhi/hosts/alarms.py`](../../src/rhi/hosts/alarms.py)) read what the sweeper publishes in
+the namespace `rhi/hosts`, with no dimension, and Lambda's errors of the hosts API's function, by
+its name.
 
 | Alarm | Fires when | Runbook |
 | --- | --- | --- |
 | `ScalerRunCompleted` | The scaler has published no `RunCompleted` data point for 5 whole minutes. Missing data breaches | [A scaler that does not run](../runbooks/scaler-not-running.md) |
+| `SweeperRunCompleted` | The sweeper has published no `RunCompleted` data point for `sweeper_alarm_minutes` (5) whole minutes. Missing data breaches | [A sweeper that does not run](../runbooks/sweeper-not-running.md) |
+| `OldestInstanceAge` | In one whole minute, the oldest instance tagged `rhi-host` that is not terminated is older than 29,700 seconds, 8 hours and 15 minutes (`OldestInstanceAgeSeconds`, its maximum). Missing data does not breach | [An emergency drain](../runbooks/hosts-emergency-drain.md) |
+| `VcpusInUse` | The hosts' vCPUs in use (`VcpusInUse`), averaged over one period of 24 hours, are above half of `max_vcpus` (48 at the default 96). Missing data does not breach | [Close and drain every host](../runbooks/hosts-close-and-drain.md) |
+| `ApiErrors` | The hosts API's function has failed an invocation: Lambda's `Errors` for it, summed over 5 minutes, above 0. A refusal with a cause is an answer, not an error. Missing data does not breach | [A bad deployment](../runbooks/bad-deployment.md) |
 | `Running-<pool>` | The pool's group counts instances (`GroupTotalInstances` above 0) with none in service, in each of 20 minutes. It reads Auto Scaling's own metrics, not the scaler's | None of its own: empty the group by hand ([A scaler that does not run](../runbooks/scaler-not-running.md#act), step 2), or [A pool whose launches are suspended](../runbooks/suspended-launches.md) when launches fail |
 | `LaunchesSuspended-<pool>` | The scaler has suspended the pool's launches after three abandoned launches | [A pool whose launches are suspended](../runbooks/suspended-launches.md) |
 | `OutsideSessions-<pool>` | The pool has been in service longer than `outside_sessions_alarm_hours` while its session is not active (`MinutesInServiceOutsideSessions`) | None of its own: [A session booked, changed and stopped](../runbooks/sessions.md#verify), step 3, then empty the group by hand ([A scaler that does not run](../runbooks/scaler-not-running.md#act), step 2) |
