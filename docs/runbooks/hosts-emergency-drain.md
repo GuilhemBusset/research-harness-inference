@@ -103,14 +103,22 @@ When the sweeper works, this is not the runbook: the runbook
      run the command again until it prints `Launches are closed.`. If it is refused every time,
      fix what it names first; nothing else closes launches.
 
-   Then read the setting the record holds:
+   The `Launches are closed.` line and the cutoff's line are the proof that launches are closed:
+   once the command has printed them, go to step 2, whatever it then says of the sweeper's run.
+   Reading the record back is a second look, and the drain does not wait on it:
 
    ```sh
    rhi_admin host ls
    ```
 
-   Its last line reads `launches: closed`, with the cutoff. Only then go to step 2. A listing of
-   rows above it is what Act leaves to the sweeper (What it leaves, below).
+   - Its last line reads `launches: closed`, with the cutoff: the record is as the command said. A
+     listing of rows above it is what Act leaves to the sweeper (What it leaves, below).
+   - `Refused: the sweeper's function does not hold the hosts' settings.`: `ls` reads the class's
+     cap from the settings of the sweeper's function, and those are part of what is broken. It
+     shows nothing, and changes nothing: the lines of `close --now` above stand, and you go on to
+     step 2.
+   - Its last line reads `launches: open` or `launches: canary`: someone opened launches since. Run
+     `close --now` again, as above, before going on.
 
 2. **Terminate every instance Check listed,** with your own credentials. Give the IDs of its first
    column, separated by spaces:
@@ -147,7 +155,11 @@ When the sweeper works, this is not the runbook: the runbook
 
    Its last line reads `launches: closed`, with the cutoff of Act, step 1. They stay so until the
    sweeper runs again: nobody opens them in the meantime. Another reading means someone opened
-   them: close them again with Act, step 1, and run Verify, step 1, again.
+   them: close them again with Act, step 1, and run Verify, step 1, again. A
+   `Refused: the sweeper's function does not hold the hosts' settings.` line means `ls` cannot read
+   the cap while the sweeper's settings are broken: the drain is verified by step 1 alone, and
+   `rhi_admin host close --now` printing `Launches are closed.` again is the way to be sure of the
+   record until the sweeper is repaired.
 
 **What it leaves.** The hosts table is the sweeper's to bring into line, and nothing here writes
 it. Until the sweeper runs again:

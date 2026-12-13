@@ -176,11 +176,15 @@ no sweeper, and this runbook does not apply.
    schedule: leave it out, and watch longer. Then read the data points and the sweeper's log again,
    for the minutes in which nobody asked:
 
+   Read the rows in order, and take the first that matches: a run that completes and publishes can
+   still fail every act it decides, and `RunCompleted` says nothing of its acts.
+
    | In the minutes nobody asked for a run | What it is |
    | --- | --- |
-   | A data point and a `sweeper_run` line with `"completed": true` for each | The schedule starts the sweeper and its runs complete and publish: the fault is over. Go to Verify |
-   | A `sweeper_run` line with `"completed": true` for each, a `sweeper_publication` line after each, and no data point | The schedule starts the sweeper and its runs complete; their numbers are not published, so the alarm sees no run. Step 3, the row of `sweeper_publication` |
-   | `sweeper_run` lines with `"completed": false`, or `"failed_acts"` above 0 | The schedule starts the sweeper, and its runs fail: step 3 |
+   | `sweeper_run` lines with a number above 0 in `"failed_acts"`, whatever else the log or the data points hold | The schedule starts the sweeper, and acts of its runs fail: a run that marks hosts `ending` and cannot terminate them reports `"completed": true` and publishes. Step 3, the row of that act, before anything about publication |
+   | `sweeper_run` lines with `"completed": false` | The schedule starts the sweeper, and its runs do not complete: step 3 |
+   | A `sweeper_run` line with `"completed": true` and every `"failed_acts"` 0 for each, a `sweeper_publication` line after each, and no data point | The schedule starts the sweeper and its runs complete and apply every act; their numbers are not published, so the alarm sees no run. Step 3, the row of `sweeper_publication` |
+   | A data point, and a `sweeper_run` line with `"completed": true` and every `"failed_acts"` 0, for each | The schedule starts the sweeper, and its runs complete, apply every act and publish: the fault is over. Go to Verify |
    | No `sweeper_run` line, while the run of step 1 completed | Nothing started the sweeper, and it works when asked: its schedule no longer starts it. Step 3, the row of nothing at all |
    | No `sweeper_run` line, and the run of step 1 did not complete | The sweeper is not started, or fails before its summary: step 3 |
 
@@ -204,7 +208,7 @@ no sweeper, and this runbook does not apply.
    | `"failed_acts"` above 0 for `termination`, run after run | The sweeper cannot end instances: a deployment that changed its role, if it began with one | The runbook [a bad deployment](bad-deployment.md); [an emergency drain](hosts-emergency-drain.md) for the hosts that must end now |
    | `"failed_acts"` above 0 for `revocation` or `enrolment`: `sweeper_act` lines of that act with `"outcome": "failed"` and the class of the error | The sweeper's request to start the host issuer was refused, before the issuer received it: the sweeper asks without waiting for an answer, so the issuer's log holds nothing of it. The class of the error says why, as a role that may no longer invoke the issuer | The runbook [a bad deployment](bad-deployment.md), if a deployment preceded it; Act, step 4, for a throttled request |
    | `sweeper_act` lines of `revocation` or `enrolment` with `"outcome": "applied"`, and `ending` rows that stay while their instances are terminated | The issuer was started, and its work failed there: its own log group, `/rhi/hosts/issuer`, has one `"event": "revocation"` or `"event": "enrolment"` line for each request, with its outcome and the class of its error | The runbook [a bad deployment](bad-deployment.md), if a deployment preceded it |
-   | `"event": "sweeper_publication"` after the summary | The run completed and could not publish what the alarms read: the hosts are right, and the alarm is not | AWS's fault if it passes; a deployment's if it began with one |
+   | `"event": "sweeper_publication"` after a summary whose `"failed_acts"` are all 0 | The run completed and applied every act, and CloudWatch did not take what the alarms read: only the alarm is wrong. A summary with `"failed_acts"` above 0 is read by the row of that act above, whether its numbers were published or not | AWS's fault if it passes; a deployment's if it began with one |
    | A run cut at its time limit, 50 seconds | Too much to do in one run, or AWS slow to answer | Act, step 4: the next runs go on from what they read |
    | Nothing at all for the minutes of the alarm | The function is not started: its schedule is disabled or gone | The runbook [a bad deployment](bad-deployment.md), if a deployment preceded it |
 
@@ -284,7 +288,8 @@ no sweeper, and this runbook does not apply.
    ```
 
    In those minutes, which only the schedule can have started, the sweeper's log has one
-   `sweeper_run` line a minute with `"completed": true`, and no `sweeper_publication` line:
+   `sweeper_run` line a minute with `"completed": true` and every `"failed_acts"` 0, and no
+   `sweeper_publication` line:
 
    ```sh
    aws logs tail /rhi/hosts/sweeper --since 10m --filter-pattern '?"sweeper_run" ?"sweeper_publication"'
