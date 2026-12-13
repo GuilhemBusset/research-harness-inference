@@ -149,9 +149,15 @@ deployment, with the same import path:
   while it is active, with `RHI_HOLD_SESSION_MAX_HOURS` as the longest a session lasts. It exits 0
   at once when no session is active, which is how a missing item reads, or when the stack or the
   table does not exist yet; otherwise it reads them all again every 60 seconds until that is so.
-  An empty `RHI_HOLD_POOLS` is a stage with no pool: no item is read, and the step passes. Any
-  other failed read, or an item that is not a session, fails the step, and the deployment waits
-  for the next execution.
+  When `RHI_HOLD_PARKING` is `true`, a deployment that parks, it also finds the hosts table by its
+  logical ID, `RHI_HOLD_HOSTS_TABLE_LOGICAL_ID`, in the hosts stack, `RHI_HOLD_HOSTS_STACK`,
+  reads it whole with consistent reads and every page, and holds the deployment while one item is
+  a host row, read again with the sessions every 60 seconds; it prints only how many host rows it
+  found. A missing hosts stack or table holds nothing; a page that fails fails the step. When it is
+  `false`, it reads nothing of the hosts table. An empty `RHI_HOLD_POOLS` is a stage with no pool:
+  no session is read, and, unless the deployment parks, the step passes at once. A missing or
+  malformed variable, any other failed read, or an item that is not a session or whose key is of
+  no kind of the hosts table, fails the step, and the deployment waits for the next execution.
 
 The script of the image promotion job (`src/rhi/pipeline/image_promotion.py`), a CodeBuild project
 beside the pipeline, `rhi-promote-image`, which the owner starts by hand and nothing else starts:

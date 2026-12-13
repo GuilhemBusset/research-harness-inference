@@ -2,7 +2,9 @@
 and protected, and the configuration's `seats` seats in the network stack's VPC, each a security
 group that admits only itself, both kept parked under the same logical IDs, the stack the stage
 deploys last, and every read of another stack through its outputs, never its exports. Its one other security group is the group of the image's builds, which
-`test_hosts_image.py` reads.
+`test_hosts_image.py` reads. Parked, the stack holds its state and nothing that acts: the table, the
+seats and their rules and its log groups of a fixed name, and no type that `MAY_STAY` of
+`test_parked.py` leaves out.
 
 The CDK is imported inside the tests, after `app_module` has started jsii (see conftest.py).
 """
@@ -224,6 +226,49 @@ def test_the_stack_depends_on_every_other_stack_with_the_same_table_and_seats(
     assert {n: r for n, r in built["Resources"].items() if r["Type"] == TABLE} == {
         n: r for n, r in hosts["Resources"].items() if r["Type"] == TABLE
     }
+
+
+def test_parked_the_stack_keeps_its_state_and_nothing_that_acts(
+    app_module: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hosts: dict[str, Any]
+) -> None:
+    """Parked, the stack holds the table, every seat and every seat's ingress rule and its log groups
+    of a fixed name, each as unparked under the same logical ID, and no resource of a type
+    `MAY_STAY` of `test_parked.py` leaves out: no function, schedule, alarm, launch template,
+    document or image (agent hosts design, sections 8.3 and 8.5)."""
+    import importlib.util
+    import sys
+
+    import aws_cdk as cdk
+
+    from rhi.stage import EndpointStage
+
+    spec = importlib.util.spec_from_file_location("parked_rules", REPO / "tests" / "synth" / "test_parked.py")
+    assert spec is not None and spec.loader is not None
+    parked_rules = importlib.util.module_from_spec(spec)
+    # Its dataclasses look their module up by name.
+    monkeypatch.setitem(sys.modules, spec.name, parked_rules)
+    spec.loader.exec_module(parked_rules)
+
+    context = json.loads((REPO / "cdk.json").read_text(encoding="utf-8"))["context"] | {"aws:cdk:bundling-stacks": []}
+    app = cdk.App(outdir=str(tmp_path), context=context, analytics_reporting=False)
+    stage = EndpointStage(app, "Rhi", config=dataclasses.replace(config.load({"RHI_CONFIG": "example"}), parked=True))
+    (artifact,) = [s for s in app.synth().get_nested_assembly(stage.artifact_id).stacks if s.stack_name == HOSTS]
+    parked = artifact.template["Resources"]
+
+    unparked = hosts["Resources"]
+    logs = {
+        name
+        for name, resource in unparked.items()
+        if resource["Type"] == "AWS::Logs::LogGroup" and isinstance(resource["Properties"].get("LogGroupName"), str)
+    }
+    kept = of_type(hosts, TABLE).keys() | seats(hosts).keys() | of_type(hosts, RULE).keys() | logs
+    assert len(of_type(hosts, TABLE)) == 1 and len(seats(hosts)) == len(of_type(hosts, RULE)) == EXAMPLE_SEATS
+    assert logs
+    assert {name: parked.get(name, {}).get("Properties") for name in kept} == {
+        name: unparked[name]["Properties"] for name in kept
+    }
+    assert {name: parked[name]["Type"] for name in kept} == {name: unparked[name]["Type"] for name in kept}
+    assert sorted({resource["Type"] for resource in parked.values()} - parked_rules.MAY_STAY) == []
 
 
 def test_a_third_seat_leaves_the_first_two_under_their_logical_ids(app_module: ModuleType) -> None:
