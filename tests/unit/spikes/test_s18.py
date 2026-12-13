@@ -120,7 +120,9 @@ class Simulator:
         self.calls.append(request)
         decision = "allowed" if self.allowed is not None and identity(request) in self.allowed else "implicitDeny"
         (action,), (resource,) = request["ActionNames"], request["ResourceArns"]
-        return {"EvaluationResults": [{"EvalActionName": action, "EvalResourceName": resource, "EvalDecision": decision}]}
+        return {
+            "EvaluationResults": [{"EvalActionName": action, "EvalResourceName": resource, "EvalDecision": decision}]
+        }
 
 
 class Session:
@@ -141,6 +143,10 @@ class Session:
 
 def identity(request: dict[str, Any]) -> str:
     return json.dumps(request, sort_keys=True)
+
+
+def keys_of(request: dict[str, Any]) -> dict[str, list[str]]:
+    return {entry["ContextKeyName"]: entry["ContextKeyValues"] for entry in request["ContextEntries"]}
 
 
 def found() -> s18.Found:
@@ -216,7 +222,11 @@ def test_the_five_roles_are_found_by_their_construct_paths() -> None:
     [
         ({"parked": True}, s18.PARKED),
         *(({"without": (path,)}, s18.NO_ROLE) for path in s18.ROLES.values()),
-        *(({"without": (path,)}, s18.NO_RESOURCE) for _, path in s18.RESOURCES.values() if path != s18.LAUNCH_TEMPLATE_PATH),
+        *(
+            ({"without": (path,)}, s18.NO_RESOURCE)
+            for _, path in s18.RESOURCES.values()
+            if path != s18.LAUNCH_TEMPLATE_PATH
+        ),
         ({"without": (s18.API_FUNCTION_PATH,)}, s18.NO_RESOURCE),
         *(({"unreadable": stack}, s18.UNREAD) for stack in (s18.HOSTS_STACK, s18.NETWORK_STACK, s18.ACCESS_STACK)),
     ],
@@ -258,19 +268,19 @@ def test_each_case_is_simulated_against_its_role_alone(checkout: Path) -> None:
     calls = iter(simulator.calls)
     asked: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for case in s18.CASES:
-        for resource in case.resources:
+        for target in case.resources:
             request = next(calls)
             assert request == {
                 "PolicySourceArn": role_arn(ROLE_NAMES[case.role]),
                 "ActionNames": [case.action],
-                "ResourceArns": [resource.format_map(values)],
+                "ResourceArns": [target.arn.format_map(values)],
                 "ContextEntries": [
                     {
                         "ContextKeyName": entry.name,
                         "ContextKeyValues": [value.format_map(values) for value in entry.values],
                         "ContextKeyType": entry.type,
                     }
-                    for entry in case.context
+                    for entry in (*case.context, *target.context)
                 ],
             }
             asked.setdefault((case.role, case.name), []).append(request)
@@ -288,16 +298,16 @@ def test_each_case_is_simulated_against_its_role_alone(checkout: Path) -> None:
         f"{ec2}:security-group/{IDS['seat_group']}",
         f"arn:aws:ec2:{REGION}::image/*",
     ]
-    context = {entry["ContextKeyName"]: entry["ContextKeyValues"] for entry in launch[0]["ContextEntries"]}
-    assert context["ec2:LaunchTemplate"] == [f"{ec2}:launch-template/{IDS['launch_template']}"]
-    assert context["ec2:InstanceType"] == [f"{FAMILY}.large"]
-    assert context["aws:TagKeys"] == ["rhi-host", "rhi-seat"]
+    context = [keys_of(request) for request in launch]
+    assert all(keys["ec2:LaunchTemplate"] == [f"{ec2}:launch-template/{IDS['launch_template']}"] for keys in context)
+    assert all(keys["aws:TagKeys"] == ["rhi-host", "rhi-seat"] for keys in context)
+    assert context[1]["ec2:InstanceType"] == [f"{FAMILY}.large"]
     (passed,) = asked[s18.HOSTS_API, "pass_instance_role_to_ec2"]
     assert passed["ResourceArns"] == [role_arn(IDS["instance_role"])]
 
     def channel(name: str) -> dict[str, list[str]]:
         (request,) = asked[s18.HOSTS_API, name]
-        return {entry["ContextKeyName"]: entry["ContextKeyValues"] for entry in request["ContextEntries"]}
+        return keys_of(request)
 
     own, other = channel("channel_of_own_session"), channel("channel_of_another_session")
     tag = "ssm:resourceTag/aws:ssmmessages:session-id"
@@ -355,7 +365,8 @@ def test_the_table_holds_an_allowed_and_a_denied_case_near_it_for_each_role() ->
         return {case.name: case for case in s18.CASES if case.role == s18.HOSTS_API and case.action == action}
 
     def given(case: s18.Case, name: str) -> tuple[str, ...]:
-        return next((entry.values for entry in case.context if entry.name == name), ())
+        keys = (*case.context, *(entry for target in case.resources for entry in target.context))
+        return next((entry.values for entry in keys if entry.name == name), ())
 
     push = cases("ec2-instance-connect:SendSSHPublicKey")
     assert {(given(case, "ec2:osuser"), case.allowed) for case in push.values()} == {
@@ -366,11 +377,11 @@ def test_the_table_holds_an_allowed_and_a_denied_case_near_it_for_each_role() ->
     assert not given(push["key_to_untagged_instance"], "aws:ResourceTag/rhi-host")
     sessions = cases("ssm:StartSession")
     documents = {
-        resource.rsplit("/", 1)[1]: case.allowed
+        target.arn.rsplit("/", 1)[1]: case.allowed
         for case in sessions.values()
-        if case.context
-        for resource in case.resources
-        if ":document/" in resource
+        if given(case, "ssm:resourceTag/rhi-host")
+        for target in case.resources
+        if ":document/" in target.arn
     }
     assert documents == {"rhi-host-ssh": True, "AWS-StartSSHSession": False, "SSM-SessionManagerRunShell": False}
     channels = cases("ssmmessages:OpenDataChannel")
@@ -416,7 +427,7 @@ def test_the_record_follows_the_format_and_holds_nothing_identifying(checkout: P
     text = (checkout / s18.RECORD).read_text(encoding="utf-8")
     record, prose = written(checkout)
     assert record["verdict"] == "fail"
-    assert prose == s18.PROSE
+    assert s18.PROSE.strip() in prose
     for untried in s18.UNTRIED:
         assert all(f"`{role}` `{name}`" in prose for role, name in untried.cases)
     identifying = [ACCOUNT, REGION, "arn:", *ROLE_NAMES.values(), *IDS.values(), DECOY[1]]
@@ -424,4 +435,84 @@ def test_the_record_follows_the_format_and_holds_nothing_identifying(checkout: P
     # A second run keeps one run and its rows.
     take(checkout, Stage(), Simulator(as_the_table_says()))
     again, kept = written(checkout)
-    assert (again["verdict"], len(again["runs"]), len(again["rows"]), kept) == ("pass", 1, len(s18.CASES), s18.PROSE)
+    assert (again["verdict"], len(again["runs"]), len(again["rows"]), kept) == ("pass", 1, len(s18.CASES), prose)
+
+
+def test_the_owner_s_notes_stay_when_the_spike_is_run_again(checkout: Path) -> None:
+    take(checkout, Stage(), Simulator(as_the_table_says()))
+    path = checkout / s18.RECORD
+    note = "\nThe first run followed the verification.\n"
+    path.write_bytes(path.read_bytes() + note.encode())
+    status, _, _ = take(checkout, Stage(), Simulator(as_the_table_says()))
+    assert status == 0
+    _, prose = written(checkout)
+    assert prose.endswith(note) and s18.PROSE.strip() in prose
+
+
+def test_a_decision_on_a_later_page_of_iam_s_answer_is_read(checkout: Path) -> None:
+    """IAM's answer comes in pages: a denial on the second counts, and an answer that stops before
+    its decision records nothing."""
+
+    def denied_document(request: dict[str, Any]) -> bool:
+        return request["ActionNames"] == [s18.START_SESSION] and request["ResourceArns"][0].endswith(
+            f":document/{s18.SSH_DOCUMENT}"
+        )
+
+    class Paged(Simulator):
+        def __init__(self, allowed: set[str], *, second_page: bool) -> None:
+            super().__init__(allowed)
+            self.second_page = second_page
+
+        def simulate_principal_policy(self, **request: Any) -> dict[str, Any]:
+            if not denied_document(request):
+                return super().simulate_principal_policy(**request)
+            if "Marker" not in request:
+                return {
+                    "IsTruncated": True,
+                    "EvaluationResults": [],
+                    **({"Marker": "next"} if self.second_page else {}),
+                }
+            (resource,) = request["ResourceArns"]
+            results = [
+                {"EvalActionName": s18.START_SESSION, "EvalResourceName": resource, "EvalDecision": "implicitDeny"}
+            ]
+            return {"IsTruncated": False, "EvaluationResults": results}
+
+    status, printed, _ = take(checkout, Stage(), Paged(as_the_table_says(), second_page=True))
+    assert status == 1
+    record, _ = written(checkout)
+    assert record["verdict"] == "fail"
+    (row,) = [
+        row
+        for row in record["rows"]
+        if row["labels"]["case"] == "session_with_rhi_host_ssh" and row["labels"]["role"] == s18.HOSTS_API
+    ]
+    assert row["value"] is False
+    (checkout / s18.RECORD).unlink()
+    status, printed, _ = take(checkout, Stage(), Paged(as_the_table_says(), second_page=False))
+    assert status == 1 and s18.NOT_SIMULATED in printed
+    assert not (checkout / s18.RECORD).exists()
+
+
+def test_each_resource_is_given_its_own_context() -> None:
+    """A tag goes with the resource that carries it, and only what the template gives is its own."""
+    where = found()
+    seat_group, host_tag = f":security-group/{IDS['seat_group']}", "ssm:resourceTag/rhi-host"
+    for case in s18.CASES:
+        for request in s18.requests_of(case, where):
+            (resource,), keys = request["ResourceArns"], keys_of(request)
+            if ":document/" in resource:
+                assert host_tag not in keys, case.name
+            if case.action == s18.RUN_INSTANCES:
+                assert ("aws:ResourceTag/rhi-seat" in keys) is resource.endswith(seat_group), case.name
+                from_template = "true" in keys.get("ec2:IsLaunchTemplateResource", [])
+                # The caller gives the subnet and the group; the hosts' template, the image and the rest.
+                if ":subnet/" in resource or ":security-group/" in resource:
+                    assert not from_template, case.name
+                elif case.role == s18.HOSTS_API and ":image/" in resource:
+                    assert from_template, case.name
+
+
+def test_the_build_instance_s_role_is_tried_on_each_of_the_agent_s_channels() -> None:
+    tried = {case.action for case in s18.CASES if case.role == s18.BUILD_INSTANCE and case.allowed}
+    assert {f"ssmmessages:{verb}{kind}Channel" for verb in ("Create", "Open") for kind in ("Control", "Data")} <= tried

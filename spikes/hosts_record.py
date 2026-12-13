@@ -41,7 +41,11 @@ README's rule, unless the owner wrote `waived`, which stands.
 
 **The prose.** A record's prose, after its front matter, is the owner's: a write keeps it. A script
 whose record holds a text of its own there, the list of what its run does not try (S18), gives it
-as `prose`, a text the script holds: it takes the place of the prose, in the same write as the run.
+as `prose`, a text the script holds. It is written between two lines of its own, `SECTION_START`
+and `SECTION_END`, in the same write as the run: a later write puts the script's text in the place
+of what lies between them, and what the owner wrote before and after them stays, byte for byte. A
+prose that holds no such lines keeps all it holds, and the script's text follows it. A prose whose
+lines are not one of each, in that order, is refused, with nothing written.
 
 **Several runs.** A script whose record has one run for each of several things, its sizes say, gives
 them together, each a `Run`, to `record_runs`: they are written in the one step or not at all. A
@@ -391,6 +395,25 @@ def _replaced(tables: list[dict[str, Any]], new: list[dict[str, Any]], old: list
     return [*tables[:place], *new, *(table for table, gone in zip(tables[place:], old[place:], strict=True) if not gone)]
 
 
+SECTION_START = "<!-- The spike's script writes what follows, to the line that ends it, at each run. -->"
+SECTION_END = "<!-- The end of what the spike's script writes. -->"
+
+
+def _with_section(kept: str, section: str) -> str:
+    """A record's prose with the script's text between its two lines, and the rest as it was."""
+    block = f"{SECTION_START}\n{section.strip()}\n{SECTION_END}\n"
+    starts, ends = kept.count(SECTION_START), kept.count(SECTION_END)
+    if (starts, ends) == (0, 0):
+        if not kept.strip():
+            return "\n" + block
+        return kept + ("" if kept.endswith("\n") else "\n") + "\n" + block
+    start, end = kept.find(SECTION_START), kept.find(SECTION_END)
+    if (starts, ends) != (1, 1) or end < start:
+        raise Refused("the record's prose does not hold the script's two lines, one of each, in order")
+    rest = kept[end + len(SECTION_END) :]
+    return kept[:start] + block + rest.removeprefix("\n")
+
+
 def _held(identity: str, condition: str, path: Path) -> tuple[dict[str, Any], str]:
     """The record a file holds and the prose after it, each byte of it, or a new record of the
     spike, with its pass condition and no prose."""
@@ -495,7 +518,7 @@ def record_runs(
 ) -> Path:
     """Writes the runs of a spike into its record in one step, as `record_run` writes one, and
     returns the file. `Refused`, with nothing written, when any of them is, when two have one
-    label and when there is none. A `prose` given takes the place of the record's prose."""
+    label and when there is none. A `prose` given is the script's part of the record's prose."""
     identity, condition = _plain(spike.id), _text(spike.pass_condition)
     if identity is None or not RECORD_ID.fullmatch(identity):
         raise Refused("the spike's id is not letters, digits and hyphens after a letter")
@@ -504,6 +527,8 @@ def record_runs(
     given_prose = None if prose is None else _text(prose)
     if prose is not None and given_prose is None:
         raise Refused("the prose is not a text")
+    if given_prose is not None and (SECTION_START in given_prose or SECTION_END in given_prose):
+        raise Refused("the prose holds a line that bounds it")
     new: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
     for run in list(runs):
         table = _run_table(spike, run.label, run.verdict, run.reason)
@@ -541,7 +566,8 @@ def record_runs(
             held["runs"] = [*held["runs"], *(other | stamp for other in waited_for if other["run"] not in labels)]
             if held.get("verdict") != "waived":  # only the owner writes a waiver, and it stands
                 held["verdict"] = _FORMAT.verdict_of([other.get("verdict") for other in held["runs"]])
-            content = (_FORMAT.written(held) + (kept if given_prose is None else given_prose)).encode("utf-8")
+            prose = kept if given_prose is None else _with_section(kept, given_prose)
+            content = (_FORMAT.written(held) + prose).encode("utf-8")
         except Refused:
             raise
         except ValueError:  # the tool's refusal of a file it cannot write back whole, or text UTF-8 does not hold
