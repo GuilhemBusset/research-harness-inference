@@ -1,7 +1,7 @@
 #!/bin/bash
 # The test a new image of the agent hosts must pass before a host starts from it
 # (docs/design/agent-hosts.md, "One image, baked"): what install.sh cannot be shown to have left
-# without systemd, snapd, cloud-init and Instance Connect, checked on an instance started from the
+# without systemd, snapd, cloud-init and Instance Connect, checked on one instance started from the
 # new image.
 #
 # The image's test unpacks the archive the build used and runs this script as root from there,
