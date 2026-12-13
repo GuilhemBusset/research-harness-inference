@@ -7,10 +7,14 @@ invokes it, a run does the same thing, and the event is never read:
 2. decide (`rhi_hosts.decide.decide`), from the inputs alone;
 3. apply each act of the decision, below; an act that fails is logged by its error's class and left
    to the next run, which reads the world again, and stops no other act;
-4. log one line per act and one for the run;
-5. publish to CloudWatch, when the run completed, the three numbers the alarms read
+4. clean the hosts' image (`rhi_hosts.images.clean`): remove each AMI of the hosts' recipe that the
+   launch template's latest version does not name, with its snapshots, once the hosts stack has
+   settled. A read or a call of it that fails is logged by its error's class and tried again at the
+   next run; it stops no other act and does not change whether the run completed;
+5. log one line per act and one for the run;
+6. publish to CloudWatch, when the run completed, the three numbers the alarms read
    (`rhi_hosts.cloudwatch`), and return what the run read and decided (`SweeperRun`);
-6. push, at the entry and at every run, the run's series to Managed Prometheus (`rhi_hosts.metrics`).
+7. push, at the entry and at every run, the run's series to Managed Prometheus (`rhi_hosts.metrics`).
 
 **The acts**, each a write with the conditions the decision gives, in this order: a row's marks
 before its end, as a mark carries the state the run read.
@@ -55,6 +59,7 @@ AWS error appears as its class.
 | `RHI_HOST_SEATS` | Each seat's number and its security group's ID (`rhi_hosts.handler.read_seats`) |
 | `RHI_HOSTS_SETTINGS` | The JSON form of the configuration's `hosts` table (`rhi_common.host_settings`) |
 | `RHI_REMOTE_WRITE_URL` | The workspace's remote-write address, read only to push the metrics |
+| `RHI_HOSTS_STACK` | The hosts stack's own ID, whose status the image's cleanup reads |
 
 A variable that is absent or malformed, or settings the module refuses, raises before any read: the
 run then publishes nothing, and the alarm on completed runs sees it. The remote-write address is
@@ -85,7 +90,7 @@ from rhi_common.host_counts import compare
 from rhi_common.host_records import HostRow, HostState, SeatState, seat_key, student_key
 from rhi_common.host_requests import HostRequest, to_event
 from rhi_common.host_settings import HostSettings
-from rhi_hosts import cloudwatch, metrics
+from rhi_hosts import cloudwatch, images, metrics
 from rhi_hosts import handler as api_handler
 from rhi_hosts.decide import (
     Decision,
@@ -107,6 +112,9 @@ LOGGER.setLevel(logging.INFO)
 
 _CONDITION_FAILED = "ConditionalCheckFailedException"
 _CANCELLED = "TransactionCanceledException"
+# The variable that holds the hosts stack's own ID, and its form: a stack's ARN.
+HOSTS_STACK_VARIABLE = "RHI_HOSTS_STACK"
+STACK_ID = re.compile(r"arn:[a-z-]+:cloudformation:[a-z0-9-]+:[0-9]{12}:stack/[A-Za-z][A-Za-z0-9-]*/[0-9a-f-]+")
 # The line of a completed run whose numbers CloudWatch did not take.
 PUBLICATION_FAILED = "The sweeper's run completed and its numbers were not published to CloudWatch."
 
@@ -144,12 +152,15 @@ class DeletionReason(StrEnum):
 
 @dataclass(frozen=True)
 class Clients:
-    """The EC2, Lambda and CloudWatch clients of the AWS SDK, and the host issuer's function name."""
+    """The EC2, Lambda, CloudWatch and CloudFormation clients of the AWS SDK, the host issuer's
+    function name and the hosts stack's own ID."""
 
     ec2: Any
     functions: Any
     host_issuer_function: str
     cloudwatch: Any
+    cloudformation: Any
+    hosts_stack: str
 
 
 @dataclass(frozen=True)
@@ -486,6 +497,10 @@ def run_once(
     decision = decide(inputs)
     run = _Run(clients, tables, inputs)
     run.apply(decision)
+    try:
+        images.clean(clients.ec2, clients.cloudformation, clients.hosts_stack)
+    except Exception as error:  # noqa: BLE001 - the cleanup stops no act and leaves whether the run completed as it was
+        _log({"event": "sweeper_images", "error": type(error).__name__})
     comparison = None
     if inputs.reads.hosts_table and inputs.class_record is not None:
         counts = compare(inputs.rows, inputs.students, inputs.class_record)
@@ -516,6 +531,7 @@ class Environment:
     host_issuer_function: str
     seat_groups: Mapping[int, str]
     settings: HostSettings
+    hosts_stack: str
 
 
 def _value(environ: Mapping[str, str], variable: str) -> str:
@@ -532,7 +548,7 @@ def _named(environ: Mapping[str, str], variable: str, form: re.Pattern[str], wha
 
 
 def read_environment(environ: Mapping[str, str]) -> Environment:
-    """The five variables, each checked; one that is absent or malformed, or settings the module
+    """The six variables, each checked; one that is absent or malformed, or settings the module
     refuses, raises."""
     return Environment(
         hosts_table=_named(environ, api_handler.HOSTS_TABLE_VARIABLE, api_handler.TABLE_NAME, "a table's name"),
@@ -542,6 +558,7 @@ def read_environment(environ: Mapping[str, str]) -> Environment:
         ),
         seat_groups=api_handler.read_seats(_value(environ, api_handler.SEATS_VARIABLE)),
         settings=api_handler.read_settings(_value(environ, api_handler.SETTINGS_VARIABLE)),
+        hosts_stack=_named(environ, HOSTS_STACK_VARIABLE, STACK_ID, "a stack's ID"),
     )
 
 
@@ -553,6 +570,8 @@ def connect(environment: Environment) -> tuple[Clients, Tables]:
         functions=api_handler.client("lambda"),
         host_issuer_function=environment.host_issuer_function,
         cloudwatch=api_handler.client("cloudwatch"),
+        cloudformation=api_handler.client("cloudformation"),
+        hosts_stack=environment.hosts_stack,
     )
     return clients, Tables(hosts=dynamodb.Table(environment.hosts_table), keys=dynamodb.Table(environment.keys_table))
 
