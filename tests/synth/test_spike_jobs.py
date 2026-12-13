@@ -208,6 +208,15 @@ def test_the_engine_contract_job_runs_its_script(templates: dict[str, Any]) -> N
     assert runs_a_spike(project) == ["uv run --locked python spikes/engine_contract.py"]
 
 
+def test_the_launch_race_job_runs_its_script_on_the_shared_role(templates: dict[str, Any]) -> None:
+    (pipeline,) = [template for path, template in templates.items() if path == "RhiPipeline.template.json"]
+    projects = [p for p in of_type(pipeline, "AWS::CodeBuild::Project").values() if runs_a_spike(p)]
+    (project,) = [p for p in projects if p.get("Name") == "rhi-spike-s17_launch_race"]
+    assert runs_a_spike(project) == ["uv run --locked python spikes/s17_launch_race.py"]
+    # The role every other job runs on.
+    assert {json.dumps(p["ServiceRole"]) for p in projects} == {json.dumps(project["ServiceRole"])}
+
+
 def test_the_first_deploy_creates_the_pipeline_and_connection_before_spike_jobs(
     app_module: ModuleType, tmp_path: Path
 ) -> None:

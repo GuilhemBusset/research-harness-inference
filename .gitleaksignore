@@ -12,3 +12,7 @@
 # named KEY, which the generic-api-key rule reads as a credential. The scan reads every ref, so
 # it reads that branch too. Later commits name it PLANTED.
 17a621f44f14a96e286b9337c5690ad986600498:tests/unit/spikes/test_host_harnesses.py:generic-api-key:27
+#
+# The same placeholder key, quoted whole in a comment of this file on the branch feat/spike-s17
+# before the comment above replaced it with its prefix.
+367b1a94bdf2b4e440b0b282c5e031d7296f4025:.gitleaksignore:generic-api-key:10
