@@ -25,12 +25,20 @@ fixes it.
   template on the image it had, so hosts go on starting from the previous image (section 4.2). On
   the execution that unparks there is no previous image: parking removed the image and the launch
   template, and no host starts until an image has passed its build and its test (Check 4).
+- **A host that is ready and cannot be reached** is a fault of the access path (sections 6.1 and
+  6.2): `rhi host ls` lists the host `ready`, and `rhi host ssh` or `ssh rhi-<name>` gives no shell.
+  A connection goes through the student's proxy, which checks the Session Manager plugin, then
+  asks the hosts API's route `connect`, which pushes the student's SSH key to the host for 60
+  seconds and starts a Session Manager session to its port 22; then the plugin opens the session
+  and the host's `sshd` admits the pushed key (Check 5).
 
 **Who acts, with which credentials.** The instructor reads what the students and the dashboard show,
 and runs `rhi_admin host ls` and `rhi_admin host check` with their own AWS credentials, as for
 sessions. Every `aws` step is the owner's, with the owner's own credentials: the quota, EC2's
 offerings and instances, Systems Manager's record of the agent and of the enrolment command, the
 instance's console output, and the functions' logs.
+For a host that cannot be reached, the student runs `rhi host ssh` from their own machine, as the
+student guide gives it, and gives the instructor the sentence it printed, never their key.
 
 **How the steps are written.** A command of this repository (`rhi`, `rhi_admin`, or a script of the
 repository) is in a code block and is checked by `tests/unit/test_runbooks.py`. A change to the
@@ -40,16 +48,18 @@ command you run with your own credentials, in the region of the endpoint; it is 
 walking through the runbook. A name the account gives is a placeholder: `<instance-id>` is the
 instance of the host that failed, `<command-id>` the enrolment command sent to it, `<pipeline>` the
 pipeline. Each step says which command prints it.
+`<alias>` is the student's alias, as `rhi_admin host ls` prints it.
 
-**No step connects to a host or runs a command on one.** What happened to a host is read from the
-rows, EC2, Systems Manager's record of the enrolment command, the instance's console output, and the
+**No step of the instructor or the owner connects to a host or runs a command on one;** only the
+student connects, to their own host, for a host that cannot be reached. What happened to a host
+is read from the rows, EC2, Systems Manager's record of the enrolment command, the instance's console output, and the
 logs of the three functions, each in a log group of a fixed name: the hosts API's, `/rhi/hosts/api`
 (in `src/rhi/hosts/api.py`), which says what it launched; the sweeper's, `/rhi/hosts/sweeper` (in
 `src/rhi/hosts/sweeper.py`), which says what each run ended and why; and the host issuer's,
 `/rhi/hosts/issuer` (in `src/rhi/hosts/issuer.py`), with one line for each enrolment attempt and
 its outcome. The lines and the outputs hold students' aliases, hosts' addresses and AWS's own text:
 read them in your terminal, and paste them nowhere. A host that is `ready` and that the student
-cannot reach is not this runbook: it is a fault of the access path.
+cannot reach is a fault of the access path, with causes of its own: Check 5 tells them apart.
 
 The admin CLI is run from the repository's root. The code blocks call it `rhi_admin`; define that
 name once in your shell:
@@ -74,6 +84,11 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
     metric of failed enrolment attempts leaves out;
   - the panel "Launch to ready": starts that take far longer than the estimated 30 to 50 seconds.
 - **An execution of the pipeline failed in the hosts stack,** on a change to the image's files.
+- **A student cannot reach a host that `rhi host ls` lists `ready`:** `rhi host ssh` prints a
+  sentence in place of a shell, or `ssh` refuses the login or closes the connection; or the alarm
+  `ApiErrors` (the hosts API's function failed an invocation) notifies the owner; or every student
+  is refused at once and the commit's `verify/<stage>` status is a failure whose log shows the
+  hosts test's connection failing (Check 5, every student).
 
 | What the student or the dashboard shows | What is wrong, and where | Fix |
 | --- | --- | --- |
@@ -84,6 +99,13 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
 | `hosts_closed`, `class_limit`, `host_limit`, `lifetime_limit`, `name_taken` | A rule, not a fault | Check 1: what the instructor tells the student |
 | `invalid_key`, `request_refused` | The student's key, or the launch's arguments | Check 1: what the instructor tells the student |
 | `busy`, after `rhi host up` has stopped repeating it | A throttled or unanswered call, the limit of launches a minute, or a seat still draining | Check 1: `rhi host ls`, then a new launch |
+| A `ready` host, and `rhi host ssh` prints a sentence on the Session Manager plugin | The student's machine: the plugin is missing, too old, or has a logging configuration. Nothing was sent | Check 5, the plugin, then Act 4 |
+| A `ready` host, and `rhi host ssh` prints `not_ready` or `busy` | The route `connect` answered a cause: the host is not `ready` or is past its end, or a call was throttled | Check 5, the causes, then Act 4 |
+| A `ready` host, `rhi host ssh` prints that the CLI cannot read the hosts API's answer, and `ApiErrors` alarms | The route `connect` failed: EC2 Instance Connect or Session Manager refused the call | Check 5, the route's failure, then Act 4 |
+| `rhi host ssh` refuses a changed host key, or `ssh` warns that it changed | A host key other than the one the host reported at its enrolment, for the same launch | Check 5, the host key, then Act 4: never accept it |
+| `ssh` refuses the login after a pause | The pushed key's 60 seconds had passed | Check 5, the login, then Act 4: connect again |
+| A quiet connection closes by itself | The account's idle limit for sessions | Check 5, the idle limit, then Act 4 |
+| Every student refused at once, and the verification's connection failing too | Session Manager may refuse an address signed on another machine (section 13, the first risk) | Check 5, every student, then Act 4 |
 
 ## Check
 
@@ -303,6 +325,176 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
      Launches stay closed meanwhile, as the runbook [park and unpark](park-and-unpark.md) left
      them, and are not opened until that execution has succeeded.
 
+5. **A ready host that cannot be reached,** told apart by what the student's connection printed.
+   The student runs, from their own machine, with the host's name in place of `web`:
+
+   ```sh
+   rhi host ls
+   rhi host ssh web
+   ```
+
+   `rhi host ls` lists the host `ready`, with minutes left. When the connection stops, the proxy
+   that `rhi host ssh` and `ssh rhi-web` both run prints one fixed sentence after
+   `rhi host proxy:`, from `client/rhi_cli/plugin.py`, `client/rhi_cli/proxy.py` or
+   `client/rhi_cli/ssh_files.py`; or `ssh` prints its own line. None carries a key, an address or
+   AWS's text: the student gives the sentence, never their key. What each says, and where else it
+   shows:
+
+   - **The plugin** (sections 6.1 and 6.2). Before it asks the hosts API anything, the proxy
+     checks AWS's Session Manager plugin, and refuses with one of these sentences:
+     - "The Session Manager plugin is not on the PATH.", "The Session Manager plugin did not give
+       its version in the form 1.2.896.0." or "The Session Manager plugin is older than
+       1.2.896.0.", each followed by how to install it (the version is `MINIMUM_PLUGIN` of
+       `client/rhi_cli/plugin.py`);
+     - "The Session Manager plugin has a logging configuration, with which it would write the
+       session's signed address to its log: remove ..., and start again.", naming the file to
+       remove.
+
+     Nothing was sent: the hosts API has no line and no error of it, and the owner has nothing to
+     read. It is the student's machine.
+
+   - **The route's causes** (section 5.3). The route `connect` answered one cause, which the proxy
+     prints with its sentence:
+     - `not_ready: The host is not ready yet, or is ending: retry in a moment.` The row is not
+       `ready`, or its end has passed by the API's clock: a host that `rhi host ls` listed
+       `ready` a moment before has reached its end, or the sweeper has marked it `ending`. Read
+       it again:
+
+       ```sh
+       rhi_admin host ls
+       ```
+
+       The host `ending`, or `ready` with 0 minutes left, is at its end; `launching` is a start
+       that has not finished (Check 3).
+     - `busy: The platform could not complete the request now: the same command can be repeated
+       in a moment.` A call of the route was throttled: the read of the hosts table, EC2 Instance
+       Connect's push of the key, or Session Manager's start of the session. The proxy does not
+       repeat it by itself.
+
+     Neither cause writes a line in `/rhi/hosts/api` or counts as an error of the function: the
+     route writes its `connect` line only once the key is pushed and the session started, and
+     answers a cause instead (`services/hosts/rhi_hosts/api.py`). The student's sentence is the
+     only record of the answer.
+
+   - **The route's failure** (sections 5.3 and 6.1). EC2 Instance Connect refuses the push, or
+     answers that it did not push the key, or Session Manager refuses the session, for instance
+     because the host's agent holds no open channel. The route catches no such error: the
+     function fails the invocation, the load balancer answers with no cause, and the proxy prints
+     "The hosts API gave an answer the CLI cannot read: no connection was made." It shows to the
+     owner in three places, read with the owner's credentials:
+     - **The function's errors.** The alarm `ApiErrors` counts `Errors` of `AWS/Lambda` for the
+       hosts API's function, and notifies on any failed invocation in 5 minutes. Its state:
+
+       ```sh
+       aws cloudwatch describe-alarms \
+           --query "MetricAlarms[?contains(AlarmDescription, 'hosts API')].[AlarmName,StateValue,StateUpdatedTimestamp]" \
+           --output text
+       ```
+
+     - **The hosts API's log, `/rhi/hosts/api`.** The runtime's error line for each failed
+       invocation, with the error's class: `NotPushed` for a push the service answered as not
+       done, or the SDK's error, with the call (`SendSSHPublicKey` or `StartSession`) and AWS's
+       text. The route writes its `connect` line after the push and the session's start, and
+       before it signs the session's address and answers (`services/hosts/rhi_hosts/api.py`). So
+       a refused push or session start leaves an error line and no `connect` line. A `connect`
+       line of the student's alias and host at that time says that the push and the start
+       succeeded, not that the student received the session: the signing can still fail after
+       it, with an error line of the same request a moment later, and the answer can still be
+       lost on its way to the CLI. Read the two together: only a `connect` line with no error
+       line after it, and `ApiErrors` at `OK`, puts the failure after the route, in the plugin
+       or on the host:
+
+       ```sh
+       aws logs tail /rhi/hosts/api --since 30m --filter-pattern '?ERROR ?"Task timed out"'
+       aws logs tail /rhi/hosts/api --since 30m --filter-pattern '{ ($.alias = "<alias>") && ($.act = "connect") }'
+       ```
+
+     - **Systems Manager's list of the instance's agent,** which says whether the agent's channel
+       is open. The host's instance ID is in its launch line, `"instance_id"`; it is
+       `<instance-id>` in the second command:
+
+       ```sh
+       aws logs tail /rhi/hosts/api --since 8h \
+           --filter-pattern '{ ($.alias = "<alias>") && ($.name = "web") && ($.act = "launch") }'
+       aws ssm describe-instance-information --filters Key=InstanceIds,Values=<instance-id> \
+           --query 'InstanceInformationList[].[InstanceId,PingStatus,AgentVersion]' --output text
+       ```
+
+       `Online`: the agent's channel is open, and Session Manager can reach the host.
+       `ConnectionLost`, or no line, for a host that is `ready`: the channel is not open, and
+       Session Manager refuses the session.
+
+   - **The host key** (section 6.1, step 4). The proxy writes the host key that the row holds,
+     which the host reported at its enrolment, under the alias `rhi-web` and with the launch ID,
+     and refuses a different key for the same launch: "The host's key differs from the one known
+     for the same launch: the connection is refused." `ssh` then checks the key strictly, and
+     refuses a host that offers another, with its warning that the host's key has changed. A new
+     launch of the same name replaces the entry, and is not this case. The row's key is written
+     once, at the enrolment: a changed key for the same launch is the student's known-hosts file
+     changed by something other than the CLI, or something other than the host answering in its
+     place (section 6.2, and the third risk of section 13). Nothing in the account records it: the
+     student's report is the record.
+
+   - **The login** (section 6.1, step 5). The route pushes the student's key for new logins for 60
+     seconds. An `ssh` that reaches the host's `sshd` after them, from a laptop that slept between
+     the route's answer and the login say, is refused (`Permission denied (publickey)`). The
+     route wrote its `connect` line; the refusal is on the host, which records nothing the owner
+     reads. A refusal that comes at once, connection after connection, is not the 60 seconds: the
+     host's `sshd` does not find the pushed key.
+
+   - **The idle limit** (sections 6.1 and 8.6). Session Manager ends a session with no activity
+     after the account's idle limit, 20 minutes by default and 60 at most. Whether the stanza's
+     keepalive, every 60 seconds, counts as activity is not documented, and S13 measures it
+     (`quiet_connection_held_an_hour`, `docs/measurements/s13.md`): if it counts, a quiet
+     connection outlasts the limit, and the limit is not the cause; if it does not, a connection
+     left quiet for longer than the limit closes. Either way, agents in `tmux` on the host go on.
+     A connection that closed after a quiet spell about as long as the limit points to it; one
+     that closed while in use, or after a shorter quiet spell, does not. The account's session
+     preferences, with the owner's credentials:
+
+     ```sh
+     aws ssm get-document --name SSM-SessionManagerRunShell --query Content --output text
+     ```
+
+     `idleSessionTimeout` is the idle limit, in minutes; `maxSessionDuration`, when set, cuts any
+     connection that lasts longer, active or not. No such document: the account has the defaults.
+
+   - **Every student at once** (sections 6.2 and 13). Every student's connection fails, whatever
+     their host and with a plugin that passes its check, and the verification's connection fails
+     too: Session Manager may have started to refuse an address that the hosts API signed when
+     another machine presents it, the first risk of section 13. The route still starts sessions
+     and writes its `connect` lines; the plugin's opening is what fails, so the proxy prints that
+     the plugin ended before the host's SSH server answered, or that it ended the connection with
+     an error. The owner reads two things:
+     - the latest merge commit's `verify/<stage>` status, as the runbook
+       [a bad deployment](bad-deployment.md) reads it in its Check, step 1:
+
+       ```sh
+       gh api repos/OWNER/REPOSITORY/commits/<sha>/statuses --paginate \
+           --jq '.[] | "\(.created_at) \(.context) \(.state) \(.description)"'
+       ```
+
+       The verification's hosts test launches a host with the canary's key and, once it is
+       `ready`, connects to it as a student does, with `rhi host ssh` through the proxy
+       (section 8.2, `tests/smoke/deployed/test_hosts.py`). The status alone does not say that it
+       did: a failure reads "The verification failed." whichever test failed, and a success that
+       reads "The other tests passed. The hosts test did not run: ..." made no connection at all,
+       as when launches are closed or the class is at its cap. Which test failed is at the end of
+       the action Verify's CodeBuild log, as the runbook [park and unpark](park-and-unpark.md)
+       reads it in its Verify, step 3. Only the hosts test's own line "the connection to the host
+       failed: rhi host ssh exited 255" (`ssh`'s own failure, which the proxy's refusals give
+       too), or "the connection to the host outlived two minutes", is a connection that was
+       tried and failed: that, beside every student refused, is this case. Another number after
+       "exited" is the command run on the host, after a connection that worked, or the CLI
+       refusing to start `ssh` at all; "the call from the host answered" is a connection that
+       worked and a call of the mock pool that did not. A verification that failed on another test, or before
+       the host was `ready`, says nothing on the access path. With launches closed, the hosts test does not run, and
+       the verification cannot show the access path until launches are open to the canary
+       (Verify 5).
+
+     - the account's AWS Health dashboard, for a notice on Session Manager's signed data channel
+       (section 8.6, step 3), and the date it gives.
+
 ## Act
 
 1. **Capacity.** One of three, from Check 2:
@@ -384,6 +576,76 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
    that passes: launches stay closed until then, and the canary's are opened as the runbook
    [park and unpark](park-and-unpark.md) does in its Verify.
 
+4. **A ready host that cannot be reached.** From Check 5:
+
+   - **The plugin.** The student installs AWS's Session Manager plugin, or updates it to the
+     version the sentence names, from AWS's own installers, as the student guide's section on
+     hosts says; or removes the logging configuration the sentence names. Then they connect
+     again. Nothing for the owner.
+   - **`not_ready`.** A host at its end is gone with what had not been pushed from it: the student
+     launches another with `rhi host up`. A host still `launching` is Check 3.
+   - **`busy`.** The student connects again after a moment: each connection is a new push and a
+     new session, and charges nothing. A `busy` that every student meets for many minutes is the
+     account's calls throttled: wait, and if it lasts, file it as an issue with the cause's name.
+   - **The route's failure.** With the agent's channel not open on a `ready` host, Session Manager
+     cannot reach the host: the student removes it and launches another, and their work on it
+     that was not pushed is out of reach. When every new host shows the same, the agent does not
+     keep its channel once enrolled: a fault of the image, Act 2. With the agent `Online` and the
+     route still failing, the fault is in this repository's hosts API or its role: file it as an
+     issue, with the error's class and the call's name from the log, never AWS's text. The
+     student removes the host:
+
+     ```sh
+     rhi host rm web
+     ```
+
+     The removal changes the host's end and asks the sweeper for a run; until the sweeper has
+     ended it, the old row still holds the name, and a launch of the same name is refused with
+     `name_taken`. As in Act 2, the student waits until `rhi host ls` no longer lists it, then
+     launches another of the same name; or, when the class's and their own limits leave room,
+     launches one of another name at once:
+
+     ```sh
+     rhi host ls
+     rhi host up --name web
+     ```
+
+   - **The host key.** The student never accepts the changed key: they do not edit or delete the
+     known-hosts file, and do not connect without the stanza or to an address of their own (the
+     student guide's section on hosts). The host is ended, by the student with `rhi host rm web`,
+     or by the instructor, with the student's alias in place of `ALIAS`:
+
+     ```sh
+     rhi_admin host rm ALIAS web
+     ```
+
+     A new launch has a new launch ID, whose key the proxy writes in place of the old entry. Then
+     the owner records it, with the host's name and the time, in no public place: a changed key
+     that the student's own file does not explain is the third risk of section 13, and what it
+     calls for (a new design round on the instance role) is the owner's decision.
+   - **The login.** The student connects again: the next connection pushes the key again. A
+     refusal at once, connection after connection, on every host started from the current image,
+     is the image's Instance Connect: a fault of the image, Act 2.
+   - **The idle limit.** The student connects again and returns to their agents with
+     `tmux attach`: what ran in `tmux` went on. The owner may raise the account's idle limit to 60
+     minutes in Session Manager's preferences, as section 8.6, step 4 allows, and leaves no
+     maximum duration that would cut a long connection.
+   - **Every student at once.** This runbook does not change the access path. The owner tells the
+     class that no host can be reached for now, and that agents in `tmux` go on until each host's
+     end; and may close launches meanwhile, since hosts that no one can reach still run until
+     their end:
+
+     ```sh
+     rhi_admin host close
+     ```
+
+     The owner records the date the Health dashboard's notice gives in decision 14 and takes S13's
+     run `linux` again from it (section 8.6, step 3): its canary row shows whether the service
+     checks signatures, and its `connects` whether the hand-off still works. Decision 14's
+     fallback, the connect role, gives students' machines an AWS identity for fifteen minutes at a
+     time: it is taken only by a decision of the owner's own (sections 6.2 and 15), never by this
+     runbook, and public SSH is no fallback at all (section 6.2).
+
 ## Verify
 
 1. **Launches give hosts again.** On the Hosts dashboard, the panel "Launches and refusals,
@@ -415,5 +677,38 @@ alias rhi_admin='env PYTHONPATH=admin:services/common:services/issuer:src uv run
 4. **After an image fix,** the execution of its merge ended with every action `Succeeded`, the
    hosts stack's included, and the commit's `verify/<stage>` status is a success, as the runbook
    [a bad deployment](bad-deployment.md) reads it in its Verify.
+
+5. **After a host that could not be reached,** the student's connection gives a shell, which
+   first prints the host's end and the minutes left; a command runs as well:
+
+   ```sh
+   rhi host ssh web -- uptime
+   ```
+
+   The hosts API's log holds one `connect` line of the student's alias for that host at that
+   time, and no error line after it (Check 5, the route's failure, its two `aws logs tail`
+   commands), and the alarm `ApiErrors` is back to `OK` (the same Check, its `describe-alarms`).
+   After every student had been refused at once, the access path is shown working again before
+   the class has launches back. If launches were closed meanwhile, the owner opens them to the
+   canary alone, so that the verification's hosts test can launch and connect:
+
+   ```sh
+   rhi_admin host open --canary
+   ```
+
+   It prints `Launches are open to the canary only.` Then, with no session active, the owner
+   starts an execution, as Act 1 does after an edit of SSM, and reads the merge commit's
+   `verify/<stage>` status as Check 5 does. It must read "The verification's tests ran and
+   passed." or "The mock pool's tests passed. The GPU tests did not run, for lack of capacity.":
+   the hosts test ran, its host connected, and the call from the host answered. A success that
+   reads "The hosts test did not run" proves nothing on the access path: find why from its
+   description (launches still closed, the class at its cap, no capacity), fix that, and start
+   another execution. A failure is read in the action Verify's log, as Check 5 reads it. Only
+   once the hosts test has connected, and, where a student still has a host running, their
+   `rhi host ssh` above gives a shell, are launches opened to the class again:
+
+   ```sh
+   rhi_admin host open
+   ```
 
 Walked through on the deployed system: not yet.

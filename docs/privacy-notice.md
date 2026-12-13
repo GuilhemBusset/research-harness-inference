@@ -33,6 +33,7 @@ the endpoint for the course. Contact: `[[contact address, to be filled in by the
   per-student series counts your running hosts by size. When a host is enrolled, its key's hash
   and its public SSH key stay in AWS Systems Manager's command history for as long as that
   service keeps it.
+  Each connection to a host of yours is logged too, as one more line of the same kind, under your alias.
 - **Your hosts' address.** All hosts reach the internet from one address shared by the course. A
   report of abuse from that address at a given time can be narrowed to the students who had hosts
   running then, not to one host.
