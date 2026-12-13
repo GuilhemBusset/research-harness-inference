@@ -36,6 +36,9 @@ RUNBOOKS = [
     "image-and-engine-upgrade.md",
     "course-end.md",
     "agent-session-evaluation.md",
+    "hosts-close-and-drain.md",
+    "hosts-emergency-drain.md",
+    "sweeper-not-running.md",
 ]
 SECTIONS = ["when", "check", "act", "verify"]
 SHELLS = {"sh", "bash", "shell", "console"}  # a fence's info string, or none, that marks commands
