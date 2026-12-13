@@ -16,6 +16,13 @@ What the function reads from its environment, once per event and before anything
 
 A variable that is absent, or a course end that is not a date, raises: the function then answers
 nothing.
+
+After an enrolment attempt, the function pushes its process's series to the workspace's
+remote-write address, `RHI_REMOTE_WRITE_URL`, with its runtime's region and credentials
+(`rhi_issuer.host_metrics`): the attempt counted by its outcome, and for a host made `ready` its two
+durations. A revocation and an event that is not a request push nothing. A push that fails, the
+address absent included, is logged with one fixed line (`rhi_common.host_metrics.push`) and changes
+nothing of the attempt or of its answer.
 """
 
 from __future__ import annotations
@@ -24,12 +31,16 @@ import datetime
 import functools
 import json
 import os
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
 import boto3
 
+from rhi_common import host_metrics
 from rhi_common.host_requests import HostAction, RequestError, from_event
+from rhi_common.remote_write import RemoteWriter
+from rhi_issuer import host_metrics as issuer_metrics
 from rhi_issuer.host_enrol import LOGGER, Attempt, AttemptClock, Outcome, SystemAttemptClock, attempt_enrolment
 from rhi_issuer.host_revoke import revoke_host_key
 
@@ -45,6 +56,17 @@ VARIABLES = (
     ENROLMENT_DOCUMENT_VARIABLE,
     COURSE_END_VARIABLE,
 )
+
+
+def remote_writer() -> RemoteWriter:
+    """The writer to the workspace of `RHI_REMOTE_WRITE_URL`, signed with the runtime's region and
+    credentials; an absent variable, region or credentials raises."""
+    url = os.environ[host_metrics.REMOTE_WRITE_URL_VARIABLE]
+    session = boto3.session.Session()
+    credentials = session.get_credentials()
+    if session.region_name is None or credentials is None:
+        raise RuntimeError("the runtime gives no region or no credentials")
+    return RemoteWriter(url, session.region_name, credentials)
 
 
 def _answer(attempt: Attempt) -> dict[str, object]:
@@ -63,6 +85,8 @@ class HostIssuer:
     document: str
     course_end: datetime.date
     clock: AttemptClock = field(default_factory=SystemAttemptClock)
+    writer: Callable[[], host_metrics.Writer] = remote_writer
+    counters: host_metrics.Counters = field(default_factory=lambda: issuer_metrics.COUNTERS)
 
     def answer(self, event: object) -> dict[str, object]:
         """The answer to one event: one attempt for a request to enrol, one revocation for a request
@@ -88,6 +112,8 @@ class HostIssuer:
             document=self.document,
             course_end=self.course_end,
         )
+        series = issuer_metrics.attempt_series(attempt, self.counters, int(self.clock.wall() * 1000))
+        host_metrics.push(series, self.writer)
         return _answer(attempt)
 
 

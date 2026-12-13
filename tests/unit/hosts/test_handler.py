@@ -4,16 +4,20 @@ moto creates and the doubles of tests/unit/hosts/conftest.py, and no AWS credent
 from __future__ import annotations
 
 import json
+import logging
 import os
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from botocore.credentials import ReadOnlyCredentials
 
+from rhi_common import host_metrics
+from rhi_common.host_metrics import Counters
 from rhi_common.host_settings import HostSettings, parse_host_settings
-from rhi_hosts import handler
+from rhi_common.remote_write import Series
+from rhi_hosts import handler, metrics
 from rhi_hosts.handler import from_environment, read_seats, read_subnets
 
 SETTINGS_TABLE = {"retry_after_busy_seconds": 17, "student_launches_per_minute": 1, "enrolment_interval_seconds": 9}
@@ -175,3 +179,59 @@ def test_each_variable_absent_or_malformed_raises(
         monkeypatch.setenv(variable, value)
         with pytest.raises(ValueError):
             from_environment(ec2=world.ec2, functions=world.functions)
+
+
+class Writer:
+    """A remote writer that records each push, or raises at each with `refuse`."""
+
+    def __init__(self, *, refuse: bool = False) -> None:
+        self.pushed: list[list[Series]] = []
+        self.refuse = refuse
+
+    def push(self, series: Iterable[Series]) -> None:
+        self.pushed.append(list(series))
+        if self.refuse:
+            raise ConnectionError("text-from-aws")
+
+
+def test_a_launch_pushes_its_counts_and_a_failed_push_changes_no_answer(
+    environment: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    world = environment
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(metrics, "API_COUNTERS", Counters())
+    served: list[tuple[Any, Any]] = []
+    real = from_environment
+
+    class Recorded:
+        def __init__(self) -> None:
+            self.api = real(ec2=world.ec2, functions=world.functions, clock=world.clock)
+
+        def serve(self, event: Mapping[str, Any]) -> Any:
+            served.append(self.api.serve(event))
+            return served[-1]
+
+    monkeypatch.setattr(handler, "from_environment", Recorded)
+    key = world.key()
+    refusing, writing = Writer(refuse=True), Writer()
+
+    # A launch whose push fails: the row is written and the answer is the API's.
+    launched = handler.handler(world.event("POST", "/hosts", key, {"launch_id": world.launch_id()}), None, writer=lambda: refusing)
+    assert launched is served[-1][0] and launched["statusCode"] == 200
+    assert world.row(json.loads(launched["body"])["name"]) is not None
+    (failure,) = [json.loads(r.getMessage()) for r in caplog.records if r.name == host_metrics.LOGGER.name]
+    assert failure == {"event": "hosts_metrics", "message": host_metrics.PUSH_FAILED, "error": "ConnectionError"}
+
+    # A read changes no count and pushes nothing; the next launch, refused, pushes both counts.
+    handler.handler(world.event("GET", "/hosts", key), None, writer=lambda: writing)
+    assert writing.pushed == []
+    refused = handler.handler(world.event("POST", "/hosts", key, {"launch_id": world.launch_id()}), None, writer=lambda: writing)
+    assert refused is served[-1][0] and refused["statusCode"] == 503
+    (pushed,) = writing.pushed
+    counts = {(one.name, one.labels): one.samples[-1][0] for one in pushed}
+    process = ("process", host_metrics.PROCESS)
+    assert counts == {
+        (host_metrics.LAUNCHES, (("size", "small"), process)): 1,
+        (host_metrics.REFUSALS, (("cause", "busy"), process)): 1,
+    }
+    assert all("text-from-aws" not in r.getMessage() for r in caplog.records)

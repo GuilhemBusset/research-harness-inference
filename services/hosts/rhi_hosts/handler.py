@@ -11,6 +11,7 @@ What the function reads from its environment, which the hosts stack sets:
 | `RHI_HOST_SUBNETS` | A JSON list of `[zone, subnet]` pairs, in the order of the VPC's zones |
 | `RHI_HOST_ISSUER_FUNCTION`, `RHI_SWEEPER_FUNCTION` | The names of the two functions the API invokes |
 | `RHI_HOSTS_SETTINGS` | The JSON form of the configuration's `hosts` table (`rhi_common.host_settings`) |
+| `RHI_REMOTE_WRITE_URL` | The workspace's remote-write address, read only to push the metrics |
 
 The subnets are a list, not an object, because a zone's name is a token at synthesis and cannot be
 a JSON object's key there. A variable that is absent or malformed raises, and the function then
@@ -27,6 +28,11 @@ The function is the target of a load balancer: `handler` takes its event (`httpM
 group turns multi-value headers on (the hosts stack): only then does the event show a request
 that sent two `Authorization` headers, which is refused; with them off the load balancer passes
 the last one alone.
+
+At the end of an invocation whose launch changed a count, the function pushes its process's
+counters to the workspace (`rhi_hosts.metrics.api_series`), with its runtime's region and
+credentials. A push that fails, its address absent included, is logged with one fixed line
+(`rhi_common.host_metrics.push`) and changes nothing of the answer.
 """
 
 from __future__ import annotations
@@ -43,7 +49,10 @@ from typing import Any
 import boto3
 from botocore.credentials import ReadOnlyCredentials
 
+from rhi_common import host_metrics
 from rhi_common.host_settings import HostSettings, parse_host_settings
+from rhi_common.remote_write import RemoteWriter
+from rhi_hosts import metrics
 from rhi_hosts.api import Answer, HostsApi
 
 HOSTS_TABLE_VARIABLE = "RHI_HOSTS_TABLE"
@@ -175,6 +184,16 @@ def _sessions(credentials: ReadOnlyCredentials) -> Any:
     )
 
 
+def remote_writer() -> RemoteWriter:
+    """The writer to the workspace of `RHI_REMOTE_WRITE_URL`, signed with the runtime's region and
+    credentials; an absent variable, region or credentials raises."""
+    url = os.environ[host_metrics.REMOTE_WRITE_URL_VARIABLE]
+    found = _runtime().get_credentials()
+    if found is None:
+        raise ConfigurationError("credentials", "are not given by the runtime")
+    return RemoteWriter(url, _region(), found)
+
+
 # What the sweeper's entry shares with the API's (`rhi_hosts.sweeper`): the forms of a table's and a
 # function's names, and the SDK's resource and clients of the execution environment.
 TABLE_NAME = _TABLE
@@ -225,7 +244,18 @@ def from_environment(
     )
 
 
-def handler(event: Mapping[str, Any], context: object) -> Answer:
+def handler(
+    event: Mapping[str, Any],
+    context: object,
+    *,
+    writer: Callable[[], host_metrics.Writer] = remote_writer,
+    clock: Callable[[], float] = time.time,
+) -> Answer:
     """The function's entry point: one event of the load balancer, one answer. The launch's
-    outcome that `HostsApi.serve` gives beside it is for the metrics, which are not pushed yet."""
-    return from_environment().answer(event)
+    outcome that `HostsApi.serve` gives beside it is counted, and the counters pushed when it
+    changed one; the answer is the same whether the push lands or not."""
+    answer, outcome = from_environment().serve(event)
+    series = metrics.api_series(outcome, metrics.API_COUNTERS, int(clock() * 1000))
+    if series:
+        host_metrics.push(series, writer)
+    return answer
