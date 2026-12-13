@@ -92,13 +92,23 @@ reporter = [
     "PyJWT==2.15.1",
     "cryptography==50.0.2",
 ]
-issuer = ["boto3==1.44.3"]
+issuer = [
+    "boto3==1.44.3",
+    # The remote write of the hosts' metrics (rhi_common.remote_write), at the scaler's pins.
+    "protobuf==7.36.2",
+    "cramjam==2.14.0",
+]
 lifecycle = [
     "boto3==1.44.3",
     "prometheus-client==0.26.0",
 ]
 # The hosts' functions (services/hosts/rhi_hosts): the sweeper first.
-hosts = ["boto3==1.44.3"]
+hosts = [
+    "boto3==1.44.3",
+    # The remote write of the hosts' metrics (rhi_common.remote_write), at the scaler's pins.
+    "protobuf==7.36.2",
+    "cramjam==2.14.0",
+]
 admin = ["boto3==1.44.3"]
 # Not a service: the libraries of the contract suite of tests/contract, which the release carries
 # to every instance (src/rhi/pools/release.py), where it runs against the node's own engine

@@ -16,6 +16,7 @@ import pytest
 from botocore.exceptions import ClientError
 from botocore.parsers import ResponseParserError
 
+from rhi_common import host_metrics
 from rhi_common.host_records import (
     CLASS_KEY,
     PARTITION,
@@ -31,9 +32,10 @@ from rhi_common.host_records import (
 )
 from rhi_common.host_settings import HostSettings, HostSettingsError, parse_host_settings, size_vcpus
 from rhi_common.keys import key_hash
+from rhi_common.remote_write import decode, encode
 from rhi_common.students import KeyKind
 from rhi_common.tables import KEYS
-from rhi_hosts import sweeper
+from rhi_hosts import metrics, sweeper
 from rhi_hosts.decide import Inputs, TerminationReason
 from rhi_hosts.handler import ConfigurationError
 from rhi_hosts.launch import begin
@@ -1029,3 +1031,61 @@ def test_nothing_identifying_is_logged(world: Any, caplog: pytest.LogCaptureFixt
     summary_text = json.dumps(summary)
     assert world.alias not in summary_text
     assert str(world.student) not in summary_text
+
+
+# test_a_push_that_fails_changes_nothing_of_the_run
+
+
+class Writer:
+    """A remote writer that keeps each push's body, decoded, or raises at each with `refuse`."""
+
+    def __init__(self, *, refuse: bool = False) -> None:
+        self.pushed: list[Any] = []
+        self.refuse = refuse
+
+    def push(self, series: Any) -> None:
+        if self.refuse:
+            raise ConnectionError("text-from-aws")
+        self.pushed.append(decode(encode(series)))
+
+
+@pytest.mark.parametrize("refuse", [False, True], ids=["pushed", "refused"])
+def test_a_push_that_fails_changes_nothing_of_the_run(
+    world: Any, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, refuse: bool
+) -> None:
+    """Every act lands and the entry answers the run's summary whether the push lands or not; a
+    completed run pushes the cap and its time, and a refusal is one fixed line with the error's class."""
+    caplog.set_level(logging.INFO, logger="rhi_hosts.sweeper")
+    monkeypatch.setattr(metrics, "SWEEPER_COUNTERS", host_metrics.Counters())
+    ec2 = Ec2(world)
+    acts = each_act(world, ec2)
+    writer = Writer(refuse=refuse)
+
+    def connector(found: Environment) -> tuple[Clients, Tables]:
+        return Clients(ec2, world.functions, found.host_issuer_function, CloudWatch()), Tables(world.hosts, world.keys)
+
+    answer = sweeper.handler(
+        {},
+        None,
+        {**environment(world), "RHI_HOSTS_SETTINGS": "{}", "RHI_HOST_SEATS": json.dumps({str(n): g for n, g in GROUPS.items()})},
+        connector=connector,
+        clock=lambda: world.now + 0.25,
+        writer=lambda: writer,
+    )
+
+    assert effects(world, ec2, acts) == {name: True for name in effects(world, ec2, acts)}
+    (summary,) = [line for line in lines(caplog) if line["event"] == "sweeper_run"]
+    assert answer == summary and answer["completed"] is True
+    failures = [json.loads(r.getMessage()) for r in caplog.records if r.name == host_metrics.LOGGER.name]
+    if refuse:
+        assert failures == [{"event": "hosts_metrics", "message": host_metrics.PUSH_FAILED, "error": "ConnectionError"}]
+        assert all("text-from-aws" not in record.getMessage() for record in caplog.records)
+        return
+    assert failures == []
+    (request,) = writer.pushed
+    sent = {
+        {label.name: label.value for label in one.labels}["__name__"]: one.samples[-1] for one in request.timeseries
+    }
+    stamp = world.now * 1000 + 250
+    assert (sent[host_metrics.VCPUS_CAP].value, sent[host_metrics.VCPUS_CAP].timestamp) == (HostSettings().max_vcpus, stamp)
+    assert sent[host_metrics.LAST_COMPLETED_RUN].value == world.now

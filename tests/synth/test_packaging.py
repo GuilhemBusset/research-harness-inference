@@ -36,9 +36,9 @@ GROUPS = {
     "mock-engine": {"starlette", "uvicorn", "prometheus-client"},
     "scaler": {"boto3", "protobuf", "cramjam"},
     "reporter": {"boto3", "pyjwt", "cryptography"},
-    "issuer": {"boto3"},
+    "issuer": {"boto3", "protobuf", "cramjam"},
     "lifecycle": {"boto3", "prometheus-client"},
-    "hosts": {"boto3"},
+    "hosts": {"boto3", "protobuf", "cramjam"},
     "admin": {"boto3"},
     "cli": {"keyring"},
     # Not a service: what the spikes under spikes/ import, the two SDKs their scripts call the endpoint
