@@ -1823,9 +1823,13 @@ gateway = [
 ]
 hosts = [
     { name = "boto3" },
+    { name = "cramjam" },
+    { name = "protobuf" },
 ]
 issuer = [
     { name = "boto3" },
+    { name = "cramjam" },
+    { name = "protobuf" },
 ]
 lifecycle = [
     { name = "boto3" },
@@ -1902,8 +1906,16 @@ gateway = [
     { name = "starlette", specifier = "==1.10.0" },
     { name = "uvicorn", specifier = "==0.54.0" },
 ]
-hosts = [{ name = "boto3", specifier = "==1.44.3" }]
-issuer = [{ name = "boto3", specifier = "==1.44.3" }]
+hosts = [
+    { name = "boto3", specifier = "==1.44.3" },
+    { name = "cramjam", specifier = "==2.14.0" },
+    { name = "protobuf", specifier = "==7.36.2" },
+]
+issuer = [
+    { name = "boto3", specifier = "==1.44.3" },
+    { name = "cramjam", specifier = "==2.14.0" },
+    { name = "protobuf", specifier = "==7.36.2" },
+]
 lifecycle = [
     { name = "boto3", specifier = "==1.44.3" },
     { name = "prometheus-client", specifier = "==0.26.0" },
