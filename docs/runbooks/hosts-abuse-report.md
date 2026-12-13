@@ -33,10 +33,13 @@ the endpoint; it is tested only by walking through the runbook. A word between `
 value you type in its place: `<time>` is the report's time in UTC, written as
 `2026-03-02T14:05:00Z`, and `ALIAS` in a command of this repository is a student's alias, as Check
 prints it. The functions' log lines are read from two log groups of fixed names: the hosts API's,
-`/rhi/hosts/api` (in `src/rhi/hosts/api.py`), which has one line for each launch; and the
-sweeper's, `/rhi/hosts/sweeper` (`LOG_GROUP_NAME` in `src/rhi/hosts/sweeper.py`), which has one
-line for each instance it terminates. Each keeps its lines for 90 days (section 6.6): a report about
-an older time cannot be attributed.
+`/rhi/hosts/api` (in `src/rhi/hosts/api.py`), which has one line for each launch, a bare JSON
+object; and the sweeper's, `/rhi/hosts/sweeper` (`LOG_GROUP_NAME` in `src/rhi/hosts/sweeper.py`),
+which has one line for each act of a run, among them each instance it writes to a host's row and
+each instance it terminates. A sweeper line is a JSON object behind the prefix the function's
+runtime puts before each line (its level, time and request ID), so it is found by the words it
+holds, not by a JSON filter. Each log group keeps its lines for 90 days (section 6.6): a report
+about an older time cannot be attributed.
 
 The admin CLI is run from the repository's root. The code blocks call it `rhi_admin`; define that
 name once in your shell:
@@ -88,27 +91,47 @@ the reporter for the time in the answer of Act, step 4.
 
    One line for each launch, with `"act": "launch"`, the student's alias, the host's name, its size,
    its instance's ID, its private address and the time, in seconds since the epoch (section 6.6).
-   Then the instances the sweeper terminated, from the same nine hours before the time to nine
-   hours after it:
+   The API writes that line only when it has read the instance back into the host's row: a launch
+   whose write of the instance was lost has no line there, and the sweeper writes that instance to
+   the row at a later run, in a line of its own. So read the sweeper's log too, from the same nine
+   hours before the time to nine hours after it: the instances it wrote to a row, then the instances
+   it terminated.
 
    ```sh
    aws logs filter-log-events --log-group-name /rhi/hosts/sweeper \
        --start-time "$(date -u -d '<time> 9 hours ago' +%s000)" --end-time "$(date -u -d '<time> 9 hours' +%s000)" \
-       --filter-pattern '{ ($.event = "sweeper_act") && ($.act = "termination") && ($.outcome = "applied") }' \
-       --query 'events[].message' --output text
+       --filter-pattern '"sweeper_act" "instance_write" "applied"' --query 'events[].message' --output text
    ```
 
-   One line for each termination, with the instance's ID, the time of the run as `at`, in seconds
-   since the epoch, and, when the sweeper could name it, the alias and the host's name. Match the
-   two lists by the instance's ID: **a host ran at the reported time** when its launch line is
-   before the time and no termination line of its instance is before it. An instance with a launch
-   line and no termination line at all ran then and may run still: Check, step 4, and Verify read
-   `rhi_admin host ls` for it. `date -u -d @<seconds>` turns a line's time into a date.
+   ```sh
+   aws logs filter-log-events --log-group-name /rhi/hosts/sweeper \
+       --start-time "$(date -u -d '<time> 9 hours ago' +%s000)" --end-time "$(date -u -d '<time> 9 hours' +%s000)" \
+       --filter-pattern '"sweeper_act" "termination" "applied"' --query 'events[].message' --output text
+   ```
+
+   Each line is the runtime's prefix, then a JSON object: read in it `"act"`, `"outcome"`
+   (`"applied"`), `"instance_id"` and `"at"`, the time of the run in seconds since the epoch, and,
+   when the sweeper could name the host, `"alias"` and `"name"`. An `instance_write` line is a
+   launch the API did not log: the instance was launched shortly before its `at`, by the alias it
+   names. A `termination` line is an instance's end; its `"reason"` says why, and `no_row` is an
+   instance that no host's row named, which the line may not attribute to anyone.
+   `date -u -d @<seconds>` turns a line's time into a date.
+
+   Match the lines by the instance's ID. **A host ran at the reported time** when it was launched
+   before the time (a launch line before it, or an `instance_write` line before it or within a few
+   minutes after it) and no termination line of its instance is before it. A launched instance
+   with no termination line at all ran then and may run still: Check, step 4, and Verify read
+   `rhi_admin host ls` for it. A termination line after the time, of an instance that no launch or
+   `instance_write` line names, is an instance that ran then and that the records do not attribute
+   to a student: note it, and note that the list is incomplete.
 
    Write the result down for yourself, never anywhere public: for each host that ran, the alias,
-   the host's name and the instance's ID. That list is what the records can attribute: the students
-   whose hosts ran then, not the host that sent the traffic. No line in those hours: no host ran
-   then, and the traffic was the pools' or the tasks', which the runbooks of the endpoint cover.
+   the host's name and the instance's ID, and the distinct aliases among them. That list is what the
+   records can attribute: the students whose hosts ran then, not the host that sent the traffic.
+   An empty list, or a short one, is not proof: a line can be missing (a function that failed before
+   it wrote one, an instance terminated outside the sweeper), so the records show only the hosts
+   they name. An empty list says that the records name no host then; it does not show that no host
+   ran, nor which workload sent the traffic. Keep it as inconclusive, and go on to step 3 and Act.
 
 3. **The NAT gateway's bytes around the time,** from CloudWatch, with the gateway's ID of step 1 in
    place of `<nat-gateway-id>`:
@@ -151,19 +174,25 @@ the reporter for the time in the answer of Act, step 4.
    and launches stay closed until the instructor opens them again. Then go to step 3.
 
 2. **Otherwise, end the hosts of each student whose hosts ran at the reported time,** one command
-   for each alias of Check, step 2, still listed by `rhi_admin host ls`, with the alias in place of
-   `ALIAS`:
+   for each distinct alias of Check, step 2's list, whether or not `rhi_admin host ls` lists a host
+   of theirs now, with the alias in place of `ALIAS`:
 
    ```sh
    rhi_admin host rm ALIAS
    ```
 
-   It prints `The host ALIAS/<name> ends now.` for each of the student's hosts, then what came of
-   the sweeper's run. `No host to end: nothing written.` means the student has no host now. It ends
-   the hosts that run now, and does not stop the student from launching others: step 3 decides
-   that. Then tell each of those students, in the course's private channel and one by one, never
-   in a channel the class shares: that a report named the course's address at that time, while a
-   host of theirs ran; that their hosts were ended and what they had not pushed is lost (section
+   It ends the hosts of the student that run now, which may not be the ones of the reported time:
+   those may have ended already, and a host launched since is ended too. It prints
+   `The host ALIAS/<name> ends now.` for each host it ended, then what came of the sweeper's run.
+   `No host to end: nothing written.` means it ended nothing: the student has no host that runs now,
+   or only hosts already `ending` or past their end, which the sweeper ends anyway. Write down, for
+   the answer of step 4, what each command printed and when. It does not stop the student from
+   launching others: step 3 decides that.
+
+   Then tell each of those students, every alias of the list, those with no host now included, in
+   the course's private channel and one by one, never in a channel the class shares: that a report
+   named the course's address at that time, while a host of theirs ran; whether their hosts were
+   ended now, as the command printed it, and, if so, that what they had not pushed is lost (section
    5.6); and ask what their hosts ran then. The report and its details stay with you: tell them the
    time and the kind of traffic, not the report itself.
 
@@ -185,11 +214,13 @@ the reporter for the time in the answer of Act, step 4.
    removed, they cannot. Which is the instructor's decision, under the course's rules.
 
 4. **Answer the report,** from the owner's own address, never from a shared or a course address,
-   and within the report's deadline. Say what was ended and when: every host (step 1), or the hosts
-   that ran at the time (step 2), and whether launches are closed. Say what the records cannot:
-   which host sent the traffic. Name no student, alias, host or instance: the reporter is told what
-   the account did, not who in the class. A report from AWS is answered where AWS asked for the
-   answer, as it says.
+   and within the report's deadline. Say what was done and when, as the commands printed it: that
+   launches were closed and every host ended (step 1); or how many hosts step 2 ended and when, and
+   that the hosts that ran at the reported time and had ended before were already gone, or that
+   nothing was left to end; and whether launches are closed. Say what the records cannot: which
+   host sent the traffic, and, when Check, step 2, was inconclusive, whether a host did. Name no
+   student, alias, host or instance: the reporter is told what the account did, not who in the
+   class. A report from AWS is answered where AWS asked for the answer, as it says.
 
 ## Verify
 
@@ -201,8 +232,9 @@ the reporter for the time in the answer of Act, step 4.
 
    No line of an alias of Check, step 2's list, or, after Act, step 1, no host line at all and
    `launches: closed`. A host still listed as `ending`, with 0 minutes left, is being ended: read
-   again a minute later. A host still listed after that sends you to the runbook
-   [the sweeper is not running](sweeper-not-running.md).
+   again a minute later. A host still listed after that, older than the time of Act, sends you to
+   the runbook [the sweeper is not running](sweeper-not-running.md). A host younger than that is one
+   the student launched since, which step 2 of Act does not forbid.
 
 2. **The traffic stopped.** The reporter's follow-up, if any, says that the traffic from the address
    stopped after the time of Act. A follow-up that says it goes on, with every host ended, points

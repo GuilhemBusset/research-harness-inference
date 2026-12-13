@@ -67,9 +67,11 @@ A key that only expired at the course end is not a leak: there is nothing to rev
    work), so its owner is not, by that alone, the key's owner. Ask the person whose repository or
    message it is whose key it is, and where it came from; check it with that student, and with the
    usage of Check, step 2, which shows whose alias asks when the key is used. While the owner is
-   still uncertain, revoke the keys of each student it could be (Act, step 1): a revocation costs a
-   student only a new login, and a key left working costs more. Find each student's GitHub ID and
-   alias on the roster:
+   still uncertain, revoke the keys of each student it could be (Act, step 1), without waiting: a
+   key left working costs more. Each of those revocations costs its student a new login, and also
+   ends every host of theirs within about two minutes, with whatever they had not pushed from it
+   (Act, step 1): tell each of them so (Act, step 2). Find each student's GitHub ID and alias on
+   the roster:
 
    ```sh
    rhi_admin roster list
@@ -155,7 +157,11 @@ A key that only expired at the course end is not a leak: there is nothing to rev
    `src/rhi/hosts/api.py`): one line for each launch (`"act": "launch"`), each change of end
    (`"act": "set"`) and each removal (`"act": "rm"`). Each line holds the alias, the host's name,
    the size, the instance's ID, the private address and the time, in seconds since the epoch
-   (agent hosts design, section 6.6). With your own AWS credentials, in the region of the endpoint,
+   (agent hosts design, section 6.6); a `set` or `rm` line holds the instance's ID and the private
+   address only once the host has them, and has neither for a host still `launching` without an
+   instance. A `set` line says that the end changed, and when: it does not hold the new end, so it
+   does not say whether the end was moved later or earlier; `rhi_admin host ls` shows the minutes
+   each host has left now. With your own AWS credentials, in the region of the endpoint,
    with the student's alias in place of `<alias>` and the time the key could first have leaked, in
    UTC (`2026-03-02T14:05:00Z`, for instance), in place of `<since>`:
 
@@ -164,10 +170,10 @@ A key that only expired at the course end is not a leak: there is nothing to rev
        --filter-pattern '{ ($.alias = "<alias>") && (($.act = "launch") || ($.act = "set") || ($.act = "rm")) }'
    ```
 
-   Launches the student did not make, ends moved to their latest, or removals they did not ask for
-   are signs of the key's use, never proof of who sent them: the API knows the key, not the person.
-   The lines name the student and their hosts' addresses: read them in your terminal, and paste
-   them nowhere, the student's message included. The log group keeps each line for 90 days
+   Launches the student did not make, changes of end they did not make, or removals they did not
+   ask for are signs of the key's use, never proof of who sent them: the API knows the key, not the
+   person. The lines name the student and their hosts' addresses: read them in your terminal, and
+   paste them nowhere, the student's message included. The log group keeps each line for 90 days
    (section 6.6): older acts are no longer in it.
 
 4. **Do not wait for the reading to revoke.** The readings of steps 2 and 3 are for what you tell
