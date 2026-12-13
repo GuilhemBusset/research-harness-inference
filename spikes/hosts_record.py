@@ -39,6 +39,10 @@ names it; the other runs and their rows, the record's pass condition, a waiver a
 the front matter stay as they are. The record's verdict is then the one its runs give by the
 README's rule, unless the owner wrote `waived`, which stands.
 
+**The prose.** A record's prose, after its front matter, is the owner's: a write keeps it. A script
+whose record holds a text of its own there, the list of what its run does not try (S18), gives it
+as `prose`, a text the script holds: it takes the place of the prose, in the same write as the run.
+
 **Several runs.** A script whose record has one run for each of several things, its sizes say, gives
 them together, each a `Run`, to `record_runs`: they are written in the one step or not at all. A
 record never holds some of them, with a verdict that the others would have changed.
@@ -469,12 +473,15 @@ def record_run(
     checkout: Path = REPO,
     record: Path | None = None,
     commit: str | None = None,
+    prose: str | None = None,
 ) -> Path:
     """Writes one run of a spike into its record, `docs/measurements/<id in lower case>.md` of the
     checkout unless another file is given, and returns the file. `Refused`, with nothing written,
     for uncommitted spikes, for what the module's text lists and, when the script gives the
     `commit` its run started on, for a checkout whose `HEAD` is another."""
-    return record_runs(spike, [Run(run, verdict, rows, reason)], checkout=checkout, record=record, commit=commit)
+    return record_runs(
+        spike, [Run(run, verdict, rows, reason)], checkout=checkout, record=record, commit=commit, prose=prose
+    )
 
 
 def record_runs(
@@ -484,15 +491,19 @@ def record_runs(
     checkout: Path = REPO,
     record: Path | None = None,
     commit: str | None = None,
+    prose: str | None = None,
 ) -> Path:
     """Writes the runs of a spike into its record in one step, as `record_run` writes one, and
     returns the file. `Refused`, with nothing written, when any of them is, when two have one
-    label and when there is none."""
+    label and when there is none. A `prose` given takes the place of the record's prose."""
     identity, condition = _plain(spike.id), _text(spike.pass_condition)
     if identity is None or not RECORD_ID.fullmatch(identity):
         raise Refused("the spike's id is not letters, digits and hyphens after a letter")
     if condition is None:
         raise Refused("the spike has no pass condition")
+    given_prose = None if prose is None else _text(prose)
+    if prose is not None and given_prose is None:
+        raise Refused("the prose is not a text")
     new: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
     for run in list(runs):
         table = _run_table(spike, run.label, run.verdict, run.reason)
@@ -511,7 +522,7 @@ def record_runs(
     target.parent.mkdir(parents=True, exist_ok=True)
     with _alone(target.parent):
         try:
-            held, prose = _held(identity, condition, target)
+            held, kept = _held(identity, condition, target)
             require_committed(checkout)  # again: the wait for another writer may have been long
             head = head_of(checkout)
             if commit is not None and head != commit:
@@ -530,7 +541,7 @@ def record_runs(
             held["runs"] = [*held["runs"], *(other | stamp for other in waited_for if other["run"] not in labels)]
             if held.get("verdict") != "waived":  # only the owner writes a waiver, and it stands
                 held["verdict"] = _FORMAT.verdict_of([other.get("verdict") for other in held["runs"]])
-            content = (_FORMAT.written(held) + prose).encode("utf-8")
+            content = (_FORMAT.written(held) + (kept if given_prose is None else given_prose)).encode("utf-8")
         except Refused:
             raise
         except ValueError:  # the tool's refusal of a file it cannot write back whole, or text UTF-8 does not hold

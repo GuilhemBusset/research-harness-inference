@@ -223,6 +223,23 @@ def test_a_run_is_replaced(checkout: Path) -> None:
     assert (record["verdict"], record["waiver"]) == ("waived", "#1")
 
 
+def test_a_prose_the_script_gives_takes_the_place_of_the_record_s(checkout: Path) -> None:
+    given = "\nWhat the run does not try.\n"
+    path = record_run(SPIKE, "macos", "pass", checkout=checkout, prose=given)
+    assert path.read_text(encoding="utf-8").endswith("+++\n" + given)
+    assert measurement_format().file_problems(path.read_text(encoding="utf-8"), path.name) == []
+    path.write_bytes(path.read_bytes() + PROSE)
+    record_run(SPIKE, "linux", "pass", checkout=checkout, prose=given)
+    assert path.read_text(encoding="utf-8").endswith("+++\n" + given)
+    assert [run["run"] for run in record_of(path)["runs"]] == ["macos", "linux"]
+    # A prose that is no text, or blank, is refused with nothing written.
+    written = path.read_bytes()
+    for refused in ("  \n", b"bytes"):
+        with pytest.raises(Refused):
+            record_run(SPIKE, "linux", "fail", checkout=checkout, prose=refused)  # ty: ignore[invalid-argument-type] - what is refused
+        assert path.read_bytes() == written
+
+
 def test_a_record_stays_pending_while_a_run_its_spike_waits_for_is_not_taken(checkout: Path) -> None:
     # The pass condition is about three systems, and each script takes one.
     spike = replace(SPIKE, awaited=dict.fromkeys(("macos", "linux", "windows"), NOT_AT_HAND))
