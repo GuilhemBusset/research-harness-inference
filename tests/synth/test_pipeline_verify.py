@@ -204,7 +204,9 @@ def test_the_tests_commands_find_the_plugin_the_install_phase_installs(
     # home is a temporary folder, then a command of the build phase: it finds the plugin on its PATH,
     # in ~/.local/bin, where the setup script links it. The plugin's folder of the pinned version is
     # there already, so the script downloads nothing; the programs it checks for are stand-ins, and
-    # the platform is the build's, Linux x86-64.
+    # the platform is the build's, Linux x86-64. The build's AWS credentials, CodeBuild's container
+    # credentials among them, reach the shell and not the plugin, which the script starts for its
+    # version: the stand-in leaves a mark when any AWS_ variable reaches it.
     plugin_script = (REPO / "setup/install-session-manager-plugin.sh").read_text(encoding="utf-8")
     match = re.search(r'^VERSION="([0-9.]+)"$', plugin_script, re.MULTILINE)
     assert match is not None
@@ -214,8 +216,9 @@ def test_the_tests_commands_find_the_plugin_the_install_phase_installs(
     installed = home / ".local/share/session-manager-plugin" / match[1] / "bin/session-manager-plugin"
     installed.parent.mkdir(parents=True)
     tools.mkdir()
+    reached = tmp_path / "reached"
     for name, body in (
-        ("session-manager-plugin", f"echo {match[1]}"),
+        ("session-manager-plugin", f'case "$(export -p)" in *AWS_*) : > "{reached}" ;; esac\necho {match[1]}'),
         ("uname", '[ "$1" = -s ] && echo Linux || echo x86_64'),
         ("curl", "exit 1"),
         ("sha256sum", "exit 1"),
@@ -225,10 +228,17 @@ def test_the_tests_commands_find_the_plugin_the_install_phase_installs(
         stand_in.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
         stand_in.chmod(0o755)
     shell = "set -e\n" + "\n".join([*verification.phases["install"]["commands"][1:], "command -v session-manager-plugin"])
-    environ = {"HOME": str(home), "PATH": f"{tools}:/usr/bin:/bin"}
+    environ = {
+        "HOME": str(home),
+        "PATH": f"{tools}:/usr/bin:/bin",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": "/v2/credentials/example",
+        "AWS_REGION": "us-east-1",
+    }
     ran = subprocess.run(["/bin/sh", "-c", shell], env=environ, cwd=REPO, capture_output=True, text=True, check=False)
     assert ran.returncode == 0, ran.stderr
     assert ran.stdout.splitlines()[-1] == str(home / ".local/bin/session-manager-plugin")
+    assert f"session-manager-plugin {match[1]} installed." in ran.stdout
+    assert not reached.exists()
 
 
 def test_the_post_build_phase_copies_what_the_script_left(verification: Verification, tmp_path: Path) -> None:
