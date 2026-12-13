@@ -357,17 +357,38 @@ A session is active and has fewer instances in service than it asks for:
         `engine_contract` pass in the same session (system design, section 12). Then stop the
         session and read the pool back to zero. Next, book the ordered list and record, for
         each booking: the `requested` total and the causes that `rhi_admin session status` shows
-        while it waits, the healthy instances by type, from the serving metrics of the
-        workspace or from the group, `<group>` as Act, step 4, prints it, how long each took to enter
-        service, and that `in_service` returns to zero after the stop. A size that AWS had no
-        capacity for during the rehearsal stays unverified: say so where you record the result,
-        and do not count on it.
+        while it waits, the healthy instances by type, how long each took to enter service, and
+        that `in_service` returns to zero after the stop. A size that AWS had no capacity for
+        during the rehearsal stays unverified: say so where you record the result, and do not
+        count on it.
 
         ```sh
         rhi_admin session status
-        aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names <group> \
-            --query 'AutoScalingGroups[].Instances[].[InstanceType,LifecycleState,HealthStatus]' --output text
         rhi_admin session stop --pool coursework
+        ```
+
+        **The healthy instances by type come from the serving metrics only.** The lifecycle agent
+        of an instance reports its release, `rhi_lifecycle_release_info`, once the instance
+        serves, and its collector labels the series with the instance's `instance_type`. In
+        Grafana's Explore, on the Prometheus data source, count the instances by type that
+        reported in the last minute, with the release each serves:
+
+        ```text
+        count by (instance_type, image_digest, model_revision) (last_over_time(rhi_lifecycle_release_info{pool="coursework"}[1m]))
+        ```
+
+        Count a row only when its `image_digest` and `model_revision` are those of the pool's
+        release parameter (runbook [an image or engine upgrade](image-and-engine-upgrade.md),
+        Verify, step 3, prints them): an instance on any other release is not serving the pool's
+        release, whatever its type. A type with no row has no instance serving, whatever the group
+        holds. The group's members, with `<group>` as Act, step 4, prints it, say only which types
+        the group launched and how far each got, never that one serves: an instance can be
+        `InService` and healthy in the group while the load balancer has not yet found it healthy,
+        and the scaler does not count it in service then.
+
+        ```sh
+        aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names <group> \
+            --query 'AutoScalingGroups[].Instances[].[InstanceType,LifecycleState]' --output text
         ```
 
      7. **Roll back** the same way, between sessions: restore the pool's previous

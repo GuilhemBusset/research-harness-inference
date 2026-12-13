@@ -118,9 +118,11 @@ The figure is these pools' need, and the G and VT quota is not theirs alone: eve
 VT-family On-Demand instance of the account in the region counts against it, a rehearsal, another
 project's instance, or a pool already in service. Before a booking, and whenever the coursework
 pool's list of types changes, check the spare headroom: the applied quota less what runs under it
-now, as the account's usage metric counts it (the runbook
-[a session booked, changed and stopped](sessions.md), Check, step 1, gives the command, with the
-metric's class `G/OnDemand`). The headroom must cover the booking's pools, at their largest listed
+now, the larger of what the account's usage metric counts and the vCPUs of the G and VT
+instances pending or running in the region, counted by type (the runbook
+[a session booked, changed and stopped](sessions.md), Check, step 1, gives both commands, with
+the metric's class `G/OnDemand`). A metric with no sample is no reading of zero: then the count
+alone is the reading. The headroom must cover the booking's pools, at their largest listed
 type, and every other G or VT instance planned for the same hours. If it does not, request the
 applied quota you need, the pools' needs plus that other use, rather than the step's figure.
 

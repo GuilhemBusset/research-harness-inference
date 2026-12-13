@@ -82,9 +82,29 @@ Do these the day before the class.
    aws cloudwatch get-metric-statistics --namespace AWS/Usage --metric-name ResourceCount      --dimensions Name=Service,Value=EC2 Name=Type,Value=Resource Name=Resource,Value=vCPU        Name=Class,Value=G/OnDemand      --start-time "$(date -u -d '1 hour ago' +%FT%TZ)" --end-time "$(date -u +%FT%TZ)"      --period 300 --statistics Maximum --query 'max_by(Datapoints,&Maximum).Maximum' --output text
    ```
 
-   The metric counts G and VT instances together, as the quota does; `None` is an hour with none
-   running. Its class for the P quota is `P/OnDemand`. Instances of this endpoint's own pools that are in service now count in it. The
-   **spare headroom** is the applied quota less that reading. It must cover this booking's need,
+   The metric counts G and VT instances together, as the quota does. Its class for the P quota is
+   `P/OnDemand`. Instances of this endpoint's own pools that are in service now count in it. A
+   number, `0` included, is a measurement. `None` is not a zero: it means the hour holds no
+   sample, and a metric can lack samples while instances run, so it tells you nothing about what
+   runs. Whatever the metric printed, count what runs now under the same quota yourself, in the
+   same region: the G and VT instances that are pending or running, by type, whoever started
+   them,
+
+   ```sh
+   aws ec2 describe-instances --filters Name=instance-state-name,Values=pending,running --query "Reservations[].Instances[?starts_with(InstanceType, 'g') || starts_with(InstanceType, 'vt')][].InstanceType" --output text | tr '\t' '\n' | sort | uniq -c
+   ```
+
+   and each type's vCPUs, with the type in place of `<type>`:
+
+   ```sh
+   aws ec2 describe-instance-types --instance-types <type> --query 'InstanceTypes[].VCpuInfo.DefaultVCpus' --output text
+   ```
+
+   The sum over the types of their count times their vCPUs is what runs now, in vCPUs (for the
+   P quota, the types that start with `p`). The **reading** is the larger of that sum and the
+   metric's number; when the metric printed `None`, the reading is the sum alone, and when the
+   count itself could not be read, there is no reading, and you do not book on the quota's
+   strength. The **spare headroom** is the applied quota less the reading. It must cover this booking's need,
    plus what else will start before the session ends: another pool booked at the same time, a
    rehearsal, or any other G or VT instance you know is planned in the account. A pool that is in
    service now and that the booking replaces is part of the reading, so take its share out of the
