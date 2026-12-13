@@ -133,10 +133,18 @@ the reporter for the time in the answer of Act, step 4.
 
    Two paths end an instance without the sweeper's termination (section 5.1): a shutdown from
    inside the host, its own power-off at eight hours and five minutes among them (section 4.3), and
-   the owner's emergency drain. The sweeper then ends the host's row with the reason
-   `instance_leaving` (its reason for an instance stopping, stopped, shutting down or terminated),
-   terminates nothing of an instance already shutting down or terminated, and at a later run
-   deletes the row. An end line has
+   the owner's emergency drain. The sweeper terminates nothing of an instance already shutting
+   down or terminated, ends its host's row with the first reason that holds, in section 5.1's
+   order, and at a later run deletes the row. The power-off comes after the row's end, so its row
+   is ended with `end` (or `latest_end`). The drain runs `rhi_admin host close --now` first, which
+   writes a cutoff, so its rows, unless already past their end, are ended with `cutoff`. The
+   reason `instance_leaving` comes last: it is only for an instance that was stopping, stopped,
+   shutting down or terminated while its row had no earlier reason, a shutdown from inside the host
+   before its end and with no cutoff, or a termination by hand outside the drain. So the read of
+   `instance_leaving` end lines finds such a shutdown, not the power-off or the drain: those are
+   found by their deletion lines, sorted by the rules below. No end line of reason `end`,
+   `latest_end` or `cutoff` is read: it says the row's end or the cutoff had passed by that run,
+   not that the instance had gone. An end line has
    `"act": "end"` and a `"reason"`; the last read keeps those whose reason is `instance_leaving`,
    a word no other `sweeper_act` line holds (the run's summary, `sweeper_run`, counts ends by
    reason, but it is not a `sweeper_act` line). A deletion line has `"act": "deletion"` and a
