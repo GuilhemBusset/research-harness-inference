@@ -112,6 +112,50 @@ def test_each_scenario_matches_its_expected_outcomes(scenario: dict[str, Any]) -
     )
 
 
+def running(scenario: dict[str, Any], region: str, minute: int, data: dict[str, Any] = DATA) -> int:
+    return sum(
+        h["count"]
+        for h in scenario["hosts"]
+        if h["state"] == "launched" and h["region"] == region and h["launched_min"] <= minute < stop_min(h, data)
+    )
+
+
+def allotment(scenario: dict[str, Any], region: str, minute: int) -> int | None:
+    """The hosts granted to a region at a minute: its latest grant by then, or None without one."""
+    granted = [g for g in scenario["grants"] if g["region"] == region and g["at_min"] <= minute]
+    return max(granted, key=lambda g: g["at_min"])["hosts"] if granted else None
+
+
+def allotment_errors(scenario: dict[str, Any], data: dict[str, Any] = DATA) -> list[str]:
+    """Where a grant over-commits the session, or a granted region runs beyond its grant."""
+    errors = []
+    for minute in sorted({g["at_min"] for g in scenario["grants"]}):
+        committed = 0
+        for region in data["regions"]:
+            granted = allotment(scenario, region, minute)
+            committed += running(scenario, region, minute) if granted is None else granted
+        if committed > data["course"]["demand_hosts"]:
+            errors.append(f"minute {minute}: {committed} hosts committed")
+    for host in scenario["hosts"]:
+        if host["state"] != "launched" or not any(g["region"] == host["region"] for g in scenario["grants"]):
+            continue
+        granted = allotment(scenario, host["region"], host["launched_min"])
+        if granted is None or running(scenario, host["region"], host["launched_min"]) > granted:
+            errors.append(f"{host['id']}: launched beyond its region's grant")
+    return errors
+
+
+@pytest.mark.parametrize("scenario", DATA["scenarios"], ids=lambda s: s["id"])
+def test_no_grant_commits_more_hosts_than_the_session(scenario: dict[str, Any]) -> None:
+    assert allotment_errors(scenario) == []
+
+
+def test_a_grant_that_ignores_another_regions_hosts_is_caught() -> None:
+    scenario = copy.deepcopy(BY_ID["late-or-incompatible-secondary"])
+    scenario["grants"][0]["hosts"] = 11  # B leased the session's twelve less A's one, ignoring C's two
+    assert allotment_errors(scenario) == ["minute 20: 14 hosts committed"]
+
+
 def test_rehearsal_covers_the_five_situations_with_anonymous_regions() -> None:
     assert {s["situation"] for s in DATA["scenarios"]} == {
         "observed-shortage",
@@ -152,7 +196,7 @@ def single_host_scenario(**changes: Any) -> dict[str, Any]:
         "release": DATA["course"]["intended_release"],
         "path": ["gateway-A", "peering-A-B"],
     }
-    scenario = {"mode": "concurrent", "front": "A", "failed": [], "reservations": [], "transfers": [], "hosts": [host]}
+    scenario = {"mode": "concurrent", "front": "A", "failed": [], "grants": [], "reservations": [], "transfers": [], "hosts": [host]}
     for key, value in changes.items():
         (host if key in host or key in ("stop_min", "reservation") else scenario)[key] = value
     return scenario
