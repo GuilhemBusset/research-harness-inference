@@ -130,7 +130,7 @@ class Ec2:
     def describe_images(self, **call: Any) -> dict[str, Any]:
         if "DescribeImages" in self.refuse_images:
             raise self._failure("DescribeImages")
-        image = "arn:aws:imagebuilder:us-east-1:123456789012:image/rhi-hosts-image-0a/1.0.0/1"
+        image = "arn:aws:imagebuilder:us-east-1:123456789012:image/rhi-hosts-image-" + "0a" * 32 + "/1.0.0/1"
         tags = [{"Key": "Ec2ImageBuilderArn", "Value": image}]
         return {"Images": [{"ImageId": one, "State": state, "Tags": tags} for one, state in self.amis.items()]}
 

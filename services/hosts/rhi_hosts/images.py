@@ -10,15 +10,20 @@ snapshots, once the hosts stack has settled:
    names: every launch names the latest version, and a deployment that builds an image writes a
    new version and leaves the default one where it was;
 2. it reads every AMI the account owns whose tag `TAG` names an image of the hosts' recipe, whose
-   name starts with `RECIPE`, after `image/` in the tag's value, as spike S15 counts them; an AMI
-   that EC2 lists as deregistered is gone and is not read;
-3. only when one of those AMIs is not the template's, it reads the hosts stack's status;
+   name is `RECIPE` and the SHA-256 that `rhi.hosts.image` gives it, after `image/` in the tag's
+   value, as spike S15 counts them (`OF_THE_RECIPE`); an AMI that EC2 lists as deregistered is
+   gone and is not read;
+3. only when one of those AMIs is not the template's, it reads the hosts stack's status and, when
+   that has settled, the template's latest version again: a rollback that settled between the
+   first read and the status may have taken the template back to the AMI it returned to, so a
+   template that no longer names the AMI first read counts as a read that was not whole;
 4. it removes each AMI the rule (`removable`) returns with one `DeregisterImage` call that deletes
    its associated snapshots.
 
-**The rule** removes nothing unless every read returned every page and no error, the template's
-AMI is among the hosts' AMIs read, which shows the tag read as the images carry it, and the hosts
-stack's status is one of `SETTLED`: an AMI that a build in progress made exists only while the
+**The rule** removes nothing unless every read returned every page and no error (an answer that
+says another page follows a read of one item is not whole either), the template's AMI is among
+the hosts' AMIs read, which shows the tag read as the images carry it, and the hosts stack's
+status is one of `SETTLED`: an AMI that a build in progress made exists only while the
 stack is being updated, and while it is, the AMI the template does not name may be the one a
 rollback returns to. No age is read. An AMI that EC2 lists as `pending` is never removed.
 
@@ -44,12 +49,14 @@ LOGGER.setLevel(logging.INFO)
 # version every launch names.
 TEMPLATE_NAME = "rhi-host"
 LATEST = "$Latest"
-# What the name of the hosts' recipe starts with (`rhi.hosts.image.NAME`).
+# What the name of the hosts' recipe starts with (`rhi.hosts.image.NAME`): the stack ends it with
+# a hyphen and the SHA-256 of what the recipe is made from.
 RECIPE = "rhi-hosts-image"
 # The tag Image Builder gives an AMI it makes: its value is the image's ARN, which holds the
-# recipe's name after `image/`.
+# recipe's name after `image/`, then the image's version and build. The same form as spike S15's
+# `OF_THE_RECIPE`: a recipe whose name only starts with `RECIPE` is another's.
 TAG = "Ec2ImageBuilderArn"
-OF_THE_RECIPE = re.compile(rf"arn:[^:]+:imagebuilder:[^:]*:[^:]*:image/{re.escape(RECIPE)}.*")
+OF_THE_RECIPE = re.compile(rf"arn:[^:]+:imagebuilder:[^:]*:[^:]*:image/{re.escape(RECIPE)}-[0-9a-f]{{64}}/.+")
 # The statuses that end an operation on the stack, in which no build is in progress and no rollback
 # is to come.
 SETTLED = frozenset({"CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE"})
@@ -57,6 +64,7 @@ PENDING = "pending"
 DEREGISTERED = "deregistered"
 # The page EC2 is asked for in the read of the AMIs.
 EC2_PAGE = 100
+
 
 @dataclass(frozen=True)
 class Image:
@@ -116,8 +124,18 @@ def _attempt[T](name: str, read: Callable[[], T], failed: list[str]) -> T | None
         return None
 
 
+class AnotherPage(Exception):
+    """An answer to a read of one item that says another page follows: the read is not whole."""
+
+
+def _one_page(answer: Mapping[str, Any]) -> Mapping[str, Any]:
+    if answer.get("NextToken"):
+        raise AnotherPage
+    return answer
+
+
 def _template(ec2: Any) -> str:
-    answer = ec2.describe_launch_template_versions(LaunchTemplateName=TEMPLATE_NAME, Versions=[LATEST])
+    answer = _one_page(ec2.describe_launch_template_versions(LaunchTemplateName=TEMPLATE_NAME, Versions=[LATEST]))
     (version,) = answer["LaunchTemplateVersions"]
     image = version["LaunchTemplateData"]["ImageId"]
     if not isinstance(image, str) or not image:
@@ -151,7 +169,7 @@ def _images(ec2: Any) -> tuple[Image, ...]:
 
 
 def _status(cloudformation: Any, stack: str) -> str:
-    (described,) = cloudformation.describe_stacks(StackName=stack)["Stacks"]
+    (described,) = _one_page(cloudformation.describe_stacks(StackName=stack))["Stacks"]
     return described["StackStatus"]
 
 
@@ -162,8 +180,21 @@ def clean(ec2: Any, cloudformation: Any, stack: str) -> Cleanup:
     images = _attempt("images", lambda: _images(ec2), incomplete)
     status = None
     # Only when one of the hosts' AMIs is not the template's.
-    if template is not None and images is not None and any(image.image_id != template for image in of_the_hosts(images)):
+    if (
+        template is not None
+        and images is not None
+        and any(image.image_id != template for image in of_the_hosts(images))
+    ):
         status = _attempt("stack", lambda: _status(cloudformation, stack), incomplete)
+        if status in SETTLED:
+            # The template, read again once the stack is seen settled: what it names now is what
+            # hosts launch from, and no rollback is left to change it.
+            again = _attempt("launch_template_again", lambda: _template(ec2), incomplete)
+            if again != template:
+                if again is not None:
+                    incomplete.append("launch_template_again")
+                    _log({"event": "hosts_images_read", "read": "launch_template_again", "error": "Changed"})
+                template = None
     removed: list[str] = []
     failed: list[str] = []
     for image_id in removable(template, images, status):

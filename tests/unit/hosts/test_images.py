@@ -54,12 +54,16 @@ def refused(operation: str) -> ClientError:
 
 @dataclass
 class Ec2:
-    """The template's versions, each by the AMI it names, `$Latest` and `$Default`; the account's
-    AMIs, in pages of one, a call failing where `fail` names it as (operation, page from 1); and
-    each deregistration, recorded, failing for the AMIs in `refuse`."""
+    """The template's versions, each by the AMI it names, `$Latest` and `$Default`, `$Latest`
+    becoming `rolled_back` once the AMIs are read, an answer holding a further page's token with
+    `more`; the account's AMIs, in pages of one; a call failing where `fail` names it as
+    (operation, page from 1, or the template's read from 1); and each deregistration, recorded,
+    failing for the AMIs in `refuse`."""
 
     amis: list[dict[str, Any]]
     latest: dict[str, Any] = field(default_factory=lambda: {"ImageId": LATEST})
+    rolled_back: dict[str, Any] | None = None
+    more: bool = False
     fail: tuple[str, int] | None = None
     refuse: set[str] = field(default_factory=set)
     calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
@@ -71,13 +75,22 @@ class Ec2:
             raise refused(operation)
 
     def describe_launch_template_versions(self, **call: Any) -> dict[str, Any]:
-        self._call("DescribeLaunchTemplateVersions", call)
+        self._call(
+            "DescribeLaunchTemplateVersions",
+            call,
+            1 + [op for op, _ in self.calls].count("DescribeLaunchTemplateVersions"),
+        )
         data = {"$Latest": self.latest, "$Default": {"ImageId": DEFAULT}}
-        return {"LaunchTemplateVersions": [{"LaunchTemplateData": data[v]} for v in call["Versions"]]}
+        answer: dict[str, Any] = {"LaunchTemplateVersions": [{"LaunchTemplateData": data[v]} for v in call["Versions"]]}
+        if self.more:
+            answer["NextToken"] = "another-page"
+        return answer
 
     def describe_images(self, **call: Any) -> dict[str, Any]:
         page = int(call.get("NextToken", "0"))
         self._call("DescribeImages", call, page + 1)
+        if self.rolled_back is not None:
+            self.latest = self.rolled_back
         # EC2 filters by the tag's key; the stand-in serves an AMI without it too.
         answer: dict[str, Any] = {"Images": self.amis[page : page + 1]}
         if page + 1 < len(self.amis):
@@ -106,6 +119,7 @@ class Ec2:
 class CloudFormation:
     status: str = "UPDATE_ROLLBACK_COMPLETE"
     fail: bool = False
+    more: bool = False
     asked: list[str] = field(default_factory=list)
 
     def describe_stacks(self, **call: Any) -> dict[str, Any]:
@@ -113,7 +127,12 @@ class CloudFormation:
         self.asked.append(call["StackName"])
         if self.fail:
             raise refused("DescribeStacks")
-        return {"Stacks": [{"StackName": "Rhi-Hosts", "StackId": call["StackName"], "StackStatus": self.status}]}
+        answer: dict[str, Any] = {
+            "Stacks": [{"StackName": "Rhi-Hosts", "StackId": call["StackName"], "StackStatus": self.status}]
+        }
+        if self.more:
+            answer["NextToken"] = "another-page"
+        return answer
 
 
 def world() -> tuple[Ec2, CloudFormation]:
@@ -124,7 +143,8 @@ def world() -> tuple[Ec2, CloudFormation]:
         ami(LATEST),
         ami(DEFAULT),
         ami(REPLACED),
-        ami(OTHER_RECIPE, recipe="rhi-gpu-image"),
+        # A recipe whose name only starts with the hosts' is another.
+        ami(OTHER_RECIPE, recipe=f"{images.RECIPE}-tools"),
         ami(UNTAGGED, recipe=None),
         ami("ami-0000000000000007", state="deregistered"),
     ]
@@ -140,10 +160,20 @@ def guarded(case: str) -> tuple[Ec2, CloudFormation]:
         ec2.fail = ("DescribeLaunchTemplateVersions", 1)
     elif case == "template_names_no_image":
         ec2.latest = {}
+    elif case == "template_read_holds_another_page":
+        ec2.more = True
+    elif case == "template_read_again_fails":
+        ec2.fail = ("DescribeLaunchTemplateVersions", 2)
+    elif case == "template_rolled_back_between_reads":
+        # The template named the failed build's AMI; the rollback, which settled before the
+        # stack's status was read, took it back to the AMI it named before.
+        ec2.latest, ec2.rolled_back = {"ImageId": FAILED_BUILD}, {"ImageId": LATEST}
     elif case == "images_read_fails_on_page_2":
         ec2.fail = ("DescribeImages", 2)
     elif case == "stack_read_fails":
         cloudformation.fail = True
+    elif case == "stack_read_holds_another_page":
+        cloudformation.more = True
     elif case == "template_image_not_among_the_hosts":
         ec2.amis = [each for each in ec2.amis if each["ImageId"] != LATEST]
     elif case.startswith("status_"):
@@ -154,8 +184,12 @@ def guarded(case: str) -> tuple[Ec2, CloudFormation]:
 GUARDS = [
     "template_read_fails",
     "template_names_no_image",
+    "template_read_holds_another_page",
+    "template_read_again_fails",
+    "template_rolled_back_between_reads",
     "images_read_fails_on_page_2",
     "stack_read_fails",
+    "stack_read_holds_another_page",
     "template_image_not_among_the_hosts",
     *(f"status_{status}" for status in UNSETTLED),
 ]
@@ -181,9 +215,9 @@ def test_each_guard(case: str) -> None:
         assert sorted(ec2.removed) == sorted(cleanup.removed) == sorted(STRAYS)
     # The rule, from what was read alone, says the same.
     read = [images.Image(each["ImageId"], each["State"], tag_of(each)) for each in ec2.amis]
-    template = None if case in ("template_read_fails", "template_names_no_image") else LATEST
+    template = None if case.startswith("template_") and case != "template_image_not_among_the_hosts" else LATEST
     complete = None if case == "images_read_fails_on_page_2" else read
-    status = None if case == "stack_read_fails" else cloudformation.status
+    status = None if case.startswith("stack_") else cloudformation.status
     assert sorted(images.removable(template, complete, status)) == sorted(ec2.removed)
 
 
@@ -199,14 +233,18 @@ def test_the_template_s_image_is_never_removed(case: str) -> None:
 
     assert not {LATEST, OTHER_RECIPE, UNTAGGED} & set(ec2.removed)
     versions = [call["Versions"] for operation, call in ec2.calls if operation == "DescribeLaunchTemplateVersions"]
-    assert versions == [["$Latest"]]
+    assert versions and all(each == ["$Latest"] for each in versions)
     if case in ALL_HOLD or case == "removal_fails":
         # The default version's AMI is no longer the one hosts launch from.
         assert DEFAULT in ec2.removed
     # The rule, given the default version's AMI as the template's, would keep it and remove the latest.
     every = [images.Image(LATEST, "available", image_arn(images.RECIPE))]
     assert images.removable(LATEST, every, "UPDATE_COMPLETE") == ()
-    tagged_otherwise = [*every, images.Image(OTHER_RECIPE, "available", image_arn("rhi-gpu-image"))]
+    tagged_otherwise = [
+        *every,
+        images.Image(OTHER_RECIPE, "available", image_arn("rhi-gpu-image")),
+        images.Image(OTHER_RECIPE, "available", image_arn(f"{images.RECIPE}-tools")),
+    ]
     assert images.removable(LATEST, [*tagged_otherwise, images.Image(UNTAGGED, "available", None)], SETTLED[0]) == ()
 
 
@@ -269,5 +307,5 @@ def test_the_names_are_the_stack_s() -> None:
     # And the cleanup asks for that template by that name.
     ec2, cloudformation = world()
     images.clean(ec2, cloudformation, STACK_ID)
-    (template,) = [call for operation, call in ec2.calls if operation == "DescribeLaunchTemplateVersions"]
-    assert template["LaunchTemplateName"] == images.TEMPLATE_NAME
+    templates = [call for operation, call in ec2.calls if operation == "DescribeLaunchTemplateVersions"]
+    assert templates and all(each["LaunchTemplateName"] == images.TEMPLATE_NAME for each in templates)

@@ -66,9 +66,12 @@ It does not start while a file under `spikes/` holds an uncommitted change
   account does not hold. EC2 writes one description for the snapshot of an image it makes from an
   instance, and another for the snapshot of an image it copies, which names the copy, the image
   it was copied from and that image's snapshot: the snapshot is the copy's.
-- `launch_template_image_available`: the AMI that the default version of the launch template
-  `LAUNCH_TEMPLATE` names is available, whether it is one of the account's or another account's
-  that the account may launch: the first is read among the account's own, the second by its ID.
+- `launch_template_image_available`: the AMI that the latest version (`LATEST`) of the launch
+  template `LAUNCH_TEMPLATE` names is available: every launch names the latest version, and a
+  deployment that builds an image writes a new version and leaves the default one where it was,
+  so the image the cleanup keeps is the latest version's. It is available whether it is one of
+  the account's or another account's that the account may launch: the first is read among the
+  account's own, the second by its ID.
 - `service_linked_role_before_first_build`: the owner's reading, as it was given.
 - `service_linked_role`: IAM holds the role `SERVICE_LINKED_ROLE`.
 - `build_role_managed_policies`: the managed policies attached to the roles of the instance
@@ -138,6 +141,8 @@ STACK_TYPE = "AWS::CloudFormation::Stack"
 # ends the update.
 CLEANUP = "UPDATE_COMPLETE_CLEANUP_IN_PROGRESS"
 IMAGE_TYPE = "AWS::ImageBuilder::Image"
+# The version of the launch template that every launch names.
+LATEST = "$Latest"
 # The property of the image resource that names its recipe, in the properties an event carries.
 RECIPE_PROPERTY = "ImageRecipeArn"
 INFRASTRUCTURE_TYPE = "AWS::ImageBuilder::InfrastructureConfiguration"
@@ -433,7 +438,7 @@ def read(run: str, session: Any, role_before: bool | None) -> tuple[dict[str, bo
         if snapshot["SnapshotId"] in behind or any(image not in held for image in of):
             rows["snapshots"] += 1
 
-    versions = ec2.describe_launch_template_versions(LaunchTemplateName=LAUNCH_TEMPLATE, Versions=["$Default"])
+    versions = ec2.describe_launch_template_versions(LaunchTemplateName=LAUNCH_TEMPLATE, Versions=[LATEST])
     if len(versions["LaunchTemplateVersions"]) != 1:
         raise NotMeasured
     launched = versions["LaunchTemplateVersions"][0]["LaunchTemplateData"].get("ImageId")
