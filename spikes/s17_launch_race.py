@@ -525,10 +525,11 @@ class Race:
         self.most = dict.fromkeys(SIZE_NAMES, 0)
         self.most_vcpus = 0
         # Each list read is a moment, numbered in the order the lists were asked for. By student, the
-        # hosts of its last list read (name, launch ID and size) and the last moment each is known held;
+        # hosts of its last list read (name, launch ID, size and rank among hosts alike) and the last
+        # moment each is known held;
         # the moment of that read; and the vCPUs known held at each moment that a later read may add to.
         self.moment = 0
-        self.last: dict[int, dict[tuple[str, str, str], int]] = {}
+        self.last: dict[int, dict[tuple[str, str, str, int], int]] = {}
         self.read_at: dict[int, int] = {}
         self.held: dict[int, int] = {}
         self.planned = 0
@@ -578,10 +579,13 @@ class Race:
 
     # Reads.
 
-    def read_lists(self) -> tuple[list[tuple[int, list[Listed]]], bool]:
-        """The five lists that could be read, by student; whether all five were."""
+    def read_lists(self, until: float = float("inf")) -> tuple[list[tuple[int, list[Listed]]], bool]:
+        """The five lists that could be read, by student, none asked for past `until`; whether all
+        five were."""
         lists: list[tuple[int, list[Listed]]] = []
         for student, key in enumerate(self.keys):
+            if self.clock() > until:
+                break
             with contextlib.suppress(NoAnswer):
                 lists.append((student, self.api.hosts(key)))
         return lists, len(lists) == len(self.keys)
@@ -611,8 +615,14 @@ class Race:
             for student, listed in lists:
                 at = base + student
                 before = self.last.get(student, {})
-                now: dict[tuple[str, str, str], int] = {}
-                for host in {(h.name, h.launch_id, h.size) for h in listed if h.size in SIZE_NAMES}:
+                now: dict[tuple[str, str, str, int], int] = {}
+                # Every host listed counts, two alike as two: each is told from the others like it by
+                # its rank among them.
+                seen: Counter[tuple[str, str, str]] = Counter()
+                for h in listed:
+                    if h.size in SIZE_NAMES:
+                        seen[(h.name, h.launch_id, h.size)] += 1
+                for host in [(*alike, rank) for alike, count in seen.items() for rank in range(count)]:
                     # A host its student listed before was held from then to now; with `vcpus`, a host
                     # listed is held until the read's last list.
                     until = end if vcpus else at
@@ -800,7 +810,7 @@ class Race:
             if not first and began - started > CLEAR_SECONDS:
                 self.removal_seconds = began - started
                 return False
-            lists, complete = self.read_lists()
+            lists, complete = self.read_lists(started + CLEAR_SECONDS)
             # A read is as late as its last answer: a read that ends past the bound proves nothing in time.
             elapsed = self.clock() - started
             if after:

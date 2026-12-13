@@ -488,9 +488,10 @@ def test_a_read_that_ends_past_five_minutes_does_not_prove_the_removal() -> None
     keys = tuple(generate_key() for _ in range(5))
     for key in keys:
         hosts.rows[key] = [Listed("one", "small", "launching", race.new_launch_id())]
-    unread = hosts.hosts
+    unread, asked = hosts.hosts, []
 
     def read(key: str) -> list[Listed]:
+        asked.append(hosts.clock())
         # From 295 seconds on, each list is found empty, two seconds after it was asked for.
         if hosts.clock() >= race.CLEAR_SECONDS - race.CLEAR_POLL_SECONDS:
             hosts.rows[key] = []
@@ -500,6 +501,21 @@ def test_a_read_that_ends_past_five_minutes_does_not_prove_the_removal() -> None
     hosts.hosts = read
     played = race.Race(race.Round.CLASS_CAP, keys, hosts.settings, hosts, clock=hosts.clock, sleep=hosts.clock.sleep)
     assert not played.clear(after=True) and played.removal_seconds > race.CLEAR_SECONDS
+    # The read begun before the bound asks for no list past it.
+    assert max(asked) <= race.CLEAR_SECONDS
+
+
+def test_two_hosts_alike_in_one_list_count_as_two() -> None:
+    # A retry the API admitted twice: one student lists two small hosts of one name and launch ID.
+    settings = HostSettings(max_vcpus=2, max_per_student={"small": 3, "medium": 0, "large": 0, "xlarge": 0})
+    hosts = Hosts(settings, Clock())
+    keys = tuple(generate_key() for _ in range(5))
+    launch_id = race.new_launch_id()
+    hosts.rows[keys[0]] = [Listed("one", "small", "launching", launch_id) for _ in range(2)]
+    played = race.Race(race.Round.CLASS_CAP, keys, settings, hosts)
+    played.observe()
+    numbers = played.numbers()
+    assert (numbers[Number.MOST_HOSTS_SMALL], numbers[Number.MOST_VCPUS]) == (2, 4)
 
 
 @pytest.mark.parametrize(
