@@ -7,6 +7,19 @@ request fails.
 
 ## 1. Install the CLI
 
+**On Windows,** `rhi` runs in WSL, the Windows Subsystem for Linux, with its Ubuntu distribution,
+and not in Windows itself: it relies on what Linux and macOS have and Windows lacks. Install WSL
+first, as Microsoft's documentation of WSL says: run this in PowerShell, opened as administrator,
+
+```powershell
+wsl --install
+```
+
+restart Windows when it asks you to, and open the Ubuntu terminal. Run every command of this
+guide in that terminal, starting with uv's installation: `rhi`, your harnesses, `ssh`. A harness
+started in Windows itself does not read the settings that `rhi login` writes in Ubuntu, and cannot
+run `rhi token`.
+
 You need uv, the Python tool manager (install it as its own documentation says). Then run this
 one command:
 
@@ -363,8 +376,10 @@ refused: the host's own key opens the endpoint, not the hosts.
 
 A connection to a host, `rhi host ssh demo` say, goes through AWS's Session Manager plugin, which
 is not a Python package, so `rhi` cannot install it for you. Install it once, from AWS's own
-installers for Windows, macOS or Linux, which AWS's documentation of the Session Manager plugin
-gives. You need version 1.2.896.0 or later. Before each connection, `rhi` checks the plugin and its
+installers for macOS or Linux, which AWS's documentation of the Session Manager plugin gives. On
+Windows, install it in WSL's Ubuntu, with AWS's package for Ubuntu and Debian, not with its
+installer for Windows: `rhi` runs in Ubuntu and looks for the plugin there (section 1). You need
+version 1.2.896.0 or later. Before each connection, `rhi` checks the plugin and its
 version, and says so when it is missing or too old.
 
 Do not give the plugin a logging configuration. With one, the plugin writes the address of your
@@ -399,9 +414,10 @@ rhi host ssh-config
 
 It writes a stanza for every host alias `rhi-<name>` into a file of the CLI's, and prints one line
 that starts with `Include` and names that file. Add that line at the top of your own SSH
-configuration, `~/.ssh/config` (on Windows, the file `config` in the `.ssh` folder of your user
-folder). `rhi` edits no file of yours. From then on `ssh rhi-demo` connects to the host `demo`, and
-so does every tool that runs your system's `ssh`.
+configuration, `~/.ssh/config` (on Windows, the one in WSL's Ubuntu, not the `.ssh` folder of
+your Windows user folder). `rhi` edits no file of yours. From then on `ssh rhi-demo` connects to
+the host `demo`, and so does every tool that runs your system's `ssh`: on Windows, the `ssh` of
+WSL's Ubuntu.
 
 The stanza's proxy command runs rhi host proxy for each connection. `ssh` runs it: do not type
 it by hand.
