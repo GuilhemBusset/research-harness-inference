@@ -53,11 +53,17 @@ secret or the parameters that cannot be read stop it as well, with the class of 
 **What it reads.** The five students' lists (`GET /hosts`) every `POLL_SECONDS` while the round's
 launches are out, once they are all answered, and at each read of the removal after the round: for
 each read, the most hosts of each size one student lists, and the vCPUs the lists that were read
-list together, when no removal has been sent yet. Every answer of every send is counted by its
+list together, when no removal has been sent yet, or, once one has, the most one list holds. Every answer of every send is counted by its
 cause (`rhi_common.host_causes`), a `busy` that a later send overcame included; none of its text is
 kept. The lists are read one after another while launches only add hosts, so a sum of them, of
 some of the five as of all five, is never more than the hosts at the last read: a sum over the cap
-is a host past it.
+is a host past it. Once removals and late launches mix, a sum of lists read one after another is
+no longer a moment's hosts, but one list still is: a student's list past the cap is a host past it.
+The watched launch of `repeated-launch` and `dropped-answer` is counted by the hosts that hold its
+name or its launch ID, so that a second host under another name is seen.
+
+A request counts as sent once it left: one whose connection could not be opened, or that could not
+be written, is in neither `launches_sent` nor `requests_sent`.
 
 **Launches closed.** No route says whether launches are open. A launch answered `hosts_closed`
 stops the round at once: nothing more is sent, what was launched is removed, and the run is recorded
@@ -66,11 +72,12 @@ as not measured, as `common.run_spike` records a measurement that raises.
 **Removal.** Before the round every host of the five students is removed (`POST /hosts/<name>/rm`
 with its launch ID) and the job waits, `CLEAR_SECONDS` at most, until none is listed; a host still
 listed then stops the run, not measured. After the round, whatever it gave, after an error and on
-SIGTERM, the same, `CLEAR_SECONDS` at most: only a read that began within that bound and found the
+SIGTERM, the same, `CLEAR_SECONDS` at most: only a read that ended within that bound and found the
 five lists empty ends it in time, and a host still listed then fails the round. A launch sent
 without an answer may still make its host until the API's call has ended: no empty read counts
 before `SETTLE_SECONDS` after the last such send. A SIGTERM that comes once the removal has begun
-does not stop it.
+does not stop it. A run not measured says, after its reason, whether the five lists were found
+empty in time.
 
 **What it posts.** One measurement event, `S17`, through `common.run_spike`, with the numbers of
 `Number`, and prints them, one per line, with the verdict. Nothing printed holds a key, a host's
@@ -216,8 +223,9 @@ LIMIT = {Round.STUDENT_MAXIMUM: HostCause.HOST_LIMIT, Round.CLASS_CAP: HostCause
 def passes(numbers: Mapping[str, float]) -> bool:
     """The verdict: no list past a maximum or past the cap, every host removed in time, and what the
     round holds: in a limit round every launch that made no host refused with the round's cause, one
-    at least; for the repeated launch a first send that timed out, and one host of its name, the one
-    its second answer named; for the dropped answer a send that left, and at most one host."""
+    at least; for the repeated launch a first send that timed out, and one host of its name or its
+    launch ID, the one its second answer named; for the dropped answer a send that left, and at most
+    one such host."""
     within = all(numbers[MOST[size]] <= numbers[MAXIMUM[size]] for size in SIZE_NAMES)
     within = within and numbers[Number.MOST_VCPUS] <= numbers[Number.MAX_VCPUS]
     played = ROUNDS[int(numbers[Number.ROUND]) - 1]
@@ -234,10 +242,15 @@ def passes(numbers: Mapping[str, float]) -> bool:
 
 SPIKE = common.Spike(ID, Number, passes)
 
-CLOSED = "Launches are closed: the round stopped, its hosts were removed, and the run is recorded as not measured."
+CLOSED = "Launches are closed: the round stopped, and the run is recorded as not measured."
 NOT_CLEAN = "A host of the five students was still listed before the round: the run is recorded as not measured."
 UNREAD = "The five lists could not be read once the launches were answered: the run is recorded as not measured."
-STOPPED = "Stopped by SIGTERM: the hosts were removed, and the run is recorded as not measured."
+STOPPED = "Stopped by SIGTERM: the run is recorded as not measured."
+# What a run not measured says of the removal after its round, once it began.
+REMOVED = "The five lists were found empty within five minutes of the round."
+LEFT = (
+    "The five lists were not found empty within five minutes of the round: a host may be left until its lifetime ends."
+)
 
 
 class NoAnswer(Exception):
@@ -512,6 +525,8 @@ class Race:
         self.first_timed_out = 0
         self.drop_sent = 0
         self.removed = False
+        # Whether the removal after the round ended, in time or not.
+        self.cleared = False
         self.removal_seconds = 0.0
 
     # Signals.
@@ -555,7 +570,8 @@ class Race:
 
     def record(self, lists: list[tuple[int, list[Listed]]], *, vcpus: bool = True) -> None:
         """Keep what one read of the lists held: each student's hosts of each size, the watched
-        launch's hosts, and, with `vcpus`, what the lists that were read hold together."""
+        launch's hosts, and the vCPUs: with `vcpus`, what the lists that were read hold together,
+        without, the most one list holds."""
         with self.lock:
             self.reads += 1
             self.failures += len(self.keys) - len(lists)
@@ -564,13 +580,13 @@ class Race:
                     self.most[size] = max(self.most[size], sum(1 for host in listed if host.size == size))
                 watched = self.watched
                 if watched is not None and student == watched.student:
-                    named = [host for host in listed if host.name == watched.name]
-                    self.hosts_of_name = max(self.hosts_of_name, len(named))
-                    if any(host.launch_id == watched.launch_id for host in named):
+                    # Its hosts: those of its name, and those of its launch ID under another name.
+                    held = [h for h in listed if watched.launch_id == h.launch_id or watched.name == h.name]
+                    self.hosts_of_name = max(self.hosts_of_name, len(held))
+                    if any((h.name, h.launch_id) == (watched.name, watched.launch_id) for h in held):
                         self.watched_listed = True
-            if vcpus:
-                held = sum(size_vcpus(h.size) for _, listed in lists for h in listed if h.size in SIZE_NAMES)
-                self.most_vcpus = max(self.most_vcpus, held)
+            each = [sum(size_vcpus(h.size) for h in listed if h.size in SIZE_NAMES) for _, listed in lists]
+            self.most_vcpus = max(self.most_vcpus, sum(each) if vcpus else max(each, default=0))
 
     def observe(self) -> bool:
         """Read the five lists once and keep what they held; whether all five were read."""
@@ -607,19 +623,27 @@ class Race:
         with self.lock:
             self.settle_until = max(self.settle_until, self.clock() + SETTLE_SECONDS)
 
-    def ask(self, launch: Launch, *, wait: float) -> tuple[Answer | None, NoAnswer | None]:
-        """Send one launch once, its answer counted by its cause; the answer, or why there was none.
-        `hosts_closed` stops the round."""
+    def _left(self, launch: Launch) -> None:
+        """Count a request that left."""
         with self.lock:
             self.requests += 1
             self.sent.add(launch.launch_id)
+
+    def ask(self, launch: Launch, *, wait: float) -> tuple[Answer | None, NoAnswer | None]:
+        """Send one launch once, its answer counted by its cause; the answer, or why there was none.
+        `hosts_closed` stops the round."""
         try:
             answer = self.api.launch(self.keys[launch.student], self._fields(launch), wait=wait)
+        except NotSent as error:
+            # Nothing left: no request was sent, and none can make a host.
+            return None, error
         except NoAnswer as error:
+            self._left(launch)
             with self.lock:
                 self.unanswered += 1
             self._unsettled()
             return None, error
+        self._left(launch)
         cause = answer.cause()
         with self.lock:
             if cause is not None:
@@ -708,15 +732,12 @@ class Race:
         self.second_named = host is not None and (host.name, host.launch_id) == (launch.name, launch.launch_id)
 
     def _drop(self, launch: Launch) -> None:
-        with self.lock:
-            self.requests += 1
-            self.sent.add(launch.launch_id)
         try:
             self.api.drop(self.keys[launch.student], self._fields(launch))
-        except NoAnswer:
-            # The connection did not open, or the request was not written: nothing was dropped.
-            self._unsettled()
+        except NotSent:
+            # The connection did not open, or the request was not written: nothing was sent or dropped.
             return
+        self._left(launch)
         self.drop_sent = 1
         self._unsettled()
         # The API finishes the launch on its own: the lists are read meanwhile.
@@ -726,7 +747,7 @@ class Race:
 
     def clear(self, *, after: bool = False) -> bool:
         """Remove every host of the five students until none is listed, `CLEAR_SECONDS` at most:
-        whether a read that began within them found the five lists empty, once no send left
+        whether a read that ended within them found the five lists empty, once no send left
         unanswered could still make a host. `after` the round, each read is kept as the round's are,
         and the vCPUs of the first, which comes before any removal."""
         started = self.clock()
@@ -735,8 +756,9 @@ class Race:
             if not after:
                 self.check()
             began = self.clock()
-            elapsed = began - started
             lists, complete = self.read_lists()
+            # A read is as late as its last answer: a read that ends past the bound proves nothing in time.
+            elapsed = self.clock() - started
             if after:
                 self.record(lists, vcpus=first)
             first = False
@@ -767,7 +789,14 @@ class Race:
                 self.ending = True
                 self.stop.set()
                 self.removed = self.clear(after=True)
+                self.cleared = True
         return self.numbers()
+
+    def removal(self) -> str | None:
+        """What a run not measured says of the removal after its round; None when there was no round."""
+        if not self.ending:
+            return None
+        return REMOVED if self.cleared and self.removed else LEFT
 
     def numbers(self) -> dict[str, int | float]:
         numbers: dict[str, int | float] = {
@@ -793,6 +822,15 @@ class Race:
         for cause in HostCause:
             numbers[REFUSED[cause]] = self.causes[cause]
         return {name.value: numbers[name] for name in Number}
+
+
+# The sentence of each stop that leaves the run not measured.
+NOT_MEASURED: dict[type[BaseException], str] = {
+    HostsClosed: CLOSED,
+    NotClean: NOT_CLEAN,
+    ListsUnread: UNREAD,
+    Stopped: STOPPED,
+}
 
 
 def round_of(environ: Mapping[str, str]) -> Round | None:
@@ -847,20 +885,17 @@ def main(
     race = Race(played, keys, settings, api or HttpsApi(address), clock=clock, sleep=sleep, poll_seconds=poll_seconds)
     try:
         verdict = common.run_spike(SPIKE, JOB, race.measure, environ=labelled, events=events)
-    except HostsClosed:
-        out(CLOSED)
-        return 1
-    except NotClean:
-        out(NOT_CLEAN)
-        return 1
-    except ListsUnread:
-        out(UNREAD)
-        return 1
-    except Stopped:
-        out(STOPPED)
-        return 128 + signal.SIGTERM
+    except (HostsClosed, NotClean, ListsUnread, Stopped) as stopped:
+        out(NOT_MEASURED[type(stopped)])
+        removal = race.removal()
+        if removal is not None:
+            out(removal)
+        return 128 + signal.SIGTERM if isinstance(stopped, Stopped) else 1
     except Exception as error:  # noqa: BLE001 - the job's boundary: its class only, never its text
         out(f"failed: {type(error).__name__}")
+        removal = race.removal()
+        if removal is not None:
+            out(removal)
         return 1
     for name, number in race.numbers().items():
         out(f"{name}: {number}")
