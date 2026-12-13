@@ -207,6 +207,8 @@ no sweeper, and this runbook does not apply.
    | `sweeper_run` with `"completed": false`, the same reads incomplete run after run | A deployment changed the function's role, or a table, if it began with one; AWS's fault otherwise | The runbook [a bad deployment](bad-deployment.md), if a deployment preceded it; Act, step 4, otherwise |
    | `"failed_acts"` above 0 for `termination`, run after run | The sweeper cannot end instances: a deployment that changed its role, if it began with one | The runbook [a bad deployment](bad-deployment.md); [an emergency drain](hosts-emergency-drain.md) for the hosts that must end now |
    | `"failed_acts"` above 0 for `revocation` or `enrolment`: `sweeper_act` lines of that act with `"outcome": "failed"` and the class of the error | The sweeper's request to start the host issuer was refused, before the issuer received it: the sweeper asks without waiting for an answer, so the issuer's log holds nothing of it. The class of the error says why, as a role that may no longer invoke the issuer | The runbook [a bad deployment](bad-deployment.md), if a deployment preceded it; Act, step 4, for a throttled request |
+   | `"failed_acts"` above 0 for `deletion`: `sweeper_act` lines of `deletion` with `"outcome": "failed"` and the class of the error | A deletion is one transaction on the hosts table that deletes an ended host's row and lowers its student's count and the class's vCPUs; it failed, and the row and its counts stay: students meet `host_limit`, and the class `class_limit`, with hosts that are gone. A write whose condition fails is `"outcome": "another_writer"`, never `failed`. The class of the error says which cause: a role or a table a deployment changed, or a throttled request or a transaction that met another one | The runbook [a bad deployment](bad-deployment.md), if a deployment preceded the failures; Act, step 4, for a throttled request or a transaction that met another one, which the next run tries again |
+   | `"failed_acts"` above 0 for an act with no row of its own, `row_mark`, `end`, `instance_write`, `seat_freed` or `seat_mark`: `sweeper_act` lines of that act with `"outcome": "failed"` and the class of the error | Each is a write to the hosts table, and it failed; a write whose condition fails is `"outcome": "another_writer"`, never `failed`. The class of the error says which cause: a role or a table a deployment changed, or a throttled request or a transaction that met another one | The runbook [a bad deployment](bad-deployment.md), if a deployment preceded the failures; Act, step 4, for a throttled request or a transaction that met another one, which the next run tries again |
    | `sweeper_act` lines of `revocation` or `enrolment` with `"outcome": "applied"`, and `ending` rows that stay while their instances are terminated | The issuer was started, and its work failed there: its own log group, `/rhi/hosts/issuer`, has one `"event": "revocation"` or `"event": "enrolment"` line for each request, with its outcome and the class of its error | The runbook [a bad deployment](bad-deployment.md), if a deployment preceded it |
    | `"event": "sweeper_publication"` after a summary whose `"failed_acts"` are all 0 | The run completed and applied every act, and CloudWatch did not take what the alarms read: only the alarm is wrong. A summary with `"failed_acts"` above 0 is read by the row of that act above, whether its numbers were published or not | AWS's fault if it passes; a deployment's if it began with one |
    | A run cut at its time limit, 50 seconds | Too much to do in one run, or AWS slow to answer | Act, step 4: the next runs go on from what they read |
@@ -239,6 +241,32 @@ no sweeper, and this runbook does not apply.
    ```
 
    Its last line, `launches:`, reads `closed`, `canary` or `open`: note it.
+
+   While the sweeper's function holds settings it cannot read (step 3, the first row of its table),
+   `host ls` prints no listing: it reads the class's cap from those settings, and the whole command
+   is refused with only `Refused: the sweeper's function does not hold the hosts' settings.`. Read
+   the setting from the class record instead, before Act, step 1, writes `closed` over it: nothing
+   else records what it was. The record is the item of the hosts table that `host close` and
+   `host open` write. The table's name first: the hosts stack's resource whose logical ID is
+   `HOSTS_TABLE_LOGICAL_ID` in `admin/rhi_admin/main.py`. This prints it, `<hosts-table>` below:
+
+   ```sh
+   aws cloudformation describe-stack-resource --stack-name Rhi-Hosts \
+       --logical-resource-id TablesHosts450B60D0 \
+       --query StackResourceDetail.PhysicalResourceId --output text
+   ```
+
+   Then the record, whose key is `CLASS_KEY` in `services/common/rhi_common/host_records.py`, and
+   its string attribute `launches`:
+
+   ```sh
+   aws dynamodb get-item --table-name <hosts-table> --consistent-read \
+       --key '{"partition": {"S": "class"}, "entry": {"S": "class"}}' \
+       --query Item.launches.S --output text
+   ```
+
+   It prints `closed`, `canary` or `open`: note it, as the line `launches:`. `None` is a record
+   that is absent, which reads as `closed`: note `closed`.
 
 ## Act
 
@@ -327,8 +355,9 @@ no sweeper, and this runbook does not apply.
    revocation and its instance's end. A difference that a check a few minutes later still prints is
    a fault: back to Check, step 3.
 
-4. **Launches are reopened as they were before Act,** by the line `launches:` that Check, step 5,
-   noted. Nothing to do when it read `closed`. When it read `canary`:
+4. **Launches are reopened as they were before Act,** by the setting that Check, step 5, noted,
+   from the line `launches:` of `rhi_admin host ls` or from the class record. Nothing to do when it
+   read `closed`. When it read `canary`:
 
    ```sh
    rhi_admin host open --canary
@@ -344,5 +373,10 @@ no sweeper, and this runbook does not apply.
    It prints the setting written, the cutoff when there is one, which stays, and
    `The sweeper has run: the change applies now.`: a command of `rhi_admin host` asks for a run once more, and this one completes.
    The last line of `rhi_admin host ls` reads as Check noted.
+
+   When no setting was noted before Act, step 1, because Act, step 1, ran first or because neither
+   read answered, nothing records what it was: `host ls` now reads `closed` whatever it was before.
+   Launches stay closed, and no `rhi_admin host open` is run, until the instructor says which
+   setting it was before the fault; then restore that one, as above.
 
 Walked through on the deployed system: 2026-12-13, during an induced outage of the sweeper's schedule, with a test host of ten minutes: Check 1 to 5 (the alarm in `ALARM` six minutes after the last completed run, and the host still listed past its end), Act 1, Act 2 by the runbook [an emergency drain](hosts-emergency-drain.md), Act 3 (the schedule enabled again), and Verify 1 to 4; Act 4 was not walked.
