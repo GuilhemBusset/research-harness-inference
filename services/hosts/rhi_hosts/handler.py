@@ -29,8 +29,8 @@ group turns multi-value headers on (the hosts stack): only then does the event s
 that sent two `Authorization` headers, which is refused; with them off the load balancer passes
 the last one alone.
 
-At the end of an invocation whose launch changed a count, the function pushes its process's
-counters to the workspace (`rhi_hosts.metrics.api_series`), with its runtime's region and
+At the end of an invocation whose launch changed a count, a launch whose transaction landed
+before a call that raised included, the function pushes its process's counters to the workspace (`rhi_hosts.metrics.api_series`), with its runtime's region and
 credentials. A push that fails, its address absent included, is logged with one fixed line
 (`rhi_common.host_metrics.push`) and changes nothing of the answer.
 """
@@ -53,7 +53,7 @@ from rhi_common import host_metrics
 from rhi_common.host_settings import HostSettings, parse_host_settings
 from rhi_common.remote_write import RemoteWriter
 from rhi_hosts import metrics
-from rhi_hosts.api import Answer, HostsApi
+from rhi_hosts.api import Answer, HostsApi, LaunchOutcome
 
 HOSTS_TABLE_VARIABLE = "RHI_HOSTS_TABLE"
 KEYS_TABLE_VARIABLE = "RHI_KEYS_TABLE"
@@ -252,10 +252,17 @@ def handler(
     clock: Callable[[], float] = time.time,
 ) -> Answer:
     """The function's entry point: one event of the load balancer, one answer. The launch's
-    outcome that `HostsApi.serve` gives beside it is counted, and the counters pushed when it
-    changed one; the answer is the same whether the push lands or not."""
-    answer, outcome = from_environment().serve(event)
-    series = metrics.api_series(outcome, metrics.API_COUNTERS, int(clock() * 1000))
-    if series:
-        host_metrics.push(series, writer)
+    outcome is counted and the counters pushed when it changed one, the answer being the same
+    whether the push lands or not. A launch whose transaction landed is counted even when a later
+    call raises, and the error is raised as it was."""
+    api = from_environment()
+    landed: list[str] = []
+    outcome = None
+    try:
+        answer, outcome = api.serve(event, landed=landed.append)
+    finally:
+        counted = LaunchOutcome(landed[0] if landed else None, outcome.refusal if outcome is not None else None)
+        series = metrics.api_series(counted, metrics.API_COUNTERS, int(clock() * 1000))
+        if series:
+            host_metrics.push(series, writer, metrics.API_COUNTERS)
     return answer

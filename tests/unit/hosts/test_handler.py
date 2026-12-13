@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 from botocore.credentials import ReadOnlyCredentials
+from botocore.exceptions import ClientError
 
 from rhi_common import host_metrics
 from rhi_common.host_metrics import Counters
@@ -207,8 +208,8 @@ def test_a_launch_pushes_its_counts_and_a_failed_push_changes_no_answer(
         def __init__(self) -> None:
             self.api = real(ec2=world.ec2, functions=world.functions, clock=world.clock)
 
-        def serve(self, event: Mapping[str, Any]) -> Any:
-            served.append(self.api.serve(event))
+        def serve(self, event: Mapping[str, Any], **told: Any) -> Any:
+            served.append(self.api.serve(event, **told))
             return served[-1]
 
     monkeypatch.setattr(handler, "from_environment", Recorded)
@@ -234,4 +235,24 @@ def test_a_launch_pushes_its_counts_and_a_failed_push_changes_no_answer(
         (host_metrics.LAUNCHES, (("size", "small"), process)): 1,
         (host_metrics.REFUSALS, (("cause", "busy"), process)): 1,
     }
+    # The first push of the launches did not land: the one that does still starts with their zero.
+    assert all(one.samples[0][0] == 0.0 and len(one.samples) == 2 for one in pushed)
     assert all("text-from-aws" not in r.getMessage() for r in caplog.records)
+
+
+def test_a_launch_that_landed_counts_when_a_later_write_raises(environment: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    world = environment
+    monkeypatch.setattr(metrics, "API_COUNTERS", Counters())
+    hosts = world.raising(world.hosts, "AccessDeniedException", "update_item")
+    monkeypatch.setattr(handler, "from_environment", lambda: world.api(hosts=hosts))
+    writing = Writer()
+    event = world.event("POST", "/hosts", world.key(), {"launch_id": world.launch_id(), "name": "web"})
+
+    with pytest.raises(ClientError) as raised:
+        handler.handler(event, None, writer=lambda: writing)
+    assert raised.value.response["Error"]["Code"] == "AccessDeniedException"
+    row = world.row("web")
+    assert row is not None
+    (pushed,) = writing.pushed
+    assert [(one.name, one.samples[-1][0]) for one in pushed] == [(host_metrics.LAUNCHES, 1.0)]
+    assert dict(pushed[0].labels)["size"] == row.size

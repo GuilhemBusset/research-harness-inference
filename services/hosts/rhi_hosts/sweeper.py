@@ -576,5 +576,5 @@ def handler(
     series = metrics.sweeper_series(
         run, metrics.SWEEPER_COUNTERS, int(started * 1000), seat_numbers=environment.seat_groups.keys()
     )
-    host_metrics.push(series, writer)
+    host_metrics.push(series, writer, metrics.SWEEPER_COUNTERS)
     return run.summary()

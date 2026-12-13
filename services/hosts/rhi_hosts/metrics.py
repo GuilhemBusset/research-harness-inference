@@ -16,7 +16,8 @@ sent in that run, so that a partial read never shows as a fall:
 | `rhi_hosts_vcpus_cap` | No read: the settings' `max_vcpus`, sent at every run |
 
 `rhi_hosts_hosts` has one series for each size and each state, 0 included; `rhi_hosts_seats` one
-for each seat state, a seat of the deployment with no item counting as free, as a launch reads it.
+for each seat state, over the deployment's seats alone, a seat with no item counting as free, as a
+launch reads it: the item of a seat the deployment no longer has counts nowhere.
 The two counters count the incomplete runs and the failed starts by size, each from 0 at the
 process's start for every size.
 
@@ -70,7 +71,7 @@ def sweeper_series(
             for (alias, size), held in sorted(students.items())
         ]
         states = {seat.number: seat.state for seat in inputs.seats}
-        seats = Counter(states.get(number, SeatState.FREE).value for number in {*seat_numbers, *states})
+        seats = Counter(states.get(number, SeatState.FREE).value for number in set(seat_numbers))
         out += [gauge(host_metrics.SEATS, (("state", state),), seats[state], stamp) for state in host_metrics.SEAT_STATES]
         if inputs.class_record is not None:
             out.append(gauge(host_metrics.VCPUS_IN_USE, (), inputs.class_record.vcpus_in_use, stamp))

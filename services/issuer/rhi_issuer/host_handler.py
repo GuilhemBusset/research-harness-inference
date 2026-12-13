@@ -113,7 +113,7 @@ class HostIssuer:
             course_end=self.course_end,
         )
         series = issuer_metrics.attempt_series(attempt, self.counters, int(self.clock.wall() * 1000))
-        host_metrics.push(series, self.writer)
+        host_metrics.push(series, self.writer, self.counters)
         return _answer(attempt)
 
 

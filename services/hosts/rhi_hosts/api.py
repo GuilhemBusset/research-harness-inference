@@ -401,11 +401,14 @@ class HostsApi:
         """The load balancer's answer to one of its events."""
         return self.serve(event)[0]
 
-    def serve(self, event: Mapping[str, Any]) -> tuple[Answer, LaunchOutcome | None]:
+    def serve(
+        self, event: Mapping[str, Any], *, landed: Callable[[str], object] = lambda size: None
+    ) -> tuple[Answer, LaunchOutcome | None]:
         """The answer to one event, in the event's form of headers, and the launch's outcome when
-        the event is a launch."""
+        the event is a launch. `landed` is told the size of a launch as soon as its transaction
+        lands, so that the launch is known even when a later call raises."""
         try:
-            answer, outcome = self._serve(event)
+            answer, outcome = self._serve(event, landed)
         except ClientError as error:
             if not is_throttled(error):
                 raise
@@ -429,7 +432,9 @@ class HostsApi:
             "isBase64Encoded": False,
         }
 
-    def _serve(self, event: Mapping[str, Any]) -> tuple[Answer, LaunchOutcome | None]:
+    def _serve(
+        self, event: Mapping[str, Any], landed: Callable[[str], object]
+    ) -> tuple[Answer, LaunchOutcome | None]:
         method, path = event.get("httpMethod"), event.get("path")
         student = self._student(event)
         if student is None:
@@ -447,7 +452,7 @@ class HostsApi:
                 return self.error(HostCause.NOT_FOUND), None
             return self._self(student), None
         if route.act is Act.LAUNCH:
-            return self._launch(student, event)
+            return self._launch(student, event, landed)
         if route.act is Act.LIST:
             return self._list(student), None
         if route.act is Act.READ and name is not None:
@@ -474,7 +479,9 @@ class HostsApi:
             return None
         return student
 
-    def _launch(self, student: StudentKey, event: Mapping[str, Any]) -> tuple[Answer, LaunchOutcome]:
+    def _launch(
+        self, student: StudentKey, event: Mapping[str, Any], told: Callable[[str], object]
+    ) -> tuple[Answer, LaunchOutcome]:
         landed: str | None = None
         hosts, ec2 = _Watched(self.hosts), _Watched(self.ec2)
         try:
@@ -501,6 +508,7 @@ class HostsApi:
                 raise
             if not begun.repeat:
                 landed = begun.row.size
+                told(landed)
             security_group = self.seats.get(begun.row.seat)
             if security_group is None and begun.row.instance_id is None:
                 # A seat that the deployment no longer has: no call may start an instance in it.

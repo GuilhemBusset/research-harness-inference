@@ -34,7 +34,8 @@ is invoked asynchronously: each of their series carries `process`, `PROCESS`, a 
 once when the process imports this module. The sweeper runs one invocation at a time and its
 series carry none. `Counters` keeps a process's counters as the scaler keeps its decisions: a
 counter counts from the process's start, a series first sent starts with a zero one millisecond
-before its first value, and the process's timestamps only grow, by at least a millisecond a push.
+before its first value, until a push of it lands, and the process's timestamps only grow, by at
+least a millisecond a push.
 
 **A push** goes to the workspace's remote-write address, `RHI_REMOTE_WRITE_URL`, signed with the
 function's own credentials (`rhi_common.remote_write`). One that fails, from the variable to the
@@ -210,16 +211,19 @@ class Counters:
         return milliseconds
 
     def series(self, milliseconds: int) -> list[Series]:
-        """Every counter at the stamped time `milliseconds`, a series first sent starting with a zero
-        one millisecond before."""
+        """Every counter at the stamped time `milliseconds`, a series not yet sent starting with a
+        zero one millisecond before. A series stays unsent until a push of it lands (`sent`)."""
         out = []
         for key, value in sorted(self.counts.items()):
             samples: tuple[tuple[float, int], ...] = ((float(value), milliseconds),)
             if key in self.unsent:
                 samples = ((0.0, milliseconds - 1), *samples)
             out.append(Series(key[0], key[1], samples))
-        self.unsent.clear()
         return out
+
+    def sent(self, series: Iterable[Series]) -> None:
+        """Marks the counters among `series`, whose push landed, as sent: their zero is behind them."""
+        self.unsent.difference_update((one.name, one.labels) for one in series)
 
 
 def gauge(name: str, labels: Labels, value: float, milliseconds: int) -> Series:
@@ -231,13 +235,16 @@ class Writer(Protocol):
     def push(self, series: Iterable[Series]) -> None: ...
 
 
-def push(series: Sequence[Series], writer: Callable[[], Writer]) -> bool:
-    """Pushes the series with the writer `writer` makes; whatever fails, the writer's making included,
-    is logged on `LOGGER` as `PUSH_FAILED` with the error's class alone, and gives `False`."""
+def push(series: Sequence[Series], writer: Callable[[], Writer], counters: Counters | None = None) -> bool:
+    """Pushes the series with the writer `writer` makes, and marks them sent on `counters` when the
+    push lands; whatever fails, the writer's making included, is logged on `LOGGER` as `PUSH_FAILED`
+    with the error's class alone, leaves the counters unsent, and gives `False`."""
     try:
         writer().push(series)
     except Exception as error:  # noqa: BLE001 - a lost push only leaves a gap: the invocation's work and answer stand
         line = {"event": "hosts_metrics", "message": PUSH_FAILED, "error": type(error).__name__}
         LOGGER.warning(json.dumps(line, sort_keys=True))
         return False
+    if counters is not None:
+        counters.sent(series)
     return True

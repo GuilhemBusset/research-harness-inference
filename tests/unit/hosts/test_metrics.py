@@ -135,6 +135,12 @@ def test_a_completed_run() -> None:
     assert {one.samples[-1][1] for one in series} == {MS}
 
 
+def test_only_the_deployments_seats_count() -> None:
+    # Seat 2 has an item but the deployment no longer has it: a launch cannot take it.
+    seats = values(sweeper_series(a_run(), Counters(), MS, seat_numbers=(1, 3)), host_metrics.SEATS)
+    assert seats == {(("state", "free"),): 1, (("state", "held"),): 1, (("state", "draining"),): 0}
+
+
 def test_no_live_instance_is_age_zero() -> None:
     run = a_run()
     run = dataclasses.replace(run, inputs=dataclasses.replace(run.inputs, instances=INSTANCES[1:]))
@@ -174,10 +180,15 @@ def test_an_incomplete_read_withholds_its_gauges(incomplete: str) -> None:
 def test_the_counters_start_with_a_zero_and_time_only_grows() -> None:
     counters = Counters()
     first = sweeper_series(a_run(), counters, MS, seat_numbers=())
-    second = sweeper_series(a_run(), counters, MS, seat_numbers=())
+    # The first push did not land: the zeros are sent again, before the later value.
+    again = sweeper_series(a_run(), counters, MS, seat_numbers=())
+    counters.sent(again)
+    landed = sweeper_series(a_run(), counters, MS, seat_numbers=())
     (incomplete,) = [one for one in first if one.name == host_metrics.INCOMPLETE_RUNS]
     assert incomplete.samples == ((0.0, MS - 1), (0.0, MS))
-    assert all(len(one.samples) == 1 and one.samples[0][1] == MS + 1 for one in second)
+    (incomplete,) = [one for one in again if one.name == host_metrics.INCOMPLETE_RUNS]
+    assert incomplete.samples == ((0.0, MS), (0.0, MS + 1))
+    assert all(len(one.samples) == 1 and one.samples[0][1] == MS + 2 for one in landed)
 
 
 def test_the_api_counts_for_its_process_from_zero() -> None:
@@ -188,6 +199,7 @@ def test_the_api_counts_for_its_process_from_zero() -> None:
     first = api_series(LaunchOutcome("small", None), counters, MS)
     process = ("process", host_metrics.PROCESS)
     assert first == [Series(host_metrics.LAUNCHES, (("size", "small"), process), ((0.0, MS - 1), (1.0, MS)))]
+    counters.sent(first)
 
     # EC2 refused a launch whose row landed: both count.
     second = api_series(LaunchOutcome("small", HostCause.CAPACITY_UNAVAILABLE), counters, MS)
