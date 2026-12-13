@@ -22,7 +22,7 @@ repository, in its history, in an issue or in a pull request, report it the same
 In scope:
 
 - the infrastructure and service code, and what it deploys: authentication and API keys,
-  budgets, network exposure, IAM policies;
+  budgets, network exposure, IAM policies, the agent hosts and the SSH access to them;
 - the gates: `.githooks/`, `.github/workflows/`, `scripts/check.sh`, `tools/hygiene/`,
   `setup/pr-only-main.json`;
 - the implement loop (`tools/implementation-loop/`) and its sandbox, including any way for an

@@ -4,7 +4,7 @@ Every part of the endpoint pushes its own metrics to Amazon Managed Service for 
 own logs to CloudWatch Logs. Grafana, behind the public load balancer's sign-in, draws the
 dashboards from both. What must work when Grafana is down is a set of CloudWatch alarms that
 e-mail the admin through one SNS topic. Cost is bounded by hard caps and by the end of every
-session: the alarms, AWS Budgets and Cost Anomaly Detection alert, and nothing stops a class on
+session and every agent host: the alarms, AWS Budgets and Cost Anomaly Detection alert, and nothing stops a class on
 its own because of cost.
 
 ```mermaid
@@ -21,6 +21,7 @@ flowchart LR
     GC["Collector sidecar"]
   end
   SCL["Scaler (Lambda)"]
+  HFN["Hosts API, sweeper,<br/>host issuer (Lambda)"]
   AWSM["Load balancers,<br/>Auto Scaling, billing"]
   AMP[("Managed Prometheus")]
   LOGS[("CloudWatch Logs")]
@@ -42,6 +43,8 @@ flowchart LR
   GW -->|"one record per request"| LOGS
   SCL -->|"remote write, SigV4"| AMP
   SCL -->|"rhi/scaler data points"| CWM
+  HFN -->|"remote write, SigV4"| AMP
+  HFN -->|"rhi/hosts data points"| CWM
   LOGS -->|"metric filter OwnFaults"| CWM
   AWSM --> CWM
   AMP --> GRAF
@@ -64,10 +67,12 @@ flowchart LR
 | DCGM exporter | systemd unit `rhi-dcgm`, on GPU instances only | [`services/engine/dcgm/`](../../services/engine/dcgm/) | The GPU's counters, by the names of exporter 4.9 |
 | Gateway collector | Container `Collector` of the gateway task, not essential, stack `Rhi-Gateway` | [`services/gateway/collector/config.yaml`](../../services/gateway/collector/config.yaml) | Scrapes the gateway's metrics and pushes them to the workspace |
 | Scaler's metrics | The scaler function, stack `Rhi-Pools` | [`metrics.py`](../../services/scaler/rhi_scaler/metrics.py), [`cloudwatch.py`](../../services/scaler/rhi_scaler/cloudwatch.py) | Fleet series to Prometheus on every run; four data points to CloudWatch for the alarms |
-| Logs | CloudWatch Logs groups `/rhi/gateway`, `/rhi/scaler`, `/rhi/issuer`, `/rhi/pools/<pool>`, `/rhi/grafana` | [`src/rhi/retention.py`](../../src/rhi/retention.py) | Every log group of the stage keeps 90 days |
+| Hosts' metrics | The hosts API, the sweeper and the host issuer, stack `Rhi-Hosts` | [`host_metrics.py`](../../services/common/rhi_common/host_metrics.py), [`cloudwatch.py`](../../services/hosts/rhi_hosts/cloudwatch.py) | The hosts' series to Prometheus; three data points of the sweeper to CloudWatch for the alarms |
+| Logs | CloudWatch Logs groups `/rhi/gateway`, `/rhi/scaler`, `/rhi/issuer`, `/rhi/pools/<pool>`, `/rhi/grafana`, `/rhi/hosts/api`, `/rhi/hosts/sweeper`, `/rhi/hosts/issuer`, `/rhi/hosts/image` | [`src/rhi/retention.py`](../../src/rhi/retention.py) | Every log group of the stage keeps 90 days |
 | Alerts topic | SNS topic encrypted with a KMS key of its stack, one e-mail subscription, stack `Rhi-Guardrails` | [`src/rhi/guardrails/alerts.py`](../../src/rhi/guardrails/alerts.py) | Where every alarm, budget alert and cost anomaly goes |
 | Fleet alarms | CloudWatch alarms, construct `AlarmsFleet` | [`src/rhi/guardrails/alarms_fleet.py`](../../src/rhi/guardrails/alarms_fleet.py) | The scaler's alarm, and four alarms per pool |
 | Gateway alarm | Metric filter and CloudWatch alarm, construct `AlarmsGateway` | [`src/rhi/guardrails/alarms_gateway.py`](../../src/rhi/guardrails/alarms_gateway.py) | The share of requests that failed for the gateway's own fault |
+| Hosts alarms | CloudWatch alarms, stack `Rhi-Hosts` | [`src/rhi/hosts/alarms.py`](../../src/rhi/hosts/alarms.py) | The sweeper's alarm, the oldest host, the vCPUs in use over a day, the hosts API's failures |
 | Budget | AWS Budgets monthly cost budget | [`src/rhi/guardrails/budget.py`](../../src/rhi/guardrails/budget.py) | Alerts at percentages of a monthly amount from configuration |
 | Cost anomalies | Cost Anomaly Detection monitor and subscription | [`src/rhi/guardrails/anomaly.py`](../../src/rhi/guardrails/anomaly.py) | Sends each anomaly to the alerts topic at once |
 
@@ -116,6 +121,13 @@ Nothing discovers targets. An instance that exists reports, and one that is gone
   counters of two tasks never merge.
 - **The scaler** writes its fleet series (`rhi_scaler_*`, by pool) to the workspace itself on every
   run, and publishes four data points to the CloudWatch namespace `rhi/scaler` for the alarms.
+- **The agent hosts' three functions** write their series (`rhi_hosts_*`) to the workspace
+  themselves, signed with their own credentials: the sweeper on every run, the host issuer after each
+  enrolment attempt, the hosts API after an invocation that counted a launch, a refusal or a
+  connection. A push that fails is logged and changes nothing else. At the
+  end of each completed run the sweeper also publishes three data points to the CloudWatch
+  namespace `rhi/hosts` for the alarms: `RunCompleted`, `OldestInstanceAgeSeconds` and
+  `VcpusInUse`.
 - **AWS's own metrics** stay in CloudWatch: the load balancers', Auto Scaling's group metrics,
   which the pools' groups turn on, and the account's month-to-date charge.
 
@@ -129,6 +141,7 @@ Nothing discovers targets. An instance that exists reports, and one that is gone
 | Gateway, per student | `rhi_gateway_student_*`: requests, tokens in, cached and out, errors by cause, generations in flight | Roster alias and pool, in Prometheus only |
 | Gateway, experience | `rhi_gateway_time_to_first_token_seconds`, `rhi_gateway_stream_output_tokens_per_second` and others | Pool and wire format, never a student |
 | Scaler | Instances requested, asked of AWS, waiting, starting, in service; the session's window; decisions by reason | Pool |
+| Agent hosts | `rhi_hosts_*` ([`host_metrics.py`](../../services/common/rhi_common/host_metrics.py)): hosts by size and state, vCPUs in use against the cap, seats, launches, refusals by cause, connections, launch to ready, enrolment, the sweeper's runs | Size, state, cause, outcome or count; `process` on the hosts API's and the host issuer's, one per process; the roster alias on `rhi_hosts_student_hosts` alone, in Prometheus only |
 
 The per-student series exist only in the workspace, which keeps 90 days. CloudWatch metrics cannot
 be deleted for 15 months, so nothing that names a student goes there
@@ -139,7 +152,9 @@ be deleted for 15 months, so nothing that names a student goes there
 The gateway writes one JSON record per request, metadata only (alias, pool, route, tokens, timings,
 status, cause), to `/rhi/gateway`. The node collector ships the journal of the instance's own units
 to `/rhi/pools/<pool>`, one stream per instance. The scaler, the issuer and Grafana log to their
-own groups, and the pipeline's state changes go to `/rhi/pipeline/events` for the deployments
+own groups; so do the hosts' three functions, to `/rhi/hosts/api`, `/rhi/hosts/sweeper` and
+`/rhi/hosts/issuer`, and the image's build and test instances, to `/rhi/hosts/image`. The
+pipeline's state changes go to `/rhi/pipeline/events` for the deployments
 dashboard. An aspect of the stage gives every log group a retention of 90 days, and
 `tests/policy/test_retention.py` holds every template to it.
 
@@ -150,7 +165,7 @@ dashboards. It has no login form and no default admin: the load balancer authent
 admin user against Cognito and Grafana trusts the identity header it sets
 ([access and security](access-and-security.md)). Both data sources sign their requests with the
 task's role, which may query the one workspace and read the log groups of the gateway, the scaler,
-the issuer, each pool and the pipeline's events, and no build log. Grafana keeps no state outside
+the issuer, each pool and the pipeline's events, and neither the hosts' groups nor any build log. Grafana keeps no state outside
 the task: a new task is the same Grafana.
 
 ### 5. Dashboards as code
@@ -168,6 +183,7 @@ instance shows its state, a percentile with its count, estimates labelled as suc
 | Students | [`students.py`](../../dashboards/rhi_dashboards/students.py) | Per roster alias: requests, tokens, errors by cause |
 | Cost, and Cost per session | [`cost.py`](../../dashboards/rhi_dashboards/cost.py) | GPU-hours and estimated dollars per pool, cost per million output tokens, the month's estimate beside the account's bill |
 | Deployments and releases | [`deployments.py`](../../dashboards/rhi_dashboards/deployments.py) | The pipeline's runs and their results; the image digest and model revision each instance serves |
+| Hosts | [`hosts.py`](../../dashboards/rhi_dashboards/hosts.py) | The agent hosts: hosts by size and state, vCPUs against the cap, seats, launches and refusals, launch to ready, the sweeper's runs, the oldest instance, a table of each student's hosts by alias, and the NAT gateway's bytes as an upper bound on the hosts' traffic |
 | Class live | [`class_live.py`](../../dashboards/rhi_dashboards/class_live.py), with [`class_students.py`](../../dashboards/rhi_dashboards/class_students.py) and [`class_machines.py`](../../dashboards/rhi_dashboards/class_machines.py) | The view the instructor projects during a session: Prometheus only, students by alias and in alphabetical order, machines by their `machine` digest, no student tied to a machine |
 
 ### 6. Objectives
@@ -198,15 +214,25 @@ The GPU time a course costs follows from the sessions the instructor books
    ([sessions and the fleet](sessions-and-fleet.md)).
 3. **Alarms on spend that serves nobody.** `OutsideSessions-<pool>`, `Running-<pool>` and
    `ScalerRunCompleted`, in the table above.
-4. **Account-level alerts.** A monthly AWS Budgets budget on actual cost, whose data AWS updates
+4. **Agent hosts are bounded apart** ([agent hosts](agent-hosts.md#sizes-and-limits)). They run
+   outside sessions, on CPU, and every host's end is at most 8 hours after its launch. The sweeper
+   terminates it then; failing the sweeper, the host powers itself off 8 hours and 5 minutes
+   after its launch, and powering off terminates it. A student's hosts stay
+   within the maximums of each size and the class's within `max_vcpus`, both under ceilings that
+   `test_fleet_cap.py` writes (96 vCPUs; 3, 2, 1 and 1 hosts); the account's quota holds whatever
+   the functions do. `SweeperRunCompleted`, `OldestInstanceAge` and `VcpusInUse` watch them, and
+   `rhi_admin host close --now` ends every host launched before it. Data through the NAT gateway has no ceiling: the
+   hosts' egress is open. The Hosts dashboard shows the NAT gateway's bytes, an upper bound on the
+   hosts' share, and the budget alert is the only alert on it.
+5. **Account-level alerts.** A monthly AWS Budgets budget on actual cost, whose data AWS updates
    about once a day. Cost Anomaly Detection on the account's services, behind
    `cost_anomaly_detection`, because an account holds only one such monitor.
-5. **The cost dashboard** shows estimated dollars beside the bill, so the two can be reconciled.
+6. **The cost dashboard** shows estimated dollars beside the bill, so the two can be reconciled.
 
 The largest lever is the owner's: `parked` removes everything that costs money at idle
 ([design, section 11.2](../design/system-design.md#112-what-does-not-scale-to-zero)). A parked
-stage keeps the alerts topic, the budget and Cost Anomaly Detection, and holds no fleet or gateway
-alarm, since there is nothing to watch.
+stage keeps the alerts topic, the budget and Cost Anomaly Detection, and holds no fleet, gateway or
+hosts alarm, since there is nothing to watch.
 
 ## When things go wrong
 
@@ -216,9 +242,13 @@ alarm, since there is nothing to watch.
 | The gateway's collector | A gap in the gateway's series | It is not essential: the gateway keeps serving and ECS restarts it. `ErrorRate` reads the logs and the load balancer, not Prometheus |
 | A node collector | The instance's series and log lines stop | The scaler reads heartbeats and Auto Scaling, never metrics, so the instance keeps serving. The collector refuses to start without the instance's metadata, and resumes the journal where it stopped |
 | The scaler's remote write | A gap in the fleet series | The decision is already applied; the run logs a warning |
+| A hosts function's remote write | A gap in the hosts' series | The launch, the enrolment or the run is already done; the push logs a fixed sentence |
+| The sweeper stops running | `SweeperRunCompleted`; with no completed run there is no age to publish, and `OldestInstanceAge` does not breach on missing data | No other role terminates a host. Each host powers itself off 8 hours and 5 minutes after its launch, and powering off terminates it. Runbook [a sweeper that does not run](../runbooks/sweeper-not-running.md) |
+| The sweeper runs and cannot end a host | `OldestInstanceAge`, once an instance tagged `rhi-host` is older than 8 hours and 15 minutes | Runbook [an emergency drain](../runbooks/hosts-emergency-drain.md) |
 | The scaler itself, or its CloudWatch publish | `ScalerRunCompleted` | The three alarms on the scaler's data points keep their state; `Running-<pool>` still reads Auto Scaling |
 | The gateway, with no task answering | The load balancer's own 5xx | They count in `ErrorRate`'s share, which reaches 100% when no request reaches a target |
 | The metrics path after a deployment | The pipeline's verification | It checks that the gateway's and the pool's series reach the workspace ([`tests/smoke/deployed/test_metrics.py`](../../tests/smoke/deployed/test_metrics.py)) |
+| The hosts' path after a deployment | The pipeline's verification | Its `host-lifecycle` test, in the run on the mock pool, launches a small host, waits for it to be ready, connects with `rhi host ssh`, calls the mock pool from it with the host's key, and removes it; launches closed, the class at its cap or no capacity skip it with that reason, and a skip with no reason fails the run ([`tests/smoke/deployed/test_hosts.py`](../../tests/smoke/deployed/test_hosts.py)) |
 | The alert e-mail | No alert arrives | The subscription works only once the owner confirms it from the e-mail it sends ([owner setup, step 5](../runbooks/owner-setup.md#5-turn-on-billing-alerts)) |
 
 ## Where to go next
@@ -227,8 +257,10 @@ alarm, since there is nothing to watch.
   collected and why, and [section 11.3](../design/system-design.md#113-guardrails) for the
   guardrails.
 - [Runbooks](../runbooks/), for what to do when an alarm fires.
-- [Request path](request-path.md), [sessions and the fleet](sessions-and-fleet.md)
-  and [access and security](access-and-security.md).
+- Agent hosts design: [section 7, observability](../design/agent-hosts.md#7-observability), and
+  [section 11.3](../design/agent-hosts.md#113-guardrails) for their guardrails.
+- [Request path](request-path.md), [sessions and the fleet](sessions-and-fleet.md),
+  [agent hosts](agent-hosts.md) and [access and security](access-and-security.md).
 - The code: [`src/rhi/observability/`](../../src/rhi/observability/),
   [`src/rhi/guardrails/`](../../src/rhi/guardrails/),
   [`dashboards/rhi_dashboards/`](../../dashboards/rhi_dashboards/),

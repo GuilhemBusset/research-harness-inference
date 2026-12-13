@@ -157,10 +157,13 @@ bucket.
    the agent then completes the hook and stops the engine, and the instance terminates.
 9. **A deployment reaches the next session.** The release parameter and the launch template change
    only with a deployment, and the pipeline holds every deployment while a session is active on any
-   pool ([design, section 8](../design/system-design.md#82-pipeline)). An instance keeps the release it started with until it leaves,
+   pool ([design, section 8](../design/system-design.md#82-pipeline)); a deployment that parks also
+   waits until the hosts table holds no host row. An instance keeps the release it started with until it leaves,
    and its heartbeat says which one it serves; there is no instance refresh. After a deployment the
    pipeline's verification books the mock pool, and the coursework pool too when the deployment
-   changed what it serves, runs its tests on the instance that arrives, and stops the session.
+   changed what it serves, runs its tests on the instance that arrives, and stops the session. The
+   run on the mock pool also launches a small agent host, calls the mock pool from it and removes
+   it, or records why it could not launch one ([agent hosts](agent-hosts.md#7-delivery-and-the-switches)).
 
 **The engine contract check.** The document `rhi-engine-contract` runs one script of the
 instance's own release, which runs the contract suite of [`tests/contract/`](../../tests/contract/)
@@ -172,7 +175,9 @@ on the pool ([design, section 4.1](../design/system-design.md#41-engine-contract
 **Parked.** The configuration's `parked` switches the whole endpoint off with a deployment. Parked,
 `Rhi-Pools` holds no internal load balancer, group, hook, release, scaler or contract document; it
 keeps the tables, the model bucket, the instance roles, the secrets and the log groups. With no
-scaler deployed, the session commands refuse to book. Unparking is another deployment
+scaler deployed, the session commands refuse to book. `Rhi-Hosts` parks with it: it keeps the
+hosts table, the seats and the log groups, and holds no function, role or image. Unparking is
+another deployment
 ([park and unpark](../runbooks/park-and-unpark.md);
 [design, section 11.2](../design/system-design.md#112-what-does-not-scale-to-zero)).
 
@@ -208,5 +213,6 @@ scaler deployed, the session commands refuse to book. Unparking is another deplo
   [park and unpark](../runbooks/park-and-unpark.md) and
   [image and engine upgrade](../runbooks/image-and-engine-upgrade.md) runbooks.
 - The rest of this folder: [request path](request-path.md) (how a request reaches an engine, and
-  what the gateway answers while a pool waits), [access and security](access-and-security.md)
-  and [observability and guardrails](observability-and-guardrails.md).
+  what the gateway answers while a pool waits), [access and security](access-and-security.md),
+  [agent hosts](agent-hosts.md) (the CPU machines students launch, which no session books) and
+  [observability and guardrails](observability-and-guardrails.md).
