@@ -655,4 +655,4 @@ name, so neither overwrites the S5 baseline `8bit-baseline-1` or the other run:
    95th-percentile time to first token under 10 seconds (section 12, S5), as met or missed for each
    type. Recording the paired measurements and their verdict needs the GPUs (needs gpu:capacity).
 
-Walked through on the deployed system: not yet.
+Walked through on the deployed system: once, with the comparison inconclusive for lack of trial capacity.
