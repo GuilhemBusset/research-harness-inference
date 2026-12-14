@@ -109,7 +109,7 @@ within_cap = true
 total_cost_usd = 10.696
 excluded = { residency = 0, release = 0, unreachable = 0, late = 0, stopped = 0 }
 operator_decision = "Keep the session asking in A; tell the class at the deadline that one instance serves."
-student_experience = "A few students on the endpoint; the rest on their own subscriptions."
+student_experience = "The one instance in service carries the whole class, more slowly, until the rest arrive."
 return_path = "None needed: the session ends and drains as usual."
 
 [[scenarios]]
@@ -205,7 +205,7 @@ within_cap = true
 total_cost_usd = 11.516
 excluded = { residency = 0, release = 0, unreachable = 0, late = 0, stopped = 0 }
 operator_decision = "At the deadline withdraw B's request; keep asking in A only."
-student_experience = "As in the shortage on A alone: most students on their own subscriptions."
+student_experience = "As in the shortage on A alone: the one instance in service carries the whole class, more slowly."
 return_path = "B's group returns to zero at once; nothing ran there."
 
 # --- S3. A late or incompatible secondary -----------------------------------------------------
@@ -258,7 +258,7 @@ within_cap = true
 total_cost_usd = 111.816
 excluded = { residency = 2, release = 3, unreachable = 0, late = 2, stopped = 0 }
 operator_decision = "At minute 20 lease nine to B and two to C. At 45 terminate the three hosts on the old release, repoint B's launch template at r1 and lower C's lease to zero; at 47, B and C reconciled, raise B's lease to eleven; let the late two join when ready."
-student_experience = "Seven instances at the deadline, nine from minute 75; the rest on their own subscriptions until then."
+student_experience = "Seven instances at the deadline, nine from minute 75; those in service carry the whole class, more slowly, and students are moved onto the late two a few at a time."
 return_path = "Cancel the reservation at minute 191, once B's hosts have drained; take C out of the overflow regions and find why B's release copy lagged before the next session."
 
 # --- S4. The primary recovers while streams run on B -------------------------------------------

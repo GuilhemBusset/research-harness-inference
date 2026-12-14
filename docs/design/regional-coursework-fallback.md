@@ -257,7 +257,7 @@ Every number in this table is recomputed by `tests/unit/test_regional_coursework
 **S1a, the observed shortage on A alone.**
 
 - **Operator:** keep the session asking in A. At the deadline, tell the class that one instance serves.
-- **Students:** a few work on the endpoint, the rest on their own subscriptions.
+- **Students:** the one instance in service serves every student, more slowly, until the rest arrive. The session keeps asking for them.
 - **Return:** none needed. The session ends and drains.
 
 **S1b, switch to a prepared B at minute 20.**
@@ -289,7 +289,7 @@ Every number in this table is recomputed by `tests/unit/test_regional_coursework
 - of the reservation's three slots, one holds a serving host and two are idle: the group placed one host in the reservation's zone and the others in B's two other zones (section 7.4).
 
 - **Operator:** at minute 45, terminate the three `r0` hosts and repoint B's launch template at `r1`; A's scaler lowers C's lease to zero. At minute 47, B and C reconciled (B counts six, C none), A's scaler raises B's lease to eleven. Let the late two join.
-- **Students:** seven instances at the deadline and nine from minute 75. The rest use their own subscriptions until then.
+- **Students:** seven instances at the deadline and nine from minute 75. The seven in service serve every student, more slowly, until the rest arrive, and students are then moved onto the late two a few at a time (system design, section 5.5).
 - **Return:** cancel the reservation at minute 191, once B's hosts have drained. Before the next session, take C out of the overflow regions and find why B's release copy lagged.
 - Every one of those hosts and slots is billed.
 
@@ -343,11 +343,11 @@ Every number in this table is recomputed by `tests/unit/test_regional_coursework
 - list every zone of A that offers the pool's types and the fallback sizes of the same GPU (section 5.4);
 - book sessions earlier;
 - read the four capacity words of section 3, not `ready`, before a class;
-- tell students early when the class will be short, so that they open their own subscriptions.
+- tell students early when the class will be short: it runs more slowly on the instances in service, and students use their own subscriptions only when none is in service.
 
 Build no second region now. The reasons:
 
-- The observations are one reading of a proxy. They show B's signal for twelve hosts only when all three sizes are accepted. The cost of being wrong is a class on personal subscriptions, which is the accepted baseline (ADR 0003).
+- The observations are one reading of a proxy. They show B's signal for twelve hosts only when all three sizes are accepted. The cost of being wrong is a short class that runs more slowly on the instances in service. Only when none is in service do students use their own subscriptions, which is the accepted baseline (ADR 0003).
 - Alternative 4 is the only one that turns one healthy host into twelve. It adds a cross-region authority for the cap, the session and placement, with a reconciliation step before any slot moves to B. It restates the network invariant of section 6.5 for B's internal ALB, which must admit A's gateway by address range, and it moves A's gateway tasks to subnets of their own. It helps no outage, and it touches the pipeline and the bootstrap policies.
 - Alternative 3 survives an outage only when the outage is known before the class is booked in A, and never one that begins during a class booked there (S5c). It doubles the idle platform, freezes revocation while A is lost, and still gives only one region's hosts.
 
@@ -370,7 +370,7 @@ All open. Each has a recommendation, which stands until the owner decides otherw
 
 1. **Whether to pursue a second region at all.** Recommended: no, for this course (section 9). The tabletop of section 12 is where the owner records it.
 2. **The residency policy.** Which regions may process prompts and hold usage records. The rehearsal's example allows A and B, not C. The privacy notice would name every region that serves.
-3. **Whether a short session is acceptable** with the personal-subscription fallback (recommended), or whether some classes must not start short. If so, a capacity reservation in A for their minimum, with its cost (section 7.4), comes before any second region.
+3. **Whether a short session is acceptable**, running more slowly on the instances in service, with students on their own subscriptions only when none is in service (recommended), or whether some classes must not start short. If so, a capacity reservation in A for their minimum, with its cost (section 7.4), comes before any second region.
 4. **Relocation between courses:** whether to measure the candidates (validation step V1) during this course, so that the next course's region can be chosen on more than one reading.
 5. **Under alternative 3 only:** who may issue and revoke keys while A is lost. Recommended: no one, with revocation frozen, until A returns. The alternative is a promotion of B's issuer by the owner, with the owner's own credentials.
 6. **Under alternative 4 only:**
@@ -417,8 +417,8 @@ This replay is the owner's (`needs human:owner-decision`). It walks three cases 
 | 30–35 | B's and C's scalers, A's gateway | The hosts come in service. The release check excludes the three on `r0`; the residency check excludes the two in C | Excluded hosts get no student |
 | 45 | Operator; A's scaler | Terminate the three `r0` hosts and repoint B's launch template at `r1`. Lower C's lease to zero; C's scaler terminates its two | Gone by 45. B's lease stays nine: no slot moves while C's are not yet reconciled |
 | 46–47 | A's scaler | Reconcile B and C: no launch in progress at two consecutive runs; B counts six, C none. Raise B's lease to eleven, the twelve less A's one and C's zero | 1 + 11 + 0 ≤ 12. B asks five: two fill at 50, three never |
-| 60 | Operator | Class starts on seven. Students beyond them use their own subscriptions | `ready` is not "full": read the four words |
-| 75 | A's gateway | The late two join. New students are placed on them | A student moves at most once |
+| 60 | Operator | Class starts on seven, which serve every student more slowly | `ready` is not "full": read the four words |
+| 75 | A's gateway | The late two join. Students are moved onto them a few at a time (system design, section 5.5) | A student moves at most once |
 | 180 | A's scaler | Session end. B's lease ends with it, and B's three unfilled requests are cancelled | No request left outstanding in B or C |
 | 191 | B's scaler, owner | Every host gone. Then the owner cancels the reservation | Nothing running or reserved after 191 |
 
