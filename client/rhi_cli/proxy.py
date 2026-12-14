@@ -26,6 +26,13 @@
    proxy ends with the plugin's status (`relay`). A plugin that ends before SSH's first line is
    `ENDED_EARLY`; one that ends with an error after it, unasked, is `PLUGIN_FAILED`.
 
+A route answer of 500 or more that names none of the route's causes, as the load balancer answers for
+a function that failed, makes a new hand-off: steps 2 to 6 again, a new call of the route, a new key
+push and session, a new plugin. No plugin has been started then, so no byte of `ssh`'s input has
+been read. There are at most `HAND_OFFS` in all, each new one `host.POLL_SECONDS` after the failed
+one on the `sleep` that `run` takes, as `rhi_cli.host` takes its own, with `AGAIN` printed before
+it; after the last, its failure's sentence is printed. No other failure makes a new hand-off.
+
 What is never written: the session's ID, address and token, the keys and the student's key, on the
 output, the error stream, in a file but the known-hosts entry, or in an exception's text. Every line
 on the error stream is one of the fixed sentences below or of the plugin check and the SSH files,
@@ -79,6 +86,10 @@ NOT_STARTED = "The Session Manager plugin could not be started."
 ENDED_EARLY = "The Session Manager plugin ended before the host's SSH server answered: try again in a moment."
 PLUGIN_FAILED = "The Session Manager plugin ended the connection with an error: try again in a moment."
 FAILED = "The connection failed: try again in a moment."
+AGAIN = "The host did not answer yet: trying again in a moment."
+
+# The hand-offs a connection makes at most, when the route fails with no cause.
+HAND_OFFS = 4
 
 # The causes the route answers, with their sentences, as the hosts API writes them
 # (`rhi_common.host_causes`). Only these are printed: `<cause>: <sentence>` from this copy, never
@@ -137,6 +148,10 @@ class Refused(Exception):
         return str(self.args[0])
 
 
+class _NoCause(Refused):
+    """A route answer of 500 or more that names none of the route's causes: a new hand-off may follow."""
+
+
 @dataclass(frozen=True)
 class Connection:
     """What a readable answer of the route gives; the session is kept out of every representation."""
@@ -180,9 +195,11 @@ def _is_stream(address: str) -> bool:
 
 
 def connection(name: str, status: int, body: Any) -> Connection:
-    """The connection an answer gives; `Refused` with a cause's sentence or `UNREADABLE` otherwise."""
+    """The connection an answer gives; `Refused` with a cause's sentence or `UNREADABLE` otherwise,
+    `_NoCause` for a status of 500 or more whose body names no cause."""
     if status != 200:
-        raise Refused(_cause_sentence(body))
+        sentence = _cause_sentence(body)
+        raise (_NoCause if status >= 500 and sentence == UNREADABLE else Refused)(sentence)
     if not isinstance(body, dict) or body.get("name") != name:
         raise Refused(UNREADABLE)
     launch_id, host_key, region = (_string(body.get(each)) for each in ("launch_id", "ssh_host_key", "region"))
@@ -311,6 +328,7 @@ class _Proxy:
     stdin: int
     output: BinaryIO
     err: TextIO
+    sleep: Callable[[float], object]
 
     def run(self) -> int:
         # 1. The plugin check and the key pair.
@@ -327,9 +345,22 @@ class _Proxy:
         except (login.LoginError, store.StoreError):
             raise Refused(NOT_SIGNED_IN) from None
         api = host._Api(address, key, self.transport, self.clock)
+        made = 1
+        while True:
+            try:
+                return self._hand_off(api, found, pair.public)
+            except _NoCause:
+                if made == HAND_OFFS:
+                    raise
+            _say(self.err, AGAIN)
+            self.sleep(host.POLL_SECONDS)
+            made += 1
+
+    def _hand_off(self, api: host._Api, found: Path, public: str) -> int:
+        """Steps 2 to 6: one call of the route, its answer, the host's key, the plugin and the relay."""
         try:
             status, body = api.call(
-                CONNECT_ROUTE, self.clock() + login.TIMEOUT_SECONDS, self.name, {"public_key": pair.public}
+                CONNECT_ROUTE, self.clock() + login.TIMEOUT_SECONDS, self.name, {"public_key": public}
             )
         except Exception:  # noqa: BLE001 - a transport's error may carry anything: one fixed sentence
             raise Refused(NO_ANSWER) from None
@@ -369,6 +400,7 @@ def run(
     stdin: int = 0,
     output: BinaryIO | None = None,
     err: TextIO | None = None,
+    sleep: Callable[[float], object] = time.sleep,
 ) -> int:
     """Connect `ssh` to the host `name` through the plugin; the proxy's exit status, the plugin's
     once it started, 1 when a step failed. Nothing is raised: each failure is one fixed sentence."""
@@ -377,7 +409,7 @@ def run(
         with contextlib.ExitStack() as stack:
             if output is None:  # the proxy's output as bytes, for `ssh` alone
                 output = stack.enter_context(open(1, "wb", buffering=0, closefd=False))
-            proxy = _Proxy(name, transport, clock, wall, environ, platform, plugin_logging, stdin, output, err)
+            proxy = _Proxy(name, transport, clock, wall, environ, platform, plugin_logging, stdin, output, err, sleep)
             return proxy.run()
     except Refused as refused:
         _say(err, refused.sentence)
