@@ -6,6 +6,7 @@ outcomes. Synthetic input only: anonymous regions, no AWS."""
 from __future__ import annotations
 
 import copy
+import re
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -251,6 +252,58 @@ def test_cost_charges_idle_reservations_and_unserving_hosts_and_never_bills_a_ma
     assert outcome(overlap)["peak_launched"] == 2
     transfer = single_host_scenario(stop_min=0, transfers=[{"label": "t", "gb": 10.0}])
     assert outcome(transfer)["total_cost_usd"] == pytest.approx(10.0 * DATA["rates"]["transfer_usd_per_gb"])
+
+
+PAPER = ROOT / "docs" / "design" / "regional-coursework-fallback.md"
+LABELS = {
+    "S1a": "shortage-primary-only",
+    "S1b": "shortage-switch-to-b",
+    "S1c": "shortage-overflow-to-b",
+    "S2": "no-secondary-capacity",
+    "S3": "late-or-incompatible-secondary",
+    "S4a": "primary-recovers-demand-cancelled",
+    "S4b": "primary-recovers-demand-left-outstanding",
+    "S5a": "primary-lost-overflow",
+    "S5b": "primary-lost-switch-to-b",
+    "S5c": "primary-lost-session-booked",
+}
+SUBSCRIPTIONS = re.compile(r"own subscription|personal[ -]subscription", re.IGNORECASE)
+
+
+def subscription_errors(paper: str, data: dict[str, Any] = DATA) -> list[str]:
+    """Where a scenario's student text, or its paragraph in the paper's section 8, names personal
+    subscriptions while an instance serves at the deadline, or fails to when none serves."""
+    section = paper.split("\n## 8.", 1)[1].split("\n## 9.", 1)[0]
+    serving_cells = dict(re.findall(r"^\| (S\d[a-c]?) \|(?:[^|]*\|){5} \**(\d+)\** \|", section, re.MULTILINE))
+    paragraph = re.compile(r"^\*\*(S\d[a-c]?), .*?(?=^\*\*)", re.MULTILINE | re.DOTALL)
+    paragraphs = {m.group(1): m.group(0) for m in paragraph.finditer(section)}
+    by_id = {s["id"]: s for s in data["scenarios"]}
+    errors = []
+    for label, scenario_id in LABELS.items():
+        serving = outcome(by_id[scenario_id], data)["serving_at_deadline"]
+        if serving_cells.get(label) != str(serving) or label not in paragraphs:
+            errors.append(f"{label}: no table row serving {serving}, or no paragraph")
+            continue
+        student = by_id[scenario_id]["expected"]["student_experience"]
+        for where, text in (("student_experience", student), ("paragraph", paragraphs[label])):
+            if bool(SUBSCRIPTIONS.search(text)) != (serving == 0):
+                errors.append(f"{label} {where}: {serving} serving, {'must' if serving == 0 else 'must not'} name them")
+    return errors
+
+
+def test_students_use_their_own_subscriptions_only_when_no_instance_serves() -> None:
+    assert subscription_errors(PAPER.read_text(encoding="utf-8")) == []
+
+
+def test_a_short_class_sent_to_subscriptions_or_an_outage_left_without_them_is_caught() -> None:
+    data = copy.deepcopy(DATA)
+    shortage = next(s for s in data["scenarios"] if s["id"] == "shortage-primary-only")
+    shortage["expected"]["student_experience"] = "A few students on the endpoint; the rest on their own subscriptions."
+    paper = PAPER.read_text(encoding="utf-8")
+    assert subscription_errors(paper, data) == ["S1a student_experience: 1 serving, must not name them"]
+    s5c = paper.index("**S5c, ")
+    without = paper[:s5c] + paper[s5c:].replace(" Tell the class to use their own subscriptions.", "", 1)
+    assert subscription_errors(without) == ["S5c paragraph: 0 serving, must name them"]
 
 
 def test_shortfall_is_demand_less_serving_hosts() -> None:
