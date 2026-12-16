@@ -93,11 +93,8 @@ class GitHub(Protocol):
     def list_blocked_by(self, n: int) -> list[dict]: ...
     def list_comments(self, n: int) -> list[dict]: ...
     def find_pr(self, head: str) -> dict | None: ...
-    def get_pr(self, n: int) -> dict: ...
     def required_check(self, sha: str, name: str) -> str | None: ...
     def required_check_run(self, sha: str, name: str) -> dict | None: ...
-    def deploy_status(self, sha: str, context: str) -> dict | None: ...
-    def commit_statuses(self, sha: str) -> list[dict]: ...
     def find_issue(self, label: str, marker: str) -> int | None: ...
     # writes
     def create_comment(self, n: int, body: str) -> dict: ...
@@ -207,10 +204,6 @@ class GhCli:
         open_prs = [p for p in prs if p.get("state") == "open"]
         return (open_prs or prs or [None])[0]
 
-    def get_pr(self, n):
-        """The pull request numbered `n`, whatever has since used its branch."""
-        return self._api(self._r(f"pulls/{n}"))
-
     def required_check(self, sha, name):
         run = self.required_check_run(sha, name)
         if run is None:
@@ -226,29 +219,6 @@ class GhCli:
             return None
         run = max(runs, key=lambda r: r.get("id", 0))
         return {"id": run.get("id"), "status": run.get("status"), "conclusion": run.get("conclusion")}
-
-    def deploy_status(self, sha, context):
-        """The latest commit status called `context` on the commit `sha`: its state (`pending`,
-        `success`, `failure` or `error`) and its description, or None when the commit has no status
-        of that context. This is how the pipeline reports a deployment (ADR 0001, decision 5). A
-        context is posted again at every step, so the commit's statuses are read whole and the
-        newest of the context is kept."""
-        statuses = [s for s in self._pages(self._r(f"commits/{sha}/statuses")) if s.get("context") == context]
-        if not statuses:
-            return None
-        latest = max(statuses, key=lambda s: s.get("id") or 0)   # GitHub lists the newest first: it wins a tie
-        return {"state": latest.get("state"), "description": latest.get("description") or ""}
-
-    def commit_statuses(self, sha):
-        """Every commit status of the commit `sha`, the oldest first, each with its context, its
-        state and its description, and nothing else GitHub says of it. A failed deployment's facts
-        are further statuses of the same commit, one per fact (ADR 0001, amendment 4): this is the
-        whole of what the engine reads about a deployment."""
-        posted = self._pages(self._r(f"commits/{sha}/statuses"))
-        posted.reverse()   # GitHub lists the newest first
-        posted.sort(key=lambda s: s.get("id") or 0)
-        return [{"context": s.get("context") or "", "state": s.get("state") or "", "description": s.get("description") or ""}
-                for s in posted]
 
     def find_issue(self, label, marker):
         """An issue (open or closed) with `label` whose body carries `marker`. Listing by label has
@@ -424,8 +394,6 @@ class FakeGitHub:
         self.check_script: list[str | None] = []   # conclusions handed out in order, one per head looked at
         self._check_seen: dict[str, dict] = {}  # sha -> the latest check run handed out
         self._run_ids = iter(range(1, 10**9))
-        self.statuses: dict[str, list[dict]] = {}   # sha -> the commit statuses posted on it, oldest first
-        self.commit_comments: dict[str, list[str]] = {}   # sha -> the comments on that commit; no read gives them
         self.calls: list[tuple] = []
         self.owner = owner
         self.on_merge = on_merge
@@ -438,15 +406,6 @@ class FakeGitHub:
                           "labels": [{"name": l} for l in labels], "html_url": f"https://github.test/issues/{n}"}
         self.subs[n] = list(subs)
         self.blocked[n] = list(blocked_by)
-
-    def set_status(self, sha: str, context: str, state: str, description: str = "") -> None:
-        """Post a commit status on `sha`, as the pipeline's reporter does: the context's latest."""
-        self.statuses.setdefault(sha, []).append({"context": context, "state": state, "description": description})
-
-    def add_commit_comment(self, sha: str, body: str) -> None:
-        """Comment on the commit `sha`. The fake holds the comment and no method of the `GitHub`
-        protocol reads it: a test shows with it that the engine takes nothing from one."""
-        self.commit_comments.setdefault(sha, []).append(body)
 
     def _id(self) -> int:
         self._next_id += 1
@@ -478,11 +437,6 @@ class FakeGitHub:
         open_prs = [p for p in matches if p["state"] == "open"]
         return (open_prs or matches or [None])[0]
 
-    def get_pr(self, n):
-        if n not in self.prs:
-            raise GitHubError(f"pull request {n} not found")
-        return self.prs[n]
-
     def required_check(self, sha, name):
         run = self.required_check_run(sha, name)
         return None if run is None else run["conclusion"]
@@ -495,13 +449,6 @@ class FakeGitHub:
             self._check_seen[sha] = {"id": next(self._run_ids), "status": "completed", "conclusion": conclusion}
         run = self._check_seen[sha]
         return None if run["conclusion"] is None else dict(run)
-
-    def deploy_status(self, sha, context):
-        posted = [s for s in self.statuses.get(sha, []) if s["context"] == context]
-        return {"state": posted[-1]["state"], "description": posted[-1]["description"]} if posted else None
-
-    def commit_statuses(self, sha):
-        return [dict(s) for s in self.statuses.get(sha, [])]
 
     def find_issue(self, label, marker):
         for n, issue in sorted(self.issues.items()):

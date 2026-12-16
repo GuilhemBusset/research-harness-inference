@@ -137,13 +137,13 @@ repository's requirements:
    | Examination, probes and certificate of the exact head | Examiner, in the sandbox | What tests do not express |
    | `ruff`, `ty`, unit tests, CDK assertion and policy tests, cdk-nag, `cdk synth` without credentials, engine tests, hygiene scan, skill-pair identity; aggregated as `required` | GitHub Actions, on every pull request, with no AWS credentials | A head that is not green on a clean machine |
    | PR-only `main`, `required` green on the merged head, no force-push, no deletion, no bypass | GitHub ruleset | Anything landing around the gates |
-   | Deployment and post-deployment smoke result as commit statuses on the merge commit | CodePipeline, read by the engine (point 5) | "Merged" being mistaken for "works in AWS" |
+   | Deployment and post-deployment smoke result as commit statuses on the merge commit (until amendment 21) | CodePipeline, read by the engine (point 5) | "Merged" being mistaken for "works in AWS" |
 
    The scan is a verifier check, not a `pre-push` hook or a step of `ship.sh`, because a failing
    push is an engine fault in the loop, while a failing verification goes back to the builder
    with its output.
 
-5. **The engine learns the deployment outcome from commit statuses.** The pipeline (built from
+5. **The engine learns the deployment outcome from commit statuses (until amendment 21).** The pipeline (built from
    the backlog, in AWS) posts a commit status on each merge commit: `deploy/<stage>` and, once
    smoke tests exist, `verify/<stage>`. It holds a token that can only write statuses on this
    repository, kept in Secrets Manager, never on the factory's host. Its descriptions and any
@@ -167,7 +167,7 @@ repository's requirements:
    `gpu:capacity`, `aws:console`. An item that needs one is classified `owner`; the agents' part
    is still built and proven, the issue ends `delivered`, and the obligation is listed with the
    exact command or observation that would discharge it. As the pipeline gains smoke tests, such
-   items move from the owner to a status context of point 5. What stays with the owner for good is
+   items move from the owner to a status context of point 5 (until amendment 21). What stays with the owner for good is
    short: bootstrapping the account, authorizing the GitHub connection, quota requests, and
    decisions.
 
@@ -251,7 +251,8 @@ repository's requirements:
 - Follow-ups this decision creates, to be filed in the factory epic: measure the examiner on
   seeded defects in CDK changes before trusting its certificates on IAM and networking (the
   seeded-defect pilot ran once, the owner decided (#121), and the pilot was removed; see
-  decision 2); move AWS-only items from `owner` to status contexts as smoke tests appear; redact
+  decision 2); move AWS-only items from `owner` to status contexts as smoke tests appear (until
+  amendment 21); redact
   published evidence with the hygiene patterns; revisit a scheduler that picks up ready issues
   without a launch.
 
@@ -357,7 +358,7 @@ are recorded here as proposed and are part of what the owner approves.
    `protected_change` request, the examiner's certificate, `required` on the merged head (CI runs
    every test on each pull request, and on each push to `main` until amendment 19, after which a
    push to `main` runs the history scan only), and the deployment verdict of
-   point 5 with its fix-forward and revert. In the gate table of point 4, the verifier's row now
+   point 5 with its fix-forward and revert (until amendment 21). In the gate table of point 4, the verifier's row now
    reads "Issue commands and adopted probes; protected paths; skip accounting". CI's loop guard
    (`scripts/check-loop-guard.sh`), which held what an earlier engine's acceptance-checks commits
    locked, was removed on 2026-12-10, once no open branch carried one; CI's row in that table no
@@ -366,7 +367,7 @@ are recorded here as proposed and are part of what the owner approves.
     supervision is bounded by its 10 engine runs and the per-issue ceilings, which keep it
     finite; it has no deadline of its own, and what sequences supervisions over time runs
     outside the engine (a caller may still give one with `--max-hours`). An issue that stalls
-    (`ceiling`, `no_progress`, `history`, `main_broken`) is no engine defect and gets no repair
+    (`ceiling`, `no_progress`, `history`, and `main_broken` until amendment 21) is no engine defect and gets no repair
     run, so it files no `loop:engine-bug` issue: it ends `failed`, its progress comment says why,
     and the run's `events.jsonl` keeps the cause and the detail. Only an engine exception is
     filed. A red `required` check is not run again: it goes back to the builder with the failed
@@ -543,6 +544,41 @@ are recorded here as proposed and are part of what the owner approves.
     read-only tools and `--permission-mode dontAsk`; Codex with `codex exec --sandbox
     read-only`, an output schema and its MCP servers disabled. `smoke` is not a role of a run:
     it is in neither the adapter's default roles nor `loop.toml`.
+21. **No deployment wait, no discharge from a verification, no fix-forward and no revert
+    (2026-12-16, #1282; amends decisions 4, 5 and 6, the Consequences, and amendments 10 and
+    11).** Three mechanisms of the engine had not fired in a month. The deployment wait of
+    decision 5 held a merged issue in the phase `deploying`, with the landing claim kept through
+    hold records, until the pipeline's commit statuses answered; `[deploy] contexts` of
+    `loop.toml` has been empty since 2026-11-14, so nothing has waited since. The discharge of
+    decision 6 ticked an owner item that needs `aws:deployed-environment` and names a test under
+    `tests/smoke/` once a `verify/<stage>` status of `[deploy] discharge_contexts` succeeded with
+    the verified description: it proved 2 items in all, on #141 and #672, both in November. A
+    failed deployment, or a ledger item without evidence at the evidence step, got one
+    fix-forward round, then a revert pull request certified by the examiner (or handed to the
+    owner when it touched a workflow file); the fix-forward last fired on 2026-11-20, from the
+    after-merge checks amendment 10 removed on 2026-11-21. In the 151 runs from 2026-12-09 to
+    2026-12-14 there was no `deploying` phase, no wait of kind `deploy` or `owner_approval`, no
+    `fix_forward` and no `reverted` event, and all 6 obligations discharged in that period (#988,
+    #990, #991, #1043, #1044, #1176) came from CI check runs (amendment 5, `[host] ci_jobs`),
+    which stay exactly as they are. The three go: about 760 lines of `engine.py` (the wait about
+    190, the discharge about 390, the revert about 180), the `[deploy]` table of `loop.toml` with
+    `Deploy` and `load_deploy` in `config.py`, and about 1,640 lines of tests. The engine reads no
+    commit status: an issue is merged once CI's `required` check is green on its exact head, and
+    goes on to its evidence step at once. The phase `deploying`, the waits `deploy` and
+    `owner_approval`, the hold records and the failure cause `main_broken` are gone; the last row
+    of decision 4's gate table is the pipeline's and the owner's alone. An item that needs
+    `aws:deployed-environment` ends as the owner's obligation on a `delivered` issue, as any item
+    no CI job proves; the pipeline still posts `deploy/<stage>` and `verify/<stage>` on each merge
+    commit, and the owner reads them with `gh`. What replaces the fix-forward: an item lacks
+    evidence at the evidence step when a head the examiner did not review was merged, whose
+    changes cleared the verdicts. The issue is delivered again in a new round, on a new branch
+    from `main`, with feedback that names the items, as the fix-forward did, but with no cap of
+    its own that leads to a revert: the issue's call and dollar ceilings bound these rounds, as
+    they bound every round. `main` keeps the merged change, on which CI's `required` check was
+    green before the merge, and a failure while the issue is delivered again leaves it there.
+    State that engine 1.2.26 saved still loads: the keys `deploy`, `fix_forwards`, `reverts` and
+    `restarts` are dropped, and an issue in `deploying`, or waiting to resume it, is read as
+    `merged`, with no wait.
 
 ## Verified and taken on trust
 

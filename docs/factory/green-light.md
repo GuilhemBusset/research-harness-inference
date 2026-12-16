@@ -226,7 +226,7 @@ permissions:
 | Pull requests | Read and write | Open pull requests, post evidence |
 | Issues | Read and write | Read the issue graph, tick checkboxes, file follow-ups |
 | Checks | Read-only | Read the `required` check of a pull request's head before it lands |
-| Commit statuses | Read-only | Read `deploy/<stage>` and `verify/<stage>` on a merge commit |
+| Commit statuses | Read-only | Nothing any more: the engine reads no commit status (ADR 0001, amendment 21) |
 | Actions | Read-only | Read the log of a failed check |
 | Metadata | Read-only | Granted automatically |
 
@@ -359,23 +359,20 @@ for every command:
 - The status reporter's credential can write commit statuses on this repository and nothing
   else, lives in Secrets Manager, and never exists on the factory's machine.
 
-Once the pipeline reports on merge commits, tell the engine which statuses to wait for. List what
-the pipeline posts, then set them in `tools/implementation-loop/loop.toml`, through a pull
-request of your own:
+Once the pipeline reports on merge commits, read its verdict on a merge yourself, with `gh`:
 
 ```sh
-gh api "repos/$repo/commits/$(git rev-parse origin/main)/statuses" --jq '.[].context' | sort -u
+gh api "repos/$repo/commits/<merge commit>/statuses" --jq '.[] | [.context, .state, .description] | @tsv'
 ```
 
-```toml
-[deploy]
-contexts = ["deploy/<stage>"]
-```
+The engine reads none of these statuses, and `loop.toml` has nothing to set for them: an issue
+lands once CI's `required` check is green on its exact head, and an item that needs
+`aws:deployed-environment` stays on its `delivered` issue as your obligation. Tick its box once
+the deployed system shows it (its smoke test passing in the `verify/<stage>` run, for example);
+the next run of the loop closes the issue once every box is ticked.
 
-If `loop.toml` has no `[deploy]` table, the engine does not read deployment statuses yet: that is
-the deployment-status issue of the factory epic.
-
-**Done when** a merge is accepted only after its `deploy/<stage>` status reports success.
+**Done when** the pipeline posts its `deploy/<stage>` and `verify/<stage>` statuses on a merge
+commit, and you can read them with `gh`.
 
 ## 12. Make the repository public
 

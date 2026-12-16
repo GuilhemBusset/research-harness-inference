@@ -13,8 +13,7 @@ from shlex import quote
 
 import pytest
 
-from helpers import SHIP, TempRepo, git, issue_body
-from test_deploying import L  # the `implement_loop` beside these tests (`loop_beside_these_tests`)
+from helpers import SHIP, L, TempRepo, git, issue_body
 
 FakeAgents, Script = L.agents.FakeAgents, L.agents.Script
 Caps, Config = L.config.Caps, L.config.Config
@@ -352,41 +351,3 @@ def test_a_certificate_of_the_examiner_bound_is_not_attributed_to_the_examiner()
         note = evidence.split("The examiner examined", 1)[1]
         assert record["head"] in note and carry["head"] in note and f"evidence ran on `{record['head']}`" in note
         assert "codex certified it" not in evidence.lower() and "examiner bound" in evidence
-
-
-def test_a_run_that_adopts_the_delivery_keeps_the_examined_head_in_the_evidence(monkeypatch):
-    from test_deploying import DEPLOYED, SIGNS_IN, SMOKE, VERIFIED
-    from test_deploying import Agents as DeployingAgents
-    from test_deploying import loop as deploying_loop
-    from test_discharge import RHI, push_main
-
-    with deploying_loop(contexts=(), verified=VERIFIED, lacks=(DEPLOYED,), unverified=()) as run:
-        run.deploy = replace(run.deploy, discharge_contexts=(RHI,))
-        run.add_work(2, owner=((SIGNS_IN, DEPLOYED),), files=(SMOKE,))
-        examine = DeployingAgents.examine
-
-        def move_main(*args, **kwargs):   # main moves once the examiner has certified
-            result = examine(*args, **kwargs)
-            push_main(run)
-            return result
-
-        monkeypatch.setattr(DeployingAgents, "examine", move_main)
-        run.run()
-        [examination] = run.events("examined", 2)
-        head, pr = examination["head"], run.issue(2).pr
-        assert run.events("certificate_carried", 2) and head in run.comment(pr, L.report.EVIDENCE_MARKER)
-        [merge] = run.fake.commits[2]
-        run.fake.set_status(merge, RHI, "success", VERIFIED)
-        init = DeployingAgents.__init__
-
-        def other_operator(self, *args, **kwargs):   # the adopting run's operator is the other vendor
-            init(self, *args, **kwargs)
-            self.operator, self.other = "codex", "claude"
-
-        monkeypatch.setattr(DeployingAgents, "__init__", other_operator)
-        run.run(root=2)   # another run, rooted at the issue, discharges the owner's item
-
-        assert run.issue(2, root=2).phase == Phase.DONE
-        evidence = run.comment(pr, L.report.EVIDENCE_MARKER)
-        assert head in evidence
-        assert "claude examined" not in evidence.lower() and "claude certified" not in evidence.lower()

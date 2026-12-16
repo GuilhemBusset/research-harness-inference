@@ -13,8 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest import mock
 
-from helpers import SHIP, TempRepo, git, issue_body
-from test_deploying import L  # the `implement_loop` beside these tests (`loop_beside_these_tests`)
+from helpers import SHIP, L, TempRepo, git, issue_body
 
 if TYPE_CHECKING:   # the type of `L.engine.Engine`, for the annotations
     from implement_loop.engine import Engine as EngineType

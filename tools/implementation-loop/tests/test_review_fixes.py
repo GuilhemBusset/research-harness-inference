@@ -23,7 +23,7 @@ from implement_loop.config import Caps, Config
 from implement_loop.engine import Engine
 from implement_loop.graph import build_plan
 from implement_loop.model import CheckSpec, Finding, IssueState, Phase
-from implement_loop.state import RepoClaims, RunStore, runs_root
+from implement_loop.state import RunStore, runs_root
 from implement_loop.supervisor import Supervisor
 from implement_loop.workspace import Workspace
 from test_engine import EPIC, EngineCase
@@ -64,10 +64,6 @@ class Agents(FakeAgents):
         return self._metered(req.issue.number, "decide", vendor, lambda: self.hooks["decide"](requests))
 
 
-def is_revert(req) -> bool:
-    return any("Certify a revert" in f for f in req.feedback)
-
-
 class FixCase(EngineCase):
     def make_engine(self, agents=None, caps=None):
         plan = build_plan(self.gh, EPIC, self.repo.work)
@@ -88,16 +84,6 @@ class FixCase(EngineCase):
 
     def last_seq(self):
         return max((e["seq"] for e in self.store.events()), default=0)
-
-    def breaking_pair(self):
-        """#3's merges fail their deployment; its fix-forward changes nothing, so it is reverted."""
-        self.add_work(2, "docs/a.txt", "alpha")
-        self.add_work(3, "docs/a.txt", "broken", blocked_by=(2,))
-        self.epic(2, 3)
-        self.failing_deployments(3)
-
-    def revert_prs(self):
-        return [p for p in self.gh.prs.values() if p["head"]["ref"].endswith("-revert")]
 
 
 class Finding01Credentials(unittest.TestCase):
@@ -135,91 +121,6 @@ class Finding01PublishedEvidence(FixCase):
         self.assertIn("token=unset", evidence)
         published = json.dumps([self.gh.comments, self.gh.prs, self.gh.issues])
         self.assertNotIn("ghp_engine_secret", published)
-
-
-class Finding02RevertGates(FixCase):
-    def test_2_a_breaking_merge_gets_a_fix_forward_then_a_certified_revert(self):
-        self.breaking_pair()
-        agents = Agents(self.scripts)
-        self.run_engine(agents=agents)
-        self.assertEqual(self.phase(2), Phase.DONE)
-        self.assertEqual(len(self.events("fix_forward", 3)), 1, "one fix-forward round")
-        self.assertTrue(any("the deployment failed after the merge" in f for f in self.builds(3)[1][3]),
-                        "the fix-forward round is told what broke")
-        # The fix-forward changed nothing, so the breaking PR is reverted and #3 delivered once
-        # more; it breaks main again, is reverted again, and fails. Main is never left red.
-        reverted = self.events("reverted", 3)
-        first_pr = [e["pr"] for e in self.events("merged") if e["issue"] == 3][0]
-        self.assertEqual(len(reverted), 2)
-        self.assertEqual(reverted[0]["of"], [first_pr])
-        st = self.store.issue(3)
-        assert st.fail is not None
-        self.assertEqual((st.phase, st.fail["cause"], st.reverts), (Phase.FAILED, "main_broken", 2))
-        self.assertEqual(self.repo.main_file("docs/a.txt"), "alpha", "main is green again")
-        pr = self.gh.prs[reverted[0]["pr"]]
-        head = pr["head"]["sha"]
-        self.assertTrue(pr["merged"])
-        certified = [x for x in agents.exams if x["head"] == head]
-        self.assertEqual(len(certified), 1, "the other vendor certified the exact revert head")
-        self.assertTrue(any("Certify a revert" in f for f in certified[0]["feedback"]))
-        self.assertIn(head, self.gh._check_seen, "the required check ran on it")
-        self.assertIn(("merge_pr", pr["number"], head), self.gh.calls)
-
-    def test_2_a_revert_waits_for_the_merge_queue_another_run_holds(self):
-        self.breaking_pair()
-        claims = RepoClaims(self.repo.work)
-        real = Engine._revert
-        held = []
-
-        def another_run_lands_first(engine, n, feedback):
-            if not held:
-                held.append(claims.acquire("merge-queue", "run-other"))
-            return real(engine, n, feedback)
-        with mock.patch.object(Engine, "_revert", another_run_lands_first):
-            self.run_engine(caps=Caps(ci_poll_s=0, queue_poll_s=0, queue_wait_s=0))
-            st = self.store.issue(3)
-            assert st.wait is not None
-            self.assertEqual((st.phase, st.wait["kind"], st.wait["resume"]), (Phase.WAITING, "merge_queue", "merged"))
-            self.assertFalse(self.revert_prs(), "nothing is pushed or merged while another run lands")
-            self.assertEqual(self.repo.main_file("docs/a.txt"), "broken")
-            claims.release("merge-queue", "run-other")
-            self.run_engine(agents=self.agents)
-        self.assertTrue(self.events("reverted", 3))
-        self.assertFalse(RepoClaims(self.repo.work).acquire("merge-queue", "run-other") is False)
-
-    def test_2_a_refused_certificate_fails_the_issue_main_broken_and_merges_nothing(self):
-        self.breaking_pair()
-
-        def refuse_the_revert(result, req, plan, since):
-            if is_revert(req):
-                result.certify, result.summary = False, "the revert also drops unrelated work"
-            return result
-        self.run_engine(agents=Agents(self.scripts, examine=refuse_the_revert))
-        st = self.store.issue(3)
-        assert st.fail is not None
-        self.assertEqual((st.phase, st.fail["cause"]), (Phase.FAILED, "main_broken"))
-        self.assertIn("did not certify the revert", st.fail["detail"])
-        self.assertFalse(self.revert_prs())
-        self.assertFalse(self.events("reverted", 3))
-        self.assertEqual(len([c for c in self.gh.calls if c[0] == "merge_pr"]), 2, "only #2 and #3 ever merged")
-        self.assertNotIn("-revert", git("ls-remote", "--heads", "origin", cwd=self.repo.work), "nothing was pushed")
-
-    def test_2_a_revert_the_required_check_refuses_is_not_merged(self):
-        self.breaking_pair()
-        real = self.gh.required_check_run
-
-        def red_on_reverts(sha, name):
-            if any(p["head"]["ref"].endswith("-revert") for p in self.gh.prs.values()):
-                return {"id": 999, "status": "completed", "conclusion": "failure"}
-            return real(sha, name)
-        self.gh.required_check_run = red_on_reverts
-        self.run_engine()
-        st = self.store.issue(3)
-        assert st.fail is not None
-        self.assertEqual((st.phase, st.fail["cause"]), (Phase.FAILED, "main_broken"))
-        self.assertIn("did not pass the required check", st.fail["detail"])
-        self.assertEqual(len(self.revert_prs()), 1)
-        self.assertFalse(self.revert_prs()[0]["merged"])
 
 
 class Finding03CertifiedHeadLands(FixCase):
@@ -593,49 +494,6 @@ class Finding19InterruptedAttempts(FixCase):
         self.assertEqual(self.phase(2), Phase.DONE)
 
 
-class Finding02RevertFindings(FixCase):
-    """The revert's examination is classified like any other: an invariant finding its reproduction
-    (or its probe) reproduces on the revert head refuses it."""
-
-    def revert_with(self, findings, probes=()):
-        self.breaking_pair()
-
-        def report(result, req, plan, since):
-            if is_revert(req):
-                result.findings, result.probes = list(findings), list(probes)
-            return result
-        self.run_engine(agents=Agents(self.scripts, examine=report))
-        return self.store.issue(3)
-
-    def test_2_a_reproduced_invariant_finding_refuses_the_revert(self):
-        st = self.revert_with([Finding(id="", title="the revert drops the owner's notes", invariant=INVARIANTS[0],
-                                       observed="docs/notes.txt is gone", expected="a revert keeps work it did not bring",
-                                       reproduction="test -f docs/notes.txt")])
-        self.assertEqual((st.phase, st.fail["cause"]), (Phase.FAILED, "main_broken"))
-        self.assertIn("the revert drops the owner's notes", st.fail["detail"])
-        self.assertFalse(self.revert_prs())
-
-    def test_2_a_finding_its_returned_probe_reproduces_refuses_the_revert(self):
-        probe = Probe("checks/revert_probe.sh", "", "bash checks/revert_probe.sh",
-                      content='#!/usr/bin/env bash\ntest "$(cat docs/a.txt)" = beta\n')
-        st = self.revert_with([Finding(id="", title="the revert restores a stale value", probe=probe.file,
-                                       invariant=INVARIANTS[-1], observed="alpha",
-                                       expected="beta")], [probe])
-        self.assertEqual((st.phase, st.fail["cause"]), (Phase.FAILED, "main_broken"))
-        self.assertIn("the revert restores a stale value", st.fail["detail"])
-        self.assertFalse(self.revert_prs())
-
-    def test_2_findings_that_do_not_reproduce_or_name_no_invariant_let_the_revert_land(self):
-        self.revert_with([
-            Finding(id="", title="it might lose data", invariant=INVARIANTS[0], observed="o", expected="e",
-                    reproduction="test -f README.md"),                     # passes on the revert head
-            Finding(id="", title="a nicer revert message", observed="terse", expected="friendlier",
-                    reproduction="test -f docs/friendlier.txt")])          # reproduced, but no invariant
-        self.assertTrue(self.events("reverted", 3))
-        self.assertTrue(self.revert_prs()[0]["merged"])
-
-
-@unittest.skipUnless(HAS_PYTEST, "pytest is needed for the verifier's per-test accounting")
 class Fault90SeveralCommandsPerItem(FixCase):
     """#41 (engine 1.0.0) gave four commands for one item; only the last was kept, so the tests
     only the first selected never ran and every round failed the same way (no_progress)."""

@@ -8,8 +8,7 @@ GitHub are the fakes, and the examiner answers as that issue's examiner did."""
 
 import pytest
 
-from helpers import SHIP, TempRepo, issue_body
-from test_deploying import L  # the `implement_loop` beside these tests (`loop_beside_these_tests`)
+from helpers import SHIP, L, TempRepo, issue_body
 
 EPIC, ISSUE = 1, 2
 OWNERS = "Runs under a second on a 2020 laptop."   # D2, an owner item; its agent part is the fake plan's

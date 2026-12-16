@@ -271,50 +271,6 @@ class EngineStandingCheckTests(EngineCase):
         self.assertFalse([c for c in agents.calls if c[0] == "examine"])
         self.assertEqual(self.gh.prs, {})
 
-    def test_a_revert_passes_the_standing_checks_before_it_is_pushed(self):
-        self.seed_scanner()
-        self.add_work(2, "docs/a.txt", "alpha")
-        self.add_work(3, "docs/a.txt", "broken", blocked_by=(2,))
-        self.epic(2, 3)
-        self.failing_deployments(3)
-        ran = []
-        real = verify.standing_checks
-
-        def recorded(root, checks, head_sha, work_dir, *args, **kwargs):
-            evidence, problems = real(root, checks, head_sha, work_dir, *args, **kwargs)
-            ran.append((Path(work_dir).name, head_sha, list(checks), problems))
-            return evidence, problems
-        with mock.patch.object(verify, "standing_checks", recorded):
-            self.run_engine()
-        reverted = self.events("reverted", 3)
-        self.assertTrue(reverted, "the breaking merge was reverted")
-        head = self.gh.prs[reverted[0]["pr"]]["head"]["sha"]
-        on_revert = [r for r in ran if r[0] == "revert" and r[1] == head]
-        self.assertEqual([(r[2], r[3]) for r in on_revert], [(list(STANDING_CHECKS), [])],
-                         "the revert's exact head was scanned, and passed")
-        self.assertEqual(self.repo.main_file("docs/a.txt"), "alpha")
-
-    def test_a_revert_that_fails_the_standing_checks_is_not_pushed(self):
-        self.seed_scanner()
-        self.add_work(2, "docs/a.txt", "alpha")
-        self.add_work(3, "docs/a.txt", "broken", blocked_by=(2,))
-        self.epic(2, 3)
-        self.failing_deployments(3)
-        real = verify.standing_checks
-
-        def failing_on_the_revert(root, checks, head_sha, work_dir, *args, **kwargs):
-            if Path(work_dir).name == "revert":
-                return [], ["standing check `hygiene` failed (exit 1): a finding"]
-            return real(root, checks, head_sha, work_dir, *args, **kwargs)
-        with mock.patch.object(verify, "standing_checks", failing_on_the_revert):
-            self.run_engine()
-        st = self.store.issue(3)
-        self.assertEqual((st.phase, (st.fail or {}).get("cause")), (Phase.FAILED, "main_broken"))
-        self.assertIn("the revert's head fails the standing checks", (st.fail or {}).get("detail", ""))
-        self.assertFalse([p for p in self.gh.prs.values() if p["head"]["ref"].endswith("-revert")])
-        self.assertNotIn("-revert", self.branches())
-        self.assertFalse(self.events("reverted", 3))
-
 
 if __name__ == "__main__":
     unittest.main()
