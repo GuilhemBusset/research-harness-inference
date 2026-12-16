@@ -205,7 +205,14 @@ class IssueCeilingTests(FixCase):
         self.add_work(2, "docs/a.txt", "alpha", size="S")
         self.epic(2)
         engine = self.make_engine()
-        engine.spent(2, "build", "claude", 41.0)
+        calls = engine._ceiling(2)
+        # Each allowance spent on its own stops the issue's next call: its calls, its
+        # infrastructure attempts, its dollars. It failed with all three spent.
+        for spent in ({"set_calls": calls}, {"set_infra": engine.caps.infra_budget}, {"set_usd": 41.0}):
+            engine.store.change_budget(2, **({"set_calls": 0, "set_infra": 0, "set_usd": 0} | spent))
+            with self.assertRaises(CeilingReached, msg=spent):
+                engine.before(2, "build", "claude")
+        engine.store.change_budget(2, set_calls=calls, set_infra=engine.caps.infra_budget, set_pending=0)
         st = engine.store.issue(2)
         st.phase, st.fail = Phase.FAILED, {"cause": "ceiling", "detail": "spent"}
         engine.store.put(st)
@@ -216,26 +223,19 @@ class IssueCeilingTests(FixCase):
         self.assertIn("#2 gets a fresh ceiling", out.getvalue())
         self.assertIn("$41.00", out.getvalue(), "the status shows what the issue cost")
         engine = self.make_engine()
-        self.assertEqual(engine.store.budget(2)["usd_bonus"], 41.0)
+        b = engine.store.budget(2)
+        self.assertEqual((b["calls"], b["bonus"], b["infra"], b["usd_bonus"]), (calls, calls, 0, 41.0))
+        self.assertEqual(engine._ceiling(2), 2 * calls, "as many calls again from here")
         self.assertEqual(engine._usd_ceiling(2), 81.0, "forty more from here")
         engine.before(2, "build", "claude")
         engine.after(2, "build", "claude", "answered")
+        engine.before(2, "build", "claude")
+        engine.after(2, "build", "claude", "crash")
         st = engine.store.issue(2)
         engine._owner_edit(st)
         b = engine.store.budget(2)
-        self.assertEqual((b["usd"], b["usd_bonus"]), (0, 0), "a changed requirement starts from nothing")
-
-    def test_a_new_engine_version_revives_a_failed_issue_with_fresh_dollars(self):
-        self.add_work(2, "docs/a.txt", "alpha", size="S")
-        self.epic(2)
-        engine = self.make_engine()
-        engine.spent(2, "build", "claude", 44.0)
-        st = engine.store.issue(2)
-        st.phase, st.fail = Phase.FAILED, {"cause": "ceiling", "detail": "spent", "version": "0.0.1"}
-        engine._maybe_revive(st)
-        self.assertEqual(engine.store.budget(2)["usd_bonus"], 44.0)
-        engine.before(2, "build", "claude")
-
+        self.assertEqual((b["calls"], b["bonus"], b["infra"], b["usd"], b["usd_bonus"]), (0, 0, 0, 0, 0),
+                         "a changed requirement starts from nothing")
 
 if __name__ == "__main__":
     unittest.main()

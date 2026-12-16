@@ -154,14 +154,6 @@ class Finding06CommandsChangeDirectly(FixCase):
         d1 = [c for c in st.commands if c["criterion"] == "D1" and c.get("author") == "builder"]
         self.assertEqual([(c["command"], c["cwd"]) for c in d1], [("cd .. && bash checks/issue_2.sh", "docs")])
 
-    def test_6_a_request_an_earlier_engine_kept_is_refused_with_its_reason(self):
-        self.add_work(2, "docs/a.txt", "alpha")
-        self.epic(2)
-        engine = self.make_engine()
-        st = engine.store.issue(2)
-        for kind in ("paths", "command_change", "test_change"):
-            self.assertIn(f"no longer takes `{kind}` requests", engine._engine_refusal(st, {"kind": kind}) or "")
-
 
 class Finding07InRunPrerequisite(FixCase):
     def test_7_a_deferred_item_with_an_in_run_prerequisite_is_proven_after_it_lands(self):
@@ -314,7 +306,6 @@ class Finding13ProbesOnlyForFindings(FixCase):
         self.assertEqual(self.phase(2), Phase.DONE)
         self.assertEqual(self.events("examination_incomplete", 2), [])
         self.assertFalse([c for c in agents.calls if c[0] == "arbitrate"], "no waiver either")
-        self.assertEqual(self.store.issue(2).probes, [])
         self.assertEqual(len(self.builds()), 1)
 
     def test_13_a_probe_witnesses_its_finding_until_it_passes_and_is_never_committed(self):
@@ -332,8 +323,7 @@ class Finding13ProbesOnlyForFindings(FixCase):
         self.run_engine(agents=Agents(self.scripts, examine=witness_with_a_probe))
         self.assertEqual(self.phase(2), Phase.DONE)
         st = self.store.issue(2)
-        self.assertEqual((st.probes, [f["reason"] for f in st.findings if f.get("probe") == probe]),
-                         ([], ["its probe passes"]))
+        self.assertEqual([f["reason"] for f in st.findings if f.get("probe") == probe], ["its probe passes"])
         self.assertIsNone(self.repo.main_file(probe))
         self.assertIsNone(self.repo.main_file("checks/probe_2.sh"), "nor the passing probes beside it")
 

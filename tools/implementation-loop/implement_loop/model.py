@@ -21,11 +21,6 @@ class Phase(str, Enum):
     FAILED = "failed"            # explicit non-delivery: a ceiling ran out or state cannot be trusted
 
 
-# State written by earlier engines (ADR 0008, ADR 0011) is read with the new names; parked
-# issues are migrated by the engine at the start of a run (`Engine._migrate`).
-LEGACY_PHASES = {"accepted": "delivered", "needs_human": "parked", "design": "plan", "designed": "planned",
-                 "checks": "build", "implement": "build", "review": "examine"}
-LEGACY_PARKED = "parked"
 # Phases an earlier engine (1.2.26 and before) could save and this one no longer has, read with the
 # phase that replaces them: an issue that waited for its deployment, or that waits to resume that
 # wait, is read as merged, with no wait, and goes on to its evidence step.
@@ -128,7 +123,7 @@ class CheckSpec:
     cwd: str = "."
     description: str = ""
     timeout_s: int | None = None
-    author: str = "builder"         # "builder" | "examiner" (an adopted probe)
+    author: str = "builder"         # "builder" | "engine" (a standing check)
 
 
 @dataclass
@@ -193,8 +188,7 @@ class IssueState:
     round: int = 1                       # work rounds: a new one after a post-merge edit or a merge without evidence
     # The plan (ADR 0012): per-item readings and proof kinds, decisions.
     plan: dict | None = None
-    commands: list[dict] = field(default_factory=list)       # CheckSpec per item (builder's, then probes)
-    probes: list[str] = field(default_factory=list)          # probe files an earlier engine committed (the examiner's)
+    commands: list[dict] = field(default_factory=list)       # CheckSpec per item (the builder's)
     grants: list[dict] = field(default_factory=list)         # protected paths: {path, source, protected}
     findings: list[dict] = field(default_factory=list)       # Finding records, the examiner's memory
     verdicts: dict[str, dict] = field(default_factory=dict)  # item -> {verdict, quote, head, note}
@@ -209,7 +203,7 @@ class IssueState:
     # Budgets (ADR 0012): persistent across runs; only an owner's edit resets them.
     calls: int = 0                       # answered agent calls charged to this issue
     infra: int = 0                       # attempts that timed out or crashed
-    ceiling_bonus: int = 0               # a fresh ceiling granted once by a new engine version
+    ceiling_bonus: int = 0               # a fresh ceiling granted by `retry`
     unproductive: int = 0                # consecutive rounds that changed nothing
     replans: int = 0
     signature: str = ""                  # what failed last round, for the progress rule
@@ -218,12 +212,11 @@ class IssueState:
     extra_deps: list[int] = field(default_factory=list)      # prerequisites found mid-run, kept across runs
     exam_feedback: list[str] = field(default_factory=list)   # what the next examination must supply
     exam_retries: int = 0                # examinations re-asked for missing verdicts or probes
-    # Examinations since the latest plan (`Caps.examiner_bound`); None in a state an earlier engine
-    # wrote, which is counted from the journal instead (`Engine._examinations`).
-    examinations: int | None = None
+    # Examinations since the latest plan (`Caps.examiner_bound`); a saved null reads as 0.
+    examinations: int = 0
     # Waiting and failure.
     wait: dict | None = None             # {kind, resume, detail, since, vendor?, version?, env?}
-    fail: dict | None = None             # {cause, detail, version, resumed}
+    fail: dict | None = None             # {cause, detail, version}
     human_tasks: list[str] = field(default_factory=list)     # owner obligations, as text (reports)
 
     def to_dict(self) -> dict:
@@ -235,26 +228,13 @@ class IssueState:
     def from_dict(cls, d: dict) -> IssueState:
         d = dict(d)
         phase = d.get("phase", "pending")
-        if phase == "needs_human":
-            d.setdefault("park_kind", "exhausted")
-        phase = LEGACY_PHASES.get(phase, phase)
-        legacy = {}
-        if phase == LEGACY_PARKED:
-            legacy = {"park_kind": d.get("park_kind"), "resume_phase": d.get("resume_phase"),
-                      "reason": d.get("reason"), "parked_version": d.get("parked_version")}
-            phase = Phase.PENDING.value
-        if d.get("design") and not d.get("plan"):
-            legacy["design"] = d["design"]
-            legacy["locked"] = d.get("locked") or {}
         wait = d.get("wait")
         resume = wait.get("resume") if isinstance(wait, dict) else None
         if phase in RETIRED_PHASES:
             phase, d["wait"] = RETIRED_PHASES[phase], None
         elif resume in RETIRED_PHASES:
             phase, d["wait"] = RETIRED_PHASES[resume], None
-        d["phase"] = Phase(LEGACY_PHASES.get(phase, phase))
+        d["phase"] = Phase(phase)
+        d["examinations"] = d.get("examinations") or 0
         known = {f for f in cls.__dataclass_fields__}
-        st = cls(**{k: v for k, v in d.items() if k in known})
-        if legacy:
-            st.wait = {"kind": "legacy", **legacy}
-        return st
+        return cls(**{k: v for k, v in d.items() if k in known})

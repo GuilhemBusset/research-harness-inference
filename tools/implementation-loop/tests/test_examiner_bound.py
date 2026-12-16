@@ -9,7 +9,6 @@ from helpers import present
 from implement_loop import live
 from implement_loop.agents import FakeAgents
 from implement_loop.config import Caps
-from implement_loop.model import Phase
 from test_engine import EngineCase
 
 
@@ -119,19 +118,6 @@ class ExaminerBoundTests(EngineCase):
         self.assertEqual(first["unmet"], ["D1"])
         self.assertFalse(self.events("certified_by_bound", 2), "the unmet item withheld it, not the bound")
         self.assertEqual(len([c for c in self.agents.calls if c[0] == "build"]), 2)
-
-    def test_a_state_from_an_earlier_engine_counts_its_examinations_from_the_journal(self):
-        self.run_bound(new_findings=2)
-        st = self.store.issue(2)
-        self.assertEqual(st.examinations, 3)
-        st.examinations = None
-        self.store.put(st)
-        self.assertEqual(self.engine._examinations(2, self.store.issue(2)), 3)
-        self.store.event("planned", issue=2)
-        self.store.event("examined", issue=2)
-        self.store.event("examined", issue=3)
-        self.assertEqual(self.engine._examinations(2, self.store.issue(2)), 1)
-        self.assertEqual(self.store.issue(2).phase, Phase.DONE)
 
 
 class ExaminePromptTests(unittest.TestCase):

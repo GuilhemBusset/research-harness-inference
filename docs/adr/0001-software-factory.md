@@ -579,6 +579,33 @@ are recorded here as proposed and are part of what the owner approves.
     State that engine 1.2.26 saved still loads: the keys `deploy`, `fix_forwards`, `reverts` and
     `restarts` are dropped, and an issue in `deploying`, or waiting to resume it, is read as
     `merged`, with no wait.
+22. **No reading of state from before 2026-11-21, and no revival on a new engine version
+    (2026-12-16, #1283; amends amendments 9, 10, 11 and 12).** The engine still read what earlier
+    engines left in a run's state: the phases of the ADR 0008 and ADR 0011 engines and their
+    parked issues and designs (`_migrate`, `migrated` events); the probes an engine committed
+    before amendment 9, with the commands of author `examiner` that ran them (`_drop_probes`,
+    `probes_dropped` events); the request kinds `paths`, `command_change` and `test_change` that
+    amendment 10 retired on 2026-11-21, and the command a `command_change` carried; and, for an
+    issue planned before amendment 12's examiner bound, a count of its examinations rebuilt from
+    the journal. It also revived a failed issue once, with fresh ceilings, when a new engine
+    version ran it. In the 151 runs from 2026-12-09 to 2026-12-14 there was no `migrated`,
+    `probes_dropped` or `revived` event: `migrated` never fired, `probes_dropped` last fired on
+    2026-11-19, `revived` fired 15 times, all on or before 2026-11-19, and a retired request kind
+    was last decided on 2026-11-21. All run state from before that round was archived off the
+    host, and the one root left there was written on 2026-12-13 by engine 1.2.22, so no state on
+    the host needs any of these readings. They go, with the revival: about 150 lines of
+    `engine.py`, the legacy reading of `model.py`, `IssueState.probes`, `Request.command`, and
+    the `unlocks` and `locks` of `commit_all`. A failed issue now stays `failed` whatever engine
+    version runs next: `retry` gives it fresh ceilings (calls, dollars and its infrastructure
+    budget), and an edit of the issue replans it with budgets reset, as before. An issue that
+    waits on an engine fault still resumes on a new engine version (`_maybe_resume`), and the
+    supervisor counts every failed issue as settled, whatever version it failed on; a root with
+    a dependent waiting on that failure can still spend the supervision bound. State that engine
+    1.2.27 saved still loads: the key `probes` is dropped, as is every key the engine does not
+    know, and an `examinations` count saved as null reads as 0. A state that holds a phase of the
+    ADR 0008 or ADR 0011 engines no longer loads, and a saved command of author `examiner` would
+    run as a check; none is left, and no engine since amendment 9 writes one. The examiner's
+    probes still witness findings (amendment 9) and are never committed.
 
 ## Verified and taken on trust
 

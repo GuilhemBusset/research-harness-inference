@@ -518,7 +518,7 @@ class RecordedRunRegressions(RecoveryCase):
         self.assertEqual(self.phase(2), Phase.DONE)
         self.assertEqual(self.events("merged_externally", 2)[0]["head"], pr["head"]["sha"])
 
-    def test_a_failed_issue_is_retried_only_on_a_new_engine_version_and_only_once(self):
+    def test_a_failed_issue_stays_failed_under_a_new_engine_version(self):
         self.add_work(2, "docs/a.txt", "alpha", wrong_attempts=99)
         self.epic(2)
         self.run_engine()
@@ -526,15 +526,11 @@ class RecordedRunRegressions(RecoveryCase):
         before = len(self.agents.calls)
         self.run_engine(agents=self.agents)
         self.assertEqual(self.phase(2), Phase.FAILED, "an unchanged failure is not retried without new evidence")
-        self.assertEqual(self.agents.calls[before:], [])
         with mock.patch.object(engine_mod, "VERSION", "9.9.9"):
             self.run_engine(agents=self.agents)
-        self.assertEqual(len(self.events("revived", 2)), 1)
-        self.assertEqual(self.phase(2), Phase.FAILED, "still wrong")
-        self.assertTrue(present(self.store.issue(2).fail)["resumed"])
-        with mock.patch.object(engine_mod, "VERSION", "9.9.10"):
-            self.run_engine(agents=self.agents)
-        self.assertEqual(len(self.events("revived", 2)), 1, "one more try per failure, not one per version")
+        self.assertEqual(self.phase(2), Phase.FAILED, "only `retry` or an edit of the issue tries it again")
+        self.assertEqual(self.events("revived", 2), [])
+        self.assertEqual([c for c in self.agents.calls[before:] if c[2] == 2], [])
 
 
 class CrossVendorRegressions(RecoveryCase):

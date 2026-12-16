@@ -92,7 +92,7 @@ def render_progress(st, root: int) -> str:
                   f"_{WAIT_HINT.get(st.wait.get('kind'), 'It resumes by itself.')}_"]
     if st.phase == Phase.FAILED and st.fail:
         lines += ["", f"**Not delivered ({st.fail.get('cause')}):** {st.fail.get('detail', '')}", "",
-                  "_The branch keeps the work; a new engine version tries once more._"]
+                  "_The branch keeps the work; `retry`, or an edit of the issue, tries it again._"]
     if st.human_tasks:
         lines += ["", ("**Remaining obligations** (owner items: tick the box in the issue once done; deferred items "
                        "reopen by themselves):")]
@@ -185,7 +185,7 @@ def render_run_summary(root: int, states: dict) -> str:
             f"- #{n} ({(states[n].wait or {}).get('kind')}): {(states[n].wait or {}).get('detail', '')}" for n in waiting]
     failed = by_phase.get(Phase.FAILED, [])
     if failed:
-        lines += ["", "**Not delivered** (a new engine version tries once more):"] + [
+        lines += ["", "**Not delivered** (`retry`, or an edit of the issue, tries it again):"] + [
             f"- #{n} ({(states[n].fail or {}).get('cause')}): {(states[n].fail or {}).get('detail', '')}" for n in failed]
     follow = [(n, states[n].followup) for n in states if states[n].followup]
     if follow:

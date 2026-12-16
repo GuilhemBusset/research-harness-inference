@@ -115,3 +115,63 @@ class RefusedBuildTests(EngineCase):
         self.assertEqual((st.phase, wait["kind"], wait["resume"], wait.get("vendor")),
                          (Phase.WAITING, "outage", "build", "claude"))
         self.assertGreater(rounds, 1)
+
+
+PLANNED = {"items": [], "zones": ["docs/a.txt"], "decisions": [], "notes": "planned"}
+
+
+class RefusedPlanTests(EngineCase):
+    """#57's path: an issue never planned, whose `plan` calls Claude refuses for its usage limit,
+    attempt after attempt. The plan role has no other model to go to: the issue waits for the
+    vendor, and no refusal is charged."""
+
+    def setUp(self):
+        super().setUp()
+        self.add_work(2, "docs/a.txt", "alpha")
+        self.epic(2)
+        self.engine = Engine(build_plan(self.gh, EPIC, self.repo.work), RunStore.for_root(self.repo.work, EPIC),
+                             self.gh, Workspace(self.repo.work, EPIC, SHIP, base_dir=self.repo.loop_dir),
+                             FakeAgents(self.scripts), Config(repo="t/t", caps=Caps(ci_poll_s=0, queue_poll_s=0)),
+                             repo_root=self.repo.work, log=lambda m: None, sleep=lambda s: None, policy=self.policy)
+        self.assertIsNone(self.engine.store.issue(2).plan, "never planned")
+        self.engine._set_phase(2, Phase.PLAN)   # what the step loop does with a pending issue it may start
+        self.tmp = Path(tempfile.mkdtemp())
+        claude = self.tmp / "claude"
+        claude.write_text(FAKE.format(python=sys.executable, answer=repr(PLANNED)))
+        claude.chmod(claude.stat().st_mode | stat.S_IEXEC)
+        self.log = self.tmp / "models.txt"
+        os.environ["REFUSED_BUILD_LOG"] = str(self.log)
+        roles = live.load_roles()
+        self.settings = roles["plan"]   # the checked-in settings: Opus, with no fallback
+        self.live = live.LiveAgents("claude", self.tmp / "run", StubWorkspace(self.tmp), roles=roles,
+                                    claude_bin=str(claude), codex_bin=str(claude), sleep=lambda s: None)
+        self.live.meter = self.engine
+
+    def tearDown(self):
+        for key in ("REFUSED_BUILD_LOG", "REFUSED_BUILD_MODELS"):
+            os.environ.pop(key, None)
+        super().tearDown()
+
+    def plan(self):
+        try:
+            return self.live.call("claude", "plan", self.tmp, "plan #2", issue=2)
+        except live.AgentFailure as e:
+            self.engine._finished(2, e)
+            return None
+
+    def models(self):
+        return self.log.read_text().split()
+
+    def test_refused_plans_past_the_infrastructure_budget_leave_the_issue_waiting_not_failed(self):
+        self.assertIsNone(self.settings.claude_fallback_model, "the plan role has no other model to go to")
+        os.environ["REFUSED_BUILD_MODELS"] = present(self.settings.claude_model)
+        while not self.log.exists() or len(self.models()) <= self.engine.caps.infra_budget:
+            self.engine._set_phase(2, Phase.PLAN)   # the outage is over: the issue plans again
+            self.assertIsNone(self.plan())
+        self.assertEqual(set(self.models()), {self.settings.claude_model}, "only the configured plan model was asked")
+        st = self.engine.store.issue(2)
+        b = self.engine.store.budget(2)
+        self.assertEqual((b["calls"], b["infra"], b.get("pending", 0)), (0, 0, 0), "a refusal is charged to no budget")
+        self.assertNotEqual(st.phase, Phase.FAILED, "a refusing vendor does not fail the issue")
+        wait = present(st.wait)
+        self.assertEqual((st.phase, wait["kind"], wait["resume"]), (Phase.WAITING, "outage", "plan"))

@@ -102,7 +102,7 @@ class RunStore:
     def budget(self, n: int) -> dict:
         """An issue's spending, kept apart from its state so that no stale copy of the state can
         overwrite a charge (ADR 0012): answered calls, failed attempts (timeouts and crashes), a
-        bonus a revival or retry granted, and attempts started but never reported (a killed run)."""
+        bonus a retry granted, and attempts started but never reported (a killed run)."""
         with self._lock:
             b = self.state.setdefault("budgets", {}).get(str(n))
             if b is None:

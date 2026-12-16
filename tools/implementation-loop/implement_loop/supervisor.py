@@ -139,7 +139,6 @@ class Supervisor:
                    for n in store.known())
 
     def _all_settled(self, store: RunStore) -> bool:
-        from . import VERSION
         for n in store.known():
             st = store.issue(n)
             if st.phase == Phase.DONE:
@@ -147,8 +146,8 @@ class Supervisor:
             if st.phase == Phase.DELIVERED and not any(o.get("kind") == "deferred" and not o.get("unresolved")
                                                        for o in st.obligations):
                 continue
-            if st.phase == Phase.FAILED and ((st.fail or {}).get("resumed") or (st.fail or {}).get("version") == VERSION):
-                continue   # failed for good on this engine version; a new version revives it once
+            if st.phase == Phase.FAILED:
+                continue   # failed for good: `retry`, or an edit of the issue, tries it again
             return False
         return bool(store.known())
 

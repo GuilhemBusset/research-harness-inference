@@ -134,9 +134,10 @@ resumes from it.
 scripts/implement.sh retry <root> [<issue> ...]
 ```
 
-Gives each `failed` issue fresh ceilings (calls and dollars) and lets each `waiting` issue resume
-at once, on the next run. Without issue numbers it applies to every failed or waiting issue of
-that root. It refuses while a run is active.
+Gives each `failed` issue fresh ceilings (calls and dollars) and a fresh infrastructure budget,
+and lets each `waiting` issue resume at once, on the next run. Without issue numbers it applies to
+every failed or waiting issue of that root. It refuses while a run is active. A new engine version
+does not try a failed issue again: `retry` does, or an edit of the issue.
 
 Two other ways to get an issue moving again:
 
@@ -152,7 +153,7 @@ Two other ways to get an issue moving again:
 | `done` | Merged, and every ledger item has evidence from the verifier's run on the head that landed, or, for a head the land step merged from `main` without a conflict, on the certified head it merged, with the `required` check green on the exact head that landed (the engine runs nothing again on `main`: CI ran every test on the pull request, and a push to `main` runs its history scan). The issue is closed with its checkboxes ticked. | Nothing. |
 | `delivered` | Merged, and every item agents can prove is proven. Typed obligations remain, written on the issue: an `owner` item (it needs something this host lacks, listed in `loop.toml [host] lacks`), or an item deferred to another open issue. The issue stays open with the `loop:delivered` label. | The owner discharges owner items and ticks their boxes; the next run closes the issue once every box is ticked. An item that needs `aws:deployed-environment` is the owner's like any other, whether or not it names a smoke test under `tests/smoke/`: the loop reads no deployment status. A deferred item reopens by itself when its issue lands. |
 | `waiting` | Not an end state. The issue waits for something that clears by itself. | The supervisor resumes it. `retry` resumes it at once. |
-| `failed` | Not delivered, and the round that failed merged nothing. `status` shows the cause, one of the three below, and so does the issue's progress comment. No fault issue is filed: the run's `events.jsonl` keeps it (event `failed`, with the cause and the detail). | No repair run: the operator reads it. A new engine version revives the issue once. `retry` gives it fresh ceilings. |
+| `failed` | Not delivered, and the round that failed merged nothing. `status` shows the cause, one of the three below, and so does the issue's progress comment. No fault issue is filed: the run's `events.jsonl` keeps it (event `failed`, with the cause and the detail). | No repair run: the operator reads it. It stays `failed`, whatever engine version runs next, until `retry` gives it fresh ceilings or an edit of the issue replans it with fresh budgets. |
 
 Why an issue `failed`, and what the operator does about it:
 

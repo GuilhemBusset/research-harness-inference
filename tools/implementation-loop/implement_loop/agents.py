@@ -91,7 +91,6 @@ class Request:
     capability: str | None = None
     depends_on: int | None = None
     depends_quote: str | None = None
-    command: dict | None = None        # unused: what an earlier engine's command_change gave
     id: str = ""
 
 

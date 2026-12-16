@@ -263,7 +263,7 @@ class LiveAdapterTests(unittest.TestCase):
                                                 timeout_s=None)])
         self.assertEqual(b.decisions[0]["id"], "layout")
         r = b.requests[0]
-        self.assertEqual((r.kind, r.item, r.paths, r.command), ("protected_change", None, ["tests/policy/x.py"], None))
+        self.assertEqual((r.kind, r.item, r.paths), ("protected_change", None, ["tests/policy/x.py"]))
         prompt = self.calls()[-1]["prompt"]
         self.assertIn("fix the edge case", prompt)
         self.assertNotIn("the plan feedback", prompt, "a build gets this round's feedback, not the plan's")
