@@ -1883,13 +1883,19 @@ class Engine:
             return None
         return {"certified": certified, "main": main}
 
-    def _land_merged(self, n: int, head: str) -> bool:
-        """Whether the land step's own update from main made `head` (its `updated_from_main`
-        event), the only merge that carries with no new verification (ADR 0001, amendment 19). A
-        merge `scripts/ship.sh` made at the push is verified first, a run that stopped after that
-        push included; so is a land merge whose event a stop lost, which costs a verification."""
-        return any(e.get("issue") == n and e.get("kind") == "updated_from_main" and e.get("phase") == Phase.LAND.value
-                   and e.get("to") == head for e in self.store.events())
+    def _land_merged(self, n: int, wt: Path, head: str) -> bool:
+        """Whether the land step's own update from main made `head`, the only merge that carries
+        with no new verification (ADR 0001, amendment 19): its two parents are the head and the
+        commit of main that the land step journaled, before the merge (`updating_from_main`) or
+        after it (`updated_from_main`), so a run that stopped in between knows it too. A merge
+        `scripts/ship.sh` made at the push is verified first, a run that stopped after that push
+        included: it merges a later commit of main than the land step's, or into the head the
+        land step's merge made."""
+        parents = self.ws.git("rev-list", "--parents", "-n1", head, cwd=wt).split()[1:]
+        return len(parents) == 2 and any(
+            e.get("issue") == n and e.get("kind") in ("updating_from_main", "updated_from_main")
+            and e.get("phase") == Phase.LAND.value and [e.get("frm"), e.get("main")] == parents
+            for e in self.store.events())
 
     def _carry(self, n: int, head: str, carried: dict) -> None:
         """`head` carries the certificate of the head it merged (`_carried`): it becomes the issue's
@@ -2272,8 +2278,12 @@ class Engine:
                 # ADR 0001, amendments 14 and 19), with no new verification: main's change was
                 # checked in its own issue, the history scan below runs on it, and CI's `required`
                 # runs on its exact head before the merge. A conflict is the builder's work, and the
-                # head that resolves it is examined.
-                sync = self.ws.update(wt)
+                # head that resolves it is examined. The head and the commit of main about to be
+                # merged are journaled first, so a run that stops before `updated_from_main` still
+                # knows the merge for the land step's own (`_land_merged`).
+                with self.ws.merges_announced(wt, lambda frm, main: self.store.event(
+                        "updating_from_main", issue=n, phase=Phase.LAND.value, frm=frm, main=main)):
+                    sync = self.ws.update(wt)
                 if sync.status == "conflict":
                     self.ws.abort_in_progress(wt)
                     return self._conflict(n, wt, sync.files, Phase.LAND.value)
@@ -2297,7 +2307,7 @@ class Engine:
             # stopped after) is verified first.
             unpushed = self.ws.head(wt)
             if unpushed != st.certified_sha:
-                carried = self._carried(st, wt, unpushed) if self._land_merged(n, unpushed) else None
+                carried = self._carried(st, wt, unpushed) if self._land_merged(n, wt, unpushed) else None
                 if carried is None:
                     self.store.event("head_changed_after_certificate", issue=n, certified=st.certified_sha, head=unpushed)
                     return self._set_phase(n, Phase.VERIFY)

@@ -20,6 +20,7 @@ import stat
 import subprocess
 import threading
 import uuid
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -148,6 +149,7 @@ class Workspace:
         # state is serialized, across threads and processes. Never held across an agent call.
         self._common: Path | None = None
         self._mutex = RepoLock(lambda: self.common_dir() / "implementation-loop" / "git.lock")
+        self._before_merge: dict[Path, Callable[[str, str], None]] = {}   # `merges_announced`
 
     def common_dir(self) -> Path:
         """The repository's git directory shared by all its worktrees."""
@@ -733,10 +735,23 @@ class Workspace:
                 raise GitError(f"could not abort the {op} in progress in {path}")
             return op
 
+    @contextmanager
+    def merges_announced(self, path: Path, before_merge: Callable[[str, str], None]) -> Generator[None]:
+        """While held, an `update` of the worktree at `path` that merges gives `before_merge` the
+        head and the commit of the base branch just before it merges them, so the caller can
+        record the merge before it exists. One worktree's hook, so runs of other issues are not
+        concerned."""
+        self._before_merge[path] = before_merge
+        try:
+            yield
+        finally:
+            self._before_merge.pop(path, None)
+
     def update(self, path: Path) -> UpdateResult:
         """Bring the branch up to date with the base branch by merging it in (never a rebase:
         it would rewrite commits that were verified, reviewed or published). On conflicts the
-        merge is left in progress for the caller, who resolves or aborts it."""
+        merge is left in progress for the caller, who resolves or aborts it. A merge is first
+        announced to the hook `merges_announced` holds for this worktree, if any."""
         self.abort_in_progress(path)
         self.fetch()
         with self._mutex:
@@ -744,6 +759,9 @@ class Workspace:
             main = self.git("rev-parse", self.base_ref(), cwd=path)
             if self.is_ancestor(path, main, before):
                 return UpdateResult("current", [], before, main)
+            announce = self._before_merge.get(path)
+            if announce is not None:
+                announce(before, main)
             proc = subprocess.run(["git", "merge", "--no-edit", "-m", f"Merge {self.base_ref()} into the issue branch",
                                    main], cwd=path, capture_output=True, text=True, check=False)
             if proc.returncode == 0:

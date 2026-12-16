@@ -265,17 +265,28 @@ def test_a_merge_shipping_pushed_before_the_run_stopped_is_verified_before_it_me
         assert any(v["ok"] and v["head"] == head and v["seq"] < merged["seq"] for v in run.events("verified"))
 
 
-@pytest.mark.parametrize("stop_after", ["updated_from_main", "certificate_carried"])
+@pytest.mark.parametrize("stop_after", ["merge", "updated_from_main", "certificate_carried"])
 def test_a_run_stopped_right_after_the_land_steps_clean_merge_carries_the_certificate(stop_after, monkeypatch):
     with loop() as run:
         run.then_main_moves(("docs/later.txt", "later\n"))
-        record, push, pushed = run.store.event, run.ws.push, []
+        record, update, push, pushed, merges = run.store.event, run.ws.update, run.ws.push, [], []
+
+        def stop(why):
+            (run.store.dir / "STOP").touch()
+            raise L.agents.AgentStopped(f"interrupted after {why}")
 
         def interrupt(kind, **fields):   # before the carry is journaled, or before its state is saved
             record(kind, **fields)
             if kind == stop_after and fields.get("phase", "land") == "land":
-                (run.store.dir / "STOP").touch()
-                raise L.agents.AgentStopped(f"interrupted after {kind}")
+                stop(kind)
+
+        def merge_then_stop(path):   # the land step's merge is made, and not journaled
+            result = update(path)
+            if result.status == "merged" and run.agents.examined:
+                merges.append(git("rev-parse", "HEAD", cwd=path))
+                if stop_after == "merge":
+                    stop("the merge")
+            return result
 
         def record_push(path):
             pushed.append(git("rev-parse", "HEAD", cwd=path))
@@ -283,14 +294,14 @@ def test_a_run_stopped_right_after_the_land_steps_clean_merge_carries_the_certif
         monkeypatch.setattr(run.ws, "push", record_push)
         with monkeypatch.context() as patch:
             patch.setattr(run.store, "event", interrupt)
+            patch.setattr(run.ws, "update", merge_then_stop)
             run.run()
         assert not pushed and not run.merged()
         run.run()
 
         assert run.store.issue(ISSUE).phase == Phase.DONE
-        [update] = [e for e in run.events("updated_from_main") if e["phase"] == "land"]
+        [head] = merges
         [carry] = run.events("certificate_carried")
-        head = update["to"]
         assert carry["head"] == head and len(run.agents.examined) == 1
         assert not [v for v in run.events("verified") if v["head"] == head]
         assert pushed == [head] and run.merged() == [head]
