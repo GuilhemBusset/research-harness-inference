@@ -357,8 +357,9 @@ def referenced(value: Any) -> str | None:
 
 
 def resolved_name(value: Any) -> str | None:
-    """An export's or an import's name, when it is a literal: a string with no dynamic reference."""
-    return value if isinstance(value, str) and not DYNAMIC_REFERENCE.search(value) else None
+    """An export's or an import's name, when it is a literal: a string with no dynamic reference,
+    which is any `{{resolve:` whether it closes or not."""
+    return value if isinstance(value, str) and "{{resolve:" not in value else None
 
 
 def exports(templates: Templates, name: Any) -> list[tuple[str, Any]] | None:
@@ -1212,6 +1213,12 @@ def test_detects_a_writer_of_the_keys_table_among_the_hosts_roles() -> None:
         assert hosts_app(granted={"Issuer": [write]}).keys_writers() == []
         assert hosts_app(other(write, module="access_issuer")).keys_writers() == []
     assert hosts_app(granted={"Api": [grant("dynamodb:PutItem", roster)]}).keys_writers() == []
+
+    # A name that holds a dynamic reference, closed or not, is no literal: its import is not followed.
+    for name in ("Rhi-Access:{{resolve:ssm:/example/roster}}", "Rhi-Access:{{resolve:ssm:/example/roster"):
+        app = hosts_app(granted={"Api": [grant("dynamodb:PutItem", {"Fn::ImportValue": name})]})
+        app.templates[ACCESS]["Outputs"]["RosterArn"]["Export"] = {"Name": name}
+        assert app.keys_writers() == [(HOSTS, "ApiRole")], name
 
     # A table of the hosts' own template, under any logical ID, is not the access stack's.
     for table in ("HostsTable", keys_logical_id()):
