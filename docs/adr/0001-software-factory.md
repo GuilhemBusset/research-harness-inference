@@ -444,6 +444,22 @@ are recorded here as proposed and are part of what the owner approves.
     ordinary build does, it is charged to no budget and the issue waits as an outage. `build`
     keeps the models of amendment 15, and decision 2's division between the vendors is
     unchanged.
+17. **The ruleset on `main` requires no code owner's review (2026-12-16).** Amendment 3 is
+    answered no for the ruleset too, as amendment 13 answered it for the loop: no person reviews
+    a change to the protected paths before it merges. The ruleset (`setup/pr-only-main.json`)
+    keeps `require_code_owner_review`, set to false, and zero required approving reviews;
+    `.github/CODEOWNERS` and `tests/policy/test_codeowners.py`, which held it to the protected
+    lists, are removed, and `tests/policy/test_ruleset.py` now also holds the ruleset to the
+    default branch as its only target and to zero approvals. The protected paths are guarded by
+    the examiner, on the escalated Codex model with its configured fallback whenever a change
+    touches one (amendment 13), by the invariants of `tests/policy/`, and by CI's `required`
+    check on a branch up to date with `main` (system design, section 8.4, controls 4 and 5).
+    Over the round of 2026-12-09 to 2026-12-14 the review cost the loop time and guarded
+    nothing that was measured: 32 merge refusals on 8 issues, every one "Waiting on code owner
+    review"; all 19 of the round's GitHub waits and 13 returns to verification came from them;
+    about 24 issue-hours from first refusal to merge (#1082 7.0 h, #1110 7.4 h, #1115 6.5 h
+    overnight). 22 pull requests were approved and none was asked for a change. The file binds
+    once the owner has applied it with `setup/apply-ruleset.sh`.
 
 ## Verified and taken on trust
 

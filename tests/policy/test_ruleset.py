@@ -27,11 +27,21 @@ REQUIRED_RULES = ("pull_request", "non_fast_forward", "deletion")
 # GitHub's "Require branches to be up to date before merging".
 STRICT = "strict_required_status_checks_policy"
 NOT_UP_TO_DATE = "the checks may have run on a branch that is not up to date"
+# GitHub's name for the default branch in a ruleset's conditions: the ruleset applies to it only.
+DEFAULT_BRANCH = "~DEFAULT_BRANCH"
+NOT_ONLY_DEFAULT_BRANCH = "the ruleset does not apply to the default branch alone"
+APPROVALS = "required_approving_review_count"
+APPROVALS_REQUIRED = "the pull-request rule may require an approving review"
 
 
 def violations(ruleset: dict[str, Any]) -> list[str]:
     """What the ruleset lacks to be the fourth control of the trust boundary; empty when it holds."""
     found = []
+    if ruleset.get("target") != "branch":
+        found.append("the target is not a branch")
+    ref_name = ruleset.get("conditions", {}).get("ref_name", {})
+    if ref_name.get("include") != [DEFAULT_BRANCH] or ref_name.get("exclude") != []:
+        found.append(NOT_ONLY_DEFAULT_BRANCH)
     if ruleset.get("enforcement") != "active":
         found.append("enforcement is not active")
     if ruleset.get("bypass_actors") != []:
@@ -39,6 +49,10 @@ def violations(ruleset: dict[str, Any]) -> list[str]:
     rules = ruleset.get("rules", [])
     types = {rule.get("type") for rule in rules}
     found.extend(f"the {name} rule is missing" for name in REQUIRED_RULES if name not in types)
+    # The factory merges without a person: an approval would wait for one (system design, 8.4, control 5).
+    pull_request_rules = [rule.get("parameters", {}) for rule in rules if rule.get("type") == "pull_request"]
+    if any(parameters.get(APPROVALS) != 0 for parameters in pull_request_rules):
+        found.append(APPROVALS_REQUIRED)
     status_rules = [rule.get("parameters", {}) for rule in rules if rule.get("type") == "required_status_checks"]
     checks = [check for parameters in status_rules for check in parameters.get("required_status_checks", [])]
     if REQUIRED_CHECK not in {check.get("context") for check in checks}:
@@ -57,9 +71,11 @@ def violations(ruleset: dict[str, Any]) -> list[str]:
 def compliant() -> dict[str, Any]:
     """A ruleset built here, not read from `setup/`, that holds every guarantee."""
     return {
+        "target": "branch",
         "enforcement": "active",
+        "conditions": {"ref_name": {"include": [DEFAULT_BRANCH], "exclude": []}},
         "rules": [
-            {"type": "pull_request", "parameters": {"required_approving_review_count": 0}},
+            {"type": "pull_request", "parameters": {APPROVALS: 0}},
             {
                 "type": "required_status_checks",
                 "parameters": {
@@ -132,3 +148,37 @@ def test_detects_a_missing_rule(missing: str):
     ruleset = compliant()
     ruleset["rules"] = [rule for rule in ruleset["rules"] if rule["type"] != missing]
     assert violations(ruleset) == [f"the {missing} rule is missing"]
+
+
+def test_detects_a_target_other_than_a_branch():
+    for target in ("tag", "push", None):
+        ruleset = compliant()
+        ruleset["target"] = target
+        assert violations(ruleset) == ["the target is not a branch"]
+
+
+def test_detects_a_ruleset_that_does_not_apply_to_the_default_branch_alone():
+    for include, exclude in (
+        (["refs/heads/main"], []),
+        ([DEFAULT_BRANCH, "refs/heads/other"], []),
+        (["~ALL"], []),
+        ([], []),
+        ([DEFAULT_BRANCH], ["refs/heads/main"]),
+        ([DEFAULT_BRANCH], None),
+    ):
+        ruleset = compliant()
+        ruleset["conditions"]["ref_name"] = {"include": include, "exclude": exclude}
+        assert violations(ruleset) == [NOT_ONLY_DEFAULT_BRANCH]
+    ruleset = compliant()
+    del ruleset["conditions"]
+    assert violations(ruleset) == [NOT_ONLY_DEFAULT_BRANCH]
+
+
+def test_detects_a_required_approving_review():
+    for count in (1, 2, None):
+        ruleset = compliant()
+        ruleset["rules"][0]["parameters"][APPROVALS] = count
+        assert violations(ruleset) == [APPROVALS_REQUIRED]
+    ruleset = compliant()
+    del ruleset["rules"][0]["parameters"][APPROVALS]
+    assert violations(ruleset) == [APPROVALS_REQUIRED]
