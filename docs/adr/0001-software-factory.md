@@ -460,6 +460,23 @@ are recorded here as proposed and are part of what the owner approves.
     about 24 issue-hours from first refusal to merge (#1082 7.0 h, #1110 7.4 h, #1115 6.5 h
     overnight). 22 pull requests were approved and none was asked for a change. The file binds
     once the owner has applied it with `setup/apply-ruleset.sh`.
+18. **A vendor login refresh during a call is not a crash (2026-12-16, #1279).** The host's
+    Claude login is refreshed about every 8 hours, and a call in flight at that moment can end
+    on "OAuth session expired and could not be refreshed". Nothing is wrong with the issue or
+    the host: the next attempt reads the new login. On 2026-12-09 two Fable builds (#998,
+    #1004) ended that way at 22:00 and 22:03, after 20 to 24 minutes and $12.31 between them;
+    each was charged to the infrastructure budget as a crash and tried again after the
+    30-second backoff, and both retries answered. With a median Fable build of 12.8 minutes, a
+    refresh regularly falls inside a call. The live adapter therefore treats the first Claude
+    attempt of a call that gave no usable answer, is neither a refusal (amendment 8) nor a stop
+    at its per-call budget, and says its OAuth session expired (in its JSON result or on its
+    stderr, whatever its exit status) as it treats a refused model with a fallback: charged to
+    neither the call ceiling nor the infrastructure budget, and made again at once, with no
+    backoff and not counted among the call's retries. What it cost still goes to the dollar
+    ceiling (decision 8), and the re-attempt is still refused when a ceiling is spent. The
+    allowance is one per call, so a login that is really broken still fails each call as
+    before and the issue's budgets still stop it; the supervisor's reachability probe stays one
+    attempt. `agents.jsonl` marks such an attempt `session_expired`.
 
 ## Verified and taken on trust
 

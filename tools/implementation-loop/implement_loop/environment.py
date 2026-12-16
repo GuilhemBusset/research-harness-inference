@@ -173,7 +173,9 @@ def _runner_agents(runner: Runner, run_dir: Path, timeout_s: int):
             names = sorted(s["name"] for s in servers if isinstance(s, dict) and s.get("name"))
             return [arg for name in names for arg in ("-c", f"mcp_servers.{name}.enabled=false")]
 
-    agents = RunnerAgents("claude", run_dir, None, retries=0)
+    # One attempt: no retry, and no second attempt after an expired login either (a probe asks
+    # again later).
+    agents = RunnerAgents("claude", run_dir, None, retries=0, session_retry=False)
     agents.roles[SMOKE_ROLE].timeout_s = timeout_s
     return agents, AgentFailure
 

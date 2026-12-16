@@ -193,7 +193,11 @@ Budgets, per issue and kept across runs:
   `claude_fallback_model`) and goes back to Fable 30 minutes later, and an escalated Codex call
   (below) runs on `gpt-6.2-astra` and goes back to `gpt-6.3-astra` 30 minutes later
   (`codex_fallback_model`). A refused plan and a refused ordinary build, both on Opus, have no
-  other model to go to: the issue waits as an outage.
+  other model to go to: the issue waits as an outage. Nor is a Claude attempt cut off by the
+  host's login refresh ("OAuth session expired", ADR 0001, amendment 18): the first one in a
+  call is made again at once, charged to no call and no failed attempt, only its dollars; a
+  second one in the same call keeps the ordinary charge: a call if the CLI exited 0, a failed
+  attempt if it crashed.
   `agents.jsonl` names the model of every attempt that asked for one, and marks the escalated
   ones.
 
