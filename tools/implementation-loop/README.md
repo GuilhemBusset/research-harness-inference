@@ -192,16 +192,15 @@ Two lists in `config.py`, run by the verifier inside the sandbox, whatever an is
 
 - `STANDING_CHECKS`: `python3 tools/hygiene/scan.py`, the public-repository scan of the tree.
   It runs on the builder's working tree before the engine commits a round, on an examiner's
-  probes before they are run or adopted, on every head that is verified (before the issue's own
-  commands), and on a revert before it is pushed. A finding goes
-  back to its author with the scanner's redacted output: a builder's round is not committed
-  (`build_not_committed`), a probe is not kept and the examiner is told why. A tree without the
-  scanner fails closed.
+  probes before they are run or adopted, and on every head that is verified (before the issue's
+  own commands). A finding goes back to its author with the scanner's redacted output: a
+  builder's round is not committed (`build_not_committed`), a probe is not kept and the examiner
+  is told why. A tree without the scanner fails closed.
 - `HISTORY_CHECKS`: `python3 tools/hygiene/scan.py --history <base>..<head>`, the same scan over
   every commit the branch adds to `main`: each file version, each commit message, each author
   and committer. A value that was committed and removed again passes the tree scan and is still
   published with the branch. It runs on every head that is verified and again immediately before
-  every push (an issue's, a revert's). A finding (exit status 1) is nothing a round can repair,
+  every push. A finding (exit status 1) is nothing a round can repair,
   so the builder is not asked to: the branch is abandoned unpushed, the issue ends `failed` with
   the cause `history`, and its next attempt (`retry`, or a new engine version) builds on a new
   branch from `main` (`history_refused`). A history check that could not run is a failed check
@@ -224,7 +223,7 @@ place and the rule, never the line around a value.
 | verify | engine | Runs the standing checks and the history checks, then every command and adopted probe from its own code (a command that several items name runs once, and its result counts for each): no skips, per-process pytest reports, protected paths changed only with a grant, open findings re-run. |
 | examine | examiner | In a disposable copy of the exact head: verdicts on review items, every finding at once (with memory of earlier rounds), probes, and a certificate. A probe only witnesses a finding and is never committed: the finding keeps it, and the verifier writes it into its copy of each head. A finding blocks only if the engine reproduces it and it quotes the item or names a safety invariant; others become a follow-up issue. From an issue's third examination since its latest plan (`Caps.examiner_bound`), only a safety invariant blocks, and a head whose items are all met is certified even without the examiner's certificate. A change that weakens a test is a finding, under the safety invariant about a weakened check when the test proves a gate or an invariant, and otherwise quoting the item: nothing locks a test, the examiner reviews it in the diff. The certified head is the one that lands, or the head the land step makes by merging `main` into it without a conflict, without being verified again: it was verified just before its examination. |
 | land | engine | One at a time across runs (a run that finds the queue held waits): the history checks once more on the exact head, then push without force, PR with `Refs #N`, evidence comment, the `required` check on the exact certified head, merge with that head SHA. A red check is never run again: it goes back to the builder with the failed job's log. Main moving means a clean merge of it, which carries the certificate and the evidence of the head it merged (`certificate_carried`) and goes on to the history checks and the push with no new verification, or a conflict for the builder, whose resolved head is examined. |
-| merged → delivered/done | engine | Takes the verifier's evidence of the head that landed, or of the head it merged when it carried a certificate (each record names the head it ran on; nothing runs again on `main`: CI ran every test on the pull request), ticks the checkboxes with evidence links, files the follow-up issue, and closes the issue, or keeps it open as delivered with its owner and deferred obligations. A failed deployment, or a ledger item without evidence, gets one fix-forward, then a revert PR. |
+| merged → delivered/done | engine | Takes the verifier's evidence of the head that landed, or of the head it merged when it carried a certificate (each record names the head it ran on; nothing runs again on `main`: CI ran every test on the pull request), ticks the checkboxes with evidence links, files the follow-up issue, and closes the issue, or keeps it open as delivered with its owner and deferred obligations: an item that needs `aws:deployed-environment` stays the owner's, and the engine reads no deployment status. A ledger item without evidence on the head that landed (a head the examiner did not review was merged) is delivered again in a new round, on a new branch from `main`, with no cap but the issue's call and dollar ceilings; `main` keeps the merged change. |
 
 Budgets: a persistent per-issue call ceiling (S 20, M 30, L 45; infra ×1.5), a per-issue dollar
 ceiling over what the vendors report (S $40, M $70, L $120; infra ×1.5; `config.USD_CEILINGS`), an
@@ -234,8 +233,7 @@ round. Each Claude call also carries `--max-budget-usd` from its role (`loop.tom
 build 25); a call that stops there is charged and not tried again. Codex reports tokens,
 not dollars, so its side is bounded by calls. The dollar figures are provisional until the first
 epic's cost is read from `agents.jsonl` (ADR 0001, decision 8); `status` shows what each issue
-cost. A `failed` issue (a ceiling spent, no progress, a failed deployment that could not be reverted,
-a refused history) is kept in the run's `events.jsonl` (event `failed`), not filed as a loop
+cost. A `failed` issue (a ceiling spent, no progress, a refused history) is kept in the run's `events.jsonl` (event `failed`), not filed as a loop
 fault, and revived once, with fresh ceilings, by the next engine version.
 `scripts/implement.sh supervise` keeps running the engine (at most 10 runs, and no deadline unless
 `--max-hours` gives one), waits out outages, runs one repair run per engine exception (never on the safety surface listed

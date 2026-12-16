@@ -13,13 +13,11 @@ import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 
-from helpers import SHIP, TempRepo, git, issue_body, present
-from test_deploying import L  # the `implement_loop` beside these tests (`loop_beside_these_tests`)
+from helpers import SHIP, L, TempRepo, git, issue_body, present
 
 EPIC, ISSUE = 1, 2
 BRANCH = f"feat/issue-{ISSUE}"
 WORKFLOW = ".github/workflows/ci.yml"
-DEPLOY = "deploy/beta"
 Phase = L.model.Phase
 OWNER_LANDING = L.model.WAIT_OWNER_LANDING
 MARKER = L.engine.OWNER_LANDING_MARKER.format("")[:-4]   # what every such comment starts with, whatever its head
@@ -41,7 +39,7 @@ class Loop:
     """A repository whose `main` has the workflow file of CI, one issue that writes `files`, the
     fakes, engine runs, and what the owner does."""
 
-    def __init__(self, files, contexts=()):
+    def __init__(self, files):
         self.repo = TempRepo()
         self.main_moves({WORKFLOW: "jobs: old\n"})
         self.fake = L.github.FakeGitHub(on_merge=self.repo.merge)
@@ -50,7 +48,6 @@ class Loop:
         self.fake.add_issue(ISSUE, "Issue 2", body, labels=("size:M",))
         self.fake.add_issue(EPIC, "Epic", "An epic.\n", subs=(ISSUE,))
         self.agents = MainMovesFirst({ISSUE: L.agents.Script(files=dict(files))})
-        self.deploy = L.config.Deploy(contexts=tuple(contexts), timeout_s=2)
         self.store = L.state.RunStore.for_root(self.repo.work, EPIC)
 
     def run(self):
@@ -60,7 +57,7 @@ class Loop:
             L.workspace.Workspace(self.repo.work, EPIC, SHIP, base_dir=self.repo.tmp / "loop"), self.agents,
             L.config.Config(repo="test/test", caps=L.config.Caps(ci_poll_s=0, queue_poll_s=0)),
             repo_root=self.repo.work, log=lambda m: None, sleep=lambda s: None,
-            policy={"lacks": [], "deploy": self.deploy})
+            policy={"lacks": []})
         return engine.run()
 
     # what the engine left
@@ -100,7 +97,7 @@ class Loop:
 
     def queue_free(self):
         root = L.state.runs_root(self.repo.work)
-        return not (root / "claims" / "merge-queue.claim").exists() and not list((root / L.engine.DEPLOY_HOLDS).glob("*"))
+        return not (root / "claims" / "merge-queue.claim").exists()
 
     # the world outside the engine
     def main_moves(self, files):
@@ -122,16 +119,14 @@ class Loop:
         command = present(re.search(r"```sh\n(git push [^\n]+)\n```", comment)).group(1)
         subprocess.run(shlex.split(command), cwd=self.repo.work, check=True, capture_output=True)
 
-    def owner_merges(self, pr, status=None):
+    def owner_merges(self, pr):
         """Squash the pull request's branch into the remote's main, as GitHub's button does for the
-        owner; the pipeline then posts `status` on the merge commit."""
+        owner."""
         branch = pr["head"]["ref"]
         head = self.remote()[branch]
         commit = self.repo.merge(branch, head)
         pr.update(state="closed", merged=True, merge_commit_sha=commit)
         pr["head"]["sha"] = head
-        if status:
-            self.fake.set_status(commit, DEPLOY, status)
         return commit
 
 
@@ -154,7 +149,7 @@ def test_a_workflow_change_is_handed_to_the_owner():
         assert run.waits()[:3] == (Phase.WAITING, OWNER_LANDING, Phase.LAND.value)
         record = present(st.owner_landing)
         assert (record["branch"], record["head"], record["paths"]) == (BRANCH, head, [WORKFLOW])
-        assert run.queue_free(), "the landing claim is released, and no deployment is awaited"
+        assert run.queue_free(), "the landing claim is released"
         assert not run.calls("create_pr") and not run.calls("merge_pr")
         assert run.no_fault()
         [comment] = run.handed_over()
@@ -175,7 +170,7 @@ def test_a_workflow_change_is_handed_to_the_owner():
 
 
 def test_the_engine_opens_but_never_merges():
-    with loop({WORKFLOW: "jobs: new"}, contexts=(DEPLOY,)) as run:
+    with loop({WORKFLOW: "jobs: new"}) as run:
         run.run()
         head = present(run.issue().certified_sha)
         run.owner_pushes(run.handed_over()[0])
@@ -199,7 +194,7 @@ def test_the_engine_opens_but_never_merges():
         assert len(run.pulls()) == 1 and len(run.calls("create_pr")) == 1 and not run.calls("merge_pr")
         assert run.waits()[1] == OWNER_LANDING
 
-        commit = run.owner_merges(pr, status="success")
+        run.owner_merges(pr)
         run.run()
 
         st = run.issue()
@@ -208,7 +203,6 @@ def test_the_engine_opens_but_never_merges():
         assert len(run.pulls()) == 1 and len(run.handed_over()) == 1
         assert {e["head_sha"] for e in st.evidence if e["kind"] == "command"} == {pr["head"]["sha"]}, \
             "the evidence is the verifier's, on the head the owner merged, as for any issue"
-        assert [e["head_sha"] for e in st.evidence if e["kind"] == "deployment"] == [commit], "and so did the verdict"
         assert run.fake.issues[ISSUE]["state"] == "closed" and "- [ ]" not in run.fake.issues[ISSUE]["body"]
         assert run.repo.main_file(WORKFLOW) == "jobs: new"
         assert run.queue_free() and run.no_fault()
@@ -328,53 +322,3 @@ def test_a_merge_of_a_main_that_changed_a_workflow_file_is_still_pushed():
         assert run.remote()[BRANCH] == st.certified_sha and len(run.calls("merge_pr")) == 1
         assert not run.handed_over() and not run.events("owner_landing")
         assert run.repo.main_file(WORKFLOW) == "jobs: newer"
-
-
-def test_a_revert_of_a_workflow_change_is_handed_to_the_owner():
-    with loop({WORKFLOW: "jobs: new"}, contexts=(DEPLOY,)) as run:
-        run.run()
-        run.owner_pushes(run.handed_over()[0])
-        run.run()
-        [pr] = run.pulls()
-        run.owner_merges(pr, status="failure")   # the deployment of the merged workflow change fails
-
-        run.run()   # the fix-forward changes nothing, so the revert is made and certified
-
-        st = run.issue()
-        revert = f"{BRANCH}-r2-revert"   # made in the fix-forward round, which landed nothing
-        assert len(run.events("fix_forward")) == 1 and len(run.events("deployment_failed")) == 2
-        record = present(st.owner_landing)
-        assert (record["branch"], record["revert"], record["of"]) == (revert, True, [pr["number"]])
-        assert record["paths"] == [WORKFLOW]
-        assert run.waits()[:3] == (Phase.WAITING, OWNER_LANDING, Phase.MERGED.value)
-        assert set(run.remote()) == {"main", BRANCH}, "the revert was not pushed"
-        assert not run.pulls(revert) and not run.calls("merge_pr") and not run.events("reverted")
-        assert run.queue_free() and run.no_fault()
-        _, comment = run.handed_over()
-        assert f"git push origin {record['head']}:refs/heads/{revert}" in comment and "you merge it" in comment
-        assert git("show", f"{record['head']}:{WORKFLOW}", cwd=run.repo.work) == "jobs: old"
-
-        run.run()   # resumed, and the owner has not pushed
-
-        assert run.waits()[1] == OWNER_LANDING and f"no branch `{revert}`" in run.waits()[3]
-        assert not run.pulls(revert) and len(run.handed_over()) == 2
-
-        run.owner_pushes(comment)
-        run.run()
-
-        [reverting] = run.pulls(revert)
-        assert reverting["state"] == "open" and f"#{pr['number']}" in reverting["body"]
-        assert run.waits()[:3] == (Phase.WAITING, OWNER_LANDING, Phase.MERGED.value) and not run.calls("merge_pr")
-
-        run.owner_merges(reverting)
-        assert run.repo.main_file(WORKFLOW) == "jobs: old"
-        run.run()   # the issue is delivered again, and its change is the owner's to land again
-
-        st = run.issue()
-        [reverted] = run.events("reverted")
-        assert (reverted["pr"], reverted["of"], reverted["by"]) == (reverting["number"], [pr["number"]], "owner")
-        record = present(st.owner_landing)
-        assert st.round == 3 and record["branch"] == st.branch == f"{BRANCH}-r3" and not record.get("revert")
-        assert run.waits()[:3] == (Phase.WAITING, OWNER_LANDING, Phase.LAND.value)
-        assert set(run.remote()) == {"main", BRANCH, revert}, "only what the owner pushed is on the remote"
-        assert not run.calls("merge_pr") and len(run.handed_over()) == 3 and run.no_fault()

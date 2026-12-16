@@ -143,6 +143,25 @@ class LegacyStateTests(unittest.TestCase):
         for gone in ("tests", "locked", "manifest", "dispositions", "reverted", "last_ran"):
             self.assertNotIn(gone, st.to_dict())
 
+    def test_state_an_engine_with_the_deployment_wait_saved_still_reads(self):
+        # As engine 1.2.26 saves every issue: with the deployment record and the counts of the revert.
+        st = IssueState.from_dict({"number": 26, "phase": "delivered", "round": 2, "pr": 40, "head_sha": "abc",
+                                   "obligations": [{"item": "D2", "kind": "capability"}], "deploy": {"sha": "def"},
+                                   "fix_forwards": 1, "reverts": 0, "restarts": 1})
+        self.assertEqual((st.phase, st.round, st.pr, st.head_sha, st.obligations),
+                         (Phase.DELIVERED, 2, 40, "abc", [{"item": "D2", "kind": "capability"}]))
+        for gone in ("deploy", "fix_forwards", "reverts", "restarts"):
+            self.assertNotIn(gone, st.to_dict())
+        # Waiting for a deployment verdict, or to resume that wait: merged, and on to the evidence step.
+        saved: list[dict] = [{"number": 27, "phase": "deploying", "deploy": {"sha": "def"}}]
+        saved += [{"number": 28, "phase": "waiting", "deploy": {"sha": "def"},
+                   "wait": {"kind": kind, "resume": "deploying", "detail": "no verdict", "since": 1.0}}
+                  for kind in ("deploy", "owner_approval", "github")]
+        for d in saved:
+            st = IssueState.from_dict(d)
+            self.assertEqual((st.phase, st.wait), (Phase.MERGED, None), d)
+            self.assertEqual(IssueState.from_dict(st.to_dict()).phase, Phase.MERGED)
+
 
 class MigrationTests(unittest.TestCase):
     """`Engine._migrate`: what an earlier engine left becomes the starting point of a plan."""

@@ -12,8 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from helpers import SHIP, TempRepo, issue_body
-from test_deploying import L  # the `implement_loop` beside these tests (`loop_beside_these_tests`)
+from helpers import SHIP, L, TempRepo, issue_body
 
 HERE = Path(__file__).resolve().parent
 EPIC, ISSUE = 1, 2
@@ -63,8 +62,8 @@ class CI(L.github.FakeGitHub):
 
 
 @contextmanager
-def landed(*owner, check=None):
-    """Issue #2 after one engine run. Its first deliverable is the agents'; then comes one owner
+def landed(*owner, check=None, runs=1):
+    """Issue #2 after `runs` engine runs. Its first deliverable is the agents'; then comes one owner
     item per (text, capability) of `owner`: D2, D3. The check run `container-tests` has the
     conclusion `check` on every head, or does not exist (None)."""
     repo = TempRepo()
@@ -77,14 +76,15 @@ def landed(*owner, check=None):
         gh.add_issue(ISSUE, "Issue 2", body, labels=("size:M",))
         gh.add_issue(EPIC, "Epic", "An epic.\n", subs=(ISSUE,))
         scripts = {ISSUE: L.agents.Script(files={"docs/a.txt": "alpha"}, owner_items=tuple(needs))}
-        store = L.state.RunStore.for_root(repo.work, EPIC)
-        engine = L.engine.Engine(
-            L.graph.build_plan(gh, EPIC, repo.work), store, gh,
-            L.workspace.Workspace(repo.work, EPIC, SHIP, base_dir=repo.loop_dir), Agents(scripts, needs),
-            L.config.Config(repo="test/test", caps=L.config.Caps(ci_poll_s=0, queue_poll_s=0)),
-            repo_root=repo.work, log=lambda m: None, sleep=lambda s: None,
-            policy={"lacks": [RUNTIME, DEPLOYED], "ci_jobs": {RUNTIME: JOB}})
-        summary = engine.run()
+        for _ in range(runs):
+            store = L.state.RunStore.for_root(repo.work, EPIC)
+            engine = L.engine.Engine(
+                L.graph.build_plan(gh, EPIC, repo.work), store, gh,
+                L.workspace.Workspace(repo.work, EPIC, SHIP, base_dir=repo.loop_dir), Agents(scripts, needs),
+                L.config.Config(repo="test/test", caps=L.config.Caps(ci_poll_s=0, queue_poll_s=0)),
+                repo_root=repo.work, log=lambda m: None, sleep=lambda s: None,
+                policy={"lacks": [RUNTIME, DEPLOYED], "ci_jobs": {RUNTIME: JOB}})
+            summary = engine.run()
         pr = next(iter(gh.prs.values()))
         yield SimpleNamespace(gh=gh, st=store.issue(ISSUE), summary=summary, pr=pr, body=gh.issues[ISSUE]["body"],
                               comments=lambda n: "\n".join(c["body"] for c in gh.comments.get(n, [])))
@@ -164,6 +164,15 @@ def test_other_obligations_are_untouched(check):
     text = "`tests/container/test_grafana.py::test_sign_in` passes against the beta stage (needs aws:deployed-environment)."
     with landed((text, DEPLOYED), check=check) as run:
         assert run.gh.job_reads == [], "no job provides this capability"
+        assert run.st.obligations == [obligation("D2", DEPLOYED)]
+        assert_still_the_owners(run, "D2", text, DEPLOYED)
+
+
+def test_an_item_a_smoke_test_proves_on_the_deployed_environment_stays_the_owners():
+    text = ("`tests/smoke/deployed/test_sign_in.py::test_a_student_signs_in` passes on the deployed endpoint "
+            "(needs aws:deployed-environment).")
+    with landed((text, DEPLOYED), check="success", runs=2) as run:
+        assert run.summary["phases"] == {"delivered": 1}, "the second run finds it delivered and leaves it so"
         assert run.st.obligations == [obligation("D2", DEPLOYED)]
         assert_still_the_owners(run, "D2", text, DEPLOYED)
 

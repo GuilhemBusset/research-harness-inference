@@ -58,7 +58,7 @@ class InvariantNames(EngineCase):
                 text = text.replace(f'"{name}"', f'"renamed: {name[::-1]}"')
             (engine / "loop.toml").write_text(text)
             self.assertFalse(set(load_policy(engine / "loop.toml")["invariants"]) & set(load_policy(LOOP_TOML)["invariants"]))
-            tests = ["test_review_fixes.FindingNew1OwnerFindings", "test_review_fixes.Finding02RevertFindings",
+            tests = ["test_review_fixes.FindingNew1OwnerFindings",
                      "test_examiner_bound", "test_live.LiveAdapterTests", "test_codex_escalation"]
             run = subprocess.run([sys.executable, "-m", "unittest", *tests], cwd=engine / "tests",
                                  capture_output=True, text=True, check=False)

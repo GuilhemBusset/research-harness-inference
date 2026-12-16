@@ -3,6 +3,8 @@ happens in that remote, so the engine's git, ship and verify code runs for real.
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import json
 import shutil
 import subprocess
@@ -10,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -139,3 +142,29 @@ def issue_body(branch: str, deliverables: list[str], acceptance: list[str]) -> s
 
 class Case(unittest.TestCase):
     pass
+
+
+def loop_beside_these_tests() -> SimpleNamespace:
+    """The modules of the `implement_loop` beside these tests, which is the one they judge. The
+    verifier's pytest plugin belongs to the engine that runs the loop, and loading it imports that
+    engine's `implement_loop`. It drops the package again only in the pytest that records, not in
+    an xdist worker, so the tests of `scripts/check.sh engine-tests` would find there the running
+    engine, not the change being built. There, the package beside these tests is loaded whole under
+    another name, with the two defaults set above."""
+    mine = HERE.parent / "implement_loop"
+    name = beside = "implement_loop"
+    if Path(present(config.__file__)).resolve().parent != mine:
+        name = "implement_loop_beside_these_tests"
+        spec = present(importlib.util.spec_from_file_location(name, mine / "__init__.py",
+                                                              submodule_search_locations=[str(mine)]))
+        sys.modules[name] = importlib.util.module_from_spec(spec)
+        present(spec.loader).exec_module(sys.modules[name])
+    modules = SimpleNamespace(**{m: importlib.import_module(f"{name}.{m}") for m in (
+        "agents", "config", "engine", "github", "graph", "model", "report", "sandbox", "state", "workspace")})
+    if name != beside:
+        modules.sandbox.use(modules.sandbox.PassThrough())
+        modules.config.STANDING_CHECKS = modules.config.HISTORY_CHECKS = ()
+    return modules
+
+
+L = loop_beside_these_tests()

@@ -15,7 +15,6 @@ class Phase(str, Enum):
     EXAMINE = "examine"          # the other vendor examines, probes and certifies the exact head
     LAND = "land"                # push, PR, required check on the exact head, merge
     MERGED = "merged"            # merged; post-merge verification pending
-    DEPLOYING = "deploying"      # merged; the pipeline's verdict on the merge commit is awaited (`loop.toml [deploy]`)
     DELIVERED = "delivered"      # merged; every agent item proven; typed obligations remain
     DONE = "done"                # every ledger item has evidence; issue closed
     WAITING = "waiting"          # not terminal: resumes by itself once its condition clears
@@ -27,6 +26,10 @@ class Phase(str, Enum):
 LEGACY_PHASES = {"accepted": "delivered", "needs_human": "parked", "design": "plan", "designed": "planned",
                  "checks": "build", "implement": "build", "review": "examine"}
 LEGACY_PARKED = "parked"
+# Phases an earlier engine (1.2.26 and before) could save and this one no longer has, read with the
+# phase that replaces them: an issue that waited for its deployment, or that waits to resume that
+# wait, is read as merged, with no wait, and goes on to its evidence step.
+RETIRED_PHASES = {"deploying": "merged"}
 TERMINAL = frozenset({Phase.DONE, Phase.DELIVERED, Phase.FAILED})
 SATISFIES_DEPENDENTS = frozenset({Phase.DELIVERED, Phase.DONE})
 WRITING_PHASES = frozenset({Phase.BUILD, Phase.VERIFY, Phase.EXAMINE, Phase.LAND})
@@ -42,9 +45,6 @@ WAIT_GITHUB = "github"               # GitHub kept failing after retries
 WAIT_ENVIRONMENT = "environment"     # the host cannot run the checks; the doctor's recipes may fix it
 WAIT_ENGINE = "engine"               # an engine fault was filed; resumes on a new engine version
 WAIT_RUN_CEILING = "run_ceiling"     # the run's call ceiling stopped new calls
-WAIT_DEPLOY = "deploy"               # the deployment gave no verdict in time; the landing claim stays held
-WAIT_OWNER_APPROVAL = "owner_approval"   # the deployment waits for the owner's approval in the pipeline; no
-#                                      timeout of its own, and the landing claim is released meanwhile
 WAIT_OWNER_LANDING = "owner_landing"     # a certified change to a workflow file: the engine never pushes one, so the
 #                                      owner pushes the branch and merges the pull request the engine then opens; no
 #                                      landing claim is held meanwhile
@@ -185,15 +185,12 @@ class IssueState:
     examined_sha: str | None = None      # the last head the examiner saw
     certified_sha: str | None = None     # the head the examiner certified: the only one that may land
     pr: int | None = None
-    # The commit on `main` whose deployment verdict decides this round, once merged with contexts
-    # configured: {sha}, then {sha, states: {context: "success"}} when every context reported success.
-    deploy: dict | None = None
     # A change the owner lands, because its commits change a file under `.github/workflows/` (ADR 0001,
     # amendment 2): {branch, head} is what the examiner certified and the owner pushes as it is; with
-    # them {paths, announced, published, pr}, and for a revert of such a change {revert, of, feedback}.
+    # them {paths, announced, published, pr}.
     owner_landing: dict | None = None
     body_hash: str | None = None
-    round: int = 1                       # work rounds: a new one after a post-merge edit or a fix-forward
+    round: int = 1                       # work rounds: a new one after a post-merge edit or a merge without evidence
     # The plan (ADR 0012): per-item readings and proof kinds, decisions.
     plan: dict | None = None
     commands: list[dict] = field(default_factory=list)       # CheckSpec per item (builder's, then probes)
@@ -216,9 +213,6 @@ class IssueState:
     unproductive: int = 0                # consecutive rounds that changed nothing
     replans: int = 0
     signature: str = ""                  # what failed last round, for the progress rule
-    fix_forwards: int = 0
-    reverts: int = 0
-    restarts: int = 0                    # rounds abandoned unmerged (a refused history) since the last accepted one
     merge_refusals: int = 0
     followup: int | None = None          # the follow-up issue filed for non-blocking findings
     extra_deps: list[int] = field(default_factory=list)      # prerequisites found mid-run, kept across runs
@@ -252,6 +246,12 @@ class IssueState:
         if d.get("design") and not d.get("plan"):
             legacy["design"] = d["design"]
             legacy["locked"] = d.get("locked") or {}
+        wait = d.get("wait")
+        resume = wait.get("resume") if isinstance(wait, dict) else None
+        if phase in RETIRED_PHASES:
+            phase, d["wait"] = RETIRED_PHASES[phase], None
+        elif resume in RETIRED_PHASES:
+            phase, d["wait"] = RETIRED_PHASES[resume], None
         d["phase"] = Phase(LEGACY_PHASES.get(phase, phase))
         known = {f for f in cls.__dataclass_fields__}
         st = cls(**{k: v for k, v in d.items() if k in known})

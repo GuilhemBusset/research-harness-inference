@@ -583,6 +583,45 @@ class CrossVendorRegressions(RecoveryCase):
         self.assertTrue(self.events("new_round", 2), "the unreviewed item is delivered again")
         self.assertEqual(self.phase(2), Phase.DONE)
 
+    def test_each_unreviewed_merge_is_delivered_again_with_no_cap_but_the_budgets(self):
+        self.review_issue()
+        original = Engine._step_land
+
+        def someone_else_merges(engine, n):
+            # in rounds 1 and 2, the owner changes the review item's file after the certificate and merges
+            st = engine.store.issue(n)
+            if st.round > 2:
+                return original(engine, n)
+            wt = Path(st.worktree)
+            engine.ws.push(wt)
+            (wt / "docs" / "a.txt").write_text(f"alpha, edited after review in round {st.round}\n")
+            git("commit", "-qam", "owner edit", cwd=wt)
+            git("push", "-q", "origin", "HEAD", cwd=wt)
+            pr = engine.gh.create_pr(st.branch, "main", "t", "b")
+            engine.gh.merge_pr(pr["number"], git("rev-parse", "HEAD", cwd=wt))
+            return original(engine, n)
+
+        charge = Engine.after
+
+        def paying(engine, issue, role, vendor, outcome):   # every answered call costs a quarter, as a vendor reports it
+            charge(engine, issue, role, vendor, outcome)
+            if outcome == "answered":
+                engine.spent(issue, role, vendor, 0.25)
+        with mock.patch.object(Engine, "_step_land", someone_else_merges), mock.patch.object(Engine, "after", paying):
+            self.run_engine()
+        self.assertEqual([e["unreviewed"] for e in self.events("merged_externally", 2)], [["docs/a.txt"]] * 2)
+        rounds = self.events("new_round", 2)
+        self.assertEqual(len(rounds), 2)
+        self.assertTrue(all("A1" in e["reason"] and not e["owner_edit"] for e in rounds), rounds)
+        self.assertEqual(self.phase(2), Phase.DONE)
+        answered = [e for e in self.events("agent_attempt", 2) if e["outcome"] == "answered"]
+        budget = self.store.budget(2)
+        self.assertEqual(budget["calls"], len(answered), "every answered call of the three rounds is still charged")
+        self.assertEqual(budget["usd"], 0.25 * len(answered), "and so is every dollar")
+        self.assertEqual([e["calls"] for e in answered], list(range(1, len(answered) + 1)), "never reset in between")
+        self.assertEqual(sorted(p["head"]["ref"] for p in self.gh.prs.values()),
+                         ["feat/issue-2", "feat/issue-2-r2", "feat/issue-2-r3"], "only the issue's own rounds")
+
     def test_an_edit_inside_a_merge_commit_also_invalidates_examiner_verdicts(self):
         self.review_issue()
         original = Engine._step_land

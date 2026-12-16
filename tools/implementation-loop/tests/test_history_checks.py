@@ -26,12 +26,11 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from helpers import HISTORY_CHECKS, REPO_ROOT, SHIP, STANDING_CHECKS, git, issue_body, present
+from helpers import HISTORY_CHECKS, REPO_ROOT, SHIP, STANDING_CHECKS, L, git, issue_body, present
 from implement_loop import cli, config, sandbox
 from implement_loop.agents import FakeAgents
 from implement_loop.engine import Engine, history_findings, history_places
-from implement_loop.model import IssueState, Phase
-from test_deploying import L  # the `implement_loop` beside these tests (`loop_beside_these_tests`)
+from implement_loop.model import Phase
 from test_engine import EPIC, EngineCase
 from test_standing_checks import ACCOUNT, LeakAgents, add_scanner
 
@@ -168,7 +167,7 @@ class EngineHistoryTests(HistoryCase):
         self.assertEqual(refused["branch"], "feat/issue-2")
         self.assertTrue(any(f.startswith("docs/a.txt@") and f.endswith(":2: account-id") for f in refused["findings"]),
                         refused["findings"])
-        self.assertEqual((st.branch, st.round, st.restarts, st.worktree, st.pr), ("feat/issue-2-r2", 2, 1, None, None))
+        self.assertEqual((st.branch, st.round, st.worktree, st.pr), ("feat/issue-2-r2", 2, None, None))
         self.assertTrue(st.plan, "the plan is kept")
         self.assertEqual((st.probes, st.verified_sha, st.certified_sha), ([], None, None))
         detail = (st.fail or {}).get("detail", "")
@@ -237,7 +236,6 @@ class EngineHistoryTests(HistoryCase):
         self.assertEqual(self.repo.main_file("docs/a.txt"), "alpha")
         self.assertNotIn(ACCOUNT, self.published(), "main and the branch that landed never held the value")
         self.assertNotIn("feat/issue-2\n", self.remote_branches() + "\n", "the abandoned branch was never pushed")
-        self.assertEqual(st.restarts, 0, "an accepted round ends the count")
 
     def test_a_history_check_that_cannot_run_is_a_failed_check_like_any_other(self):
         broken = (("hygiene-history", "python3 tools/hygiene/scan.py --history {range} --no-such-flag"),)
@@ -286,80 +284,6 @@ class EngineHistoryTests(HistoryCase):
         self.assertGreaterEqual(len(self.events("push_withheld", 2)), 2)
         self.assertEqual(self.gh.prs, {})
         self.assertNotIn("feat/issue-2", self.remote_branches(), "an unscanned history is never pushed")
-
-
-class RevertHistoryTests(HistoryCase):
-    def breaking_pair(self) -> None:
-        self.add_work(2, "docs/a.txt", "alpha")
-        self.add_work(3, "docs/a.txt", "broken", blocked_by=(2,))   # its deployment fails
-        self.epic(2, 3)
-        self.failing_deployments(3)
-
-    def test_the_commits_of_a_revert_are_scanned_before_it_is_pushed(self):
-        self.breaking_pair()
-        scans = self.scans()
-        self.run_engine()
-        reverted = self.events("reverted", 3)[0]
-        head = self.gh.prs[reverted["pr"]]["head"]["sha"]
-        on_revert = [s for s in scans if s[0] == "revert" and s[2] == head]
-        self.assertEqual([(findings, problems) for _, _, _, findings, problems in on_revert], [([], [])])
-        git("fetch", "-q", "origin", cwd=self.repo.merger)
-        self.assertEqual(git("rev-list", "--count", f"{on_revert[0][1]}..{head}", cwd=self.repo.merger), "1",
-                         "from main as it was: the revert commit itself")
-        self.assertEqual(self.repo.main_file("docs/a.txt"), "alpha")
-
-    def test_a_revert_whose_commits_fail_the_scan_is_not_pushed(self):
-        self.breaking_pair()
-        real = Engine._history_scan
-
-        def failing_on_the_revert(engine, n, wt, base, head, where):
-            if where == "revert":
-                return ["<commit>@ff7ab7681631:1: email: Author: A <[redacted email]>\n"], []
-            return real(engine, n, wt, base, head, where)
-        with mock.patch.object(Engine, "_history_scan", failing_on_the_revert):
-            self.run_engine()
-        st = self.store.issue(3)
-        self.assertEqual((st.phase, (st.fail or {}).get("cause")), (Phase.FAILED, "main_broken"))
-        self.assertIn("the revert's commits fail the history checks", (st.fail or {}).get("detail", ""))
-        self.assertIn("<commit>@ff7ab7681631:1: email", (st.fail or {}).get("detail", ""))
-        self.assertNotIn("[redacted", (st.fail or {}).get("detail", ""))
-        self.assertNotIn("-revert", self.remote_branches())
-        self.assertFalse(self.events("reverted", 3))
-
-    def test_a_revert_looks_past_a_round_that_was_abandoned_unmerged(self):
-        # #3 merges and its deployment fails; its fix-forward round is abandoned for its history; the
-        # retry's round repairs nothing either. The revert must still find the pull request that broke
-        # main, two rounds back, although only one fix-forward was counted.
-        self.breaking_pair()
-        real = Engine._step_verify
-        abandoned = []
-
-        def verify(engine, n):
-            st = engine.store.issue(n)
-            if n == 3 and st.round == 2 and not abandoned:
-                abandoned.append(st.branch)
-                return engine._history_refused(n, engine.ws.head(Path(present(st.worktree))), [FINDING])
-            return real(engine, n)
-        with mock.patch.object(Engine, "_step_verify", verify):
-            self.run_engine()
-            st = self.store.issue(3)
-            self.assertEqual((st.phase, (st.fail or {}).get("cause")), (Phase.FAILED, "history"))
-            self.assertEqual((abandoned, st.branch, st.fix_forwards, st.restarts), (["feat/issue-3-r2"], "feat/issue-3-r3", 1, 1))
-            self.assertFalse(self.events("reverted", 3))
-            self.retry()
-            self.run_engine()
-        reverted = self.events("reverted", 3)[0]
-        broke = present(self.gh.find_pr("feat/issue-3"))
-        self.assertEqual(reverted["of"], [broke["number"]], "the round-one merge, past the abandoned round two")
-        self.assertEqual(self.repo.main_file("docs/a.txt"), "alpha", "main works again")
-
-    def test_an_owners_edit_forgets_the_abandoned_rounds(self):
-        self.breaking_pair()
-        engine = Engine.__new__(Engine)
-        engine.store = mock.Mock()
-        st = IssueState(number=3, fix_forwards=1, reverts=1, restarts=2)
-        engine._owner_edit(st)
-        self.assertEqual((st.fix_forwards, st.reverts, st.restarts), (0, 0, 0))
 
 
 # ---------------------------------------------------------------- the owner's list (issue #16)
@@ -499,7 +423,7 @@ class OwnersListCase(HistoryCase):
         """Everything the engine sent to GitHub, gave an agent, logged or wrote into the run's records."""
         gh = self.gh
         files = [p.read_text(errors="replace") for p in sorted(self.store.dir.rglob("*")) if p.is_file()]
-        return "\n".join([json.dumps([gh.issues, gh.comments, gh.prs, gh.statuses, gh.calls], default=repr),
+        return "\n".join([json.dumps([gh.issues, gh.comments, gh.prs, gh.calls], default=repr),
                           *getattr(self.agents, "given", []), *self.logged, *files])
 
     def hooks(self) -> list[Path]:
@@ -655,23 +579,6 @@ class OwnersListTests(OwnersListCase):
         self.assertNotEqual(head, first)
         self.assertEqual(self.hooks(), [], "the guard of a push does not outlive it")
 
-
-class OwnersListRevertTests(OwnersListCase):
-    def test_a_revert_with_a_value_of_the_owners_list_is_not_pushed(self):
-        # The words git puts into a revert commit's message are on the list: no earlier push holds them.
-        self.values.write_text("This reverts commit\n")
-        self.issue(2, "alpha")
-        self.issue(3, "broken", blocked_by=(2,))   # its deployment fails
-        self.epic(2, 3)
-        self.failing_deployments(3)
-        self.run_engine()
-        st = self.store.issue(3)
-        self.assertEqual(self.ended(3), ("failed", "main_broken"))
-        detail = (st.fail or {}).get("detail", "")
-        self.assertIn("the revert fails the scan with the owner's local values, so it is not pushed: <commit>: local-value", detail)
-        self.assertNotIn("[redacted", detail)
-        self.assertNotIn("-revert", self.remote_branches())
-        self.assertFalse(self.events("reverted", 3))
 
 
 if __name__ == "__main__":

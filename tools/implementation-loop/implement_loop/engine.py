@@ -1,9 +1,7 @@
 """The per-issue state machine and the scheduling loop (ADR 0012).
 
 Each issue moves through: pending -> plan -> planned -> build -> verify -> examine -> land ->
-merged -> delivered | done, with `deploying` between the merge and the evidence step while the
-pipeline's verdict on the merge commit is awaited (`loop.toml [deploy]`). Two vendors hold two
-keys: the **builder** (the operator's vendor)
+merged -> delivered | done. Two vendors hold two keys: the **builder** (the operator's vendor)
 plans, writes the code, its tests and the commands that prove each item; the **examiner** (the
 other vendor) triages the plan, examines and probes the exact head, approves or refuses the
 builder's typed requests, and certifies the head that may land. The engine owns git, the
@@ -12,9 +10,8 @@ trusted verifier, the gates and every merge, and derives its bookkeeping from wh
 A run never waits for a person and never parks:
 - a failed verification or a blocking finding is one more build round; two rounds that change
   nothing bring a replan on the branch, two more end the issue `failed`;
-- a merge queue another run holds, an outage, a CI check or a deployment with no verdict, a
-  deployment that waits for the owner's approval, a certified change to a workflow file that waits
-  for the owner to push and merge it, or an environment the doctor can repair is a **wait** that
+- a merge queue another run holds, an outage, a CI check with no verdict, a certified change to
+  a workflow file that waits for the owner to push and merge it, or an environment the doctor can repair is a **wait** that
   resumes by itself (in this run, or under the supervisor);
 - every answered agent call is charged to the issue's ceiling, every timeout or crash to its
   infrastructure budget, and every dollar a vendor reports to its dollar ceiling; spending any of
@@ -24,9 +21,7 @@ A run never waits for a person and never parks:
 
 Steps run on a thread pool, so one issue can be examined while another builds and a third
 plans. Landing is serialized through a repo-wide merge-queue claim, issues through per-issue
-claims, so two runs never land at once or work the same issue. The claim is kept from a merge
-until its deployment verdict, so one merge maps to one deployment and one verdict; where the
-verdict outlasts the run, a record of the awaited commit keeps every run from landing.
+claims, so two runs never land at once or work the same issue.
 """
 
 from __future__ import annotations
@@ -45,9 +40,8 @@ import traceback
 from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, replace
 from pathlib import Path
-from typing import cast
 
 from . import VERSION, gate, graph, issue_parser, report, sandbox, scheduler, verify
 from .agents import AgentFailure, Agents, AgentStopped, CeilingReached, IssueRequest
@@ -85,7 +79,7 @@ from .model import (
     IssueState,
     Phase,
 )
-from .state import FaultOutbox, RepoClaims, RunLock, RunStore, runs_root
+from .state import FaultOutbox, RepoClaims, RunStore, runs_root
 from .workspace import AgentCall, GitError, MergeConflict, UpdateResult, Workspace
 
 try:   # BranchHeld arrives with the workspace that adds a deleted worktree again
@@ -105,23 +99,6 @@ try:   # RedactionUnavailable arrives with the redacting GitHub client
 except ImportError:   # pragma: no cover - older github.py, whose client never raises it
     class RedactionUnavailable(GitHubError):
         pass
-
-try:   # the deployment verdict arrives with `[deploy]` in config.py, and with the phase and its two waits in model.py
-    from .config import Deploy
-    from .model import WAIT_DEPLOY, WAIT_OWNER_APPROVAL
-    DEPLOYING = Phase.DEPLOYING
-except (ImportError, AttributeError):   # pragma: no cover - older config.py and model.py: no context is configured,
-    # so nothing waits, and no issue is ever in the phase, which then equals none
-    WAIT_DEPLOY, WAIT_OWNER_APPROVAL, DEPLOYING = "deploy", "owner_approval", cast(Phase, None)
-
-    @dataclass(frozen=True)
-    class Deploy:
-        contexts: tuple[str, ...] = ()
-        timeout_s: int = 3600
-        approval_description: str = ""
-        verified_description: str = ""
-        unverified_tests: tuple[str, ...] | None = None
-        discharge_contexts: tuple[str, ...] = ()
 
 try:   # the wait for the owner's push and merge arrives with its kind, and with its record, in model.py
     from .model import WAIT_OWNER_LANDING
@@ -155,32 +132,20 @@ ENGINE_BUG_LABEL = ("loop:engine-bug", "5319E7", "implement loop: a fault in the
 PHASE_LABEL = {
     Phase.PLAN: "loop:plan", Phase.PLANNED: "loop:plan",
     Phase.BUILD: "loop:building", Phase.VERIFY: "loop:building", Phase.EXAMINE: "loop:examine",
-    Phase.LAND: "loop:landing", Phase.MERGED: "loop:merged", DEPLOYING: "loop:merged",
+    Phase.LAND: "loop:landing", Phase.MERGED: "loop:merged",
     Phase.DELIVERED: "loop:delivered", Phase.WAITING: "loop:waiting", Phase.FAILED: "loop:failed",
 }
 MERGE_QUEUE = "merge-queue"
 STANDBY_PLANS = 1   # plans prepared beyond what the free writer slots can take (`Engine._admit_plans`)
 REVIVED_FEEDBACK = 8   # the most entries of a failed round's feedback a revival keeps after its note (#85)
-# Deployment verdicts still awaited, one file per issue, under the runs' root. The merge-queue claim
-# belongs to a process: the run frees it when it ends, and a claim whose process died is taken
-# over. A verdict can outlast the run that merged (`WAIT_DEPLOY`), so what keeps the landing claim
-# held until then is this record, which no process owns: while one exists, no run lands.
-DEPLOY_HOLDS = "deploying"
-DEPLOY_FAILED = ("failure", "error")   # the final states of a commit status, with "success"
-# The words of the phase and of its two waits, where `report.py` looks them up for the progress
-# comment and the run summary. They are added from here because issue #12 names this file and
-# `model.py` for the phase, and not `report.py`.
-report.PHASE_TEXT.setdefault(DEPLOYING, "merged, waiting for the deployment verdict")
-report.WAIT_HINT.setdefault(WAIT_DEPLOY, ("The deployment gave no verdict yet; the supervisor reads it again, and "
-                                          "nothing else lands before it."))
-report.WAIT_HINT.setdefault(WAIT_OWNER_APPROVAL, ("The deployment waits for the owner's approval in the pipeline; the "
-                                                  "supervisor reads its status again."))
+# The words of the owner's landing wait, where `report.py` looks them up for the progress comment
+# and the run summary.
 report.WAIT_HINT.setdefault(WAIT_OWNER_LANDING, ("The loop never pushes a change to a workflow file: the owner pushes "
                                                  "the certified head and merges the pull request the loop then opens; "
                                                  "the supervisor looks again."))
 # The folder whose files the engine never pushes a change to, whatever identity it runs as (ADR 0001,
 # amendment 2): the factory cannot change its own gates. A branch whose commits change one is landed
-# by the owner (`Engine._owner_lands`), and so is a revert of such a change (`Engine._revert`).
+# by the owner (`Engine._owner_lands`).
 WORKFLOWS = ".github/workflows/"
 # The comment that hands a certified head to the owner: one per head, found again by its marker.
 OWNER_LANDING_MARKER = "<!-- implement-loop:owner-landing:{} -->"
@@ -195,23 +160,6 @@ CONFLICT_MARKER = re.compile(r"^(<{7}|>{7})( |$)", re.MULTILINE)
 # leading `./`. The folder alone names no test, and neither does the same folder under another one.
 CONTAINER_TEST = re.compile(r"(?<![\w./-])(?:\./)?tests/container/(?:[\w.-]+/)*[\w.-]+\.py\b")
 CHECK_RUN_EVIDENCE = "check_run"   # the kind of the evidence record of an item a CI job's check run proved
-# What a verified deployment discharges (ADR 0001, decision 6, Consequences): an item that needs this
-# capability and names a smoke test, which the pipeline's verification runs against the deployed
-# endpoint. A smoke test, as a ledger item names it: a test file (`test_*.py`) under the repository's
-# `tests/smoke/`, written from the repository's root, with or without a leading `./`. The folder
-# alone names no test, and neither does the same folder under another one, nor a path that leaves it.
-DEPLOYED_ENVIRONMENT = "aws:deployed-environment"
-SMOKE_TEST = re.compile(r"(?<![\w./-])(?:\./)?(tests/smoke/(?:(?!\.\.?/)[\w.-]+/)*test_[\w.-]*\.py)\b")
-# The context of a stage's verification, as the pipeline's reporter posts it: `verify/<stage>`.
-VERIFY_CONTEXT = re.compile(r"verify/[^/\s]+")
-COMMIT_STATUS_EVIDENCE = "commit_status"   # the kind of the evidence record of an item a verified deployment proved
-DISCHARGE_WRITES = 3   # the writes of an evidence comment a discharge makes while other roots' runs write it too
-# The key of a discharge's proof saved before it is written to GitHub, until it is recorded: "writing"
-# while its run writes it, "failed" once that run gave up on a write GitHub did not answer.
-PUBLISHING = "publishing"
-# The key of the invocation that saved such a proof: what its run lock held when it saved it. Another
-# root's run takes a proof that is "writing" for one being written only while that same lock is held.
-WRITER = "writer"
 # A pull request's address, as GitHub gives it: the repository's page, then `pull/<number>`. A
 # check run's own page is `runs/<id>` under the same repository page.
 PULL_ADDRESS = re.compile(r"(https://[^\s?#]+)/pull/\d+$")
@@ -263,9 +211,7 @@ class Engine:
         self._meter_lock = threading.Lock()
         self._push_lock = threading.Lock()     # one push at a time in this run; across runs, `_hooks_held`
         self._polling: dict[int, float] = {}
-        self.deploy: Deploy = policy.get("deploy") or Deploy()
-        self._holds_dir = runs_root(repo_root) / DEPLOY_HOLDS
-        self._landers: set[int] = set()   # issues whose land or deploying step runs: one at a time
+        self._landers: set[int] = set()   # issues whose land step runs: one at a time
         self.invoked_at = invoked_at if invoked_at is not None else time.time()
         self.run_calls = 0
         self._charged: set[int] = set()   # issues whose last failed attempt the meter already charged
@@ -289,7 +235,6 @@ class Engine:
                     self._mark_blocked()
             finally:
                 self._release_claims()
-            self._discharge_delivered()
             self._reconcile_delivered()
             for n in list(self._unpublished):   # a phase that changed outside a step
                 self._withhold(n)
@@ -400,7 +345,7 @@ class Engine:
         adopted = self.store.state.get("adopted", {})
         for n in self.plan.work:
             mine = self.store.issue(n)
-            if str(n) in adopted or mine.phase in (Phase.MERGED, DEPLOYING, Phase.DELIVERED, Phase.DONE):
+            if str(n) in adopted or mine.phase in (Phase.MERGED, Phase.DELIVERED, Phase.DONE):
                 continue
             found = self._delivered_elsewhere(n)
             if found is None:
@@ -447,7 +392,7 @@ class Engine:
                 self._recover_worktree(n, Path(st.worktree))
             restored = self._restore_ended(st)
             if st.body_hash and st.body_hash != spec.body_hash:
-                if st.phase in (Phase.MERGED, DEPLOYING, Phase.DELIVERED, Phase.DONE):
+                if st.phase in (Phase.MERGED, Phase.DELIVERED, Phase.DONE):
                     self._new_round(st, ["the issue was edited after its work was merged; deliver the edited version"],
                                     owner_edit=True)
                 else:
@@ -469,7 +414,6 @@ class Engine:
             self.store.put(st)
             if restored and st.phase in (Phase.DELIVERED, Phase.FAILED):
                 self._sync(n)   # its labels and its comment said `waiting`; `_withhold` if they still must
-        self._drop_stale_holds()
 
     def _restore_ended(self, st: IssueState) -> bool:
         """An issue that had ended (`delivered`, `failed`) and waits only because the hygiene scanner
@@ -541,8 +485,7 @@ class Engine:
         w = st.wait or {}
         kind = w.get("kind")
         resume = (kind in (WAIT_MERGE_QUEUE, WAIT_CLAIM, WAIT_CI, WAIT_GITHUB, WAIT_OUTAGE, WAIT_RUN_CEILING, "prerequisite",
-                           WAIT_DEPLOY, WAIT_OWNER_APPROVAL,   # each run reads the merge commit's statuses again
-                           WAIT_OWNER_LANDING)                 # and the remote branch and its pull request
+                           WAIT_OWNER_LANDING)   # each run reads the remote branch and its pull request again
                   or (kind == WAIT_ENVIRONMENT and (self.env_fingerprint is None or w.get("env") != self.env_fingerprint))
                   or (kind == WAIT_ENGINE and w.get("version") != VERSION))
         if not resume:
@@ -614,13 +557,10 @@ class Engine:
         self.store.change_budget(st.number, set_calls=0, set_infra=0, set_bonus=0, set_pending=0, set_usd=0,
                                  set_usd_bonus=0)
         st.unproductive = st.replans = 0
-        st.fix_forwards = st.reverts = st.merge_refusals = st.restarts = 0
+        st.merge_refusals = 0
         st.signature = ""
         st.certified_sha = st.verified_sha = None
         st.fail = st.wait = None
-        st.deploy = None   # with it goes the record that held the landing claim (`_new_round`, `_drop_stale_holds`)
-        if (self._owner_record(st) or {}).get("revert"):   # as any revert that waited: the edited issue is planned
-            st.owner_landing = None                        # again; the branch's own record stays with the branch
         st.phase = Phase.PENDING
 
     # ------------------------------------------------------------------ loop
@@ -723,16 +663,15 @@ class Engine:
     def _dispatch(self, pool: ThreadPoolExecutor, running: dict[int, Future]) -> None:
         phases = self._phases()
         writers = [n for n, ph in phases.items() if ph in WRITING_PHASES]
-        # A land step keeps the merge queue until it ends, which with a deployment to wait for is
-        # after its issue left `land`: the step counts, whatever phase its issue is in by now.
+        # A land step keeps the merge queue until it ends, which is after its issue left `land`:
+        # the step counts, whatever phase its issue is in by now.
         self._landers &= set(running)
         landing = bool(self._landers)
         steps = {Phase.PLAN: self._step_plan, Phase.BUILD: self._step_build, Phase.VERIFY: self._step_verify,
                  Phase.EXAMINE: self._step_examine, Phase.MERGED: self._step_accept}
         fresh: list[int] = []   # dependency-ready issues with no saved plan: admitted after the runnable work
         foreign: set[int] = set()   # issues another run holds: they take none of this run's planning room
-        # An issue that waits for its deployment verdict takes the merge queue before any issue lands.
-        for n in sorted(self.plan.work, key=lambda m: phases.get(m) != DEPLOYING):
+        for n in self.plan.work:
             if n in running:
                 continue
             ph = phases.get(n, self.store.issue(n).phase)
@@ -756,22 +695,16 @@ class Engine:
                     writers.append(n)
                     self._set_phase(n, Phase.BUILD)
                     running[n] = pool.submit(self._step_build, n)
-            elif ph in (Phase.LAND, DEPLOYING):
+            elif ph == Phase.LAND:
                 if landing:
                     continue
-                if self._take_queue(n, lands=ph == Phase.LAND):
+                if self._take_queue(n):
                     landing = True
                     self._landers.add(n)
                     self._polling.pop(n, None)
-                    running[n] = pool.submit(self._step_land if ph == Phase.LAND else self._step_deploying, n)
+                    running[n] = pool.submit(self._step_land, n)
                     continue
-                hold = self._unreleasable_hold(n, phases) if ph == Phase.LAND else None
-                if hold:   # polling would not see it end: the verdict is read again by the next run
-                    self._polling.pop(n, None)
-                    self._wait(n, WAIT_MERGE_QUEUE, f"nothing lands before #{hold.get('issue')} has the deployment "
-                                                    f"verdict of {str(hold.get('sha'))[:12]}", resume=Phase.LAND)
-                else:
-                    self._polling.setdefault(n, time.monotonic())   # another run is landing, or waits for a verdict: poll
+                self._polling.setdefault(n, time.monotonic())   # another run is landing: poll
             elif ph in steps:
                 running[n] = pool.submit(steps[ph], n)
         if fresh:
@@ -919,8 +852,9 @@ class Engine:
         self._set_phase(n, Phase.FAILED)
 
     def _new_round(self, st: IssueState, feedback: list[str], owner_edit: bool) -> None:
-        """Deliver an already-merged issue again (it was edited, reopened, or broke `main`): a new
-        branch from `main`; the plan is kept unless the owner edited the issue."""
+        """Deliver an already-merged issue again (it was edited, reopened, or merged without the
+        evidence of an item): a new branch from `main`; the plan is kept unless the owner edited
+        the issue."""
         n = st.number
         if st.worktree:
             self.ws.remove(Path(st.worktree))
@@ -928,8 +862,6 @@ class Engine:
         st.branch = f"{self.plan.specs[n].branch or f'loop/issue-{n}'}-r{st.round}"
         st.worktree = st.pr = st.head_sha = st.base_sha = None
         st.verified_sha = st.examined_sha = st.certified_sha = None
-        st.deploy = None   # the next merge has its own deployment and its own verdict
-        self._release_hold(n)
         if self._owner_record(st) is not None:
             st.owner_landing = None   # it named the branch this round leaves
         st.probes = []
@@ -1502,7 +1434,6 @@ class Engine:
         said = ", ".join(places[:8]) + (f" and {len(places) - 8} more" if len(places) > 8 else "")
         self.store.event("history_refused", issue=n, branch=old, head=head, findings=places[:40],
                          output=[o[-1500:] for o in outputs])
-        st.restarts += 1
         self._new_round(st, [(f"An earlier branch of this issue, `{old}`, was abandoned: its commits carry what the "
                               f"public-repository scan refuses ({said}). What reaches a commit stays in the branch's "
                               f"history whatever later commits do, so that branch is never pushed. This is a new branch "
@@ -2226,13 +2157,13 @@ class Engine:
                 relation, unreviewed = self._delivery(st, merged_head)
                 if relation == "same":
                     self.store.event("merge_found_on_resume", issue=n, pr=existing["number"])
-                    return self._merged(n, existing.get("merge_commit_sha"), pr=existing["number"])
+                    return self._merged(n, pr=existing["number"])
                 if relation == "later":
                     self.store.event("merged_externally", issue=n, pr=existing["number"], head=merged_head,
                                      certified=st.certified_sha, unreviewed=unreviewed)
                     if unreviewed != []:
                         st.verdicts = {}
-                    return self._merged(n, existing.get("merge_commit_sha"), pr=existing["number"], verdicts=st.verdicts)
+                    return self._merged(n, pr=existing["number"], verdicts=st.verdicts)
                 self.store.event("stale_pr_ignored", issue=n, pr=existing["number"], head=merged_head)
             if not self._requirements_current(n):
                 self.store.event("requirements_changed", issue=n, previous_phase=Phase.LAND.value)
@@ -2244,13 +2175,8 @@ class Engine:
             self.ws.fetch()
             if self.ws.nothing_to_land(wt):
                 self.store.event("nothing_to_land", issue=n, head=st.certified_sha)
-                # no merge of its own: the commit that carries the change is the head of `main`
-                return self._merged(n, self.ws.git("rev-parse", self.ws.base_ref(), cwd=wt) if self.deploy.contexts
-                                    else None)
+                return self._merged(n)   # no merge of its own: the change is already on `main`
             record = self._owner_record(st)
-            if record is not None and record.get("revert"):   # of a revert that an edit of the issue abandoned
-                record = st.owner_landing = None
-                self.store.put(st)
             if record is None:
                 if st.probes or any(c.get("author") == "examiner" for c in st.commands):
                     return self._set_phase(n, Phase.VERIFY)   # an earlier engine's probes leave the branch first
@@ -2343,12 +2269,12 @@ class Engine:
             if conclusion != "success":
                 return self._ci_failed(n, head, conclusion)
             try:
-                merge = self.gh.merge_pr(st.pr, head)
+                self.gh.merge_pr(st.pr, head)
             except GitHubError as e:
                 again = self._safe(self.gh.find_pr, st.branch) or {}
                 if (again.get("merged") or again.get("merged_at")) and (again.get("head") or {}).get("sha", head) == head:
                     self.store.event("merged", issue=n, pr=st.pr, head=head, note="the merge answer was lost")
-                    return self._merged(n, again.get("merge_commit_sha"))
+                    return self._merged(n)
                 st = self.store.issue(n)
                 st.merge_refusals += 1
                 self.store.put(st)
@@ -2358,7 +2284,7 @@ class Engine:
                                       resume=Phase.LAND)
                 return self._set_phase(n, Phase.VERIFY)
             self.store.event("merged", issue=n, pr=st.pr, head=head)
-            self._merged(n, (merge or {}).get("sha"))
+            self._merged(n)
         finally:
             self.claims.release(MERGE_QUEUE, self.owner)
 
@@ -2444,7 +2370,7 @@ class Engine:
         nothing: the owner pushes the branch, the engine opens the pull request, the owner merges
         it. The branch and the head are recorded and given to the owner in one comment per head,
         and the issue waits (`WAIT_OWNER_LANDING`), with no landing claim: the land step that
-        calls this releases the merge queue, and no deployment is awaited yet. Each resumed land
+        calls this releases the merge queue. Each resumed land
         step comes back here, until it finds the pull request merged (`_step_land`)."""
         st = self.store.issue(n)
         assert st.branch is not None
@@ -2500,211 +2426,16 @@ class Engine:
         return (f"pull request #{pr.get('number')} is open with the certified head `{head[:12]}` of `{branch}`: "
                 f"the owner merges it")
 
-    # ------------------------------------------------------------------ deploying
-    def _merged(self, n: int, sha: str | None, **changes) -> None:
-        """The issue's change is on `main` in the commit `sha`: its merge commit, or the head of
-        `main` when the branch had nothing left to land. With deployment contexts configured, the
-        verdict on that commit is awaited before the evidence step (ADR 0001, decision 5), by the
-        step that merged: the merge queue is not released in between. With none, the evidence step
-        is next, as before."""
+    # ------------------------------------------------------------------ merged
+    def _merged(self, n: int, **changes) -> None:
+        """The issue's change is on `main`: the evidence step is next."""
         if self._owner_record(self.store.issue(n)) is not None:
             changes["owner_landing"] = None   # the owner landed it: from here it is an issue like any other
-        if not self.deploy.contexts:
-            return self._set_phase(n, Phase.MERGED, deploy=None, **changes)
-        sha = sha or (self._safe(self.gh.find_pr, self.store.issue(n).branch) or {}).get("merge_commit_sha")
-        if not sha:   # the next run finds the merged pull request, and its merge commit with it
-            return self._wait(n, WAIT_GITHUB, "GitHub did not name the merge commit whose deployment is awaited",
-                              resume=Phase.LAND)
-        self._hold(n, sha)
-        self._set_phase(n, Phase.MERGED, deploy={"sha": sha}, **changes)
-        self._await_deployment(n)
+        self._set_phase(n, Phase.MERGED, **changes)
 
-    def _verdict_owed(self, st: IssueState) -> bool:
-        """Merged, with contexts configured, and not every one of them has reported success on the
-        merge commit yet: the evidence step is not reached."""
-        if not self.deploy.contexts:
-            return False
-        d = st.deploy or {}
-        return bool(d.get("sha") and not d.get("states"))
-
-    def _step_deploying(self, n: int) -> None:
-        """An issue resumed while its deployment verdict was owed (a wait, or a run that stopped):
-        it holds the merge queue, like the land step it continues, and reads the statuses of the
-        same merge commit again. Nothing is pushed or merged here."""
-        try:
-            if not self._verdict_owed(self.store.issue(n)):   # the contexts were emptied since
-                return self._set_phase(n, Phase.MERGED)
-            self._await_deployment(n)
-        finally:
-            self.claims.release(MERGE_QUEUE, self.owner)
-
-    def _await_deployment(self, n: int) -> None:
-        """Poll the configured contexts on the issue's merge commit, with the merge queue held by
-        the calling step. Every context `success`: the verdict is recorded and the evidence step is
-        next. One `failure` or `error`: the broken-main path, at once. One pending with the
-        configured approval description, and none failed: the deployment waits for the owner, so
-        the landing claim is released and the issue waits (`WAIT_OWNER_APPROVAL`), for as long as
-        it takes. Otherwise, after `timeout_s` of polling, the issue waits (`WAIT_DEPLOY`) with the
-        landing claim still held, and the next run polls the same commit again."""
-        sha = (self.store.issue(n).deploy or {})["sha"]
-        self._hold(n, sha)
-        self._set_phase(n, DEPLOYING)
-        waited = 0
-        while True:
-            try:
-                statuses = {c: self.gh.deploy_status(sha, c) or {} for c in self.deploy.contexts}
-            except GitHubError as e:   # no answer is no verdict: the next run asks again, the claim stays held
-                return self._wait(n, WAIT_GITHUB, f"the commit statuses of {sha[:12]} could not be read: {str(e)[:300]}",
-                                  resume=DEPLOYING)
-            states = {c: s.get("state") for c, s in statuses.items()}
-            failed = {c: state for c, state in states.items() if state in DEPLOY_FAILED}
-            if failed:
-                return self._deployment_failed(n, sha, failed)
-            if all(state == "success" for state in states.values()):
-                return self._deployed(n, sha, dict.fromkeys(states, "success"),
-                                      {c: str(s.get("description") or "") for c, s in statuses.items()})
-            approval = [c for c, s in statuses.items() if s.get("state") == "pending" and self.deploy.approval_description
-                        and s.get("description") == self.deploy.approval_description]
-            if approval:
-                self._release_hold(n)
-                return self._wait(n, WAIT_OWNER_APPROVAL, f"the deployment of {sha[:12]} waits for the owner's approval "
-                                                          f"in the pipeline ({', '.join(approval)})", resume=DEPLOYING)
-            if waited >= self.deploy.timeout_s:
-                owed = ", ".join(f"{c} {'is ' + state if state else 'has no status'}" for c, state in states.items()
-                                 if state != "success")
-                return self._wait(n, WAIT_DEPLOY, f"no deployment verdict on {sha[:12]} after {self.deploy.timeout_s}s: "
-                                                  f"{owed}", resume=DEPLOYING)
-            if self.store.stop_requested():
-                return   # it stays in `deploying`, and the next run polls the same commit
-            self.sleep(self.caps.ci_poll_s)
-            waited += max(self.caps.ci_poll_s, 1)
-
-    def _deployed(self, n: int, sha: str, states: dict[str, str], descriptions: dict[str, str]) -> None:
-        """Every context succeeded on `sha`. The verdict is recorded with the description each
-        success carried when it was read: the evidence step compares that one, and reads no status
-        again (`_verified_discharged`)."""
-        st = self.store.issue(n)
-        st.deploy = {"sha": sha, "states": states, "descriptions": descriptions}
-        self.store.put(st)
-        self.store.event("deployed", issue=n, sha=sha, contexts=states)
-        self._release_hold(n)
-        self._set_phase(n, Phase.MERGED)
-
-    def _deployment_failed(self, n: int, sha: str, failed: dict[str, str]) -> None:
-        """A final state that is not success: the merged change broke the deployment. The
-        fix-forward gets the verdict (the commit, the failed contexts and their states) and then
-        the summary of what the pipeline's reporter said, from `_deployment_summary`. If the
-        statuses cannot be read for it, nothing is decided yet: the issue waits, and the next run
-        reads the same commit again, so that no fix-forward is spent without the summary."""
-        try:
-            summary = self._deployment_summary(sha)
-        except GitHubError as e:
-            return self._wait(n, WAIT_GITHUB, f"the commit statuses of {sha[:12]} could not be read: {str(e)[:300]}",
-                              resume=DEPLOYING)
-        self.store.event("deployment_failed", issue=n, sha=sha, contexts=failed)
-        self._release_hold(n)
-        self.claims.release(MERGE_QUEUE, self.owner)   # the verdict is in; a revert takes the queue itself
-        said = ", ".join(f"`{c}` is `{state}`" for c, state in failed.items())
-        self._fix_forward(n, [(f"the deployment failed after the merge: on the merge commit {sha[:12]}, the commit "
-                               f"status {said}. Find what in this issue's change broke the deployment, and repair it."),
-                              *summary])
-
-    def _deployment_summary(self, sha: str) -> list[str]:
-        """What the pipeline's reporter said of the failed deployment of the commit `sha`, as
-        feedback for a fix-forward: one entry per status. It is built from that commit's statuses
-        and from nothing else: the engine reads no commit comment and no other text about a
-        deployment (ADR 0001, amendment 4). Only the statuses of a configured context, or of one
-        followed by a slash and more, count. The first kind is a stage's own status, whatever its
-        state. The second kind is a fact: the reporter posts each fact of a failure under the
-        context of its stage (system design, section 8.4). Any other context is another reporter's
-        (`measure/...`), or one the owner did not name. Of each context the newest status counts.
-        The entries come in the configured order of the stages, each stage's own status before its
-        facts, the facts sorted by context, each with the context, the state and the description."""
-        newest: dict[str, dict] = {}
-        for status in self.gh.commit_statuses(sha):   # the oldest first: the last of a context is its newest
-            newest[str(status.get("context") or "")] = status
-        summary = []
-        for configured in self.deploy.contexts:
-            for context in sorted(c for c in newest if c == configured or c.startswith(configured + "/")):
-                status = newest.pop(context)   # popped: a context below two configured ones is told once
-                description = " ".join(str(status.get("description") or "").split())
-                summary.append(f"the deployment's report on the merge commit {sha[:12]}: the commit status `{context}` is "
-                               f"`{status.get('state')}`" + (f", with the description `{description}`" if description else ""))
-        return summary
-
-    def _deployment_evidence(self, st: IssueState) -> list[dict]:
-        """The deployment verdict as an evidence record of the issue: the commit and each context
-        with its state. It is no ledger item's proof and ticks no box."""
-        d = (st.deploy or {}) if self.deploy.contexts else {}
-        if not d.get("states"):
-            return []
-        note = f"commit statuses of `{d['sha'][:12]}`: " + ", ".join(f"`{c}` {state}" for c, state in d["states"].items())
-        record = Evidence(criterion="deployment", kind="deployment", command=None, cwd=".", head_sha=d["sha"],
-                          exit_code=None, passed=True, duration_s=0.0, output_tail="", output_sha256="", note=note,
-                          verifier="commit statuses")
-        return [asdict(record) | {"contexts": dict(d["states"])}]
-
-    # The landing claim, where a verdict outlasts the run (`DEPLOY_HOLDS`).
-    def _hold_path(self, n: int) -> Path:
-        return self._holds_dir / f"{self.owner}-issue-{n}.json"
-
-    def _hold(self, n: int, sha: str) -> None:
-        """Record that issue `n` waits for the deployment verdict of `sha`. Written with the merge
-        queue held, so a run that takes the queue and then finds no record may land."""
-        self._holds_dir.mkdir(parents=True, exist_ok=True)
-        path = self._hold_path(n)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"owner": self.owner, "issue": n, "sha": sha, "since": time.time()}))
-        os.replace(tmp, path)
-
-    def _release_hold(self, n: int) -> None:
-        self._hold_path(n).unlink(missing_ok=True)
-
-    def _holds(self, but: int | None = None) -> list[dict]:
-        """The verdicts awaited, by any run; without the one of this run's issue `but`."""
-        out = []
-        for path in sorted(self._holds_dir.glob("*.json")) if self._holds_dir.is_dir() else []:
-            try:
-                hold = json.loads(path.read_text())
-            except (OSError, ValueError):
-                continue   # released between the listing and the reading
-            if not (hold.get("owner") == self.owner and hold.get("issue") == but):
-                out.append(hold)
-        return out
-
-    def _drop_stale_holds(self) -> None:
-        """At the start of a run: a record of this run for an issue that no longer waits for a
-        verdict (its state was archived, or the contexts were emptied) would stop every landing
-        for good."""
-        for hold in self._holds():
-            n = hold.get("issue")
-            if hold.get("owner") == self.owner and isinstance(n, int) and (
-                    n not in self.plan.work or not self._verdict_owed(self.store.issue(n))):
-                self._release_hold(n)
-                self.store.event("deploy_hold_dropped", issue=n, sha=hold.get("sha"))
-
-    def _take_queue(self, n: int, lands: bool = True) -> bool:
-        """The merge queue, for issue `n`. To land, no other issue of any run may wait for a
-        deployment verdict: that is the landing claim held through the wait. Records are written
-        under the claim, so they are read again once it is taken."""
-        if lands and self._holds(but=n):
-            return False
-        if not self.claims.acquire(MERGE_QUEUE, self.owner):
-            return False
-        if lands and self._holds(but=n):
-            self.claims.release(MERGE_QUEUE, self.owner)
-            return False
-        return True
-
-    def _unreleasable_hold(self, n: int, phases: dict[int, Phase] | None = None) -> dict | None:
-        """A verdict that stops issue `n` from landing and that this run will not read again: the
-        issue of this run that waits for it waits for the supervisor. Polling the queue in this
-        run would not see it end."""
-        phases = phases or self._phases()
-        for hold in self._holds(but=n):
-            if hold.get("owner") == self.owner and phases.get(hold.get("issue")) not in (Phase.MERGED, DEPLOYING):
-                return hold
-        return None
+    def _take_queue(self, n: int) -> bool:
+        """The merge queue, for issue `n`: no other run lands meanwhile."""
+        return self.claims.acquire(MERGE_QUEUE, self.owner)
 
     def _ci_failed(self, n: int, head: str, conclusion: str | None) -> None:
         if conclusion in CI_NO_VERDICT:
@@ -2732,12 +2463,6 @@ class Engine:
 
     # ------------------------------------------------------------------ accept
     def _step_accept(self, n: int) -> None:
-        if (self._owner_record(self.store.issue(n)) or {}).get("revert"):
-            return self._owner_revert(n)   # main is still broken: no evidence step before its revert is merged
-        if self._verdict_owed(self.store.issue(n)):
-            # Never the evidence step with a deployment verdict owed, whatever brought the issue
-            # here (a run killed right after the merge, a revert that waited for the queue).
-            return self._set_phase(n, DEPLOYING)
         with self._accept_lock:
             self._accept(n)
 
@@ -2755,38 +2480,34 @@ class Engine:
         evidence = [e for e in st.evidence if e.get("kind") == "command"]
         head = st.verified_sha or next((e["head_sha"] for e in evidence), "")
         verdicts = {i: v for i, v in st.verdicts.items() if v.get("verdict") == "met"}
-        deployed = self._deployment_evidence(st)   # the pipeline's verdict on the merge commit, when one was awaited
         checked = self._ci_discharged(n, st)       # owner items a CI job proved on the head that was merged
-        verified = self._verified_discharged(n, st)   # owner items the deployment's verification proved on the merge commit
-        discharged = checked | verified
-        records = evidence + deployed + list(discharged.values())
+        records = evidence + list(checked.values())
         evidence_comment = (self._upsert_comment(st.pr, report.EVIDENCE_MARKER,
                                                  self._render_evidence(n, records, head, verdicts))
                             if st.pr else None)
         link = (evidence_comment or {}).get("html_url", "")
-        proven = {e["criterion"] for e in evidence if e["passed"]} | set(verdicts) | set(discharged)
+        proven = {e["criterion"] for e in evidence if e["passed"]} | set(verdicts) | set(checked)
         issue = self.gh.get_issue(n)
         if issue_parser.body_hash(issue.get("body") or "") != st.body_hash:
             return self._owner_round(n, edited)
-        owed = self._owner_items(st) - set(discharged)   # never ticked by the loop
-        exempt = owed - self._agent_part_items(st)       # an owner item's agent part must still be proven
+        owed = self._owner_items(st) - set(checked)   # never ticked by the loop
+        exempt = owed - self._agent_part_items(st)    # an owner item's agent part must still be proven
         unproven = [i.id for i in issue_parser.ledger(issue.get("body") or "") if i.id not in proven and i.id not in exempt]
         if unproven:
-            return self._fix_forward(n, [f"ledger items without evidence on the head that landed: {unproven}"])
+            return self._deliver_again(n, unproven)
         links = {cid: link for cid in proven if cid not in owed} | {i: e["address"] for i, e in checked.items()}
         ticked = issue_parser.tick(issue.get("body") or "", links)
         if ticked != (issue.get("body") or ""):
             self._safe(self.gh.edit_issue, n, body=ticked)
         st = self.store.issue(n)
         st.evidence = records
-        st.restarts = 0
-        st.obligations = [o for o in st.obligations if not (o["kind"] == "capability" and o["item"] in discharged)]
+        st.obligations = [o for o in st.obligations if not (o["kind"] == "capability" and o["item"] in checked)]
         st.human_tasks = [self._obligation_text(o) for o in st.obligations]
         # Each publication below ends this step when the hygiene scanner cannot mask it (`_safe`):
         # the issue waits in `merged` and this step runs again. So the follow-up, which is created
         # and not updated, comes last of the two and is recorded at once; and the comment that says
         # how the issue ends is written before anything that cannot be taken back.
-        if discharged and st.pr:   # the pull request listed them as left for later
+        if checked and st.pr:   # the pull request listed them as left for later
             self._safe(self.gh.update_pr, st.pr, self._pr_body(n, st, head))
         self._publish_deferred(n, st)
         self._file_followup(n, st)
@@ -2794,9 +2515,6 @@ class Engine:
         if checked:
             self.store.event("obligations_discharged", issue=n, head=next(iter(checked.values()))["head_sha"],
                              items={i: e["address"] for i, e in checked.items()})
-        if verified:
-            self.store.event("obligations_discharged", issue=n, head=next(iter(verified.values()))["head_sha"],
-                             items={i: e["context"] for i, e in verified.items()})
         self._announce(n, st, Phase.DELIVERED if st.obligations else Phase.DONE)
         if st.worktree:
             self.ws.remove(Path(st.worktree))
@@ -2852,397 +2570,6 @@ class Engine:
             out[item] = asdict(record) | {"address": address, "check": job}
         return out
 
-    def _verified_discharged(self, n: int, st: IssueState) -> dict[str, dict]:
-        """The owner items a verified deployment proves (ADR 0001, decision 6, Consequences), each
-        with its evidence record. The pipeline's verification runs the smoke tests of the commit it
-        deployed against the deployed endpoint, all but those `[deploy] unverified_tests` names, so
-        its success proves an item when all of this holds: `[deploy] verified_description` is set,
-        and `unverified_tests` says which test files the verification leaves a test out of; a
-        configured context of the form `verify/<stage>` succeeded on the issue's merge commit with
-        exactly that description, as the deploying phase read it (`_deployed`); the plan gives the
-        item to the owner for `aws:deployed-environment`, and its text ends with no other
-        capability; and its text names a smoke test (`SMOKE_TEST`), every one of which is a file of
-        that commit and none of which is among `unverified_tests`. The record names the commit, the
-        context and the description; the item's box is ticked with the evidence comment, which
-        carries that row. Anything less discharges nothing and the obligation stays the owner's:
-        no description configured, a table that does not say what the verification leaves out, no
-        verification context, a success with another description (a verification that ran no
-        test, a parked system), a verdict recorded without descriptions, another capability, no
-        smoke test named, one the commit does not hold, or one the verification leaves a test out
-        of. No status is read here, and this step gives the same answer when it runs again."""
-        # An older config.py reads neither key into its table (this engine.py beside the `implement_loop` of
-        # the engine that runs the loop, as the verifier loads it): nothing is said, so nothing is discharged.
-        said = getattr(self.deploy, "verified_description", "")
-        left_out = getattr(self.deploy, "unverified_tests", None)
-        if left_out is None:
-            return {}
-        d = (st.deploy or {}) if self.deploy.contexts and said else {}
-        states, descriptions = d.get("states") or {}, d.get("descriptions") or {}
-        context = next((c for c in self.deploy.contexts if VERIFY_CONTEXT.fullmatch(c) and states.get(c) == "success"
-                        and descriptions.get(c) == said), None)
-        if not context:
-            return {}
-        sha = d["sha"]
-        return {item: self._status_record(item, tests, sha, context, said, f"the merge commit `{sha[:12]}`")
-                for item, tests in self._smoke_items(n, st, left_out).items() if self._holds_tests(sha, tests)}
-
-    def _smoke_items(self, n: int, st: IssueState, left_out: tuple[str, ...]) -> dict[str, list[str]]:
-        """The items of issue `n` a verification's success can prove, whatever the commit, each with
-        the smoke tests its text names: the plan gives it to the owner for `aws:deployed-environment`,
-        its text ends with no other capability, and it names a smoke test (`SMOKE_TEST`), none of
-        which is among `left_out` (`[deploy] unverified_tests`)."""
-        texts, out = self._item_text(n), {}
-        unverified = {SMOKE_TEST.sub(r"\1", t) for t in left_out}   # as an item's text is read: no leading `./`
-        for i in self._items(st):
-            text = texts.get(i["id"], "")
-            needs = NEEDS_END.search(text)
-            tests = sorted({m.group(1) for m in SMOKE_TEST.finditer(text)})
-            if (i["proof"] == "owner" and i.get("capability") == DEPLOYED_ENVIRONMENT and tests
-                    and not (needs and needs.group(1) != DEPLOYED_ENVIRONMENT) and not unverified & set(tests)):
-                out[i["id"]] = tests
-        return out
-
-    def _holds_tests(self, sha: str, tests: list[str]) -> bool:
-        """Whether each of `tests` is a regular file of the commit `sha`: not a directory of that
-        name, which `ls-tree --name-only` would list as well, and not a symbolic link, which git
-        lists as a blob too and which may point at nothing. The entry is read NUL-terminated
-        (`-z`), so a path is compared as it is and not as git quotes it for display (`core.quotePath`)."""
-        for t in tests:
-            entries = self.ws.git("ls-tree", "-z", sha, "--", t, check=False, strip=False).split("\0")
-            meta, _, path = entries[0].partition("\t")
-            if path != t or meta.split(" ")[:2] not in (["100644", "blob"], ["100755", "blob"]):
-                return False
-        return True
-
-    @staticmethod
-    def _status_record(item: str, tests: list[str], sha: str, context: str, said: str, where: str) -> dict:
-        """The evidence record of an item the success of `context` on the commit `sha` proved."""
-        record = Evidence(criterion=item, kind=COMMIT_STATUS_EVIDENCE, command=None, cwd=".", head_sha=sha,
-                          exit_code=None, passed=True, duration_s=0.0, output_tail="", output_sha256="",
-                          note=(f"the commit status `{context}` succeeded on {where} with the description "
-                                f"`{said}`: the verification ran {', '.join(f'`{t}`' for t in tests)}"),
-                          verifier="commit status")
-        return asdict(record) | {"context": context, "description": said}
-
-    def _discharge_table(self) -> tuple[tuple[str, ...], str, tuple[str, ...] | None]:
-        """`[deploy] discharge_contexts`, `verified_description` and `unverified_tests`, read with
-        their defaults, as `_verified_discharged` reads its keys: an older config.py discharges nothing."""
-        return (tuple(getattr(self.deploy, "discharge_contexts", ()) or ()),
-                getattr(self.deploy, "verified_description", ""), getattr(self.deploy, "unverified_tests", None))
-
-    def _owed_smoke_items(self, n: int, st: IssueState) -> dict[str, list[str]]:
-        """The items of issue `n` a later verification can discharge: those `_smoke_items` accepts
-        that still hold an obligation for `aws:deployed-environment`. None when the table does not
-        configure a discharge."""
-        contexts, said, left_out = self._discharge_table()
-        if not contexts or not said or left_out is None:
-            return {}
-        owed = {o["item"] for o in st.obligations
-                if o.get("kind") == "capability" and o.get("detail") == DEPLOYED_ENVIRONMENT}
-        return {i: tests for i, tests in self._smoke_items(n, st, left_out).items() if i in owed}
-
-    @staticmethod
-    def _unrecorded(st: IssueState) -> set[str]:
-        """The items of which the issue's records hold a proof a discharge saved before writing it
-        (`PUBLISHING`) and never recorded, while their obligation is still owed."""
-        owed = {o["item"] for o in st.obligations if o.get("kind") == "capability"}
-        return {e["criterion"] for e in st.evidence
-                if e.get("kind") == COMMIT_STATUS_EVIDENCE and e.get(PUBLISHING) and e.get("criterion") in owed}
-
-    def _kept_proofs(self, st: IssueState) -> dict[str, dict]:
-        """The proofs a discharge saved for the issue's pull request and did not record: a write
-        GitHub did not answer, or applied without its reply. Until the next discharge settles them,
-        whatever the items it can still discharge, the issue is not closed (`_reconcile_delivered`):
-        one GitHub published, its row in the evidence comment and its box ticked with the link to
-        it (`_published`), is recorded, whatever the statuses and the table then say; any other is
-        dropped, its row withdrawn, and the statuses of then are read again."""
-        unpublished = self._unrecorded(st)
-        return {e["criterion"]: e for e in st.evidence
-                if e.get("kind") == COMMIT_STATUS_EVIDENCE and e.get("passed") and e.get("criterion") in unpublished
-                and e.get(PUBLISHING) and st.pr and e.get("pr") == st.pr}
-
-    def _discharge_delivered(self) -> None:
-        """The owner items a later verification proves (ADR 0001, decision 6), after the fact: on
-        each run, for each delivered issue of the plan that holds an obligation for
-        `aws:deployed-environment` on an item `_smoke_items` accepts, the status of each context of
-        `[deploy] discharge_contexts` is read on the issue's merge commit (its pull request's, as
-        GitHub records it), and, for each context that is not a success there with exactly
-        `verified_description`, on the head of `main` this run fetched, if that commit's history
-        holds the merge commit. An item whose smoke tests are all regular files of a commit that
-        carries such a success is proven: its evidence record (kind `commit_status`) joins the
-        issue's, its row the evidence comment of the pull request, its box is ticked with a link to
-        that comment, its obligation is removed, and the event `obligations_discharged` journals it;
-        `_reconcile_delivered` then closes the issue once every box is ticked. Nothing here enters
-        the deploying phase, holds the merge queue, or waits: what is not there yet is read again by
-        the next run. Anything less discharges nothing and the obligation stays the owner's: no
-        context, no description, a table that does not say what the verification leaves out (an
-        older config.py reads none of the three keys), no merged pull request with a merge commit,
-        an issue edited since it was delivered (its items are not the ones proven), or a read
-        GitHub does not answer, which the next run tries again. A proof read before a write GitHub
-        did not answer is recorded by the next run only if GitHub ticked its box; otherwise it is
-        read again (`_kept_proofs`). Such a proof is settled even once its issue is no longer this
-        run's work (another root's run closed it meanwhile): a write of the evidence comment GitHub
-        applied late, without its reply, may have erased the rows that run published, which the
-        settling writes again; nothing new is proven for such an issue."""
-        contexts, said, _ = self._discharge_table()
-        head: list[str] = []   # the head of `main`, fetched once, when an issue needs it
-        for n in [*self.plan.work, *(m for m in self.store.known() if m not in self.plan.work)]:
-            st = self.store.issue(n)
-            if st.phase != Phase.DELIVERED:
-                continue
-            if n not in self.plan.work:
-                items = {}   # only what this run saved and left unsettled
-            elif self.plan.specs[n].body_hash != st.body_hash:
-                continue   # an edited issue is not discharged: its items are no longer the ones delivered
-            else:
-                items = self._owed_smoke_items(n, st)
-            if not items and not self._kept_proofs(st):   # a proof saved and not recorded is settled all the same
-                continue
-            try:
-                self._discharge_later(n, items, contexts, said, head)
-            except (GitHubError, GitError, OSError) as e:   # with RedactionUnavailable: nothing of it was published
-                self.store.event("discharge_unread", issue=n, error=str(e)[:300])
-
-    def _discharge_later(self, n: int, items: dict[str, list[str]], contexts: tuple[str, ...], said: str,
-                         head: list[str]) -> None:
-        """`_discharge_delivered` for issue `n`, whose `items` it found. A read or a write GitHub
-        does not answer is raised. The proofs are saved before anything is written (`PUBLISHING`),
-        and marked failed when a write is not answered. A proof GitHub published without the reply
-        of its tick, its own row in the evidence comment and its box ticked with the link to that
-        comment (`_published`), is recorded by the next run, whatever the statuses then say. One
-        whose box is so ticked while the comment's row of the item is another proof's was
-        discharged by another run: it is dropped and that run's record adopted, never written over
-        it, nor proven again. Any other was never published (an owner's tick carries no such link):
-        the next run drops it, even if the item is no longer one it can discharge, writes the
-        evidence comment again without it, in case its row was written (it stays saved, marked
-        failed, until that write is answered, so the run after tries the withdrawal again), and reads the statuses of
-        the contexts then configured again. The issue is read before and after the statuses: an
-        issue edited meanwhile, whose items may no longer be the ones proven, is left as it is."""
-        st = self.store.issue(n)
-        body = self._as_delivered(n, st) if st.pr else None
-        if body is None:
-            return
-        kept = self._kept_proofs(st)
-        comment = self._evidence_comment(st.pr or 0) if kept else {}
-        proven = {i: e for i, e in kept.items() if self._published(body, comment, e)}
-        taken = {i for i in kept if i not in proven and self._linked(body, comment.get("html_url") or "", {i})}
-        stale = self._unrecorded(st) - set(proven)
-
-        def is_stale(e: dict) -> bool:
-            return e.get("kind") == COMMIT_STATUS_EVIDENCE and bool(e.get(PUBLISHING)) and e.get("criterion") in stale
-        # Never published by this run: proven again, by the statuses of now, or not at all. Each is
-        # kept, marked failed, until a comment without its row is written: a write GitHub does not
-        # answer leaves it for the next run, which withdraws its row again.
-        keep = [e for e in st.evidence if not is_stale(e)]
-        withdrawn = [{**e, PUBLISHING: "failed"} for e in st.evidence if is_stale(e)]
-        todo = {i: tests for i, tests in items.items() if i not in proven and i not in taken}
-        if todo:
-            proven |= self._read_proofs(st, todo, contexts, said, head)
-        if not proven and not stale:
-            return
-        if proven and self._as_delivered(n, st) is None:
-            return
-        # The verifier's records of an item's agent part stay: only a status record of the item is replaced.
-        mine = {e.get("criterion") for e in keep if e.get("kind") == COMMIT_STATUS_EVIDENCE}
-        base = [e for e in keep if not (e.get("kind") == COMMIT_STATUS_EVIDENCE and e.get("criterion") in proven)]
-        writer = self.store.lock().holder()   # this invocation, as its run lock names it
-        base += [{**e, PUBLISHING: "writing", WRITER: writer} for e in proven.values()]
-        # Saved before the comment and the body are written, with the obligations still owed: a run of
-        # another root that writes them meanwhile then finds the records (`_status_elsewhere`) once it
-        # has written, and writes their rows and their ticks again.
-        st.evidence = [*base, *(e for e in withdrawn if e["criterion"] not in proven)]
-        self.store.put(st)
-        recorded, done, adopted = False, set(), {}
-        try:
-            adopted, link = self._publish_status_rows(n, st, base, proven, mine)
-            if not link:
-                return
-            done = {*proven, *adopted}
-            st = self.store.issue(n)
-            st.evidence = [{k: v for k, v in e.items() if k not in (PUBLISHING, WRITER)}
-                           for e in [*base, *adopted.values()]]
-            st.obligations = [o for o in st.obligations if not (o["kind"] == "capability" and o["item"] in done)]
-            st.human_tasks = [self._obligation_text(o) for o in st.obligations]
-            self.store.put(st)
-            recorded = True
-        finally:
-            if not recorded:   # published in part or not at all: no other run adopts it unless GitHub published it
-                st = self.store.issue(n)
-                st.evidence = [{**e, PUBLISHING: "failed"} if e.get(PUBLISHING) == "writing" else e for e in st.evidence]
-                self.store.put(st)
-        if not done:   # a withdrawal alone
-            return
-        records = {**adopted, **proven}
-        self.store.event("obligations_discharged", issue=n, head=next(iter(records.values()))["head_sha"],
-                         items={i: e["context"] for i, e in proven.items()},
-                         heads={i: e["head_sha"] for i, e in records.items()}, adopted=sorted(adopted))
-        if st.obligations:   # it stays delivered: its progress comment no longer lists the items
-            try:
-                self._announce(n, st, Phase.DELIVERED)
-            except RedactionUnavailable as e:
-                self.store.event("progress_not_published", issue=n, phase=Phase.DELIVERED.value, error=str(e)[:300])
-
-    def _read_proofs(self, st: IssueState, items: dict[str, list[str]], contexts: tuple[str, ...], said: str,
-                     head: list[str]) -> dict[str, dict]:
-        """The proofs of `items` the statuses of `contexts` give: on the merge commit of the issue's
-        pull request, then, for each context not verified there, on the head of `main` (fetched
-        once into `head`) if its history holds the merge commit."""
-        get_pr = getattr(self.gh, "get_pr", None)   # by its number: a later pull request may reuse its branch
-        pr = get_pr(st.pr) if get_pr else (self.gh.find_pr(st.branch) if st.branch else None)
-        merge = (pr or {}).get("merge_commit_sha")
-        if not pr or pr.get("number") != st.pr or not (pr.get("merged") or pr.get("merged_at")) or not merge:
-            return {}
-
-        def verified(sha: str, context: str) -> bool:
-            s = self.gh.deploy_status(sha, context) or {}
-            return VERIFY_CONTEXT.fullmatch(context) is not None and s.get("state") == "success" \
-                and s.get("description") == said
-        on_merge = [c for c in contexts if verified(merge, c)]
-        candidates = [(merge, c, f"the merge commit `{merge[:12]}`") for c in on_merge]
-        proven = self._first_proof(st.pr, items, candidates, said)
-        rest = [c for c in contexts if c not in on_merge]
-        if rest and len(proven) < len(items):   # each context not verified on the merge commit, on main
-            if not head:   # the head of `main`, as this run fetched it
-                self.ws.fetch()
-                head.append(self.ws.git("rev-parse", self.ws.base_ref()))
-            if head[0] != merge and self.ws.is_ancestor(self.ws.repo, merge, head[0]):
-                where = f"`main` at `{head[0][:12]}`, whose history holds the merge commit `{merge[:12]}`"
-                candidates += [(head[0], c, where) for c in rest if verified(head[0], c)]
-                proven = self._first_proof(st.pr, items, candidates, said)
-        return proven
-
-    def _publish_status_rows(self, n: int, st: IssueState, base: list[dict], proven: dict[str, dict],
-                             mine: set) -> tuple[dict[str, dict], str]:
-        """Write the evidence comment of issue `n`'s pull request with the records `base` and the
-        status records another root's run holds for it (`_status_elsewhere`), which are kept, never
-        erased, then tick the boxes of `proven` and of those records: the records adopted, and the
-        link of the comment, or no link when the issue was edited (nothing is then ticked). The other roots' records
-        are read again once the body is written; one saved meanwhile, whose row or tick these
-        writes may have erased, is adopted and both are written again. As each run saves its
-        records before it writes, the last write of the comment and of the body holds every record
-        saved before it, whichever run finishes last (`DISCHARGE_WRITES` bounds the rounds; past
-        them, the next run tries again). A record another run saved and did not publish, its run
-        having given up or ended, is adopted only if GitHub published it: its row in the evidence
-        comment as read before the first write, and its box ticked with the link to that comment
-        (`_published`), or, failing that, its box ticked with that link, which only a run that
-        wrote its row in that comment does. So the first write keeps the row of a box already
-        ticked so, even if its run never heard GitHub's reply, and a write in flight while another
-        run published and ticked a row is written again with it; what that run never published is
-        not proven by this one, nor by an owner's tick, which carries no link."""
-        before = self._evidence_comment(st.pr or 0)   # what readers of the linked comment see now
-
-        def elsewhere(body: str, link: str) -> dict[str, dict]:
-            # Best first: a record published or being published; one whose row and linked tick GitHub
-            # holds; one whose box alone is ticked with the link, which only a run that wrote its row
-            # in this comment does, though a write of this run that was in flight may have erased it.
-            found = self._status_elsewhere(n, st.pr or 0)
-            tests = (lambda e, published: published,
-                     lambda e, _: self._published(body, {**before, "html_url": link}, e),
-                     lambda e, _: bool(self._linked(body, link, {e["criterion"]})))
-            out: dict[str, dict] = {}
-            for test in tests:
-                for e, published in found:
-                    c = e["criterion"]
-                    if c not in proven and c not in mine and c not in out and test(e, published):
-                        out[c] = e
-            return out
-        evidence_head = st.verified_sha or next((e["head_sha"] for e in st.evidence if e.get("kind") == "command"), "")
-        verdicts = {i: v for i, v in st.verdicts.items() if v.get("verdict") == "met"}
-        adopted = elsewhere(self.gh.get_issue(n).get("body") or "", before.get("html_url") or "")
-        for _ in range(DISCHARGE_WRITES):
-            comment = self._upsert_comment_answered(st.pr or 0, report.EVIDENCE_MARKER, self._render_evidence(
-                n, [*base, *adopted.values()], evidence_head, verdicts))
-            link = (comment or {}).get("html_url", "")
-            body = self.gh.get_issue(n).get("body") or ""
-            if not link or issue_parser.body_hash(body) != st.body_hash:
-                return adopted, ""
-            ticked = issue_parser.tick(body, dict.fromkeys({*proven, *adopted}, link))
-            if ticked != body:
-                self.gh.edit_issue(n, body=ticked)
-            missing = {c: e for c, e in elsewhere(ticked, link).items() if c not in adopted}
-            if not missing:
-                return adopted, link
-            adopted |= missing
-        raise GitHubError(f"the evidence comment of #{n} was written again by another run {DISCHARGE_WRITES} times")
-
-    def _first_proof(self, pr: int | None, items: dict[str, list[str]], candidates: list[tuple[str, str, str]],
-                     said: str) -> dict[str, dict]:
-        """For each of `items`, the record of the first of `candidates` (commit, context, where)
-        whose commit holds each of its smoke tests as a regular file, with the pull request `pr`
-        whose merge commit it proves and the tests, by which a kept proof is found again."""
-        out = {}
-        for item, tests in items.items():
-            for sha, context, where in candidates:
-                if self._holds_tests(sha, tests):
-                    out[item] = self._status_record(item, tests, sha, context, said, where) | {"pr": pr, "smoke_tests": tests}
-                    break
-        return out
-
-    def _as_delivered(self, n: int, st: IssueState) -> str | None:
-        """The body of issue `n` on GitHub, if it still says what was delivered: an edit made while
-        the statuses were read changes the items, which are then not the ones proven (None)."""
-        body = self.gh.get_issue(n).get("body") or ""
-        if issue_parser.body_hash(body) == st.body_hash:
-            return body
-        self.store.event("discharge_edited", issue=n)
-        return None
-
-    def _status_elsewhere(self, n: int, pr: int) -> list[tuple[dict, bool]]:
-        """The commit status records another root's run holds for issue `n` and its pull request
-        `pr`, which that run wrote in the pull request's evidence comment (`_delivered_elsewhere`),
-        each with whether it is published or being published: recorded by that run, or saved while
-        it writes it (`PUBLISHING`) by a run that is still alive. One that run gave up on, or left
-        when it ended, is not."""
-        out = []
-        for d in sorted(runs_root(self.repo_root).glob("issue-*")):
-            if d.resolve() == self.store.dir.resolve():
-                continue
-            try:
-                raw = json.loads((d / "state.json").read_text())["issues"].get(str(n)) or {}
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                continue
-            if isinstance(raw, dict) and raw.get("pr") == pr:
-                alive: list[dict] = []   # who holds that run's lock, if an engine that is alive does: asked once
-                for e in raw.get("evidence") or []:
-                    if not (isinstance(e, dict) and e.get("passed") and e.get("kind") == COMMIT_STATUS_EVIDENCE
-                            and isinstance(e.get("criterion"), str)):
-                        continue
-                    state = e.get(PUBLISHING)
-                    if state == "writing" and not alive:
-                        lock = RunLock(d / "lock")
-                        alive.append(lock.holder() if lock.held() else {})
-                    # being written only by the invocation that saved it: a run of the same root
-                    # started since, which holds the lock now, did not write it
-                    out.append((e, not state or (state == "writing" and bool(alive[0]) and e.get(WRITER) == alive[0])))
-        return out
-
-    @staticmethod
-    def _linked(body: str, link: str, items) -> set[str]:
-        """The `items` whose box `body` ticks with `link`, the evidence comment, as the engine
-        ticks it: a box an owner ticked by hand carries no such link, and proves no record."""
-        return {i for i in items if link and issue_parser.tick(body, {i: link}) == body}
-
-    def _evidence_comment(self, pr: int) -> dict:
-        """Pull request `pr`'s evidence comment, empty when it has none; a list GitHub does not
-        answer is raised."""
-        return next((c for c in self.gh.list_comments(pr) if report.EVIDENCE_MARKER in (c.get("body") or "")), {})
-
-    def _published(self, body: str, comment: dict, record: dict) -> bool:
-        """Whether GitHub published the status `record`: the evidence `comment` holds its own row,
-        not another proof's of the same item, and `body` ticks its box with the comment's link."""
-        row = next(line for line in report.render_evidence(0, [record], "").splitlines()
-                   if line.startswith(f"| {record['criterion']} |"))
-        return row in (comment.get("body") or "").splitlines() and \
-            bool(self._linked(body, comment.get("html_url") or "", {record["criterion"]}))
-
-    def _upsert_comment_answered(self, n: int, marker: str, body: str) -> dict:
-        """`_upsert_comment`, where a read or a write GitHub does not answer is raised: a list of
-        comments that could not be read is not an empty one, which would add a second comment."""
-        for c in self.gh.list_comments(n):
-            if marker in (c.get("body") or ""):
-                return self.gh.update_comment(c["id"], body)
-        return self.gh.create_comment(n, body)
-
     def _obligation_text(self, o: dict) -> str:
         if o["kind"] == "deferred":
             return f"{o['item']}: waits for {o['detail']}; it reopens by itself when that issue lands"
@@ -3285,196 +2612,26 @@ class Engine:
         self.store.put(st)
         self._set_phase(n, Phase.PENDING)
 
-    def _fix_forward(self, n: int, feedback: list[str]) -> None:
-        """A merged change broke `main` (its deployment failed, or a ledger item has no evidence):
-        one fix-forward round, then a revert PR through the same gates; `main` is never left red."""
+    def _deliver_again(self, n: int, unproven: list[str]) -> None:
+        """Ledger items have no evidence on the head that landed: a head the examiner did not
+        review was merged (`merged_externally` cleared the verdicts). `main` keeps the merged
+        change, which CI's `required` check passed; the issue is delivered again in a new round,
+        on a new branch from `main`. Nothing caps these rounds but the issue's call and dollar
+        ceilings, which bound every round."""
         st = self.store.issue(n)
-        if st.fix_forwards >= self.caps.fix_forwards:
-            return self._revert(n, feedback)
-        st.fix_forwards += 1
-        self._new_round(st, feedback, owner_edit=False)
-        st.phase = Phase.PLANNED if st.plan else Phase.PENDING
-        self.store.put(st)
-        self.store.event("fix_forward", issue=n, round=st.round)
-        self._sync(n)
-
-    def _revert(self, n: int, feedback: list[str]) -> None:
-        """Revert what this issue merged since it broke `main`: the breaking round and its
-        fix-forward rounds (one round, after an earlier revert). `main` is reverted even past the
-        revert cap; past it, the issue fails instead of being delivered once more."""
-        st = self.store.issue(n)
-        base = self.plan.specs[n].branch or f"loop/issue-{n}"
-        # rounds abandoned unmerged (a refused history) lie between the merged ones: look past them
-        first = st.round if st.reverts else max(st.round - st.fix_forwards - st.restarts, 1)
-        merged = []
-        for r in range(st.round, first - 1, -1):   # newest first
-            pr = self._safe(self.gh.find_pr, base if r == 1 else f"{base}-r{r}") or {}
-            if (pr.get("merged") or pr.get("merged_at")) and pr.get("merge_commit_sha"):
-                merged.append(pr)
-        if not merged:
-            return self._fail(n, "main_broken", "main fails after the merge and the fix-forward; the revert could not be "
-                                                "made: " + "; ".join(feedback)[:500])
-        if st.worktree:   # the revert's worktree takes the issue worktree's place, as the next round does
-            self.ws.remove(Path(st.worktree))
-            st.worktree = None
-        # A revert lands through the same gates as any change: the merge queue, the standing and
-        # history checks, the other vendor's certificate for the exact head, and the required check
-        # on it.
-        waited = 0
-        while not self._take_queue(n):
-            if waited >= self.caps.queue_wait_s or self._unreleasable_hold(n):
-                return self._wait(n, WAIT_MERGE_QUEUE, "the revert waits for the merge queue", resume=Phase.MERGED)
-            self.sleep(self.caps.queue_poll_s)
-            waited += max(self.caps.queue_poll_s, 1)
-        wt = None
-        try:
-            st.reverts += 1
-            self.store.put(st)
-            branch = f"{st.branch}-revert"
-            wt = self.ws.issue_worktree(n, branch)
-            self.ws.fetch()
-            main_sha = self.ws.git("rev-parse", self.ws.base_ref(), cwd=wt)
-            self.ws.git("reset", "--hard", "--quiet", main_sha, cwd=wt)
-            self.ws.git("revert", "--no-edit", *[pr["merge_commit_sha"] for pr in merged], cwd=wt)
-            head = self.ws.head(wt)
-            with self.ws.disposable(wt) as scratch:   # like any head that is pushed: the standing checks first
-                _, standing = verify.standing_checks(scratch, standing_checks(), head, self.store.issue_dir(n) / "revert",
-                                                     self.caps.check_timeout_s, self.check_env, self._mounts(scratch))
-            if standing:
-                return self._fail(n, "main_broken", "the revert's head fails the standing checks: "
-                                                    + "; ".join(standing)[:500])
-            findings, unscanned = self._history_scan(n, wt, main_sha, head, "revert")
-            if findings or unscanned:   # the revert commits themselves: their messages and their author
-                return self._fail(n, "main_broken", "the revert's commits fail the history checks, so it is not pushed: "
-                                                    + ("; ".join(history_places(findings)) if findings
-                                                       else "; ".join(unscanned))[:500])
-            with self.ws.disposable(wt) as scratch:
-                exam = self.agents.examine(self.other, self._req(n, [
-                    (f"Certify a revert: the loop reverts this issue's merged change because main fails after it and a "
-                     f"fix-forward did not repair it. Check that `{main_sha[:12]}..{head[:12]}` only undoes that "
-                     f"change and leaves main working.")]), {"items": []}, scratch, main_sha, head, [], [], [],
-                    None)
-            serious = []
-            for f in exam.findings:   # the same rule as any examination: reproduced, witnessed, tied to an invariant
-                probe = next((p for p in exam.probes if f.probe and p.file == f.probe and not self._probe_problem(p)),
-                             None)
-                reproduced = (self._reproduces(wt, probe.command, probe.cwd, (probe.file, probe.content)) if probe
-                              else self._reproduces(wt, f.reproduction, f.cwd or ".", None))
-                if gate.classify(f, {}, self.invariants, reproduced, set(), set()).blocking:
-                    serious.append(f)
-            if not exam.certify or serious:
-                why = exam.summary[:300] if not exam.certify else "; ".join(f.title for f in serious)[:300]
-                return self._fail(n, "main_broken", f"the other vendor did not certify the revert: {why}")
-            local = self._local_scan(wt, main_sha, head)   # the owner's own look, as before any push
-            if local and (local[0] or local[1]):
-                return self._fail(n, "main_broken", "the revert fails the scan with the owner's local values, so it is not "
-                                                    "pushed: " + "; ".join(local[0] or local[1])[:500])
-            # Before any push, as in the land step: a revert of a change to a workflow file changes
-            # that file again, and the engine pushes no such commit, whatever identity it runs as.
-            # The certified revert is the owner's to push and to merge (`_owner_revert`).
-            workflows = self._workflow_paths(wt, main_sha, head)
-            if workflows:
-                st = self.store.issue(n)
-                st.owner_landing = {"branch": branch, "head": head, "paths": workflows, "announced": None,
-                                    "published": None, "revert": True, "of": [pr["number"] for pr in merged],
-                                    "feedback": [f[:1500] for f in feedback]}
-                self.store.put(st)
-                self.store.event("owner_landing", issue=n, branch=branch, head=head, paths=workflows, revert=True)
-                return self._owner_revert(n, made=True)
-            if not self._push(wt, head if local is not None else None) or self.ws.head(wt) != head:
-                return self._fail(n, "main_broken", "main moved while the revert was being certified")
-            rpr = self._revert_pull(n, branch, [pr["number"] for pr in merged], feedback)
-            conclusion = self._wait_required(head)
-            if conclusion != "success":
-                return self._fail(n, "main_broken", f"the revert PR #{rpr['number']} did not pass the required check "
-                                                    f"({conclusion})")
-            self.gh.merge_pr(rpr["number"], head)
-            self.store.event("reverted", issue=n, pr=rpr["number"], of=[pr["number"] for pr in merged])
-        finally:
-            if wt is not None:
-                self.ws.remove(wt)
-            self.claims.release(MERGE_QUEUE, self.owner)
-        self._reverted(n, rpr["number"], feedback)
-
-    def _revert_pull(self, n: int, branch: str, of: list[int], feedback: list[str]) -> dict:
-        """Open the pull request of a revert of the pull requests `of`, from `branch`."""
-        prs = ", ".join(f"#{number}" for number in of)
-        body = (f"The implement loop reverts PR {prs} for #{n}: after its merge, `main` fails and one fix-forward "
-                f"did not repair it. Scanned and certified by {self.other} on this exact head.\n\n"
-                + "\n".join(f"- {f}" for f in feedback)[:3000])
-        return self.gh.create_pr(branch, self.cfg.base_branch, f"Revert #{n}: it broke main", body)
-
-    def _reverted(self, n: int, pr: int, feedback: list[str]) -> None:
-        """The revert is merged: the issue is delivered again in a new round, unless it was reverted
-        once too often."""
-        st = self.store.issue(n)
-        if st.reverts > self.caps.reverts:
-            return self._fail(n, "main_broken", f"its delivery broke main again and was reverted in PR #{pr}: "
-                                                + "; ".join(feedback)[:500])
-        self._new_round(st, feedback + [(f"Your earlier delivery was reverted in PR #{pr} because it broke "
-                                         f"main; deliver it again without breaking it.")], owner_edit=False)
+        self._new_round(st, [f"ledger items without evidence on the head that landed: {unproven}; deliver them again"],
+                        owner_edit=False)
         st.phase = Phase.PLANNED if st.plan else Phase.PENDING
         self.store.put(st)
         self._sync(n)
-
-    def _owner_revert(self, n: int, made: bool = False) -> None:
-        """A certified revert that changes a workflow file is landed by the owner, like the change
-        it undoes: the engine pushes nothing and merges nothing. `made`: the revert was made and
-        certified by the calling step, which holds the merge queue and releases it; this posts the
-        comment that names the revert's branch and head, with the command that pushes it. Each
-        resumed step (`_step_accept`) then looks again. The remote branch at the certified head:
-        the pull request is opened, once. That pull request merged with that head, or with one
-        that descends from it: the issue starts its next round, as after any revert. The revert
-        no longer merges into a main that moved: the issue ends `failed` (`main_broken`), as when
-        main moves while a revert is being certified. Otherwise it keeps waiting
-        (`WAIT_OWNER_LANDING`), and no landing claim is held."""
-        st = self.store.issue(n)
-        record = self._owner_record(st)
-        assert record is not None
-        branch, head, of = record["branch"], record["head"], list(record.get("of") or [])
-        feedback = list(record.get("feedback") or [])
-        pr = None if made else self.gh.find_pr(branch)
-        if pr and (pr.get("merged") or pr.get("merged_at")):
-            merged_head = (pr.get("head") or {}).get("sha") or head
-            if self._delivery(st, merged_head, reviewed=head)[0] != "stale":
-                self.store.event("reverted", issue=n, pr=pr["number"], of=of, head=merged_head, by="owner")
-                st.owner_landing = None
-                self.store.put(st)
-                return self._reverted(n, pr["number"], feedback)
-        if not made:
-            self.ws.fetch()
-            if not self.ws.is_ancestor(self.ws.repo, self.ws.base_ref(), head):
-                wt = self.ws.issue_worktree(n, branch)   # the revert's branch: the issue's own worktree is gone
-                try:
-                    moved = self.ws.head(wt) != head
-                    files = [] if moved else self._conflicts_with_main(wt, pr, head)
-                finally:
-                    self.ws.remove(wt)
-                if moved or files:
-                    st.owner_landing = None
-                    self.store.put(st)
-                    why = (f"the branch `{branch}` is no longer at the certified revert `{head[:12]}`" if moved else
-                           f"main moved, and the certified revert `{head[:12]}` on `{branch}` no longer merges into it "
-                           f"without a conflict ({', '.join(files)[:300]})")
-                    return self._fail(n, "main_broken", (
-                        f"{why}; it was the owner's to land, because it changes a workflow file, and the loop pushed "
-                        f"nothing of it: " + "; ".join(feedback)[:400]))
-        if record.get("announced") != head:
-            self._hand_over(n, record, (
-                f"`main` fails after the merge of {', '.join(f'#{number}' for number in of)}, and one fix-forward did "
-                f"not repair it, so the loop made a revert, and {self.other} certified it."))
-            self.store.put(st)
-        detail = self._owner_pull(n, record, lambda: self._revert_pull(n, branch, of, feedback))
-        self.store.put(st)
-        self._wait(n, WAIT_OWNER_LANDING, f"a revert: {detail}", resume=Phase.MERGED)
 
     def _reconcile_delivered(self) -> None:
         """A delivered issue whose owner has since ticked every remaining box is done. A deferred
         item whose issue has since been delivered or closed reopens: a new round delivers it."""
         for n in self.plan.work:
             st = self.store.issue(n)
-            if st.phase != Phase.DELIVERED or self._kept_proofs(st):
-                continue   # a discharge that may have ticked boxes it did not record ends first (`_kept_proofs`)
+            if st.phase != Phase.DELIVERED:
+                continue
             landed = [o for o in st.obligations if o.get("kind") == "deferred" and self._delivered(o.get("issue"))]
             for o in st.obligations:
                 if o.get("kind") == "deferred" and not o.get("unresolved") and o not in landed:
