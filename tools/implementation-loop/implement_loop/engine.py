@@ -1883,6 +1883,14 @@ class Engine:
             return None
         return {"certified": certified, "main": main}
 
+    def _land_merged(self, n: int, head: str) -> bool:
+        """Whether the land step's own update from main made `head` (its `updated_from_main`
+        event), the only merge that carries with no new verification (ADR 0001, amendment 19). A
+        merge `scripts/ship.sh` made at the push is verified first, a run that stopped after that
+        push included; so is a land merge whose event a stop lost, which costs a verification."""
+        return any(e.get("issue") == n and e.get("kind") == "updated_from_main" and e.get("phase") == Phase.LAND.value
+                   and e.get("to") == head for e in self.store.events())
+
     def _carry(self, n: int, head: str, carried: dict) -> None:
         """`head` carries the certificate of the head it merged (`_carried`): it becomes the issue's
         certified and verified head, with the commit of `main` it merged as its base, and lands on
@@ -2283,12 +2291,13 @@ class Engine:
                     self.store.event("owner_landing_conflict", issue=n, head=st.certified_sha, files=files,
                                      main=self.ws.git("rev-parse", self.ws.base_ref(), cwd=wt))
                     return self._conflict(n, wt, files, Phase.LAND.value)
-            # A head ahead of the certificate: the clean merge above, or one a stopped run made
-            # before it stopped, carries it in this step. Any other commit made since (a stopped
-            # run's branch, edited) is verified first.
+            # A head ahead of the certificate: the clean merge above, or one the land step made
+            # before the run stopped, carries it in this step. Any other commit made since (a
+            # stopped run's branch, edited, or the merge `scripts/ship.sh` made at a push the run
+            # stopped after) is verified first.
             unpushed = self.ws.head(wt)
             if unpushed != st.certified_sha:
-                carried = self._carried(st, wt, unpushed)
+                carried = self._carried(st, wt, unpushed) if self._land_merged(n, unpushed) else None
                 if carried is None:
                     self.store.event("head_changed_after_certificate", issue=n, certified=st.certified_sha, head=unpushed)
                     return self._set_phase(n, Phase.VERIFY)

@@ -259,8 +259,10 @@ commits), at two points:
   the pull request and its evidence comment name the head the examiner examined, who certified
   it, and the head the verifier's evidence ran on. Only such a merge carries, read from git: two
   parents, the certified head and a commit of main, and the tree git's own merge of the two
-  makes; a run that stops after the merge carries it when it resumes, and the merge
-  `scripts/ship.sh` makes when main moves again before the push carries too, once verified. A
+  makes; a run that stops after the land step's merge carries it when it resumes (the merge
+  its `updated_from_main` event names), and the merge `scripts/ship.sh` makes when main moves
+  again before the push carries too, once verified, a run that stopped after that push
+  included. A
   rebase, a head that resolves a conflict, or any other change is verified and examined. A head
   that carries a certificate is held like one the examiner certified: a later verification that
   fails (after a merge GitHub refused) is a failed round for the builder, and a repair that

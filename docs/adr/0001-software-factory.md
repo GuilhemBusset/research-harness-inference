@@ -511,8 +511,10 @@ are recorded here as proposed and are part of what the owner approves.
     held like one the examiner certified: if a later verification fails (after a merge GitHub
     refused, or of the merge `scripts/ship.sh` makes when `main` moves again before the push),
     the failure goes back to the builder as a failed round, and a repair that changes only a
-    command, with no new commit, keeps the certificate. A run that stops after the merge carries
-    it when it resumes, and journals one `certificate_carried` event per head. The pull request
+    command, with no new commit, keeps the certificate. A run that stops after the land step's
+    merge carries it when it resumes, read from the merge the land step journaled, and journals
+    one `certificate_carried` event per head; a merge `scripts/ship.sh` pushed before a stop is
+    verified first, like any head the land step did not make. The pull request
     and the evidence comment name the head the examiner examined, who certified it, and the head
     the verifier's evidence ran on, and say the head was verified again only when that evidence
     ran on it. A merge with a conflict still goes back to the builder, and the head that resolves

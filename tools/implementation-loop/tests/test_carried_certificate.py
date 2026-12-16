@@ -242,6 +242,29 @@ def test_a_clean_merge_shipping_makes_at_the_push_carries_the_certificate(monkey
             (certified, shipped_main)]
 
 
+def test_a_merge_shipping_pushed_before_the_run_stopped_is_verified_before_it_merges(monkeypatch):
+    with loop() as run:
+        run.then_main_moves(("docs/first.txt", "first\n"))
+        push, shipped = run.ws.push, []
+
+        def push_then_stop(path):   # main moves again, shipping merges it and pushes, and the run stops
+            run.main_moves("docs/second.txt", "second\n")
+            shipped.append(push(path))
+            (run.store.dir / "STOP").touch()
+            raise L.agents.AgentStopped("stopped just after the push")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(run.ws, "push", push_then_stop)
+            run.run()
+        run.run()
+
+        assert run.store.issue(ISSUE).phase == Phase.DONE
+        [head] = shipped
+        [merged] = run.events("merged")
+        assert merged["head"] == head and len(run.agents.examined) == 1
+        assert any(v["ok"] and v["head"] == head and v["seq"] < merged["seq"] for v in run.events("verified"))
+
+
 @pytest.mark.parametrize("stop_after", ["updated_from_main", "certificate_carried"])
 def test_a_run_stopped_right_after_the_land_steps_clean_merge_carries_the_certificate(stop_after, monkeypatch):
     with loop() as run:
