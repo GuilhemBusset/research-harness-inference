@@ -101,7 +101,14 @@ Both vendors' working roles have the same access: Codex runs them with `--sandbo
 danger-full-access`, like Claude Code without a sandbox (ADR 0012). Every attempt is reported to
 the engine's meter: an answer is charged to the issue's call ceiling, a timeout or crash to its
 infrastructure budget, and an outage (the CLI could not reach its service) to neither: the issue
-waits for the supervisor to see the vendor answer again.
+waits for the supervisor to see the vendor answer again. A Claude attempt whose login expired
+during the call ("OAuth session expired", in its JSON result or on stderr; not a refusal, not a
+stop at its per-call budget) is not a crash: the host's login is refreshed about every 8 hours
+and the next attempt reads the new one. The first such attempt of a call is charged to neither
+the call ceiling nor the infrastructure budget, only its cost to the dollar ceiling, is marked
+`session_expired` in `agents.jsonl`, and is made again at once (no backoff, not a retry, still
+subject to the ceilings); a second one in the same call is charged as before, and the
+reachability probe stays one attempt (ADR 0001, amendment 18).
 
 Those per-tool rules are a convenience, not the boundary. The boundary is the sandbox: an agent
 finds no AWS material and no GitHub login, in files or in its environment. Beyond it, an agent's

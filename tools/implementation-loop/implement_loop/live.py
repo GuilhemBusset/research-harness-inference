@@ -77,6 +77,19 @@ def claude_refused(data: dict) -> bool:
                                            or data.get("api_error_status") == 429)
 
 
+# What Claude Code says when its login expired during a call and could not be refreshed: the host's
+# login is refreshed about every 8 hours, and the next attempt reads the new one (ADR 0001,
+# amendment 18).
+SESSION_EXPIRED = "OAuth session expired"
+
+
+def claude_session_expired(meta: dict, stderr: str) -> bool:
+    """Whether a Claude attempt ended on an expired login: its JSON result is an error whose text
+    says so (`_parse` keeps that text as `result`), or its stderr does."""
+    return (bool(meta.get("is_error")) and SESSION_EXPIRED in str(meta.get("result") or "")) \
+        or SESSION_EXPIRED in (stderr or "")
+
+
 # What `codex exec` says when the model a call asked for refused it: the account's usage limit or
 # quota for that model is reached, the API rate limits it, or the account may not use that model.
 # Codex reports it in an `error` or a `turn.failed` event of its JSON stream, or on stderr, and exits
@@ -169,7 +182,7 @@ class LiveAgents:
     def __init__(self, operator: str, run_dir: Path, workspace, roles: dict[str, RoleSettings] | None = None,
                  claude_bin: str = "claude", codex_bin: str = "codex", retries: int = 2,
                  backoff_s: tuple[float, ...] = (30, 90), sleep=time.sleep, extra_env: dict[str, str] | None = None,
-                 clock=time.monotonic):
+                 clock=time.monotonic, session_retry: bool = True):
         if operator not in ("claude", "codex"):
             raise ValueError("operator must be 'claude' or 'codex'")
         self.operator = operator
@@ -179,6 +192,7 @@ class LiveAgents:
         self.bins = {"claude": claude_bin, "codex": codex_bin}
         self.retries, self.backoff, self.sleep = retries, backoff_s, sleep
         self.clock = clock
+        self.session_retry = session_retry   # one immediate re-attempt per call after an expired login
         self._refused: dict[tuple[str, str], float] = {}   # (vendor, model) -> when it last refused a call
         self.no_gh_dir = run_dir / "no-gh"
         self.extra_env = dict(extra_env or {})
@@ -346,6 +360,8 @@ class LiveAgents:
                 return None, {"parse_error": stdout[-300:]}
             meta = {"cost_usd": data.get("total_cost_usd"), "usage": data.get("usage"), "is_error": data.get("is_error"),
                     "denials": len(data.get("permission_denials") or [])}
+            if data.get("is_error") and isinstance(data.get("result"), str):
+                meta["result"] = data["result"][:300]   # an error's text, which `claude_session_expired` reads
             if data.get("subtype") == OVER_BUDGET:
                 meta["over_budget"] = True
             if claude_refused(data):
@@ -397,6 +413,16 @@ class LiveAgents:
         model again. A refused model that is its own fallback (an ordinary build on Opus) is tried
         again after the backoff, as an outage.
 
+        A Claude attempt that gave no answer because its login expired during the call and could not
+        be refreshed (`claude_session_expired`), and that is neither a refusal nor a stop at its
+        budget, is not a crash: the host's login is refreshed about every 8 hours, and the next
+        attempt reads the new one. The first such attempt of a call is charged to neither the call
+        ceiling nor the infrastructure budget (its cost still goes to the dollar ceiling) and is
+        made again at once, like a refused model with a fallback: no backoff, not a retry, still
+        subject to the meter's `before`. A second one in the same call is handled as any other
+        failure. `session_retry=False` (the reachability probe) gives no such allowance (ADR 0001,
+        amendment 18).
+
         `escalate`: the call runs on the role's escalated model for its vendor
         (`claude_escalated_model`, `codex_escalated_model`; ADR 0001, amendments 13 and 15), with
         the same fallback."""
@@ -405,6 +431,7 @@ class LiveAgents:
         own, fallback = self._own_model(vendor, role, escalate), self._fallback_model(vendor, role)
         last_error, kind = "", "crash"
         attempt = 0
+        session_left = self.session_retry   # the call's one allowance for an expired login
         while attempt <= self.retries:
             model = self._model(vendor, role, escalate)
             if self.meter:
@@ -435,12 +462,17 @@ class LiveAgents:
                 meta["refused"], value = True, None
             problems = schemas.validate(value, schema) if value is not None else ["no structured answer"]
             refused = bool(meta.get("refused"))
-            outcome = "outage" if refused else "answered" if code == 0 else classify_failure(code, err)
+            answered = code == 0 and not refused and value is not None and not problems
+            expired = (vendor == "claude" and session_left and not answered and not refused
+                       and not meta.get("over_budget") and claude_session_expired(meta, err))
+            outcome = ("outage" if refused else "session_expired" if expired else "answered" if code == 0
+                       else classify_failure(code, err))
             record = {"seq": seq, "role": role, "vendor": vendor, "issue": issue, "attempt": attempt + 1,
                       "exit": code, "seconds": round(time.monotonic() - started, 1),
                       "ok": code == 0 and not refused and not problems, "outcome": outcome, "problems": problems[:5],
                       "stderr_tail": err[-400:], **({"model": model} if model else {}),
-                      **({"escalated": True} if escalate else {}), **meta}
+                      **({"escalated": True} if escalate else {}), **({"session_expired": True} if expired else {}),
+                      **meta}
             with self._lock, self.log_path.open("a") as f:
                 f.write(json.dumps(record, default=str) + "\n")
             spent = getattr(self.meter, "spent", None)
@@ -448,8 +480,12 @@ class LiveAgents:
                 spent(issue, role, vendor, float(meta["cost_usd"]))
             if self.meter:
                 self.meter.after(issue, role, vendor, outcome)
-            if code == 0 and not refused and value is not None and not problems:
+            if answered:
                 return value
+            if expired:   # the same attempt, at once, on the refreshed login: not a retry (ADR 0001, amendment 18)
+                session_left = False
+                last_error, kind = f"{vendor} login session expired during the call", "crash"
+                continue
             if meta.get("over_budget"):   # the same call would stop at the same place: no retry
                 raise AgentFailure(f"{vendor} {role} stopped at its budget of ${s.max_budget_usd:g} for one call "
                                    f"(loop.toml [roles.{role}] max_budget_usd)", kind="crash", vendor=vendor)
