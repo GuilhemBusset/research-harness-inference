@@ -265,7 +265,7 @@ def test_a_merge_shipping_pushed_before_the_run_stopped_is_verified_before_it_me
         assert any(v["ok"] and v["head"] == head and v["seq"] < merged["seq"] for v in run.events("verified"))
 
 
-@pytest.mark.parametrize("stop_after", ["merge", "updated_from_main", "certificate_carried"])
+@pytest.mark.parametrize("stop_after", ["updated_from_main", "certificate_carried"])
 def test_a_run_stopped_right_after_the_land_steps_clean_merge_carries_the_certificate(stop_after, monkeypatch):
     with loop() as run:
         run.then_main_moves(("docs/later.txt", "later\n"))
@@ -280,12 +280,10 @@ def test_a_run_stopped_right_after_the_land_steps_clean_merge_carries_the_certif
             if kind == stop_after and fields.get("phase", "land") == "land":
                 stop(kind)
 
-        def merge_then_stop(path):   # the land step's merge is made, and not journaled
+        def record_merge(path):   # the land step's merge
             result = update(path)
             if result.status == "merged" and run.agents.examined:
                 merges.append(git("rev-parse", "HEAD", cwd=path))
-                if stop_after == "merge":
-                    stop("the merge")
             return result
 
         def record_push(path):
@@ -294,7 +292,7 @@ def test_a_run_stopped_right_after_the_land_steps_clean_merge_carries_the_certif
         monkeypatch.setattr(run.ws, "push", record_push)
         with monkeypatch.context() as patch:
             patch.setattr(run.store, "event", interrupt)
-            patch.setattr(run.ws, "update", merge_then_stop)
+            patch.setattr(run.ws, "update", record_merge)
             run.run()
         assert not pushed and not run.merged()
         run.run()

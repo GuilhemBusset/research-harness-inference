@@ -2280,10 +2280,12 @@ class Engine:
                 # runs on its exact head before the merge. A conflict is the builder's work, and the
                 # head that resolves it is examined. The head and the commit of main about to be
                 # merged are journaled first, so a run that stops before `updated_from_main` still
-                # knows the merge for the land step's own (`_land_merged`).
-                with self.ws.merges_announced(wt, lambda frm, main: self.store.event(
-                        "updating_from_main", issue=n, phase=Phase.LAND.value, frm=frm, main=main)):
-                    sync = self.ws.update(wt)
+                # knows the merge for the land step's own (`_land_merged`); should main move again
+                # before `update` fetches, that merge is not recognized and is verified instead.
+                before, fetched = self.ws.head(wt), self.ws.git("rev-parse", self.ws.base_ref(), cwd=wt)
+                if not self.ws.is_ancestor(wt, fetched, before):
+                    self.store.event("updating_from_main", issue=n, phase=Phase.LAND.value, frm=before, main=fetched)
+                sync = self.ws.update(wt)
                 if sync.status == "conflict":
                     self.ws.abort_in_progress(wt)
                     return self._conflict(n, wt, sync.files, Phase.LAND.value)

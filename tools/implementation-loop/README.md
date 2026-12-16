@@ -263,8 +263,8 @@ commits), at two points:
   the head and the commit of main that its `updating_from_main` event, journaled before the
   merge, names), and the merge `scripts/ship.sh` makes when main moves
   again before the push carries too, once verified, a run that stopped after that push
-  included. A
-  rebase, a head that resolves a conflict, or any other change is verified and examined. A head
+  included. A rebase, a head that resolves a conflict, or any other change is verified and
+  examined. A head
   that carries a certificate is held like one the examiner certified: a later verification that
   fails (after a merge GitHub refused) is a failed round for the builder, and a repair that
   changes only a command lands on the certificate it carries. The examiner is named by its
