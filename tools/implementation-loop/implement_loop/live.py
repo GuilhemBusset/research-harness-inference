@@ -1,8 +1,8 @@
 """Live agents: one fresh headless Claude Code (`claude -p`) or Codex (`codex exec`) process per
 call, with per-role permissions, schema-validated answers, retries, and a full call record.
 
-Read-only roles (explore, plan, triage, arbitrate) get read-only tools (Claude) or the read-only
-sandbox (Codex). Working roles (build, examine, decide) may edit their worktree,
+Read-only roles (plan, triage, arbitrate, and the doctor's smoke call) get read-only tools
+(Claude) or the read-only sandbox (Codex). Working roles (build, examine, decide) may edit their worktree,
 use the network and run anything the checks run, with the same access for both vendors (Codex
 runs without its own sandbox, like Claude Code; ADR 0012): a limit of a vendor's sandbox is an
 engine problem, not an owner obligation. The boundary is the engine's: every process started here
@@ -125,7 +125,6 @@ class RoleSettings:
 
 
 DEFAULT_ROLES = {
-    "explore": RoleSettings(effort="low", timeout_s=900, claude_model="sonnet", max_budget_usd=2),
     "plan": RoleSettings(timeout_s=1800, max_budget_usd=8),
     "triage": RoleSettings(timeout_s=1200),
     "build": RoleSettings(timeout_s=5400, max_budget_usd=25),
@@ -133,7 +132,7 @@ DEFAULT_ROLES = {
     "decide": RoleSettings(timeout_s=1800),
     "arbitrate": RoleSettings(timeout_s=1200),
 }
-READ_ONLY = {"explore", "plan", "triage", "arbitrate"}
+READ_ONLY = {"smoke", "plan", "triage", "arbitrate"}   # smoke: `environment.smoke_call`, outside DEFAULT_ROLES
 CLAUDE_READ_TOOLS = "Read,Glob,Grep"
 CLAUDE_WRITE_TOOLS = "Read,Glob,Grep,Edit,Write,Bash"
 # Convenience only: Claude Code matches these as command prefixes, so `git add x && git commit`
@@ -169,9 +168,7 @@ def load_roles(path: Path = CONFIG_FILE) -> dict[str, RoleSettings]:
 
 
 def render(name: str, **values) -> str:
-    text = (PROMPTS / f"{name}.md").read_text()
-    if name != "explore":
-        text = (PROMPTS / "_common.md").read_text() + "\n---\n\n" + text
+    text = (PROMPTS / "_common.md").read_text() + "\n---\n\n" + (PROMPTS / f"{name}.md").read_text()
     for key, value in values.items():
         text = text.replace("{{" + key + "}}", str(value))
     return text
@@ -322,7 +319,7 @@ class LiveAgents:
         s = self.roles[role]
         write = role not in READ_ONLY
         if vendor == "claude":
-            tools = CLAUDE_WRITE_TOOLS if write else CLAUDE_READ_TOOLS + (",WebFetch,WebSearch" if role == "explore" else "")
+            tools = CLAUDE_WRITE_TOOLS if write else CLAUDE_READ_TOOLS
             cmd = [self.bins["claude"], "-p", "--output-format", "json", "--json-schema", json.dumps(schema),
                    "--no-session-persistence", "--strict-mcp-config", "--effort", s.effort,
                    "--tools", tools, "--allowedTools", tools,
@@ -511,7 +508,7 @@ class LiveAgents:
         feedback = ("Feedback you must address:\n" + "\n".join(f"- {f}" for f in req.feedback)) if req.feedback else ""
         facts = req.facts or {}
         return {"role": role, "number": req.issue.number, "title": req.issue.title, "body": req.issue.body,
-                "ledger": ledger or "(no checkboxes)", "context": req.context or "(none)",
+                "ledger": ledger or "(no checkboxes)",
                 "ledger_ids": ", ".join(i.id for i in req.spec.ledger), "feedback": feedback,
                 "lacks": ", ".join(facts.get("lacks") or []) or "(nothing)",
                 "invariants": "\n".join(f"- {i}" for i in facts.get("invariants") or []),
@@ -569,10 +566,6 @@ class LiveAgents:
         return diff or "(empty)"
 
     # ---------------------------------------------------------------- the Agents interface
-    def explore(self, vendor, question, briefing):
-        prompt = render("explore", question=question, briefing=briefing)
-        return self.call(vendor, "explore", self._root(), prompt)["notes"]
-
     def plan(self, vendor, req, worktree):
         where = ("Your branch already has work on it (your working directory): read it and plan from where it is."
                  if worktree else "There is no branch yet; you are reading `main`.")
@@ -586,7 +579,7 @@ class LiveAgents:
         return [Objection(**o) for o in v["objections"]]
 
     def build(self, vendor, req, plan, worktree, feedback):
-        req = IssueRequest(issue=req.issue, spec=req.spec, context=req.context, feedback=feedback, facts=req.facts)
+        req = IssueRequest(issue=req.issue, spec=req.spec, feedback=feedback, facts=req.facts)
         prompt = render("build", plan=json.dumps(plan, indent=1), **self._issue_vars(req, "builder"))
         v = self.call(vendor, "build", worktree, prompt, req.issue.number,
                       escalate=self._escalate_build(req, worktree))

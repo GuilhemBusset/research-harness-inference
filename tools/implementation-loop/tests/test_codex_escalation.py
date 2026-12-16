@@ -88,7 +88,7 @@ class CodexEscalationTests(unittest.TestCase):
                                       clock=lambda: self.now)
         self.agents.meter = self.meter = Meter()
         issue = Issue.from_api(load_fixture()["issues"]["28"])
-        self.req = IssueRequest(issue=issue, spec=parse(issue), context="", facts={"invariants": list(INVARIANTS)})
+        self.req = IssueRequest(issue=issue, spec=parse(issue), facts={"invariants": list(INVARIANTS)})
         self.repo = self.tmp / "repo"
         self.repo.mkdir()
         git("init", "-q", "-b", "main", cwd=self.repo)
@@ -141,7 +141,7 @@ class CodexEscalationTests(unittest.TestCase):
             self.assertEqual((roles[role].codex_escalated_model, roles[role].codex_fallback_model),
                              ("gpt-6.3-astra", "gpt-6.2-astra"), role)
             self.assertIsNone(roles[role].codex_model, f"{role}: every other call stays on the default model")
-        for role in ("explore", "plan", "triage", "build"):
+        for role in ("plan", "triage", "build"):
             self.assertIsNone(roles[role].codex_escalated_model, role)
             self.assertIsNone(roles[role].codex_fallback_model, role)
 

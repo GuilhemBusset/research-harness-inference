@@ -13,7 +13,6 @@ EVIDENCE_MARKER = "<!-- implement-loop:evidence -->"
 RUN_MARKER = "<!-- implement-loop:run -->"
 FAULT_MARKER = "<!-- implement-loop:fault:{} -->"
 DEFERRED_MARKER = "<!-- implement-loop:deferred -->"
-BRIEFING_BODY_LIMIT = 6000
 
 # Rough agent-call counts per issue size, used only for the plan's estimate.
 CALLS_BY_SIZE = {"S": 5, "M": 7, "L": 10}
@@ -51,17 +50,6 @@ def render_plan(plan: Plan) -> str:
               ("  - under the supervisor, file engine faults and run one repair per fault (never on the loop's safety "
                "surface), then resume")]
     return "\n".join(lines)
-
-
-def render_briefing(plan: Plan) -> str:
-    """What the explorers get: the plan and every work item's own text."""
-    parts = [render_plan(plan)]
-    for n in plan.work:
-        body = plan.issues[n].body
-        if len(body) > BRIEFING_BODY_LIMIT:
-            body = body[:BRIEFING_BODY_LIMIT] + "\n[issue body truncated]"
-        parts.append(f'<issue number="{n}" title="{plan.issues[n].title}">\n{body}\n</issue>')
-    return "\n\n".join(parts)
 
 
 PHASE_TEXT = {

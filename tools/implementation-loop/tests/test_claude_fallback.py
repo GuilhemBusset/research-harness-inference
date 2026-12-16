@@ -26,7 +26,7 @@ if model in os.environ.get("FALLBACK_REFUSED", "").split(","):
                        "api_error": "usage_limit_reached", "terminal_reason": "api_error",
                        "result": "You've hit your limit"}}))
     sys.exit(1)
-print(json.dumps({{"type": "result", "is_error": False, "structured_output": {{"notes": "from " + model}},
+print(json.dumps({{"type": "result", "is_error": False, "structured_output": {{"items": [], "decisions": [], "notes": "from " + model}},
                    "total_cost_usd": 0.01, "usage": {{"input_tokens": 10, "output_tokens": 5}}}}))
 '''
 
@@ -74,9 +74,8 @@ class ClaudeFallbackTests(unittest.TestCase):
             os.environ.pop(key, None)
 
     def call(self):
-        # `plan` is a read-only Claude role; the schema of `explore` keeps the fake's answer small.
-        self.agents.roles["explore"] = self.agents.roles["plan"]
-        return self.agents.call("claude", "explore", self.tmp, "a question", issue=None)
+        # `plan` is a read-only Claude role; the fake answers it with an empty plan.
+        return self.agents.call("claude", "plan", self.tmp, "a question", issue=None)["notes"]
 
     def models(self):
         return [json.loads(line)["model"] for line in self.log.read_text().splitlines()]
@@ -85,7 +84,7 @@ class ClaudeFallbackTests(unittest.TestCase):
         return [json.loads(line) for line in (self.tmp / "run" / "agents.jsonl").read_text().splitlines()]
 
     def test_a_refused_model_is_replaced_by_the_fallback_at_once_and_charged_nothing(self):
-        self.assertEqual(self.call(), {"notes": "from backup"})
+        self.assertEqual(self.call(), "from backup")
         self.assertEqual(self.models(), ["primary", "backup"])
         self.assertEqual(self.meter.outcomes, ["outage", "answered"], "the refused attempt is charged to nothing")
         self.assertEqual(self.sleeps, [], "the fallback is asked at once")
@@ -101,7 +100,7 @@ class ClaudeFallbackTests(unittest.TestCase):
         self.assertEqual(self.models(), ["primary", "backup", "backup"], "no refused call while the window lasts")
         self.now += 2
         os.environ["FALLBACK_REFUSED"] = ""
-        self.assertEqual(self.call(), {"notes": "from primary"})
+        self.assertEqual(self.call(), "from primary")
         self.assertEqual(self.models()[-1], "primary")
 
     def test_with_both_models_refusing_the_call_is_an_outage_with_backoff(self):
@@ -137,9 +136,8 @@ class ClaudeFallbackTests(unittest.TestCase):
         self.assertEqual((build.claude_model, build.claude_escalated_model, build.claude_fallback_model),
                          ("claude-opus-5-5", "claude-fable-5-2", "claude-opus-5-5"),
                          "a build runs on Opus, an escalated one on Fable, and on Opus while Fable refuses")
-        for role in ("explore", "triage", "examine", "decide", "arbitrate"):
+        for role in ("triage", "examine", "decide", "arbitrate"):
             self.assertIsNone(roles[role].claude_escalated_model, role)
-        self.assertIsNone(roles["explore"].claude_fallback_model)
 
     def test_a_refused_model_with_itself_as_fallback_is_an_outage(self):
         # The checked-in build role: Opus, the model a build runs on, is also its fallback.

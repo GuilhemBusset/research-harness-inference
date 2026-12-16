@@ -49,7 +49,6 @@ PLAN = {"items": [{"id": "D1", "reading": "a lab page", "proof": "test"}],
         "notes": "the plan's own notes"}
 
 ANSWERS = {
-    "explore": {"notes": "x"},
     "plan": {"items": [
         {"id": "D1", "reading": "a lab page", "proof": "test",
          "capability": None, "agent_part": None, "depends_on": None, "depends_quote": None},
@@ -129,7 +128,7 @@ class LiveAdapterTests(unittest.TestCase):
         self.sleeps = []
         self.agents = self.new_agents()
         issue = Issue.from_api(load_fixture()["issues"]["28"])
-        self.req = IssueRequest(issue=issue, spec=parse(issue), context="ctx", feedback=["the plan feedback"],
+        self.req = IssueRequest(issue=issue, spec=parse(issue), feedback=["the plan feedback"],
                                 facts={"lacks": ["hardware:laptop"], "invariants": list(INVARIANTS)})
 
     def new_agents(self, run="run", **kwargs):
@@ -154,8 +153,6 @@ class LiveAdapterTests(unittest.TestCase):
         cwd = cwd or self.tmp
         self.answer_with(ANSWERS[role])
         a, req = self.agents, self.req
-        if role == "explore":
-            return a.explore(vendor, "what validates work here?", "the briefing")
         if role == "plan":
             return a.plan(vendor, req, None)
         if role == "triage":
@@ -187,13 +184,6 @@ class LiveAdapterTests(unittest.TestCase):
                 self.assertEqual(b[b.index("--sandbox") + 1], "read-only")
                 self.assertIn("--output-schema", b)
                 self.assertFalse(any("mcp_servers" in x for x in b), "no MCP servers configured, nothing to disable")
-
-    def test_explorers_may_also_search_the_web(self):
-        self.agents.roles["explore"].claude_model = "a-configured-model"
-        self.invoke("explore", "claude")
-        a = self.calls()[-1]["argv"]
-        self.assertEqual(a[a.index("--tools") + 1], "Read,Glob,Grep,WebFetch,WebSearch")
-        self.assertEqual(a[a.index("--model") + 1], "a-configured-model", "the role's model reaches the CLI")
 
     def test_working_roles_get_the_same_access_from_both_vendors(self):
         # Sandbox parity (ADR 0012): a sandbox limit is an engine problem, never an owner obligation.
@@ -308,15 +298,15 @@ class LiveAdapterTests(unittest.TestCase):
         self.assertIn("the item never asks for offline", self.calls()[-1]["prompt"])
 
     def test_every_prompt_is_sent_without_leftover_placeholders(self):
-        for role in ("explore", *READ_ONLY_ROLES, *WORKING_ROLES):
+        for role in (*READ_ONLY_ROLES, *WORKING_ROLES):
             with self.subTest(role=role):
                 self.invoke(role, "claude")
                 self.assertNotIn("{{", self.calls()[-1]["prompt"])
 
     def test_every_prompt_file_renders_with_the_adapter_variables(self):
-        keys = ("role", "number", "title", "body", "ledger", "context", "ledger_ids", "feedback", "lacks", "invariants",
+        keys = ("role", "number", "title", "body", "ledger", "ledger_ids", "feedback", "lacks", "invariants",
                 "decisions", "repair", "plan", "branch_note", "files", "base", "head", "scope", "diff", "evidence",
-                "memory", "requests", "dispute", "question", "briefing")
+                "memory", "requests", "dispute")
         names = [p.stem for p in live.PROMPTS.glob("*.md") if not p.stem.startswith("_")]
         self.assertEqual(sorted(names), sorted(set(live.DEFAULT_ROLES)))
         for name in names:
@@ -327,8 +317,9 @@ class LiveAdapterTests(unittest.TestCase):
         self.invoke("triage", "claude")
         self.assertEqual(self.meter.events, [("before", 28, "triage", "claude"),
                                              ("after", 28, "triage", "claude", "answered")])
-        self.invoke("explore", "codex")
-        self.assertEqual(self.meter.events[-1], ("after", None, "explore", "codex", "answered"))
+        self.answer_with(ANSWERS["plan"])
+        self.agents.call("codex", "plan", self.tmp, "a prompt")   # a call for no issue
+        self.assertEqual(self.meter.events[-1], ("after", None, "plan", "codex", "answered"))
 
     def test_an_answer_off_schema_is_rejected_and_retried_then_fails(self):
         self.answer_with({"status": "finished"})
@@ -346,7 +337,7 @@ class LiveAdapterTests(unittest.TestCase):
     def test_a_crashing_cli_is_retried_with_backoff_then_reported_as_a_crash(self):
         os.environ["FAKE_EXIT"] = "2"
         with self.assertRaises(live.AgentFailure) as caught:
-            self.invoke("explore", "claude")
+            self.invoke("plan", "claude")
         self.assertEqual((caught.exception.kind, caught.exception.vendor), ("crash", "claude"))
         self.assertEqual(self.sleeps, [30, 90])
         self.assertEqual(self.meter.outcomes(), ["crash"] * 3)
@@ -383,12 +374,12 @@ class LiveAdapterTests(unittest.TestCase):
 
     def test_stopping_terminates_running_agents(self):
         os.environ["FAKE_SLEEP"] = "30"
-        self.answer_with({"notes": "x"})
+        self.answer_with(ANSWERS["plan"])
         errors = []
 
         def run():
             try:
-                self.agents.explore("claude", "q", "b")
+                self.agents.plan("claude", self.req, None)
             except Exception as e:  # noqa: BLE001 - collected; the test asserts what the thread raised
                 errors.append(e)
         t = threading.Thread(target=run)
@@ -404,11 +395,11 @@ class LiveAdapterTests(unittest.TestCase):
     # ---------------------------------------------------------------- settings and schemas
     def test_role_settings_come_from_loop_toml(self):
         config = self.tmp / "loop.toml"
-        config.write_text('[roles.explore]\neffort = "low"\nclaude_model = "a-model"\ncodex_model = ""\n'
+        config.write_text('[roles.triage]\neffort = "low"\nclaude_model = "a-model"\ncodex_model = ""\n'
                           '[roles.build]\ntimeout_s = 7\n[roles.unknown]\neffort = "high"\n')
         roles = live.load_roles(config)
-        self.assertEqual((roles["explore"].effort, roles["explore"].claude_model), ("low", "a-model"))
-        self.assertIsNone(roles["explore"].codex_model, "an empty model means the CLI's default")
+        self.assertEqual((roles["triage"].effort, roles["triage"].claude_model), ("low", "a-model"))
+        self.assertIsNone(roles["triage"].codex_model, "an empty model means the CLI's default")
         self.assertEqual(roles["build"].timeout_s, 7)
         self.assertEqual(set(roles), set(live.DEFAULT_ROLES), "an unknown role is ignored")
         configured = tomllib.loads(live.CONFIG_FILE.read_text())["roles"]

@@ -12,11 +12,11 @@ from unittest import mock
 
 from helpers import SHIP, TempRepo, issue_body, present
 from implement_loop.agents import FakeAgents, Script
-from implement_loop.config import Caps, Config, Deploy
+from implement_loop.config import Caps, Config, Deploy, ceiling
 from implement_loop.engine import Engine
 from implement_loop.github import FakeGitHub
 from implement_loop.graph import build_plan
-from implement_loop.model import Phase
+from implement_loop.model import WAIT_RUN_CEILING, Phase
 from implement_loop.state import RepoClaims, RunStore
 from implement_loop.workspace import Workspace
 
@@ -163,8 +163,8 @@ class HappyPathTests(EngineCase):
         self.assertEqual(self.roles("build"), {"claude"})
         self.assertEqual(self.roles("triage"), {"codex"})
         self.assertEqual(self.roles("examine"), {"codex"})
-        smooth = [c for c in self.agents.calls if c[0] != "explore"]
-        self.assertLessEqual(len(smooth), 5, f"a smooth issue costs about five calls: {smooth}")
+        calls = self.agents.calls
+        self.assertLessEqual(len(calls), 5, f"a smooth issue costs about five calls: {calls}")
 
     def test_operator_codex_swaps_every_role(self):
         self.add_work(2, "docs/a.txt", "alpha")
@@ -303,6 +303,18 @@ class WaitAndFailTests(EngineCase):
         self.assertEqual(self.phase(2), Phase.FAILED)
         self.assertEqual(present(self.store.issue(2).fail)["cause"], "ceiling")
         self.assertEqual(self.store.issue(2).infra, 3)
+
+    def test_a_run_that_spends_its_ceiling_leaves_its_issue_waiting(self):
+        # The run's ceiling is the issues' call ceilings times the factor, with nothing added:
+        # 30 * 0.1 = 3 calls, fewer than a smooth issue needs.
+        self.add_work(2, "docs/a.txt", "alpha")
+        self.epic(2)
+        engine = self.engine_for(caps=Caps(ci_poll_s=0, queue_poll_s=0, run_ceiling_factor=0.1))
+        self.assertEqual(engine._run_ceiling(), int(ceiling("M", False) * 0.1))
+        engine.run()
+        self.assertEqual(engine.run_calls, 3, "the run's calls stop at its ceiling")
+        self.assertEqual(self.phase(2), Phase.WAITING)
+        self.assertEqual(present(self.store.issue(2).wait)["kind"], WAIT_RUN_CEILING)
 
     def test_a_check_with_no_verdict_waits(self):
         self.add_work(2, "docs/a.txt", "alpha")

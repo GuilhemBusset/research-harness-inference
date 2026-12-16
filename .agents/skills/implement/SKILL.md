@@ -69,7 +69,7 @@ warnings. Then state, and ask for one explicit yes:
 - Each issue has a persistent call ceiling (S 20, M 30, L 45) and a dollar ceiling on what Claude
   reports for its calls (S $40, M $70, L $120, provisional), one and a half times both for an
   issue that touches the factory's own tooling. Each Claude call also stops at its role's own
-  budget (explore $2, plan $8, build $25). An issue that cannot be delivered within its ceilings
+  budget (plan $8, build $25). An issue that cannot be delivered within its ceilings
   ends `failed`, with its cause in the run's journal and the issue's progress comment (no fault
   issue is filed for it), and is retried once by the next engine version or by `retry`.
 - The supervisor keeps running for at most 10 runs, and for a time bound only when it is given

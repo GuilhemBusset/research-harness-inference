@@ -67,7 +67,7 @@ class CallBudgetTests(unittest.TestCase):
                                       sleep=self.sleeps.append)
         self.agents.meter = self.meter = SpendingMeter()
         issue = Issue.from_api(load_fixture()["issues"]["28"])
-        self.req = IssueRequest(issue=issue, spec=parse(issue), context="ctx")
+        self.req = IssueRequest(issue=issue, spec=parse(issue))
 
     def install(self, name: str, script: str) -> None:
         path = self.bins / name
@@ -80,28 +80,26 @@ class CallBudgetTests(unittest.TestCase):
             self.agents.build(vendor, self.req, PLAN, self.tmp, [])
         elif role == "plan":
             self.agents.plan(vendor, self.req, None)
-        elif role == "triage":
-            self.agents.triage(vendor, self.req, PLAN)
         else:
-            self.agents.explore(vendor, "a question", "the briefing")
+            self.agents.triage(vendor, self.req, PLAN)
         return json.loads(self.log.read_text().splitlines()[-1])["argv"]
 
     def test_loop_toml_sets_the_provisional_budgets(self):
         roles = live.load_roles()
         self.assertEqual({r: s.max_budget_usd for r, s in roles.items() if s.max_budget_usd},
-                         {"explore": 2, "plan": 8, "build": 25})
+                         {"plan": 8, "build": 25})
         self.assertEqual({r: s.max_budget_usd for r, s in live.DEFAULT_ROLES.items() if s.max_budget_usd},
-                         {"explore": 2, "plan": 8, "build": 25}, "and the code's defaults say the same")
+                         {"plan": 8, "build": 25}, "and the code's defaults say the same")
 
     def test_each_claude_call_carries_its_roles_budget(self):
-        for role, budget in (("explore", "2"), ("plan", "8"), ("build", "25")):
+        for role, budget in (("plan", "8"), ("build", "25")):
             with self.subTest(role=role):
                 argv = self.argv("claude", role)
                 self.assertEqual(argv[argv.index("--max-budget-usd") + 1], budget)
 
     def test_a_role_without_a_budget_and_every_codex_call_carry_none(self):
         self.assertNotIn("--max-budget-usd", self.argv("claude", "triage"))
-        for role in ("explore", "plan", "build"):
+        for role in ("plan", "build"):
             self.assertNotIn("--max-budget-usd", self.argv("codex", role), "Codex reports tokens, not dollars")
 
     def test_the_setting_is_per_role(self):
@@ -168,7 +166,7 @@ class IssueCeilingTests(FixCase):
         self.epic(2)
         engine = self.make_engine()
         for issue, cost in ((None, 5.0), (99, 5.0), (2, 0), (2, -1.0), (2, None)):
-            engine.spent(issue, "explore", "claude", cost)   # a vendor's odd answer
+            engine.spent(issue, "plan", "claude", cost)   # a vendor's odd answer
         self.assertNotIn("usd", engine.store.budget(2))
         self.assertNotIn("usd", engine.store.budget(99))
 

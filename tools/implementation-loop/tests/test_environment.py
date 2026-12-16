@@ -156,9 +156,12 @@ class FakeVendor:
     def __init__(self, answer="ok", mcp="[]"):
         self.answer, self.mcp = answer, mcp
         self.calls: list[tuple[list[str], dict]] = []
+        self.output_schemas: list[dict] = []   # read during the call: its scratch directory goes afterwards
 
     def __call__(self, cmd, **kw):
         self.calls.append((cmd, kw))
+        if "--output-schema" in cmd:
+            self.output_schemas.append(json.loads(Path(cmd[cmd.index("--output-schema") + 1]).read_text()))
         if self.answer == "missing":
             raise FileNotFoundError(2, "No such file or directory", cmd[0])
         if cmd[1:3] == ["mcp", "list"]:
@@ -167,7 +170,7 @@ class FakeVendor:
             raise subprocess.TimeoutExpired(cmd, kw["timeout"])
         if self.answer == "fails":
             return done(cmd, 1, "", "API Error: 529 Overloaded")
-        value = {"notes": "ok"} if self.answer == "ok" else {"other": 1}
+        value = {"ok": True} if self.answer == "ok" else {"other": 1}
         if cmd[0] == "claude":
             return done(cmd, 0, json.dumps({"structured_output": value, "total_cost_usd": 0.001}))
         Path(cmd[cmd.index("-o") + 1]).write_text(json.dumps(value))
@@ -189,19 +192,25 @@ class VendorReachableTests(unittest.TestCase):
                 self.assertEqual((kw["cwd"], kw["timeout"]), (environment.REPO_ROOT, 120))
                 self.assertNotIn("GH_TOKEN", kw["env"], "the smoke call runs with the agents' environment")
 
-    def test_it_is_the_doctors_explore_call(self):
+    def test_it_is_the_doctors_smoke_call(self):
         fake = FakeVendor()
         environment.vendor_reachable("claude", fake)
         [(cmd, _)] = fake.smoke_calls()
         self.assertEqual(cmd[:2], ["claude", "-p"])
-        self.assertEqual(json.loads(cmd[cmd.index("--json-schema") + 1]), schemas.BY_ROLE["explore"])
-        self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "dontAsk")
+        self.assertEqual(json.loads(cmd[cmd.index("--json-schema") + 1]), schemas.SMOKE)
+        for flag, value in (("--model", "sonnet"), ("--effort", "low"), ("--max-budget-usd", "2"),
+                            ("--tools", "Read,Glob,Grep"), ("--allowedTools", "Read,Glob,Grep"),
+                            ("--permission-mode", "dontAsk")):
+            self.assertEqual(cmd[cmd.index(flag) + 1], value, flag)
+        self.assertNotIn("--disallowedTools", cmd, "a read-only call")
         fake = FakeVendor(mcp='[{"name": "browser"}]')
         environment.vendor_reachable("codex", fake)
         [(cmd, _)] = fake.smoke_calls()
         self.assertEqual(cmd[:2], ["codex", "exec"])
         self.assertEqual(cmd[cmd.index("--sandbox") + 1], "read-only")
+        self.assertEqual(fake.output_schemas, [schemas.SMOKE])
         self.assertIn("mcp_servers.browser.enabled=false", cmd, "MCP servers are disabled as in a run")
+        self.assertNotIn("-m", cmd, "Codex runs on its default model")
 
     def test_a_failing_or_off_schema_answer_is_unreachable_after_one_attempt(self):
         for vendor in ("claude", "codex"):
@@ -240,13 +249,14 @@ class DoctorSmokeTests(unittest.TestCase):
 
         class Agents:
             def __init__(self, *args, **kwargs):
-                pass
+                self.roles = {}   # the live adapter's roles: the smoke call installs its own
 
             def call(self, vendor, role, cwd, prompt):
-                calls.append((vendor, role, cwd, prompt))
+                s = self.roles[role]
+                calls.append((vendor, role, cwd, prompt, (s.effort, s.claude_model, s.max_budget_usd, s.timeout_s)))
                 if vendor == "codex":
                     raise RuntimeError("codex exited 1: boom")
-                return {"notes": "ok"}
+                return {"ok": True}
 
         out = io.StringIO()
         with tempfile.TemporaryDirectory() as tmp, \
@@ -266,7 +276,7 @@ class DoctorSmokeTests(unittest.TestCase):
             "PASS  smoke claude    a structured call worked",
             "FAIL  smoke codex     codex exited 1: boom",
         ])
-        self.assertEqual(calls, [(v, "explore", root, 'Do not use any tool. Return {"notes": "ok"}.')
+        self.assertEqual(calls, [(v, "smoke", root, 'Do not use any tool. Return {"ok": true}.', ("low", "sonnet", 2, 900))
                                  for v in ("claude", "codex")])
 
 

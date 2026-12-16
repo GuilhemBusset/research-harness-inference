@@ -47,12 +47,13 @@ class RunStore:
         self.state: dict[str, Any]
         if path.exists():
             self.state = json.loads(path.read_text())
+            self.state.pop("context", None)   # the run context engines up to 1.2.25 saved: no longer read
             events = self.dir / "events.jsonl"
             if events.exists():
                 with events.open() as f:
                     self._seq = sum(1 for _ in f)
         else:
-            self.state = {"version": STATE_VERSION, "issues": {}, "context": None, "meta": {}}
+            self.state = {"version": STATE_VERSION, "issues": {}, "meta": {}}
 
     @classmethod
     def for_root(cls, repo_root: Path, root: int, fresh: bool = False) -> RunStore:

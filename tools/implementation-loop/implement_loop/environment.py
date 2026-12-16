@@ -121,14 +121,30 @@ def host_lacks(configured: list[str], env: Mapping[str, str] | None = None, plat
 # ---------------------------------------------------------------- is a vendor back?
 
 VENDORS = ("claude", "codex")
-SMOKE_ROLE = "explore"
-SMOKE_PROMPT = 'Do not use any tool. Return {"notes": "ok"}.'
+# The smoke call is a read-only call of its own (ADR 0001, amendment 20): not a role of a run, so it
+# is in neither `live.DEFAULT_ROLES` nor loop.toml, whose roles match the prompt files. Its answer
+# is the `smoke` schema of schemas.py, and its settings are installed here on the agents it is made
+# with: low effort, Claude's `sonnet` (Codex: its default model), a $2 budget, and the doctor's
+# timeout unless the caller gives its own (`vendor_reachable`).
+SMOKE_ROLE = "smoke"
+SMOKE_PROMPT = 'Do not use any tool. Return {"ok": true}.'
+SMOKE_TIMEOUT_S = 900
 REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def install_smoke_settings(agents, timeout_s: int = SMOKE_TIMEOUT_S) -> None:
+    """Give `agents` the settings of the smoke call, with each process limited to `timeout_s`."""
+    from .live import RoleSettings
+    agents.roles[SMOKE_ROLE] = RoleSettings(effort="low", timeout_s=timeout_s, claude_model="sonnet",
+                                            max_budget_usd=2)
 
 
 def smoke_call(agents, vendor: str, cwd: Path) -> dict:
     """The doctor's smoke call (`implement doctor --smoke`): one tiny structured answer from
-    `vendor`, through the live adapter exactly as a run asks for one. Raises when it fails."""
+    `vendor`, through the live adapter exactly as a run asks for one, with the smoke settings
+    (installed first when `agents` has none yet). Raises when it fails."""
+    if SMOKE_ROLE not in agents.roles:
+        install_smoke_settings(agents)
     return agents.call(vendor, SMOKE_ROLE, cwd, SMOKE_PROMPT)
 
 
@@ -176,7 +192,7 @@ def _runner_agents(runner: Runner, run_dir: Path, timeout_s: int):
     # One attempt: no retry, and no second attempt after an expired login either (a probe asks
     # again later).
     agents = RunnerAgents("claude", run_dir, None, retries=0, session_retry=False)
-    agents.roles[SMOKE_ROLE].timeout_s = timeout_s
+    install_smoke_settings(agents, timeout_s)
     return agents, AgentFailure
 
 

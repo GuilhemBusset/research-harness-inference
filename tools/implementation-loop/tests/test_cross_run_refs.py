@@ -575,7 +575,7 @@ class VersionTests(LoopCase):
         run.engine.run()
         self.assertEqual(run.store.issue(run.n).phase, Phase.WAITING)
         self.assertEqual(self.events(run, "resumed"), [])
-        self.assertFalse([c for c in run.agents.calls if c[0] != "explore"], "no agent works on it")
+        self.assertFalse(run.agents.calls, "no agent works on it")
 
 
 if __name__ == "__main__":

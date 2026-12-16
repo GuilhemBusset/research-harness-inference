@@ -24,7 +24,6 @@ INT = {"type": "integer"}
 NINT = {"type": ["integer", "null"]}
 
 DECISION = obj(id=STR, choice=STR, rationale=STR)
-EXPLORE = obj(notes=STR)
 SMOKE = obj(ok=BOOL)
 
 PROOF = {"type": "string", "enum": ["test", "command", "review", "owner", "deferred"]}
@@ -58,7 +57,6 @@ DECIDE = obj(decisions=arr(obj(request=STR, approve=BOOL, reason=STR)))
 ARBITRATE = obj(upheld=BOOL, reason=STR)
 
 BY_ROLE = {
-    "explore": EXPLORE,
     "smoke": SMOKE,
     "plan": PLAN,
     "triage": TRIAGE,

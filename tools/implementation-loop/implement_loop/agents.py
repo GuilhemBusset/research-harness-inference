@@ -47,7 +47,6 @@ class CeilingReached(Exception):
 class IssueRequest:
     issue: Issue
     spec: IssueSpec
-    context: str
     feedback: list[str] = field(default_factory=list)
     facts: dict = field(default_factory=dict)   # host lacks, invariants, branch notes, the plan's decisions
 
@@ -148,7 +147,6 @@ class Agents(Protocol):
     other: str
     meter: Meter | None
 
-    def explore(self, vendor: str, question: str, briefing: str) -> str: ...
     def plan(self, vendor: str, req: IssueRequest, worktree: Path | None) -> PlanResult: ...
     def triage(self, vendor: str, req: IssueRequest, plan: dict) -> list[Objection]: ...
     def build(self, vendor: str, req: IssueRequest, plan: dict, worktree: Path, feedback: list[str]) -> BuildResult: ...
@@ -250,10 +248,6 @@ class FakeAgents:
         return "\n".join(lines) + "\n"
 
     # ------------------------------------------------------------------ roles
-    def explore(self, vendor, question, briefing):
-        self.calls.append(("explore", vendor, question, briefing))
-        return self._metered(None, "explore", vendor, lambda: f"[{vendor}] {question}: nothing surprising.")
-
     def plan(self, vendor, req, worktree):
         n = req.issue.number
         s = self._s(req)
