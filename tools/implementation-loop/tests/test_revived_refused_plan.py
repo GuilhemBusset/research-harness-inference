@@ -42,7 +42,7 @@ class RevivedRefusedPlanTests(EngineCase):
         self.log = self.tmp / "models.txt"
         os.environ["REFUSED_BUILD_LOG"] = str(self.log)
         roles = live.load_roles()
-        self.settings = roles["plan"]   # the checked-in settings: Fable, then Opus
+        self.settings = roles["plan"]   # the checked-in settings: Opus, with no fallback
         self.live = live.LiveAgents("claude", self.tmp / "run", StubWorkspace(self.tmp), roles=roles,
                                     claude_bin=str(claude), codex_bin=str(claude), sleep=lambda s: None)
         self.live.meter = self.engine
@@ -79,21 +79,15 @@ class RevivedRefusedPlanTests(EngineCase):
     def models(self):
         return self.log.read_text().split()
 
-    def test_the_revived_plan_refused_on_fable_is_answered_on_opus(self):
-        os.environ["REFUSED_BUILD_MODELS"] = present(self.settings.claude_model)
-        self.assertEqual(self.plan(), PLANNED)
-        self.assertEqual(self.models(), [self.settings.claude_model, self.settings.claude_fallback_model])
-        self.assertEqual(self.engine.store.budget(2)["infra"], 0)
-        self.assertEqual(self.engine.store.issue(2).phase, Phase.PLAN)
-
     def test_refused_plans_after_the_revival_do_not_spend_its_one_try(self):
-        plan = self.settings
-        os.environ["REFUSED_BUILD_MODELS"] = f"{plan.claude_model},{plan.claude_fallback_model}"
+        self.assertIsNone(self.settings.claude_fallback_model, "the plan role has no other model to go to")
+        os.environ["REFUSED_BUILD_MODELS"] = present(self.settings.claude_model)
         while not self.log.exists() or len(self.models()) <= self.engine.caps.infra_budget:
             self.engine._set_phase(2, Phase.PLAN)   # the outage is over: the issue plans again
             self.assertIsNone(self.plan())
         st = self.engine.store.issue(2)
-        self.assertEqual(self.engine.store.budget(2)["infra"], 0, "a refusal is charged to no budget")
+        b = self.engine.store.budget(2)
+        self.assertEqual((b["calls"], b["infra"], b.get("pending", 0)), (0, 0, 0), "a refusal is charged to no budget")
         self.assertNotEqual(st.phase, Phase.FAILED, "the revived try is not burnt by a refusing vendor")
         wait = present(st.wait)
         self.assertEqual((st.phase, wait["kind"], wait["resume"]), (Phase.WAITING, "outage", "plan"))

@@ -73,10 +73,9 @@ Every agent call is a fresh headless process, started inside the sandbox (below)
 the answer validated against the role's schema
 (`implement_loop/schemas.py`), retried twice on failure, and recorded with its prompt, answer,
 duration and cost under `<run dir>/calls/` and `agents.jsonl`. Prompts are in `prompts/`;
-per-role effort, models and timeouts in `loop.toml`. Here the operator is `claude`: `plan` runs
-on Claude Fable (`claude-fable-5-2`), `build` on Claude Opus (`claude-opus-5-5`), `explore` on a
-cheap Claude model, and every examiner role on Codex with its default model (ADR 0001, decision 2
-and amendment 15). A build is escalated to `claude_escalated_model` (Fable) when the issue's
+per-role effort, models and timeouts in `loop.toml`. Here the operator is `claude`: `plan` and
+`build` run on Claude Opus (`claude-opus-5-5`), `explore` on a cheap Claude model, and every
+examiner role on Codex with its default model (ADR 0001, decision 2 and amendments 15 and 16). A build is escalated to `claude_escalated_model` (Fable) when the issue's
 deliverables name a protected path, when its branch already changes one, or once the issue has
 been examined `Caps.examiner_bound` times since its latest plan; the engine passes the count, the
 bound and the base ref in the request's facts, and the branch's change is read from its merge base
@@ -88,8 +87,9 @@ amendment 13). A model that refuses a call (`claude_refused`, `codex_refused`: a
 quota, a rate limit, a model the account may not use) is an outage charged to nothing; with a
 fallback model for that vendor (`claude_fallback_model`, `codex_fallback_model`) other than the
 model that refused, the same attempt is made again at once on it, and the fallback is kept for 30
-minutes. An ordinary build has Opus as both its model and its fallback: a refused Opus build is
-tried again after the usual backoff, and the issue waits as an outage if it is still refused.
+minutes. An ordinary build has Opus as both its model and its fallback, and `plan` has no
+fallback: a refused Opus build or plan is tried again after the usual backoff, and the issue waits
+as an outage if it is still refused.
 
 | Role | Vendor | Access |
 | --- | --- | --- |
