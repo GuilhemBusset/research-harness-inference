@@ -352,9 +352,11 @@ are recorded here as proposed and are part of what the owner approves.
    reviews every change to a test in the diff, and one that weakens what an item or an invariant
    needs proven is a finding (under the invariant about a weakened check when the test proves a
    gate or an invariant, otherwise quoting the item). What stays: the hygiene scan and the
-   issue's commands on the exact head, the protected paths of decision 10 with the
+   issue's commands on the exact head (until amendment 19, for a head the land step merges from
+   `main` without a conflict), the protected paths of decision 10 with the
    `protected_change` request, the examiner's certificate, `required` on the merged head (CI runs
-   every test on each pull request and on each push to `main`), and the deployment verdict of
+   every test on each pull request, and on each push to `main` until amendment 19, after which a
+   push to `main` runs the history scan only), and the deployment verdict of
    point 5 with its fix-forward and revert. In the gate table of point 4, the verifier's row now
    reads "Issue commands and adopted probes; protected paths; skip accounting". CI's loop guard
    (`scripts/check-loop-guard.sh`), which held what an earlier engine's acceptance-checks commits
@@ -399,16 +401,17 @@ are recorded here as proposed and are part of what the owner approves.
     period's Codex tokens and 62 minutes of examiner time, each shown a change of `main` already
     certified in its own issue. A merge the land step makes without a conflict now carries the
     certificate of the head it merged: the merged head is still verified again on its exact
-    head, and the `required` check of CI still runs on it before the merge, but it is not
-    examined again. The engine journals each carry (`certificate_carried`: the issue, the
+    head (until amendment 19), and the `required` check of CI still runs on it before the merge,
+    but it is not examined again. The engine journals each carry (`certificate_carried`: the issue, the
     certified head, the merged head, the commit of `main`), and the evidence comment names the
     head the examiner certified. Only a head that is exactly `main` merged into the certified
     head carries, which the engine reads from git (its two parents, and the tree git's own merge
     of them makes), so the merge `scripts/ship.sh` makes at the push carries too. A merged head
     whose verification fails goes back to the builder as a failed round and does not land, and
-    it has lost its carry: should the builder change only its commands, the examiner sees it. A
-    carried certificate whose head fails a later verification is revoked: only a new examination
-    that certifies lets the issue land, and nothing carries from the revoked head. A
+    it has lost its carry: should the builder change only its commands, the examiner sees it
+    (until amendment 19). A carried certificate whose head fails a later verification is
+    revoked: only a new examination that certifies lets the issue land, and nothing carries from
+    the revoked head (until amendment 19). A
     merge with a conflict is the builder's work, and the head that resolves it is examined, as is
     a rebased head or any other change. Landing a head the owner lands is unchanged.
 15. **The builder runs on Opus and escalates to Fable; the examiner bound is the third
@@ -477,6 +480,44 @@ are recorded here as proposed and are part of what the owner approves.
     allowance is one per call, so a login that is really broken still fails each call as
     before and the issue's budgets still stop it; the supervisor's reachability probe stays one
     attempt. `agents.jsonl` marks such an attempt `session_expired`.
+19. **The land step's clean merge of `main` keeps the certificate with no new verification
+    (2026-12-16, #1280; amends amendments 10 and 14).** Amendment 14 let a head that the land
+    step merges from `main` without a conflict carry the certificate of the head it merged, but
+    sent it back to the verifier first, which ran every check of the issue again on it. From
+    2026-12-09 to 2026-12-14, land went back to verify 113 times, a median of 54 s each and 3.3
+    hours in all, and the one that failed was a run an operator stopped (#1080). Since 2026-11-14
+    there were 325 such verifications: 321 passed, and of the 4 that failed, three were runs an
+    operator killed and one was a locked test that no longer exists. 62 of the 111 issues merged
+    from 2026-12-09 to 2026-12-14 were updated in land at least once, 22 of them several times;
+    #1129 waited through three verifications of 9.5 minutes each. Such a head now carries the
+    certificate and the evidence of the head it merged in the land step itself, and goes on to
+    the history scan and the push: it is neither verified nor examined again. What no longer
+    runs on the merged tree is the verifier's run: the issue's commands, the standing checks on
+    its tree, the re-run of open findings, and the comparison of its changed paths with the
+    issue's grants. What still runs before it lands: `_carried`, which accepts only a head with
+    two parents, the certified head first and a commit of `main` second, that commit an ancestor
+    of `main`, and the very tree `git merge-tree` makes of the two, all three still required;
+    the history scan before the push; and CI's `required` check on that exact head, which the
+    strict ruleset requires before the merge and which runs every test on the pull request. The
+    tree's two parts were each checked: the certified tree by the verifier, `main`'s part in its
+    own issue, by its own pull request's CI and by the history scan of each push to `main`. A
+    clean merge changes no path of the issue that its certified head did not, so the grants
+    compare as they did. CI tests each pull request; a push to `main` runs the history scan only.
+    The risk accepted: a command of the issue's own that `main` breaks and that CI does not run
+    is not run again on the merged head. None of the 325 verifications failed that way. The
+    revocation of a carried certificate goes with it, and so does the rule that a merged head
+    which once failed its verification never carries: both guarded a merged head that the land
+    step verified before it carried, which no longer exists. A head that carries a certificate is
+    held like one the examiner certified: if a later verification fails (after a merge GitHub
+    refused, or of the merge `scripts/ship.sh` makes when `main` moves again before the push),
+    the failure goes back to the builder as a failed round, and a repair that changes only a
+    command, with no new commit, keeps the certificate. A run that stops after the merge carries
+    it when it resumes, and journals one `certificate_carried` event per head. The pull request
+    and the evidence comment name the head the examiner examined, who certified it, and the head
+    the verifier's evidence ran on, and say the head was verified again only when that evidence
+    ran on it. A merge with a conflict still goes back to the builder, and the head that resolves
+    it is examined, as is any other change; a head that `scripts/ship.sh` makes at the push is
+    still verified before the merge.
 
 ## Verified and taken on trust
 

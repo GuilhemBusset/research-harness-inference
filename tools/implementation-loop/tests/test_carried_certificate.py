@@ -1,7 +1,8 @@
 """A certified head that the land step brings up to date with main without a conflict keeps the
-certificate of the head it merged (ADR 0001, amendment 14): the merged head is verified again and
-lands with no new examination. A merged head whose verification fails goes back to the builder,
-and the head that resolves a conflict with main is examined, as before.
+certificate and the verification of the head it merged (ADR 0001, amendments 14 and 19): it lands
+with no new verification and no new examination, on the `required` check of its exact head. A head
+that carries a certificate is held like one the examiner certified, and the head that resolves a
+conflict with main, or that changes anything more, is verified and examined.
 
 The engine runs are real (git, the verifier, squash merges into a bare remote); the agents and
 GitHub are fakes. Main moves once the examiner has certified, so the land step finds it moved."""
@@ -53,13 +54,13 @@ class Agents(FakeAgents):
 
 
 class MovingWorkspace(Workspace):
-    """Each update from main first runs the next queued move of main, if any."""
+    """Each update from main first runs the next queued move of main, if any, given the worktree."""
 
     moves: list
 
     def update(self, path):
         if self.moves:
-            self.moves.pop(0)()
+            self.moves.pop(0)(path)
         return super().update(path)
 
 
@@ -94,7 +95,7 @@ class Loop:
 
     def then_main_moves(self, *moves):
         """Once the examiner has certified, each next update from main finds main moved by one of `moves`."""
-        self.agents.after_certificate = lambda: self.ws.moves.extend(lambda m=m: self.main_moves(*m) for m in moves)
+        self.agents.after_certificate = lambda: self.ws.moves.extend(lambda path, m=m: self.main_moves(*m) for m in moves)
 
     def events(self, kind):
         return [e for e in self.store.events() if e.get("issue") == ISSUE and e["kind"] == kind]
@@ -115,10 +116,25 @@ def loop(script=None, **caps):
         run.repo.cleanup()
 
 
-def test_a_clean_update_from_main_lands_on_the_certificate_of_the_head_it_merged():
-    with loop() as run:
-        run.then_main_moves(("docs/one.txt", "one\n"), ("docs/two.txt", "two\n"))   # main moves twice
+def test_a_clean_update_from_main_lands_on_the_certificate_of_the_head_it_merged(monkeypatch):
+    with loop(ci_timeout_s=0) as run:
+        run.then_main_moves(("docs/one.txt", "one\n"), ("docs/two.txt", "two\n"))   # main moves before each land entry
+        run.fake.check_script = [None]   # the first `required` check gives no verdict: land is entered again
+        read, merge, order = run.fake.required_check_run, run.fake.merge_pr, []
+
+        def check(sha, name):
+            found = read(sha, name)
+            order.append(("check", sha, (found or {}).get("conclusion")))
+            return found
+
+        def merged(n, sha, *args):
+            order.append(("merge", sha, None))
+            return merge(n, sha, *args)
+        monkeypatch.setattr(run.fake, "required_check_run", check)
+        monkeypatch.setattr(run.fake, "merge_pr", merged)
         run.run()
+        assert run.events("waiting") and run.store.issue(ISSUE).phase != Phase.DONE
+        run.run()   # the second land entry
 
         assert run.store.issue(ISSUE).phase == Phase.DONE
         [certified] = run.agents.examined   # the examiner is not called again
@@ -128,117 +144,65 @@ def test_a_clean_update_from_main_lands_on_the_certificate_of_the_head_it_merged
             (certified, updates[0]["to"], updates[0]["main"]), (updates[0]["to"], updates[1]["to"], updates[1]["main"])]
         for e in carries:   # each merged head merges main into the head whose certificate it carries
             assert run.parents(e["head"]) == [e["certified"], e["main"]]
-            assert any(v["head"] == e["head"] and v["ok"] for v in run.events("verified")), "verified again"
-        assert run.merged() == [carries[-1]["head"]]
-        assert run.repo.main_file("docs/one.txt") == "one" and run.repo.main_file(f"docs/f{ISSUE}.txt") == f"text {ISSUE}"
+            assert not [v for v in run.events("verified") if v["head"] == e["head"]], "not verified again"
+        landed = carries[-1]["head"]
+        assert run.merged() == [landed]
+        assert order.index(("check", landed, "success")) < order.index(("merge", landed, None))
+        assert run.repo.main_file("docs/two.txt") == "two" and run.repo.main_file(f"docs/f{ISSUE}.txt") == f"text {ISSUE}"
         [pr] = run.fake.prs
         evidence = [c["body"] for c in run.fake.comments[pr] if "Evidence for" in c["body"]]
         assert evidence and certified in evidence[-1], "the evidence comment names the head the examiner certified"
 
 
-def test_a_merged_head_that_fails_verification_goes_back_to_the_builder():
-    with loop() as run:
-        run.agents.extra_check = " && test ! -e docs/breaks.txt"   # main's change breaks the issue's check
-        run.then_main_moves(("docs/breaks.txt", "broken\n"))
-
-        def fix(worktree):
-            (worktree / "docs/breaks.txt").unlink(missing_ok=True)
-        run.agents.fix = fix
-        run.run()
-
-        [update] = [e for e in run.events("updated_from_main") if e["phase"] == "land"]
-        merged_head = update["to"]
-        assert [v["ok"] for v in run.events("verified") if v["head"] == merged_head] == [False]
-        assert not run.events("certificate_carried")
-        assert any(e["kind"] == "round_failed" or e.get("to") == "build" for e in run.store.events()
-                   if e.get("issue") == ISSUE and e["seq"] > update["seq"]), "a failed round, back to the builder"
-        assert merged_head not in run.merged() and merged_head not in [p["head"]["sha"] for p in run.fake.prs.values()]
-        # the builder's next head is examined before it lands
-        assert len(run.agents.examined) == 2 and run.merged() == [run.agents.examined[1]] != [merged_head]
-
-
-def test_a_merged_head_that_failed_verification_does_not_carry_after_its_command_is_repaired():
-    with loop() as run:
-        path = "docs/format.txt"
-        run.main_moves(path, "first")
-        run.then_main_moves((path, "second"))
-        run.agents.extra_check = " && grep -qx first docs/format.txt"   # true of the certified head only
-
-        def use_current_format(worktree):   # the builder repairs its command, not the commit
-            if (worktree / path).read_text() == "second":
-                run.agents.extra_check = " && grep -qx second docs/format.txt"
-        run.agents.fix = use_current_format
-        run.run()
-
-        [failed] = [e for e in run.events("verified") if not e["ok"]]
-        assert run.events("round_failed") and not run.events("certificate_carried")
-        assert failed["head"] not in run.merged() or failed["head"] in run.agents.examined
-
-
-def test_a_run_stopped_once_a_merged_head_failure_is_saved_does_not_carry_it(tmp_path, monkeypatch):
-    with loop() as run:
-        available = tmp_path / "available"   # what the check reads changes; the head does not
-        run.then_main_moves(("docs/later.txt", "later\n"))
-        run.agents.extra_check = f" && (test ! -f docs/later.txt || test -f {quote(str(available))})"
-        put, failed = run.store.put, []
-
-        def stop_once_failure_saved(st):   # the run stops before the failure reaches the journal
-            put(st)
-            if not failed and any(e.get("passed") is False for e in st.evidence):
-                failed.append(run.events("updated_from_main")[-1]["to"])
-                (run.store.dir / "STOP").touch()
-                raise L.agents.AgentStopped("stopped once the failed evidence was saved")
-
-        with monkeypatch.context() as patch:
-            patch.setattr(run.store, "put", stop_once_failure_saved)
-            run.run()
-        [head] = failed
-        available.touch()   # the same check passes when the run resumes
-        run.run()
-
-        assert run.store.issue(ISSUE).phase == Phase.DONE
-        assert head not in run.merged() or head in run.agents.examined
-
-
-@pytest.mark.parametrize("case", ["certified", "withheld", "main moves"])
-def test_a_carried_head_that_fails_a_later_verification_lands_only_on_a_new_certificate(case, tmp_path, monkeypatch):
+@pytest.mark.parametrize("case", ["certified", "main moves"])
+def test_a_carried_head_that_fails_a_later_verification_goes_back_to_the_builder_and_lands_on_its_certificate(
+        case, tmp_path, monkeypatch):
     with loop() as run:
         run.then_main_moves(("docs/later.txt", "later\n"))
         outside = tmp_path / "format"   # what the check reads changes; the head does not
         outside.write_text("first\n")
-        run.agents.extra_check = f" && grep -qx first {quote(str(outside))}"
-        merge, examine = run.fake.merge_pr, run.agents.examine
+
+        def check(word):
+            return f" && (grep -qx {word} {quote(str(outside))} || (echo format-is-not-{word}; exit 1))"
+        run.agents.extra_check = check("first")
+        merge, record = run.fake.merge_pr, run.store.event
 
         def refuse_once(*args):   # GitHub refuses the carried head's merge once: it is verified again
             monkeypatch.setattr(run.fake, "merge_pr", merge)
             outside.write_text("second\n")
-            if case == "main moves":   # and main moves while the builder repairs
-                run.main_moves("docs/second.txt", "second\n")
             raise L.github.GitHubError("merge refused")
 
         def repair_command(worktree):   # the builder repairs its command, not the commit
             if outside.read_text() == "second\n":
-                run.agents.extra_check = f" && grep -qx second {quote(str(outside))}"
+                run.agents.extra_check = check("second")
 
-        def withhold_once(*args):   # the examination after the failure withholds its certificate
-            result = examine(*args)
-            if case == "withheld" and len(run.agents.examined) == 2:
-                result.certify = False
-            return result
+        def main_moves_once_repaired(kind, **fields):   # so the land step merges main into the repaired head
+            record(kind, **fields)
+            if case == "main moves" and kind == "verified" and fields["ok"] and run.events("round_failed"):
+                monkeypatch.setattr(run.store, "event", record)
+                run.main_moves("docs/second.txt", "second\n")
         monkeypatch.setattr(run.fake, "merge_pr", refuse_once)
-        monkeypatch.setattr(run.agents, "examine", withhold_once)
+        monkeypatch.setattr(run.store, "event", main_moves_once_repaired)
         run.agents.fix = repair_command
         run.run()
 
-        [carry, *_] = run.events("certificate_carried")
+        assert run.store.issue(ISSUE).phase == Phase.DONE
+        [examined] = run.agents.examined   # no second examination
+        [carry, *later] = run.events("certificate_carried")
         [failed] = [v for v in run.events("verified") if not v["ok"]]
-        assert failed["head"] == carry["head"] and run.store.issue(ISSUE).phase == Phase.DONE
-        later = [e for e in run.store.events() if e.get("issue") == ISSUE and e["seq"] > failed["seq"]]
-        certified = [e["head"] for e in later if e["kind"] == "examined" and e["certify"]]
-        [merged] = run.merged()   # the one merge request that reached GitHub after the refusal
-        assert certified, "a new examination certified after the failure"
-        assert merged == certified[-1] or any(
-            e["kind"] == "certificate_carried" and e["head"] == merged and e["certified"] == certified[-1] for e in later)
+        assert failed["head"] == carry["head"] and run.events("round_failed")
+        builds = [c[3] for c in run.agents.calls if c[0] == "build"]
+        assert any("format-is-not-first" in f for f in builds[-1]), "the failure's output is the builder's feedback"
+        assert [v["head"] for v in run.events("verified") if v["ok"] and v["seq"] > failed["seq"]] == [carry["head"]]
+        [merged] = run.merged()
+        if case == "certified":
+            assert merged == carry["head"] and not later
+        else:   # main moved: the head that lands carries the certificate and the evidence of the one verified again
+            assert [(e["certified"], e["head"]) for e in later] == [(carry["head"], merged)]
+            [pr] = run.fake.prs
+            [evidence] = [c["body"] for c in run.fake.comments[pr] if L.report.EVIDENCE_MARKER in c["body"]]
+            note = evidence.split("The examiner examined", 1)[1]
+            assert examined in note and carry["head"] in note and merged in note and "not verified again" in note
 
 
 def test_a_conflicting_update_goes_to_the_builder_and_its_resolution_is_examined():
@@ -278,24 +242,56 @@ def test_a_clean_merge_shipping_makes_at_the_push_carries_the_certificate(monkey
             (certified, shipped_main)]
 
 
-def test_a_run_resumed_after_the_merged_head_passed_verification_carries_the_certificate(monkeypatch):
+@pytest.mark.parametrize("stop_after", ["updated_from_main", "certificate_carried"])
+def test_a_run_stopped_right_after_the_land_steps_clean_merge_carries_the_certificate(stop_after, monkeypatch):
     with loop() as run:
         run.then_main_moves(("docs/later.txt", "later\n"))
-        record = run.store.event
+        record, push, pushed = run.store.event, run.ws.push, []
 
-        def interrupt(kind, **fields):
+        def interrupt(kind, **fields):   # before the carry is journaled, or before its state is saved
             record(kind, **fields)
-            if kind == "verified" and fields["ok"] and run.events("updated_from_main"):
+            if kind == stop_after and fields.get("phase", "land") == "land":
                 (run.store.dir / "STOP").touch()
-                raise L.agents.AgentStopped("interrupted after verification")
+                raise L.agents.AgentStopped(f"interrupted after {kind}")
 
+        def record_push(path):
+            pushed.append(git("rev-parse", "HEAD", cwd=path))
+            return push(path)
+        monkeypatch.setattr(run.ws, "push", record_push)
         with monkeypatch.context() as patch:
             patch.setattr(run.store, "event", interrupt)
             run.run()
+        assert not pushed and not run.merged()
         run.run()
 
         assert run.store.issue(ISSUE).phase == Phase.DONE
-        assert len(run.agents.examined) == 1 and len(run.events("certificate_carried")) == 1
+        [update] = [e for e in run.events("updated_from_main") if e["phase"] == "land"]
+        [carry] = run.events("certificate_carried")
+        head = update["to"]
+        assert carry["head"] == head and len(run.agents.examined) == 1
+        assert not [v for v in run.events("verified") if v["head"] == head]
+        assert pushed == [head] and run.merged() == [head]
+
+
+def test_a_merge_of_main_with_one_more_change_is_verified_and_examined_before_it_lands():
+    with loop() as run:
+        def merge_and_change(path):   # the branch is given main's merge, with one more change in it
+            run.main_moves("docs/later.txt", "later\n")
+            run.ws.fetch()
+            git("merge", "-q", "--no-edit", run.ws.base_ref(), cwd=path)
+            (path / "docs/extra.txt").write_text("one more change\n")
+            git("add", "--all", cwd=path)
+            git("commit", "-q", "--amend", "--no-edit", cwd=path)
+        run.agents.after_certificate = lambda: run.ws.moves.append(merge_and_change)
+        run.run()
+
+        assert run.store.issue(ISSUE).phase == Phase.DONE
+        certified, examined = run.agents.examined
+        [changed] = run.events("head_changed_after_certificate")
+        assert changed["head"] == examined and run.parents(examined)[0] == certified and len(run.parents(examined)) == 2
+        assert not run.events("certificate_carried")
+        assert any(v["ok"] and v["head"] == examined for v in run.events("verified"))
+        assert run.merged() == [examined] and run.repo.main_file("docs/extra.txt") == "one more change"
 
 
 def test_the_pull_request_attributes_the_examination_to_the_head_examined():
@@ -305,7 +301,9 @@ def test_the_pull_request_attributes_the_examination_to_the_head_examined():
 
         [pr] = run.fake.prs.values()
         [examined] = run.agents.examined
-        assert pr["head"]["sha"] != examined and examined in pr["body"]
+        assert pr["head"]["sha"] != examined and examined in pr["body"] and pr["head"]["sha"] in pr["body"]
+        note = pr["body"].split("The examiner examined", 1)[1]
+        assert f"evidence ran on `{examined}`" in note and "not verified again" in note
         assert "certified on this exact head" not in pr["body"]
 
 
@@ -318,7 +316,9 @@ def test_a_certificate_of_the_examiner_bound_is_not_attributed_to_the_examiner()
         [record] = run.events("certified_by_bound")
         [pr] = run.fake.prs
         [evidence] = [c["body"] for c in run.fake.comments[pr] if L.report.EVIDENCE_MARKER in c["body"]]
-        assert record["head"] in evidence and run.events("certificate_carried")
+        [carry] = run.events("certificate_carried")
+        note = evidence.split("The examiner examined", 1)[1]
+        assert record["head"] in note and carry["head"] in note and f"evidence ran on `{record['head']}`" in note
         assert "codex certified it" not in evidence.lower() and "examiner bound" in evidence
 
 
@@ -358,44 +358,3 @@ def test_a_run_that_adopts_the_delivery_keeps_the_examined_head_in_the_evidence(
         evidence = run.comment(pr, L.report.EVIDENCE_MARKER)
         assert head in evidence
         assert "claude examined" not in evidence.lower() and "claude certified" not in evidence.lower()
-
-
-@pytest.mark.parametrize("stop_after", ["verified", "certificate_revoked"])
-def test_a_run_resumed_after_a_carried_head_failed_verification_examines_it_before_it_lands(
-        stop_after, tmp_path, monkeypatch):
-    with loop() as run:
-        run.then_main_moves(("docs/later.txt", "later\n"))
-        available = tmp_path / "available"   # what the check reads changes; the head does not
-        available.touch()
-        run.agents.extra_check = f" && test -f {quote(str(available))}"
-        merge, record = run.fake.merge_pr, run.store.event
-
-        def refuse_once(*args):   # GitHub refuses the carried head's merge once: it is verified again, and fails
-            monkeypatch.setattr(run.fake, "merge_pr", merge)
-            available.unlink()
-            raise L.github.GitHubError("merge refused")
-
-        def interrupt(kind, **fields):   # the run stops right after the failure is journaled
-            record(kind, **fields)
-            if kind == stop_after and not fields.get("ok", False):
-                (run.store.dir / "STOP").touch()
-                raise L.agents.AgentStopped("interrupted after the failed verification")
-
-        with monkeypatch.context() as patch:
-            patch.setattr(run.fake, "merge_pr", refuse_once)
-            patch.setattr(run.store, "event", interrupt)
-            run.run()
-        [failed] = [e for e in run.events("verified") if not e["ok"]]
-        [carried] = run.events("certificate_carried")
-        assert failed["head"] == carried["head"]
-
-        available.touch()   # the same check passes when the run resumes
-        run.run()
-
-        assert run.store.issue(ISSUE).phase == Phase.DONE
-        [merged] = run.merged()
-        later = [e for e in run.store.events() if e.get("issue") == ISSUE and e["seq"] > failed["seq"]]
-        certified = [e["head"] for e in later if e["kind"] == "examined" and e["certify"]]
-        assert certified, "a new examination certified after the failure"
-        assert merged == certified[-1] or any(
-            e["kind"] == "certificate_carried" and e["head"] == merged and e["certified"] == certified[-1] for e in later)

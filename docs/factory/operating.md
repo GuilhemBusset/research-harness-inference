@@ -65,11 +65,12 @@ scripts/implement.sh supervise <issue> --operator claude --yes --detach   # run 
   requests** once every gate passes (the verifier on the exact commit, the examiner's certificate
   for that commit, the `required` check green on it). Once the deployment pipeline exists, a
   merge is also a deployment to the real AWS account. When `main` moved since the certificate,
-  the land step merges it in: merged without a conflict, the new head carries the certificate of
-  the head it merged (journal event `certificate_carried`; ADR 0001, amendment 14), is verified
-  again on its exact head and gets the `required` check before the merge, with no new
-  examination. Its evidence comment names the head the examiner certified. A conflict goes to the
-  builder, and the head that resolves it is examined.
+  the land step merges it in: merged without a conflict, the new head lands on the certificate
+  and the evidence of the head it merged (journal event `certificate_carried`; ADR 0001,
+  amendments 14 and 19), with the `required` check green on its own exact head before the merge
+  and no new verification or examination. Its pull request and evidence comment name the head
+  the examiner certified and the head the evidence ran on. A conflict goes to the builder, and
+  the head that resolves it is examined.
 - `--detach` keeps the supervisor running after the terminal closes. It prints its process id
   and the path of its log.
 
@@ -148,7 +149,7 @@ Two other ways to get an issue moving again:
 
 | Outcome | Meaning | What happens next |
 | --- | --- | --- |
-| `done` | Merged, and every ledger item has evidence from the verifier's run on the head that landed (the engine runs nothing again on `main`: CI does, on every push). The issue is closed with its checkboxes ticked. | Nothing. |
+| `done` | Merged, and every ledger item has evidence from the verifier's run on the head that landed, or, for a head the land step merged from `main` without a conflict, on the certified head it merged, with the `required` check green on the exact head that landed (the engine runs nothing again on `main`: CI ran every test on the pull request, and a push to `main` runs its history scan). The issue is closed with its checkboxes ticked. | Nothing. |
 | `delivered` | Merged, and every item agents can prove is proven. Typed obligations remain, written on the issue: an `owner` item (it needs something this host lacks, listed in `loop.toml [host] lacks`), or an item deferred to another open issue. The issue stays open with the `loop:delivered` label. | The owner discharges owner items. A later verification can discharge an owner item that needs `aws:deployed-environment` and names a smoke test under `tests/smoke/`: when a context of `loop.toml [deploy] discharge_contexts` (`verify/Rhi`) succeeds with the verified description on the issue's merge commit, or on a head of `main` that contains it, and the verification ran every test the item names, the next run of the loop ticks its box with that status as evidence and closes the issue once every box is ticked. Nothing waits for that verification. A deferred item reopens by itself when its issue lands. |
 | `waiting` | Not an end state. The issue waits for something that clears by itself. | The supervisor resumes it. `retry` resumes it at once. |
 | `failed` | Not delivered, and nothing partial was merged. `status` shows the cause, one of the four below, and so does the issue's progress comment. No fault issue is filed: the run's `events.jsonl` keeps it (event `failed`, with the cause and the detail). | No repair run: the operator reads it. A new engine version revives the issue once. `retry` gives it fresh ceilings. |

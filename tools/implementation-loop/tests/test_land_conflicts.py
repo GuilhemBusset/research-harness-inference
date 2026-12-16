@@ -238,8 +238,8 @@ class LandConflictTests(unittest.TestCase):
     def assert_exact_gates(self, engine):
         """No merge without a certificate for the exact head: after the last conflict or update from
         main that carried no certificate, the head was verified, then examined and certified, and
-        lands. A head the land step merged main into without a conflict carries the certificate of
-        the head it merged (ADR 0001, amendment 14), once verified itself."""
+        lands. A head the land step merged main into without a conflict carries the certificate,
+        and the verification, of the head it merged (ADR 0001, amendments 14 and 19)."""
         events = engine.store.events()
         merged = [e for e in events if e["kind"] == "merged"]
         self.assertTrue(merged, events)
@@ -251,11 +251,8 @@ class LandConflictTests(unittest.TestCase):
             mine = [e for e in events if e.get("issue") == n and e["seq"] < event["seq"]]
             carried = {e["head"]: e for e in mine if e["kind"] == "certificate_carried"}
             certified = head
-            while certified in carried:   # back to the head the examiner certified, each carried head verified
-                carry = carried[certified]
-                self.assertTrue([e for e in mine if e["kind"] == "verified" and e["ok"] is True
-                                 and e["head"] == certified and e["seq"] < carry["seq"]], events)
-                certified = carry["certified"]
+            while certified in carried:   # back to the head the examiner certified
+                certified = carried[certified]["certified"]
             barrier = max((e["seq"] for e in mine if e["kind"] == "conflict" or (
                 e["kind"] == "updated_from_main" and e.get("to") not in carried)), default=0)
             exams = [e for e in mine if e["kind"] == "examined" and e["seq"] > barrier]
@@ -267,7 +264,6 @@ class LandConflictTests(unittest.TestCase):
             verified = [e for e in mine if e["kind"] == "verified" and e["ok"] is True and e["seq"] > barrier]
             self.assertTrue([e for e in verified if e["head"] == examined and e["seq"] < exam["seq"]],
                             f"{examined} was examined before it was verified: {events}")
-            self.assertTrue([e for e in verified if e["head"] == head], f"{head} landed unverified: {events}")
             earlier = [e["head"] for e in mine if e["kind"] == "examined" and e["seq"] < barrier]
             self.assertNotIn(examined, earlier)
             st = engine.store.issue(n)

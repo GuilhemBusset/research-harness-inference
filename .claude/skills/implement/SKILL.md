@@ -54,7 +54,9 @@ warnings. Then state, and ask for one explicit yes:
 
 - The loop merges each pull request into `main` **by itself** once every gate passes: the
   verifier on the exact commit, the other vendor's certificate for that exact commit, and the
-  `required` CI check green on it.
+  `required` CI check green on it. A head that only merges `main` into a certified head without a
+  conflict lands on that head's verification and certificate, with the `required` check green on
+  its own exact head.
 - Once the deployment pipeline exists, a merged pull request is deployed to the real AWS account
   by that pipeline. No agent deploys, calls `aws` or holds AWS credentials.
 - It does not stop to ask anything. Ambiguities are decided and published in each PR's
