@@ -371,6 +371,11 @@ lands once CI's `required` check is green on its exact head, and an item that ne
 the deployed system shows it (its smoke test passing in the `verify/<stage>` run, for example);
 the next run of the loop closes the issue once every box is ticked.
 
+If an item has no evidence on the head that landed, for example because a head the examiner did
+not review was merged, the loop delivers the issue again in a new round. That round starts on a new
+branch from `main`, within the issue's call and dollar ceilings. The earlier merge stays on `main`:
+CI's `required` check was green on it.
+
 **Done when** the pipeline posts its `deploy/<stage>` and `verify/<stage>` statuses on a merge
 commit, and you can read them with `gh`.
 

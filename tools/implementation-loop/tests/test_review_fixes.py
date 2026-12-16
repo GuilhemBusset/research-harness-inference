@@ -494,6 +494,7 @@ class Finding19InterruptedAttempts(FixCase):
         self.assertEqual(self.phase(2), Phase.DONE)
 
 
+@unittest.skipUnless(HAS_PYTEST, "pytest is needed for the verifier's per-test accounting")
 class Fault90SeveralCommandsPerItem(FixCase):
     """#41 (engine 1.0.0) gave four commands for one item; only the last was kept, so the tests
     only the first selected never ran and every round failed the same way (no_progress)."""
