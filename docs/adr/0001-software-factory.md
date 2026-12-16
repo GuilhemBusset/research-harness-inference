@@ -89,8 +89,8 @@ repository's requirements:
    read closely, describes building it again.
 
 2. **Roles: Fable builds, the other vendor examines.** `explore` stays on a cheap Claude model;
-   `plan` and `build` run on `claude-fable-5-2` (`loop.toml`, operator `claude`; since amendment
-   15, `build` runs on Claude Opus and escalates to Fable). Triage,
+   `plan` (until amendment 16) and `build` run on `claude-fable-5-2` (`loop.toml`, operator
+   `claude`; since amendment 15, `build` runs on Claude Opus and escalates to Fable). Triage,
    examination, request decisions and arbitration stay with Codex on the owner's default Codex
    model. The one controlled study found (arXiv 2607.21656, 116 puzzle tasks, reviewer unable to
    run tests) is asymmetric: Claude reviewing Codex drafts raised the pass rate from 71.6% to
@@ -331,8 +331,8 @@ are recorded here as proposed and are part of what the owner approves.
    repository's git identity, which the doctor checks against the scanner's allow-list: it must
    be a no-reply address before the first run.
 8. **The builder falls back to Claude Opus while Fable refuses calls.** When the account's usage
-   limit for Fable is reached, or the API rate limits it, `plan` and `build` run on
-   `claude-opus-5-5` (`loop.toml`, `claude_fallback_model`) and go back to Fable 30 minutes
+   limit for Fable is reached, or the API rate limits it, `plan` (until amendment 16) and
+   `build` run on `claude-opus-5-5` (`loop.toml`, `claude_fallback_model`) and go back to Fable 30 minutes
    later. A refused call did no work and is charged to no budget. Decision 2's division of roles
    between the vendors is unchanged: the builder stays a Claude model and the examiner Codex.
 9. **Less scrutiny until the system works end to end.** The examiner owes no probe per item, and
@@ -392,7 +392,7 @@ are recorded here as proposed and are part of what the owner approves.
     Codex reports it), those calls run on `gpt-6.2-sol`, the default model (`codex_fallback_model`),
     and go back to astra 30 minutes later; a refused call did no work and is charged to no
     budget, as amendment 8 does for Claude. Every other Codex call stays on the default model,
-    and `plan` and `build` stay on Fable, then Opus.
+    and `plan` (until amendment 16) and `build` stay on Fable, then Opus.
 14. **A clean update from `main` keeps the certificate (2026-11-23).** When `main` moved since
     an issue's certificate, the land step merges it into the certified head, and that head used
     to be examined again. With three roots landing at once, that was 20 examinations, 17% of the
@@ -423,13 +423,27 @@ are recorded here as proposed and are part of what the owner approves.
     once the issue has been examined as many times as the examiner bound since its latest plan:
     the cases where a stronger builder matters, and where Fable's usage limit is best spent.
     While Fable refuses calls, such a build runs on Opus, as amendment 8 says; a refused Opus
-    build has no other model to go to, and the issue waits as an outage. `plan` stays on Fable.
+    build has no other model to go to, and the issue waits as an outage. `plan` stays on Fable
+    (until amendment 16).
     The Codex calls of amendment 13 run on `gpt-6.3-astra`, and on `gpt-6.2-astra` while it
     refuses calls. Decision 2's division between the vendors is unchanged. The examiner bound of
     amendment 12 moves from the fourth examination to the third: replayed on the same 68 issues,
     it would have certified 14 of them one or more examinations earlier (21 examinations in all,
     about 13 minutes each). A finding that names a safety invariant still blocks in every
     examination, and an `unmet` verdict still withholds the certificate.
+16. **The planner runs on Opus, with no fallback (2026-12-16).** Over the round of 2026-12-09
+    to 2026-12-14, Fable refused 77 `plan` calls, which Opus then answered (amendment 8). Opus
+    plans cost a median $0.51 and took 71 s; Fable plans cost $1.84 and took 165 s (48
+    answered, $91.26 in all). Triage objected to 39 of 73 first plans made by Opus and to 27 of
+    39 made by Fable, and issues needed 2.68 examinations on average after an Opus plan against
+    3.15 after a Fable plan. That is not a controlled comparison, since Opus planned the later
+    issues, but nothing measured shows a Fable plan doing better, and each one costs three times
+    as much and spends Fable's usage limit, which the escalated builds of amendment 15 need.
+    `plan` therefore runs on `claude-opus-5-5` (`loop.toml`, `claude_model`) with no
+    `claude_fallback_model`: a refused plan has no other model to go to, and, as a refused
+    ordinary build does, it is charged to no budget and the issue waits as an outage. `build`
+    keeps the models of amendment 15, and decision 2's division between the vendors is
+    unchanged.
 
 ## Verified and taken on trust
 

@@ -5,9 +5,9 @@ where its state lives. The decision behind it is [ADR 0001](../adr/0001-software
 engine's own reference is [`tools/implementation-loop/README.md`](../../tools/implementation-loop/README.md).
 
 The loop takes a GitHub epic or issue and works every open sub-issue in dependency order. Claude
-plans and builds each issue (Fable plans, Opus builds, Fable builds what is escalated), Codex
-examines the exact commit, and the engine (plain Python)
-owns git, GitHub, the verifier and the merges. A run never waits for a person.
+plans and builds each issue (Opus plans and builds, Fable builds what is escalated; a plan or an
+ordinary build that Opus refuses waits as an outage), Codex examines the exact commit, and the
+engine (plain Python) owns git, GitHub, the verifier and the merges. A run never waits for a person.
 
 ## Before the first run
 
@@ -189,11 +189,11 @@ Budgets, per issue and kept across runs:
   `loop:infra`;
 - a separate budget of 10 attempts that timed out or crashed. A vendor outage is charged to
   none of them, and neither is a call a model refused because the account's usage limit for it
-  is reached: a Fable call (`plan`, an escalated `build`) then runs on Claude Opus (`loop.toml`,
+  is reached: an escalated `build`, on Fable, then runs on Claude Opus (`loop.toml`,
   `claude_fallback_model`) and goes back to Fable 30 minutes later, and an escalated Codex call
   (below) runs on `gpt-6.2-astra` and goes back to `gpt-6.3-astra` 30 minutes later
-  (`codex_fallback_model`). A refused Opus build has no other model to go to: the issue waits as
-  an outage.
+  (`codex_fallback_model`). A refused plan and a refused ordinary build, both on Opus, have no
+  other model to go to: the issue waits as an outage.
   `agents.jsonl` names the model of every attempt that asked for one, and marks the escalated
   ones.
 
@@ -203,8 +203,10 @@ protected path (`PROTECTED_*` in `config.py`), which are escalated to `gpt-6.3-a
 which is a `protected_change`, every arbitration, and examining a commit whose change against its
 base adds, changes or removes a protected path.
 
-`plan` runs on Claude Fable and `build` on Claude Opus, which builds as well in as many rounds
-for a third of the time and of the cost. A build is escalated to Fable (`claude_escalated_model`;
+`plan` and `build` run on Claude Opus. Opus builds as well in as many rounds for a third of the
+time and of the cost (ADR 0001, amendment 15), and plans for a third of the cost with no sign
+that a Fable plan does better (amendment 16). `plan` has no fallback model: a refused plan waits
+as an outage, as a refused ordinary build does. A build is escalated to Fable (`claude_escalated_model`;
 ADR 0001, amendment 15) when the issue's deliverables name a protected path, when its branch
 already changes one, or from the examiner bound on (above): the hard cases get the stronger model,
 and Fable's usage limit is kept for them.

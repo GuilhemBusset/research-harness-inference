@@ -129,11 +129,11 @@ class ClaudeFallbackTests(unittest.TestCase):
         self.assertFalse(live.claude_refused({"is_error": True, "api_error_status": 500}))
         self.assertFalse(live.claude_refused({"is_error": False, "structured_output": {}}))
 
-    def test_the_checked_in_settings_plan_on_fable_build_on_opus_and_fall_back_from_fable_to_opus(self):
+    def test_the_checked_in_settings_plan_on_opus_alone_and_build_on_opus_escalating_to_fable(self):
         roles = live.load_roles()
         plan, build = roles["plan"], roles["build"]
         self.assertEqual((plan.claude_model, plan.claude_escalated_model, plan.claude_fallback_model),
-                         ("claude-fable-5-2", None, "claude-opus-5-5"))
+                         ("claude-opus-5-5", None, None), "a plan runs on Opus, with no other model to go to")
         self.assertEqual((build.claude_model, build.claude_escalated_model, build.claude_fallback_model),
                          ("claude-opus-5-5", "claude-fable-5-2", "claude-opus-5-5"),
                          "a build runs on Opus, an escalated one on Fable, and on Opus while Fable refuses")
