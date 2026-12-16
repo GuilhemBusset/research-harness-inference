@@ -113,7 +113,9 @@ reachability probe stays one attempt (ADR 0001, amendment 18).
 Those per-tool rules are a convenience, not the boundary. The boundary is the sandbox: an agent
 finds no AWS material and no GitHub login, in files or in its environment. Beyond it, an agent's
 commits never reach the repository (the engine commits its changes itself), and only verified,
-reviewed heads are merged. Codex calls start with no MCP servers.
+reviewed heads are merged, or a head the land step made by merging `main` into one without a
+conflict, which lands on that head's certificate and evidence with the `required` check green on
+its own exact head. Codex calls start with no MCP servers.
 
 Every agent that can write (`build`, and `examine` and `decide` in their
 disposable worktree) works against a private git directory of its run's own, at
@@ -218,9 +220,9 @@ place and the rule, never the line around a value.
 | planned | engine | Waits until the paths its issue names don't overlap any issue being built, and no shared file is held. |
 | build | builder, then engine | Before anything is committed the engine runs the standing checks on the working tree: a round they refuse is not committed and goes back with their output. The builder writes the code, its tests, the registrations and one or more commands per item (all of them run; each names exactly one item id as its criterion, and one that names no item is reported back, not kept; an item it gives commands for runs those from then on). It may change any file, tests included, except a protected path it was not granted. Never commits. Asks with a typed request (`protected_change`, `reclassify`, `depends`, `dispute`), decided by a fresh call of the other vendor (disputes: the arbiter). |
 | verify | engine | Runs the standing checks and the history checks, then every command and adopted probe from its own code (a command that several items name runs once, and its result counts for each): no skips, per-process pytest reports, protected paths changed only with a grant, open findings re-run. |
-| examine | examiner | In a disposable copy of the exact head: verdicts on review items, every finding at once (with memory of earlier rounds), probes, and a certificate. A probe only witnesses a finding and is never committed: the finding keeps it, and the verifier writes it into its copy of each head. A finding blocks only if the engine reproduces it and it quotes the item or names a safety invariant; others become a follow-up issue. From an issue's third examination since its latest plan (`Caps.examiner_bound`), only a safety invariant blocks, and a head whose items are all met is certified even without the examiner's certificate. A change that weakens a test is a finding, under the safety invariant about a weakened check when the test proves a gate or an invariant, and otherwise quoting the item: nothing locks a test, the examiner reviews it in the diff. The certified head is the one that lands, without being verified again: it was verified just before its examination. |
-| land | engine | One at a time across runs (a run that finds the queue held waits): the history checks once more on the exact head, then push without force, PR with `Refs #N`, evidence comment, the `required` check on the exact certified head, merge with that head SHA. A red check is never run again: it goes back to the builder with the failed job's log. Main moving means a clean merge of it, verified again on the exact head, which carries the certificate of the head it merged (`certificate_carried`), or a conflict for the builder, whose resolved head is examined. |
-| merged → delivered/done | engine | Takes the verifier's evidence of the head that landed (nothing runs again on `main`, where CI runs every test), ticks the checkboxes with evidence links, files the follow-up issue, and closes the issue, or keeps it open as delivered with its owner and deferred obligations. A failed deployment, or a ledger item without evidence, gets one fix-forward, then a revert PR. |
+| examine | examiner | In a disposable copy of the exact head: verdicts on review items, every finding at once (with memory of earlier rounds), probes, and a certificate. A probe only witnesses a finding and is never committed: the finding keeps it, and the verifier writes it into its copy of each head. A finding blocks only if the engine reproduces it and it quotes the item or names a safety invariant; others become a follow-up issue. From an issue's third examination since its latest plan (`Caps.examiner_bound`), only a safety invariant blocks, and a head whose items are all met is certified even without the examiner's certificate. A change that weakens a test is a finding, under the safety invariant about a weakened check when the test proves a gate or an invariant, and otherwise quoting the item: nothing locks a test, the examiner reviews it in the diff. The certified head is the one that lands, or the head the land step makes by merging `main` into it without a conflict, without being verified again: it was verified just before its examination. |
+| land | engine | One at a time across runs (a run that finds the queue held waits): the history checks once more on the exact head, then push without force, PR with `Refs #N`, evidence comment, the `required` check on the exact certified head, merge with that head SHA. A red check is never run again: it goes back to the builder with the failed job's log. Main moving means a clean merge of it, which carries the certificate and the evidence of the head it merged (`certificate_carried`) and goes on to the history checks and the push with no new verification, or a conflict for the builder, whose resolved head is examined. |
+| merged → delivered/done | engine | Takes the verifier's evidence of the head that landed, or of the head it merged when it carried a certificate (each record names the head it ran on; nothing runs again on `main`: CI ran every test on the pull request), ticks the checkboxes with evidence links, files the follow-up issue, and closes the issue, or keeps it open as delivered with its owner and deferred obligations. A failed deployment, or a ledger item without evidence, gets one fix-forward, then a revert PR. |
 
 Budgets: a persistent per-issue call ceiling (S 20, M 30, L 45; infra ×1.5), a per-issue dollar
 ceiling over what the vendors report (S $40, M $70, L $120; infra ×1.5; `config.USD_CEILINGS`), an
@@ -248,23 +250,25 @@ commits), at two points:
   gets the conflict markers and feedback naming the files, and may change them that round.
   The engine then concludes the merge, or aborts it if markers remain (`conflict_unresolved`) and the next round
   tries again.
-- **At land, before pushing.** A clean merge makes a new head, which is verified again on its
-  exact head before it may land. When that verification passes, the merged head carries the
-  certificate of the head it merged and is not examined again: main's change was certified in
-  its own issue, and the `required` check still runs on the merged head before the merge. The
-  engine journals one `certificate_carried` event per carry (`issue`, `certified`: the head
-  merged, `head`: the merged head, `main`: the commit of main merged), and the pull request's
-  evidence comment and the pull request name the head the examiner examined, and who certified
-  it. Only such a merge carries, read from git: two parents, the certified head and a commit of
-  main, and the tree git's own merge of the two makes; the same holds for the merge
-  `scripts/ship.sh` makes when main moves again before the push. A rebase, a head that resolves a
-  conflict, or any other change is examined, and a merged head whose verification fails is a
-  failed round for the builder that lands nothing; that head never carries afterwards, so a
-  repaired command on it is examined. The same holds when the failure comes after the carry (a
-  merge GitHub refused sends the head to be verified again): the carried certificate is revoked
-  (`certificate_revoked`), for landing and for any further carry, and only a new examination
-  that certifies lets a head of the issue land. The examiner is named by its role, so a run that adopts the
-  issue does not credit its own examiner. A conflict, there or in `scripts/ship.sh`, is
+- **At land, before pushing.** A clean merge makes a new head, which carries the certificate
+  and the evidence of the head it merged in the same step: it is neither verified nor examined
+  again, and goes on to the history checks and the push (ADR 0001, amendments 14 and 19). Main's
+  change was checked in its own issue, and the `required` check runs on the merged head's exact
+  SHA before the merge. The engine journals one `certificate_carried` event per carry (`issue`,
+  `certified`: the head merged, `head`: the merged head, `main`: the commit of main merged), and
+  the pull request and its evidence comment name the head the examiner examined, who certified
+  it, and the head the verifier's evidence ran on. Only such a merge carries, read from git: two
+  parents, the certified head and a commit of main, and the tree git's own merge of the two
+  makes; a run that stops after the land step's merge carries it when it resumes (the merge of
+  the head and the commit of main that its `updating_from_main` event, journaled before the
+  merge, names), and the merge `scripts/ship.sh` makes when main moves
+  again before the push carries too, once verified, a run that stopped after that push
+  included. A rebase, a head that resolves a conflict, or any other change is verified and
+  examined. A head
+  that carries a certificate is held like one the examiner certified: a later verification that
+  fails (after a merge GitHub refused) is a failed round for the builder, and a repair that
+  changes only a command lands on the certificate it carries. The examiner is named by its
+  role, so a run that adopts the issue does not credit its own examiner. A conflict, there or in `scripts/ship.sh`, is
   aborted and sends the issue back to build (`conflict`). A head the owner lands is not brought
   up to date (as before).
 

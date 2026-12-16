@@ -1837,28 +1837,17 @@ class Engine:
         problems += gate.protected_problems(self.ws.changed_files(wt, base), st.grants, self.repair)
         problems += [f"open finding {f['id']} still reproduces: {f['title']}" for f in still]
         env = environment_problem(evidence) if problems else ""
-        # A carried certificate (`_carried`) stands on the engine's verification of the merged head:
-        # once that fails, it is revoked, for landing and for any further carry, and only a new
-        # examination that certifies can let a head of this issue land. So is the certificate a
-        # failing merged head would have carried, on its first verification. The revocation is saved
-        # with the failed evidence, before the failure is journaled, so a run that stops after
-        # either resumes without it.
-        revoked = st.certified_sha if problems and not env and st.certified_sha and (
-            st.certified_sha != st.examined_sha or self._carried(n, st, wt, head) is not None) else None
-        if revoked:
-            st.certified_sha = None
+        # A head that carries a certificate (`_carried`) is held like one the examiner certified: a
+        # failed verification of it is a failed round for the builder, and the certificate stays,
+        # so a repair that changes only a command, with no new commit, lands on it (ADR 0001,
+        # amendment 19).
         st.evidence, st.base_sha = evidence, base
         self.store.put(st)
         self.store.event("verified", issue=n, head=head, ok=ok and not problems, problems=problems, closed=closed)
-        if revoked:
-            self.store.event("certificate_revoked", issue=n, head=head, certified=revoked)
         if not problems:
-            carried = self._carried(n, st, wt, head)
+            carried = self._carried(st, wt, head)   # a merge `scripts/ship.sh` made at the push
             if carried is not None:
-                if not any(e.get("issue") == n and e.get("kind") == "certificate_carried" and e.get("head") == head
-                           for e in self.store.events()):   # one event per carry, a resumed one included
-                    self.store.event("certificate_carried", issue=n, head=head, **carried)
-                return self._set_phase(n, Phase.LAND, certified_sha=head, verified_sha=head, head_sha=head)
+                return self._carry(n, head, carried)
             nxt = Phase.LAND if head == st.certified_sha else Phase.EXAMINE
             return self._set_phase(n, nxt, verified_sha=head, head_sha=head)
         if env:
@@ -1869,22 +1858,17 @@ class Engine:
         self._round_failed(n, problems, [f["id"] for f in still], notes=notes,
                            told=[f for f in st.feedback if f not in notes] + failed_output(evidence))
 
-    def _carried(self, n: int, st: IssueState, wt: Path, head: str) -> dict | None:
+    def _carried(self, st: IssueState, wt: Path, head: str) -> dict | None:
         """{certified, main} when `head` may carry the certificate of the head it merged (ADR 0001,
         amendment 14): `head` is exactly `main` merged into the certified head without a conflict,
         whoever made the merge (the land step, or `scripts/ship.sh` at the push). That is two
         parents, the certified head first and a commit of `main` second, and the tree git's own
         merge of the two makes. A head that resolves a conflict is no such merge, nor is a rebase
-        or a head with any other change: those are examined. So is a merged head whose
-        verification has failed once (the journal's `verified` events). Read from git and the
-        journal, so a run that resumes reaches the same answer."""
+        or a head with any other change: those are examined. The land step's own clean merge
+        carries with no new verification (amendment 19). Read from git alone, so a run that
+        resumes reaches the same answer."""
         certified = st.certified_sha
         if not certified or head == certified:
-            return None
-        # A merged head that once failed its verification has lost the right to carry: whatever
-        # the builder changes next (a command, without a new commit), the examiner sees it.
-        if any(e.get("issue") == n and e.get("kind") == "verified" and e.get("head") == head and not e.get("ok")
-               for e in self.store.events()):
             return None
         parents = self.ws.git("rev-list", "--parents", "-n1", head, cwd=wt).split()[1:]
         if len(parents) != 2 or parents[0] != certified:
@@ -1899,12 +1883,38 @@ class Engine:
             return None
         return {"certified": certified, "main": main}
 
+    def _land_merged(self, n: int, wt: Path, head: str) -> bool:
+        """Whether the land step's own update from main made `head`, the only merge that carries
+        with no new verification (ADR 0001, amendment 19): its two parents are the head and the
+        commit of main that the land step journaled, before the merge (`updating_from_main`) or
+        after it (`updated_from_main`), so a run that stopped in between knows it too. A merge
+        `scripts/ship.sh` made at the push is verified first, a run that stopped after that push
+        included: it merges a later commit of main than the land step's, or into the head the
+        land step's merge made."""
+        parents = self.ws.git("rev-list", "--parents", "-n1", head, cwd=wt).split()[1:]
+        return len(parents) == 2 and any(
+            e.get("issue") == n and e.get("kind") in ("updating_from_main", "updated_from_main")
+            and e.get("phase") == Phase.LAND.value and [e.get("frm"), e.get("main")] == parents
+            for e in self.store.events())
+
+    def _carry(self, n: int, head: str, carried: dict) -> None:
+        """`head` carries the certificate of the head it merged (`_carried`): it becomes the issue's
+        certified and verified head, with the commit of `main` it merged as its base, and lands on
+        the evidence already saved. One `certificate_carried` event per head, a carry resumed
+        after a stop between the event and the saved state included."""
+        if not any(e.get("issue") == n and e.get("kind") == "certificate_carried" and e.get("head") == head
+                   for e in self.store.events()):
+            self.store.event("certificate_carried", issue=n, head=head, **carried)
+        self._set_phase(n, Phase.LAND, certified_sha=head, verified_sha=head, head_sha=head, base_sha=carried["main"])
+
     def _carried_note(self, st: IssueState, head: str) -> str:
         """What the pull request and its evidence comment say of a head that carries the
         certificate of another (`_carried`): the head the examiner examined, and who certified it,
-        the examiner or the engine's examiner bound. Empty for a head that was itself examined.
-        Read from the issue's state, which a run that adopts the issue keeps. The examiner is named
-        by its role: the run that writes this may not be the run whose examiner certified."""
+        the examiner or the engine's examiner bound; and the head the verifier's evidence ran on,
+        which is this head only when it was verified again (after a refused merge, or the merge
+        `scripts/ship.sh` made at the push). Empty for a head that was itself examined. Read from
+        the issue's state, which a run that adopts the issue keeps. The examiner is named by its
+        role: the run that writes this may not be the run whose examiner certified."""
         examined = st.examined_sha
         if not head or not examined or examined == head:
             return ""
@@ -1912,10 +1922,16 @@ class Engine:
                     for d in st.decisions)
         by = ("the engine certified it under the examiner bound, the examiner having withheld its certificate"
               if bound else "the examiner certified it")
-        return (f"The examiner examined `{examined}` and {by}. This head `{head}` was not examined: it merges "
-                f"main into that head without a conflict, so it carries its certificate (ADR 0001, amendment "
-                f"14). It was verified again on this exact head, and the `required` check runs on it before "
-                f"the merge.")
+        ran = next((e.get("head_sha") for e in st.evidence if e.get("kind") == "command" and e.get("head_sha")), "")
+        note = (f"The examiner examined `{examined}` and {by}. This head `{head}` was not examined: it merges "
+                f"main into a certified head without a conflict, so it carries its certificate (ADR 0001, "
+                f"amendments 14 and 19).")
+        if ran == head:
+            return (f"{note} The verifier's evidence ran on this exact head, which was verified again, and the "
+                    f"`required` check runs on it before the merge.")
+        on = f" ran on `{ran}`" if ran else " is that of the head it merged"
+        return (f"{note} It was not verified again: the verifier's evidence{on}, and the `required` check runs "
+                f"on this exact head before the merge.")
 
     def _pr_body(self, n: int, st: IssueState, head: str) -> str:
         """The pull request's body for `head`, whose examination section names the head the
@@ -2257,11 +2273,18 @@ class Engine:
             if record is None:
                 if st.probes or any(c.get("author") == "examiner" for c in st.commands):
                     return self._set_phase(n, Phase.VERIFY)   # an earlier engine's probes leave the branch first
-                # Main may have moved since the certificate. Merging it makes a new head, which is
-                # verified again on its exact head before it may land. Merged without a conflict, it
-                # keeps the certificate of the head it merged (`_carried`; ADR 0001, amendment 14):
-                # main's change was certified in its own issue, and CI's `required` still runs on
-                # it. A conflict is the builder's work, and the head that resolves it is examined.
+                # Main may have moved since the certificate. Merged without a conflict, the new head
+                # keeps the certificate and the evidence of the head it merged (`_carried`, below;
+                # ADR 0001, amendments 14 and 19), with no new verification: main's change was
+                # checked in its own issue, the history scan below runs on it, and CI's `required`
+                # runs on its exact head before the merge. A conflict is the builder's work, and the
+                # head that resolves it is examined. The head and the commit of main about to be
+                # merged are journaled first, so a run that stops before `updated_from_main` still
+                # knows the merge for the land step's own (`_land_merged`); should main move again
+                # before `update` fetches, that merge is not recognized and is verified instead.
+                before, fetched = self.ws.head(wt), self.ws.git("rev-parse", self.ws.base_ref(), cwd=wt)
+                if not self.ws.is_ancestor(wt, fetched, before):
+                    self.store.event("updating_from_main", issue=n, phase=Phase.LAND.value, frm=before, main=fetched)
                 sync = self.ws.update(wt)
                 if sync.status == "conflict":
                     self.ws.abort_in_progress(wt)
@@ -2269,7 +2292,6 @@ class Engine:
                 if sync.status == "merged":
                     self.store.event("updated_from_main", issue=n, phase=Phase.LAND.value, frm=sync.before,
                                      to=self.ws.head(wt), main=sync.main)
-                    return self._set_phase(n, Phase.VERIFY)
             else:
                 # A head the owner lands is not brought up to date: however far main moved, nothing is
                 # verified or certified again while that head still merges into it. Only a conflict
@@ -2281,15 +2303,23 @@ class Engine:
                     self.store.event("owner_landing_conflict", issue=n, head=st.certified_sha, files=files,
                                      main=self.ws.git("rev-parse", self.ws.base_ref(), cwd=wt))
                     return self._conflict(n, wt, files, Phase.LAND.value)
-            # The last look before anything leaves the machine: every commit this push would publish.
-            # A head that reaches this point was verified with the same checks; this one holds
-            # whatever state the run resumed from and whatever moved since. A scan that could not
-            # run is a failed check like any other: a round for the builder, under the progress
-            # rule, so it cannot go round between here and the verifier for ever.
+            # A head ahead of the certificate: the clean merge above, or one the land step made
+            # before the run stopped, carries it in this step. Any other commit made since (a
+            # stopped run's branch, edited, or the merge `scripts/ship.sh` made at a push the run
+            # stopped after) is verified first.
             unpushed = self.ws.head(wt)
-            if unpushed != st.certified_sha:   # a commit made since (a stopped run's branch, edited) is verified first
-                self.store.event("head_changed_after_certificate", issue=n, certified=st.certified_sha, head=unpushed)
-                return self._set_phase(n, Phase.VERIFY)
+            if unpushed != st.certified_sha:
+                carried = self._carried(st, wt, unpushed) if self._land_merged(n, wt, unpushed) else None
+                if carried is None:
+                    self.store.event("head_changed_after_certificate", issue=n, certified=st.certified_sha, head=unpushed)
+                    return self._set_phase(n, Phase.VERIFY)
+                self._carry(n, unpushed, carried)
+                st = self.store.issue(n)
+            # The last look before anything leaves the machine: every commit this push would publish.
+            # It holds whatever state the run resumed from and whatever moved since, a merged head's
+            # commits of main included. A scan that could not run is a failed check like any other:
+            # a round for the builder, under the progress rule, so it cannot go round between here
+            # and the verifier for ever.
             main = self.ws.git("rev-parse", self.ws.base_ref(), cwd=wt)
             local = None
             if record is None or record.get("head") != unpushed:   # a head the owner was given was scanned then
@@ -2736,8 +2766,10 @@ class Engine:
         if not self._requirements_current(n):
             return self._owner_round(n, edited)
         self.ws.coord()   # the worktree read-only agents work in follows `main`
-        # The evidence is the trusted verifier's, on the head that landed (the land step merges only
-        # a verified and certified head). Nothing runs again on `main`: CI runs every test there.
+        # The evidence is the trusted verifier's, on the head that landed or, for a head that carried
+        # a certificate (`_carried`), on the head it merged; `verified_sha` names the head that
+        # landed either way, and each record keeps the head it ran on. Nothing runs again on `main`:
+        # CI ran every test on the pull request.
         # Only the verifier's own records: a second pass of this step finds the ones added below.
         evidence = [e for e in st.evidence if e.get("kind") == "command"]
         head = st.verified_sha or next((e["head_sha"] for e in evidence), "")
