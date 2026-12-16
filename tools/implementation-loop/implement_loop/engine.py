@@ -15,7 +15,7 @@ A run never waits for a person and never parks:
   resumes by itself (in this run, or under the supervisor);
 - every answered agent call is charged to the issue's ceiling, every timeout or crash to its
   infrastructure budget, and every dollar a vendor reports to its dollar ceiling; spending any of
-  them ends the issue `failed`, kept in the run's journal, which a new engine version resumes once;
+  them ends the issue `failed`, kept in the run's journal, until `retry` or an edit of the issue;
 - an item that needs a capability the host lacks becomes an owner obligation; one that needs
   another issue waits for it in the run, or becomes a deferred obligation.
 
@@ -30,7 +30,6 @@ import fcntl
 import hashlib
 import json
 import os
-import posixpath
 import re
 import subprocess
 import tempfile
@@ -137,7 +136,6 @@ PHASE_LABEL = {
 }
 MERGE_QUEUE = "merge-queue"
 STANDBY_PLANS = 1   # plans prepared beyond what the free writer slots can take (`Engine._admit_plans`)
-REVIVED_FEEDBACK = 8   # the most entries of a failed round's feedback a revival keeps after its note (#85)
 # The words of the owner's landing wait, where `report.py` looks them up for the progress comment
 # and the run summary.
 report.WAIT_HINT.setdefault(WAIT_OWNER_LANDING, ("The loop never pushes a change to a workflow file: the owner pushes "
@@ -164,10 +162,6 @@ CHECK_RUN_EVIDENCE = "check_run"   # the kind of the evidence record of an item 
 # check run's own page is `runs/<id>` under the same repository page.
 PULL_ADDRESS = re.compile(r"(https://[^\s?#]+)/pull/\d+$")
 CRITERION_LEAD = re.compile(r"\s*([A-Za-z]+\d+)\b")
-# Request kinds an earlier engine took: a path outside the plan's zones, a change of a locked
-# command or of a locked test. A stored one is refused with the reason; the builder changes the
-# file, the test or the command itself.
-RETIRED_REQUESTS = ("paths", "command_change", "test_change")
 # The capability a ledger item ends with, as the backlog lint writes it: `... (needs aws:account).`
 NEEDS_END = re.compile(r"\(needs ([^()\s]+)\)\.?\s*$")
 
@@ -254,7 +248,7 @@ class Engine:
 
     def _usd_ceiling(self, n: int) -> float:
         """The dollars the issue may cost (what the vendors report: Claude's calls), with the
-        fresh ceiling a revival or a retry granted."""
+        fresh ceiling a retry granted."""
         return usd_ceiling(self.plan.issues[n].size, self._infra(n)) + self.store.budget(n).get("usd_bonus", 0)
 
     def _run_ceiling(self) -> int:
@@ -383,8 +377,6 @@ class Engine:
             self._settle_interrupted(n)
             st = self.store.issue(n)
             spec = self.plan.specs[n]
-            if st.wait and st.wait.get("kind") == "legacy":
-                self._migrate(st)
             if not self._restore_branch(n):
                 continue
             st = self.store.issue(n)
@@ -403,8 +395,6 @@ class Engine:
                                 owner_edit=True)
             elif st.phase == Phase.WAITING:
                 self._maybe_resume(st)
-            elif st.phase == Phase.FAILED:
-                self._maybe_revive(st)
             elif st.phase in (Phase.PLANNED, Phase.BUILD, Phase.VERIFY, Phase.EXAMINE, Phase.LAND) and not st.plan:
                 st.phase = Phase.PENDING
             st.body_hash = spec.body_hash
@@ -419,7 +409,7 @@ class Engine:
         """An issue that had ended (`delivered`, `failed`) and waits only because the hygiene scanner
         could not mask something of it (its progress comment, its fault issue, the comment that the
         owner completed it) is what it was again, with all it recorded (`fail`, its obligations),
-        before it is reconciled: an edit starts a new round, a new engine version revives it. What
+        before it is reconciled: an edit starts a new round, and `retry` tries it again. What
         was not published is published by this run, or the issue waits again at the run's end."""
         w = st.wait or {}
         if (st.phase != Phase.WAITING or w.get("kind") != WAIT_GITHUB
@@ -427,25 +417,6 @@ class Engine:
             return False
         self._maybe_resume(st)
         return True
-
-    def _migrate(self, st: IssueState) -> None:
-        """State an earlier engine wrote (ADR 0008/0011): a parked issue resumes; a design becomes
-        the starting point of a plan, its locked checks become the builder's tests, and nothing
-        already written is lost."""
-        legacy = st.wait or {}
-        design = legacy.get("design") or {}
-        st.wait = None
-        old_tests = sorted(set(design.get("check_files", [])) | {f for f in legacy.get("locked", {})
-                                                                  if Path(f).suffix in (".py", ".mjs", ".js", ".sh")})
-        if old_tests:
-            st.feedback = list(st.feedback) + [(f"An earlier version of the loop wrote these tests on your branch: "
-                                                f"{', '.join(old_tests)}. They are yours now; keep, fix or replace them.")]
-        if legacy.get("reason"):
-            st.feedback.append(f"An earlier version of the loop set this issue aside: {str(legacy['reason'])[:600]}")
-        if st.phase not in (Phase.MERGED, Phase.DELIVERED, Phase.DONE):
-            st.phase = Phase.PENDING
-        self.store.event("migrated", issue=st.number, park_kind=legacy.get("park_kind"), tests=old_tests)
-        self.store.put(st)
 
     def _restore_branch(self, n: int) -> bool:
         """A worktree whose branch was deleted from under it gets its branch back from its own
@@ -495,56 +466,6 @@ class Engine:
             st.phase = Phase.PENDING
         st.wait = None
         self.store.event("resumed", issue=st.number, wait=kind, phase=st.phase.value)
-
-    def _maybe_revive(self, st: IssueState) -> None:
-        """A failed issue resumes once, with a fresh ceiling, on a new engine version: the loop
-        repairs itself (as it did for #74 and #78) and tries again."""
-        f = st.fail or {}
-        if f.get("version") == VERSION or f.get("resumed"):
-            return
-        b = self.store.budget(st.number)
-        self.store.change_budget(st.number, bonus=b["calls"] - b["bonus"] if b["calls"] > b["bonus"] else 0, set_infra=0,
-                                 set_usd_bonus=b.get("usd", 0))
-        st.unproductive = st.replans = 0
-        st.fail = {**f, "resumed": True}
-        st.phase = Phase.BUILD if st.plan and st.worktree else Phase.PENDING
-        retired = self._retire_uncommanded(st)   # heals a state saved before the fix (#148)
-        # What the failed round left (its problems, the decisions on the last build's requests) is
-        # kept after the note: #85 was revived straight after a failed examination, and replacing
-        # its feedback would have sent the build back without the refusals it had been given.
-        note = (f"An earlier attempt failed ({f.get('cause')}): {str(f.get('detail'))[:500]}. "
-                f"A new engine version gives it one more try.")
-        st.feedback = [note] + list(dict.fromkeys(t for t in st.feedback if t != note))[-REVIVED_FEEDBACK:]
-        if retired:
-            st.feedback.append(f"These commands were retired, because the plan no longer proves their items by "
-                               f"a command: {retired[:6]}.")
-        self.store.event("revived", issue=st.number, cause=f.get("cause"), phase=st.phase.value)
-
-    def _drop_probes(self, n: int, wt: Path) -> bool:
-        """Probes an earlier engine committed leave the branch, with the examiner's commands that
-        ran them, before it is verified again: no examiner probe reaches main. An open finding one
-        witnessed keeps the probe's command and text, as a finding does now. True when it did."""
-        st = self.store.issue(n)
-        examiner = [c for c in st.commands if c.get("author") == "examiner"]
-        if not st.probes and not examiner:
-            return False
-        for f in st.findings:
-            cmd = next((c for c in examiner if f.get("probe") and _names_probe(c, f["probe"])), None)
-            if (f.get("status") == "open" and cmd and self._inside(wt, f["probe"])
-                    and (wt / f["probe"]).is_file()):
-                f.update({"reproduction": cmd["command"], "cwd": cmd.get("cwd") or ".",
-                          PROBE_TEXT: (wt / f["probe"]).read_text(errors="replace")})
-        dropped = set(st.probes)
-        for p in sorted(dropped):
-            if self._inside(wt, p) and (wt / p).is_file():
-                (wt / p).unlink()
-        sha = self.ws.commit_all(wt, f"Drop the examiner's probes for #{n}", "acceptance-checks", n,
-                                 unlocks=sorted(dropped) or None)
-        st.commands = [c for c in st.commands if c.get("author") != "examiner"]
-        st.probes = []
-        self.store.put(st)
-        self.store.event("probes_dropped", issue=n, sha=sha, files=sorted(dropped), commands=len(examiner))
-        return True
 
     def _owner_edit(self, st: IssueState) -> None:
         """The owner edited the issue: new evidence. Plan again on the branch, with the previous
@@ -843,9 +764,9 @@ class Engine:
     def _fail(self, n: int, cause: str, detail: str) -> None:
         """Explicit non-delivery: nothing partial is merged, nothing is called delivered. A stall is
         no loop fault: no issue is filed for it, and the run's journal (the event `failed`) keeps
-        its cause and detail. A new engine version resumes it once."""
+        its cause and detail. `retry` or an edit of the issue tries it again."""
         st = self.store.issue(n)
-        st.fail = {"cause": cause, "detail": detail[:800], "version": VERSION, "resumed": bool((st.fail or {}).get("resumed"))}
+        st.fail = {"cause": cause, "detail": detail[:800], "version": VERSION}
         self.store.put(st)
         self.store.event("failed", issue=n, cause=cause, detail=detail[:800])
         self.log(f"#{n} failed ({cause}): {detail[:200]}")
@@ -864,8 +785,6 @@ class Engine:
         st.verified_sha = st.examined_sha = st.certified_sha = None
         if self._owner_record(st) is not None:
             st.owner_landing = None   # it named the branch this round leaves
-        st.probes = []
-        st.commands = [c for c in st.commands if c.get("author") != "examiner"]   # their probes went with the branch
         st.findings = [f for f in st.findings if f.get("status") == "follow_up"]
         st.human_tasks, st.dropped = [], []
         st.feedback = list(feedback)
@@ -1417,8 +1336,8 @@ class Engine:
         """The branch's own commits carry what a history check refuses: a value that reached a
         commit, whatever the files say now, a commit message, or an author's address. No later
         commit takes it back, so no round can repair it and the builder is not asked to: the
-        branch is abandoned unpushed, the issue ends `failed`, and its next attempt (a retry, or
-        a new engine version) starts on a new branch from main, with the plan kept.
+        branch is abandoned unpushed, the issue ends `failed`, and its next attempt (`retry`, or
+        an edit of the issue) starts on a new branch from main.
 
         `places`: the finding is the scan's with the owner's local values (`_local_scan`), already
         reduced to paths and rules. There is no output of it to journal."""
@@ -1443,7 +1362,7 @@ class Engine:
         self._fail(n, "history", (
             f"the commits of `{old}` carry what {scan} refuses: a value that reached a commit, a commit "
             f"message or an author's address. No later commit can take it back, so the branch was abandoned at "
-            f"`{head[:12]}`, this step pushed nothing of it, and the next attempt (`retry`, or a new engine version) "
+            f"`{head[:12]}`, this step pushed nothing of it, and the next attempt (`retry`, or an edit of the issue) "
             f"builds on a new branch from main, `{st.branch}`. Delete `{old}` once you have read it (`git branch -D`)"
             + (f", and close its pull request #{pr}" if pr else "") + f". Found: {said}.{owed}"))
 
@@ -1531,7 +1450,6 @@ class Engine:
         for c in st.commands:
             if c.get("author") == "builder":
                 current.setdefault(c["criterion"], []).append(c)
-        probes = [c for c in st.commands if c.get("author") == "examiner"]
         given: dict[str, list[dict]] = {}   # an item may need several commands; each one is kept
         dropped = []
         for c in result.commands:
@@ -1550,7 +1468,7 @@ class Engine:
             self.store.event("commands_dropped", issue=st.number, commands=dropped[:8])
         st.dropped = dropped
         current.update(given)
-        st.commands = [e for entries in current.values() for e in entries] + probes
+        st.commands = [e for entries in current.values() for e in entries]
         self._retire_uncommanded(st)
         for d in result.decisions or []:
             self._decide(st, d)
@@ -1621,9 +1539,6 @@ class Engine:
 
     def _engine_refusal(self, st: IssueState, r: dict) -> str | None:
         paths = r.get("paths") or []
-        if r["kind"] in RETIRED_REQUESTS:   # kept by an earlier engine's run: nothing restricts it any more
-            return (f"the loop no longer takes `{r['kind']}` requests: change the file, the test or the command "
-                    f"directly; the examiner reviews it in the diff")
         if self.repair and any(is_safety_surface(p) for p in paths):
             return "a fault-repair run may never change the loop's safety surface"
         if r["kind"] == "reclassify":
@@ -1707,8 +1622,6 @@ class Engine:
         st = self.store.issue(n)
         assert st.worktree is not None   # verify follows a build, which records it
         wt = Path(st.worktree)
-        if self._drop_probes(n, wt):
-            st = self.store.issue(n)
         head = self.ws.head(wt)
         problems: list[str] = []
         notes: list[str] = []
@@ -2075,7 +1988,7 @@ class Engine:
                 problems += [f"also worth fixing (not blocking): {f.title}" for f in bundled]
             self._set_phase(n, Phase.EXAMINE, exam_feedback=[], exam_retries=0)
             # As after a failed verification (#32): the decisions on the last build's requests
-            # reach the next build. #85's refusals were dropped here, then again by its revival.
+            # reach the next build. #85's refusals were dropped here.
             return self._round_failed(n, problems, [f.id for f in blocking], unmet, told=list(st.feedback))
         # A verdict the examiner still owes is asked of it again, at most twice; it is not the
         # builder's failure. No probe is owed: the builder's tests prove the items.
@@ -2094,18 +2007,8 @@ class Engine:
         self._set_phase(n, Phase.LAND, certified_sha=head, feedback=[], exam_feedback=[], exam_retries=0)
 
     def _examinations(self, n: int, st: IssueState) -> int:
-        """The examinations of `n` since its latest plan. A state an earlier engine wrote has no
-        count (None): it is read from the journal, as the `examined` events after `n`'s last
-        `planned` one, so an issue in flight keeps the examinations it already had."""
-        if st.examinations is not None:
-            return st.examinations
-        count = 0
-        for e in self.store.events():
-            if e.get("issue") == n and e.get("kind") == "planned":
-                count = 0
-            elif e.get("issue") == n and e.get("kind") == "examined":
-                count += 1
-        return count
+        """The examinations of `n` since its latest plan."""
+        return st.examinations
 
     def _examination_note(self, n: int, exam: int) -> str:
         """What the examiner is told of the examiner bound (`Caps.examiner_bound`): which
@@ -2178,8 +2081,6 @@ class Engine:
                 return self._merged(n)   # no merge of its own: the change is already on `main`
             record = self._owner_record(st)
             if record is None:
-                if st.probes or any(c.get("author") == "examiner" for c in st.commands):
-                    return self._set_phase(n, Phase.VERIFY)   # an earlier engine's probes leave the branch first
                 # Main may have moved since the certificate. Merged without a conflict, the new head
                 # keeps the certificate and the evidence of the head it merged (`_carried`, below;
                 # ADR 0001, amendments 14 and 19), with no new verification: main's change was
@@ -2760,19 +2661,6 @@ def criterion_item(criterion: str | None, items: set[str]) -> str | None:
         return criterion
     m = CRITERION_LEAD.match(criterion or "")
     return m.group(1) if m and m.group(1) in items else None
-
-
-def _names_probe(command: dict, probe: str) -> bool:
-    """Whether an examiner's command runs a probe file: one of its path words, resolved from the
-    command's cwd, is the probe (`tests/x.py` run in `services/api/` names `services/api/tests/x.py`;
-    `archive/tests/x.py` there does not)."""
-    cwd = command.get("cwd") or "."
-    target = posixpath.normpath(probe)
-    for word in re.findall(r"[^\s'\"=;&|()<>]+", command.get("command") or ""):
-        path = word.split("::", 1)[0]
-        if path and posixpath.normpath(posixpath.join(cwd, path)) == target:
-            return True
-    return False
 
 
 VERIFIER_RUN = "verifier_run"   # on an open finding: the engine's last run of its reproduction (`run_record`)

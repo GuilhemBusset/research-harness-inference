@@ -71,7 +71,8 @@ warnings. Then state, and ask for one explicit yes:
   issue that touches the factory's own tooling. Each Claude call also stops at its role's own
   budget (plan $8, build $25). An issue that cannot be delivered within its ceilings
   ends `failed`, with its cause in the run's journal and the issue's progress comment (no fault
-  issue is filed for it), and is retried once by the next engine version or by `retry`.
+  issue is filed for it). A new engine version does not try it again: `retry` does, or an edit
+  of the issue.
 - The supervisor keeps running for at most 10 runs, and for a time bound only when it is given
   `--max-hours`. It may run one repair run per loop fault (an exception in the engine) on the
   engine itself, never on its safety surface (the gates, the verifier, the hygiene scanner, CI).

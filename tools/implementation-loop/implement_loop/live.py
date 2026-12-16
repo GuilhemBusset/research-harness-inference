@@ -583,13 +583,9 @@ class LiveAgents:
         prompt = render("build", plan=json.dumps(plan, indent=1), **self._issue_vars(req, "builder"))
         v = self.call(vendor, "build", worktree, prompt, req.issue.number,
                       escalate=self._escalate_build(req, worktree))
-        requests = []
-        for r in v["requests"]:
-            command = ({"criterion": r.get("item") or "", "command": r["command"], "cwd": r.get("cwd") or ".",
-                        "timeout_s": r.get("timeout_s"), "author": "builder"} if r.get("command") else None)
-            requests.append(Request(kind=r["kind"], detail=r["detail"], paths=r["paths"], item=r["item"],
-                                    finding=r["finding"], capability=r["capability"], depends_on=r["depends_on"],
-                                    depends_quote=r["depends_quote"], command=command))
+        requests = [Request(kind=r["kind"], detail=r["detail"], paths=r["paths"], item=r["item"],
+                            finding=r["finding"], capability=r["capability"], depends_on=r["depends_on"],
+                            depends_quote=r["depends_quote"]) for r in v["requests"]]
         return BuildResult(status=v["status"], note=v["note"], tests=v["tests"],
                            commands=[CheckSpec(criterion=c["criterion"], command=c["command"], cwd=c["cwd"],
                                                timeout_s=c["timeout_s"]) for c in v["commands"]],

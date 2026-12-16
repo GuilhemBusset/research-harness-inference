@@ -168,6 +168,13 @@ class SupervisorTests(unittest.TestCase):
         self.assertTrue(out.finished)
         self.assertIn(2, out.failed)
 
+    def test_an_issue_failed_on_another_engine_version_is_settled(self):
+        self.put(2, Phase.FAILED, fail={"cause": "no_progress", "version": "0.0.1"})   # never resumed
+        out = self.sup(lambda args: None).supervise()
+        self.assertTrue(out.finished)
+        self.assertIn(2, out.failed)
+        self.assertEqual(out.runs, 1, "it does not spend the supervision bound")
+
 
 class FastForwardTests(unittest.TestCase):
     """The supervisor's own pull of the main checkout, before each run it launches."""
