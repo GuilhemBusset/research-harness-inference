@@ -194,9 +194,8 @@ remote:
   green on the head that is merged;
 - a pull request's branch must hold the default branch's head before it merges, so `required` ran
   on the tree that lands; `scripts/ship.sh` brings a branch up to date;
-- a pull request that changes a path listed in [`.github/CODEOWNERS`](../.github/CODEOWNERS), the
-  protected paths and nothing else, also needs the owner's approving review;
-  `tests/policy/test_codeowners.py` holds that file to the engine's lists;
+- no approving review by a person is required: the examiner, the invariants of `tests/policy/`
+  and `required` guard the protected paths (ADR 0001, amendment 17);
 - no force-push, no deletion;
 - an empty bypass list: the rule binds the owner and the factory alike.
 
