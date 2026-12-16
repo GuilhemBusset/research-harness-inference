@@ -196,7 +196,8 @@ Budgets, per issue and kept across runs:
   other model to go to: the issue waits as an outage. Nor is a Claude attempt cut off by the
   host's login refresh ("OAuth session expired", ADR 0001, amendment 18): the first one in a
   call is made again at once, charged to no call and no failed attempt, only its dollars; a
-  second one in the same call counts as a crash.
+  second one in the same call keeps the ordinary charge: a call if the CLI exited 0, a failed
+  attempt if it crashed.
   `agents.jsonl` names the model of every attempt that asked for one, and marks the escalated
   ones.
 

@@ -47,15 +47,17 @@ answer = {{"type": "result", "is_error": False, "total_cost_usd": 0.01, "structu
 refused = {{"type": "result", "is_error": True, "total_cost_usd": 0, "api_error": "usage_limit_reached",
            "result": "You have hit your limit"}}
 budget = {{"type": "result", "subtype": "error_max_budget_usd", "is_error": True, "total_cost_usd": 25}}
+late = dict(expired, result="diagnostic " * 40 + expired["result"])   # the message after a long prefix
+invalid = {{"type": "result", "is_error": False, "total_cost_usd": 0.01}}   # no structured answer
 if step.endswith("+stderr") or step == "stderr":
     sys.stderr.write({message!r} + "\n")
 if step == "crash":
     sys.stderr.write("Segmentation fault\n")
 out = {{"expired0": expired, "expired1": expired, "answer+stderr": answer, "answer": answer,
-       "refused+stderr": refused, "budget+stderr": budget}}.get(step)
+       "refused+stderr": refused, "budget+stderr": budget, "late1": late, "invalid": invalid}}.get(step)
 if out is not None:
     print(json.dumps(out))
-sys.exit(0 if step in ("expired0", "answer", "answer+stderr") else 1)
+sys.exit(0 if step in ("expired0", "answer", "answer+stderr", "invalid") else 1)
 '''
 
 
@@ -139,6 +141,18 @@ class SessionExpiryTests(EngineCase):
 
     def test_an_expiry_on_stderr_only_is_attempted_again_at_once(self):
         self.expiry_then_answer("stderr", 0)   # no JSON result: no reported cost
+
+    def test_the_message_is_read_in_the_whole_result_text(self):
+        self.play("late1", "answer")
+        self.assertEqual(self.build(self.live_agents(retries=0)), BUILT)
+        self.assertTrue(self.records()[0].get("session_expired"))
+
+    def test_the_attempt_made_again_keeps_its_schema_feedback(self):
+        self.play("invalid", "stderr", "answer")
+        self.assertEqual(self.build(self.live_agents(retries=1)), BUILT)
+        prompts = [f.read_text() for f in sorted((self.tmp / "run" / "calls").glob("*.prompt.md"))]
+        self.assertIn("did not match the schema", prompts[1])
+        self.assertEqual(prompts[1], prompts[2])
 
     def test_the_allowance_is_one_per_call(self):
         agents = self.live_agents(retries=0)

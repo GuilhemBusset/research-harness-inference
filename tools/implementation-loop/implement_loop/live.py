@@ -84,10 +84,9 @@ SESSION_EXPIRED = "OAuth session expired"
 
 
 def claude_session_expired(meta: dict, stderr: str) -> bool:
-    """Whether a Claude attempt ended on an expired login: its JSON result is an error whose text
-    says so (`_parse` keeps that text as `result`), or its stderr does."""
-    return (bool(meta.get("is_error")) and SESSION_EXPIRED in str(meta.get("result") or "")) \
-        or SESSION_EXPIRED in (stderr or "")
+    """Whether a Claude attempt ended on an expired login: its JSON result is an error whose whole
+    text says so (`_parse` reads it and sets `login_expired`), or its stderr does."""
+    return bool(meta.get("is_error") and meta.get("login_expired")) or SESSION_EXPIRED in (stderr or "")
 
 
 # What `codex exec` says when the model a call asked for refused it: the account's usage limit or
@@ -361,7 +360,9 @@ class LiveAgents:
             meta = {"cost_usd": data.get("total_cost_usd"), "usage": data.get("usage"), "is_error": data.get("is_error"),
                     "denials": len(data.get("permission_denials") or [])}
             if data.get("is_error") and isinstance(data.get("result"), str):
-                meta["result"] = data["result"][:300]   # an error's text, which `claude_session_expired` reads
+                meta["result"] = data["result"][:300]   # an error's text, kept short for the log
+                if SESSION_EXPIRED in data["result"]:   # read in full, for `claude_session_expired`
+                    meta["login_expired"] = True
             if data.get("subtype") == OVER_BUDGET:
                 meta["over_budget"] = True
             if claude_refused(data):
@@ -483,8 +484,7 @@ class LiveAgents:
             if answered:
                 return value
             if expired:   # the same attempt, at once, on the refreshed login: not a retry (ADR 0001, amendment 18)
-                session_left = False
-                last_error, kind = f"{vendor} login session expired during the call", "crash"
+                session_left = False   # `last_error` stays: the attempt it repeats keeps its schema feedback
                 continue
             if meta.get("over_budget"):   # the same call would stop at the same place: no retry
                 raise AgentFailure(f"{vendor} {role} stopped at its budget of ${s.max_budget_usd:g} for one call "
