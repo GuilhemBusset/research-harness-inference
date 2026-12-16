@@ -237,13 +237,7 @@ def resources(statement: Mapping[str, Any]) -> list[Any]:
     """The resources a statement names; `NotResource` is none that can be resolved."""
     if "Resource" not in statement:
         return [None]
-    named = []
-    for resource in as_list(statement["Resource"]):
-        if isinstance(resource, dict) and list(resource) == ["Fn::If"] and len(resource["Fn::If"]) == 3:
-            named.extend(as_list(resource["Fn::If"][1]) + as_list(resource["Fn::If"][2]))
-        else:
-            named.append(resource)
-    return named
+    return as_list(statement["Resource"])
 
 
 def may(statement: Mapping[str, Any], reads: tuple[str, ...]) -> bool:

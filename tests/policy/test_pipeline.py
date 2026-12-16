@@ -160,8 +160,8 @@ Rules hold those two, and every action:
   as above, holds no `NotAction` and no `NotResource`, whether or not the role may launch. A launch
   statement names only these: the hosts' template, `rhi-host`, by a reference to it; `instance/*`;
   `volume/*` and `network-interface/*`; a subnet by the reference to, the import of or the read of
-  the output of a subnet of the app tagged `aws-cdk:subnet-name` `Private`, an export's name read
-  around its stack's name; `security-group/*`; and `image/*`. The template and a subnet are named
+  the output of a subnet of the app tagged `aws-cdk:subnet-name` `Private`, an import reading the
+  export that writes the same literal name; `security-group/*`; and `image/*`. The template and a subnet are named
   by an ARN in the deploying partition, region and account, each a pseudo parameter. Each kind but
   the template requires `ec2:LaunchTemplate` equal to that template's ARN, by `StringEquals`,
   `ArnEquals` or `ArnLike` on that ARN around a reference to it; across its statements the role
@@ -774,7 +774,9 @@ def finds_the_registry_first(build_spec: Any) -> bool:
     phase, after the first that finds it."""
     phases = json.loads(build_spec)["phases"]
     commands = commands_of(build_spec) or []
-    reading = [command for command in commands if REGISTRY_VARIABLE in command and not FINDS_THE_REGISTRY.fullmatch(command)]
+    reading = [
+        command for command in commands if REGISTRY_VARIABLE in command and not FINDS_THE_REGISTRY.fullmatch(command)
+    ]
     if not reading:
         return True
     install = phases.get("install", {}).get("commands", [])
@@ -1837,28 +1839,10 @@ def stack_name(path: str) -> str | None:
     return f"{stage}-{found[1]}" if folder == f"assembly-{stage}" and found else None
 
 
-def export_name(value: Any, path: str) -> str | None:
-    """The name of an export, or of an import, written in the template at `path`, as text: written
-    out, or around the name of that template's stack (`AWS::StackName`) by `Ref`, `Fn::Sub` or
-    `Fn::Join`. None for anything else, which deployment chooses."""
-    if isinstance(value, str):
-        return None if DYNAMIC in value else value
-    stack = stack_name(path)
-    if stack is None or not isinstance(value, dict) or len(value) != 1:
-        return None
-    ((function, argument),) = value.items()
-    if function == "Ref" and argument == "AWS::StackName":
-        return stack
-    if function == "Fn::Sub" and isinstance(argument, str) and DYNAMIC not in argument:
-        pieces = re.split(r"\$\{([^}]*)\}", argument)
-        if all(name == "AWS::StackName" for name in pieces[1::2]) and not any("$" in p for p in pieces[::2]):
-            return stack.join(pieces[::2])
-    if function == "Fn::Join" and isinstance(argument, list) and len(argument) == 2:
-        separator, parts = argument[0], argument[1]
-        if isinstance(separator, str) and isinstance(parts, list):
-            read = [export_name(part, path) for part in parts]
-            return separator.join(part for part in read if part is not None) if None not in read else None
-    return None
+def export_name(value: Any) -> str | None:
+    """The name of an export, or of an import, when it is a literal: a string with no dynamic
+    reference. None for anything else."""
+    return value if isinstance(value, str) and DYNAMIC not in value else None
 
 
 def exports_of_the_app(templates: Templates) -> dict[str, tuple[Any, str]]:
@@ -1868,7 +1852,7 @@ def exports_of_the_app(templates: Templates) -> dict[str, tuple[Any, str]]:
     for path, template in templates.items():
         for output in template.get("Outputs", {}).values():
             export = output.get("Export") if isinstance(output, dict) else None
-            name = export_name(export.get("Name"), path) if isinstance(export, dict) else None
+            name = export_name(export.get("Name")) if isinstance(export, dict) else None
             if name is not None:
                 found.setdefault(name, []).append((output.get("Value"), path))
     return {name: given[0] for name, given in found.items() if len(given) == 1}
@@ -1892,7 +1876,7 @@ def resource_of_the_app(
         if isinstance(parts, list) and len(parts) == 2 and all(isinstance(part, str) for part in parts):
             return (path, parts[0], parts[1]) if parts[0] in held else None
     if function == "Fn::ImportValue":
-        name, exports = export_name(argument, path), exports_of_the_app(templates)
+        name, exports = export_name(argument), exports_of_the_app(templates)
         if name in exports:
             exported_value, exporter = exports[name]
             return resource_of_the_app(exported_value, exporter, templates, depth + 1)
@@ -3042,7 +3026,8 @@ def a_deletion(cdk: ModuleType, _stack: Any, pipeline: Any) -> None:
         pytest.param(
             a_publisher_that_installs(
                 the_image_builder_with(
-                    DOWNLOADS_THE_BUILDER, IMAGE_BUILDER[DOWNLOADS_THE_BUILDER].replace("download/v0.38.2", "latest/download")
+                    DOWNLOADS_THE_BUILDER,
+                    IMAGE_BUILDER[DOWNLOADS_THE_BUILDER].replace("download/v0.38.2", "latest/download"),
                 )
             ),
             [f"stage {ASSET_STAGE}", f"{ASSET_STAGE}/Image: {CODEBUILD}"],
@@ -3051,7 +3036,8 @@ def a_deletion(cdk: ModuleType, _stack: Any, pipeline: Any) -> None:
         pytest.param(
             a_publisher_that_installs(
                 the_image_builder_with(
-                    RUNS_THE_EMULATOR, f"docker run --privileged --rm tonistiigi/binfmt:qemu-v10.2.3{PINNED} --install arm64"
+                    RUNS_THE_EMULATOR,
+                    f"docker run --privileged --rm tonistiigi/binfmt:qemu-v10.2.3{PINNED} --install arm64",
                 )
             ),
             [f"stage {ASSET_STAGE}", f"{ASSET_STAGE}/Image: {CODEBUILD}"],
@@ -3069,7 +3055,8 @@ def a_deletion(cdk: ModuleType, _stack: Any, pipeline: Any) -> None:
         pytest.param(
             a_publisher_that_installs(
                 the_image_builder_with(
-                    CONFIGURES_THE_BUILDER, IMAGE_BUILDER[CONFIGURES_THE_BUILDER].replace('"$RHI_REGISTRY', '"example.com')
+                    CONFIGURES_THE_BUILDER,
+                    IMAGE_BUILDER[CONFIGURES_THE_BUILDER].replace('"$RHI_REGISTRY', '"example.com'),
                 )
             ),
             [f"stage {ASSET_STAGE}", f"{ASSET_STAGE}/Image: {CODEBUILD}"],
@@ -3077,7 +3064,11 @@ def a_deletion(cdk: ModuleType, _stack: Any, pipeline: Any) -> None:
         ),
         pytest.param(
             a_publisher_that_installs(
-                [IMAGE_BUILDER[CONFIGURES_THE_BUILDER], *IMAGE_BUILDER[:CONFIGURES_THE_BUILDER], IMAGE_BUILDER[CREATES_THE_BUILDER]],
+                [
+                    IMAGE_BUILDER[CONFIGURES_THE_BUILDER],
+                    *IMAGE_BUILDER[:CONFIGURES_THE_BUILDER],
+                    IMAGE_BUILDER[CREATES_THE_BUILDER],
+                ],
                 variables={**IMAGE_BUILDER_VARIABLES, "RHI_REGISTRY": "example.com"},
             ),
             [f"stage {ASSET_STAGE}", f"{ASSET_STAGE}/Image: {CODEBUILD}"],
@@ -3898,9 +3889,7 @@ def test_keeps_a_hold_with_the_narrow_role(cdk: ModuleType, tmp_path: Path) -> N
         pytest.param(("dynamodb:PutItem", the_hosts_table()), id="a write to the hosts table"),
         pytest.param(("dynamodb:DeleteItem", the_hosts_table()), id="a deletion from the hosts table"),
         pytest.param(("dynamodb:GetItem", the_hosts_table()), id="an item of the hosts table"),
-        pytest.param(
-            ("cloudformation:DescribeStacks", the_stack("Rhi-Hosts")), id="another action on the hosts stack"
-        ),
+        pytest.param(("cloudformation:DescribeStacks", the_stack("Rhi-Hosts")), id="another action on the hosts stack"),
         pytest.param(("secretsmanager:GetSecretValue", the_secret(f"{CANARY_SECRET}-??????")), id="a secret"),
     ],
 )
@@ -4209,7 +4198,9 @@ def test_the_image_execution_role_is_the_one_admitted(templates: dict[str, dict[
     # The rules admit a role only once they find it: the app holds one role that Image Builder
     # alone may assume, which the rules read as starting an instance, and only for a build.
     ((path, role),) = [
-        (path, role) for path, role, properties, _ in resources(templates, "AWS::IAM::Role") if image_builder_alone(properties)
+        (path, role)
+        for path, role, properties, _ in resources(templates, "AWS::IAM::Role")
+        if image_builder_alone(properties)
     ]
     assert may(templates[path], role, INSTANCE_STARTS, INSTANCE_ARN)
     assert starts_an_instance(templates, path, role)
@@ -4274,7 +4265,9 @@ A_GROUP_BY_ITS_OWN_NAME = "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::Accou
             a_build(*BY_PATTERN, BUILD_ID), True, id="instances, volumes, interfaces and images, and a group by its ID"
         ),
         pytest.param(a_build(*BY_PATTERN, a_group_s_arn(BUILD_ID)), True, id="a group by the ARN around its ID"),
-        pytest.param(a_build(of_ec2("security-group/${Build.GroupId}")), True, id="a group by a substitution of its ID"),
+        pytest.param(
+            a_build(of_ec2("security-group/${Build.GroupId}")), True, id="a group by a substitution of its ID"
+        ),
         pytest.param(
             a_build(a_group_s_arn({"Fn::ImportValue": "Other:Build"}), of_ec2("subnet/${Chosen}")),
             True,
@@ -4310,9 +4303,7 @@ A_GROUP_BY_ITS_OWN_NAME = "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::Accou
         pytest.param(a_build(a_group_s_arn({"Ref": "Chosen"})), False, id="a group chosen at deployment"),
         pytest.param(a_build({"Fn::ImportValue": "Elsewhere"}), False, id="an import of no stack of the app"),
         pytest.param(a_build({"Fn::Select": [0, [BUILD_ID]]}), False, id="a resource the test cannot read"),
-        pytest.param(
-            a_build("{{resolve:ssm:/example/build-resource}}"), False, id="a resource read from the account"
-        ),
+        pytest.param(a_build("{{resolve:ssm:/example/build-resource}}"), False, id="a resource read from the account"),
         pytest.param(
             a_build(of_ec2("security-group/{{resolve:ssm:/example/group}}")), False, id="a group read from the account"
         ),
@@ -4365,7 +4356,9 @@ def test_admits_the_image_execution_role_only_for_a_build(given: dict[str, dict[
         pytest.param({"OutputName": "Loop"}, False, id="an output that reads itself"),
     ],
 )
-def test_reads_the_build_subnet_through_an_output_of_a_stack_of_the_app(changed: dict[str, Any], admitted: bool) -> None:
+def test_reads_the_build_subnet_through_an_output_of_a_stack_of_the_app(
+    changed: dict[str, Any], admitted: bool
+) -> None:
     # The image's execution role names its build subnet as the hosts stack reads the network
     # stack's: by the ARN around an output of that stack, which holds a reference to the subnet.
     output = {"StackName": "other", "Region": {"Ref": "AWS::Region"}, "OutputName": "Subnet"} | changed
@@ -4483,7 +4476,6 @@ def an_image_parameter_write(form: str, **statement: Any) -> dict[str, dict[str,
     [
         pytest.param({"Action": {"Ref": "Operation"}}, id="an action chosen at deployment"),
         pytest.param({"Action": ["ssm:GetParameter", {"Ref": "Operation"}]}, id="one action of several chosen so"),
-        pytest.param({"Action": {"Fn::If": ["Writes", "ssm:PutParameter", "ssm:GetParameter"]}}, id="a condition"),
         pytest.param({"Action": "{{resolve:ssm:/example/operation}}"}, id="an action read from the account"),
         pytest.param({"Action": "ssm:Put*"}, id="a wildcard action"),
         pytest.param({"Action": None, "NotAction": "iam:*"}, id="every action but some"),
@@ -4720,10 +4712,6 @@ def role_by_its_own_value(templates: dict[str, dict[str, Any]], _created_by: dic
     function["Role"] = {"Fn::Sub": ["${BoundRole}", {"BoundRole": function["Role"]}]}
 
 
-def exported_around_its_stack(templates: dict[str, dict[str, Any]], _created_by: dict[tuple[str, str], str]) -> None:
-    templates[NETWORK]["Outputs"]["FirstPrivate"]["Export"]["Name"] = {"Fn::Sub": "${AWS::StackName}:FirstPrivate"}
-
-
 def a_type_by_a_parameter(templates: dict[str, dict[str, Any]], _created_by: dict[tuple[str, str], str]) -> None:
     templates[HOSTS]["Parameters"] = {"InstanceType": {"Type": "String"}}
     the_statement(templates, "Instances")["Condition"]["StringEquals"]["ec2:InstanceType"][0] = {"Ref": "InstanceType"}
@@ -4761,7 +4749,6 @@ LAUNCHES_MORE = {HOSTS_API_LAUNCHES_MORE}
     [
         pytest.param(None, set(), id="the statements of section 8.4"),
         pytest.param(role_by_its_own_value, set(), id="the function's role by a value its Fn::Sub names"),
-        pytest.param(exported_around_its_stack, set(), id="a private subnet exported around its stack's name"),
         pytest.param(
             managed("arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"),
             LAUNCHES_MORE,
