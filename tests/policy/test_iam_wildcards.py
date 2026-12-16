@@ -96,7 +96,7 @@ def as_list(value: Any) -> list[Any]:
 
 def statements(resource: Mapping[str, Any]) -> list[Any]:
     """The statements of the identity policies a resource holds. What is not written out as a
-    statement, such as a condition function in place of a document, is given as it is."""
+    statement, such as a function in place of a document, is given as it is."""
     properties = resource.get("Properties", {})
     if resource.get("Type") in POLICIES:
         documents = [properties.get("PolicyDocument")]
@@ -138,8 +138,8 @@ def narrowed(value: Any, template: Mapping[str, Any], exports: Exports) -> bool:
     Text is shown to be so when some of it is written out and is not `*`, or when it is an ARN
     that a service made, which is never `*`: an attribute that `arn_attribute` admits, or the
     `Ref` of a resource whose `Ref` is its ARN. A pseudo parameter is never `*` either. A list is
-    shown to be so when every member is, a condition when every branch is, a join when one part
-    is, and an import when the value its stack exports is. Anything else is not: any other
+    shown to be so when every member is, a join when one part is, and an import when the value its
+    stack exports is. Anything else is not: any other
     attribute or `Ref` of a resource, which may be whatever its template or its provider wrote, a
     parameter, whose value is chosen at deployment, a function this test does not read, and an
     export of no template of the app."""
@@ -160,8 +160,6 @@ def narrowed(value: Any, template: Mapping[str, Any], exports: Exports) -> bool:
             return any(narrowed(part, template, exports) for part in parts if not isinstance(part, list))
         case ("Fn::Sub", str(text) | [str(text), _]):
             return SUBSTITUTION.sub("", text).strip("*") != ""
-        case ("Fn::If", [_, chosen, otherwise]):
-            return narrowed([chosen, otherwise], template, exports)
         case ("Fn::ImportValue", str(name)) if name in exports:
             return narrowed(*exports[name], exports)
     return False
@@ -313,12 +311,6 @@ def found_in(resource: dict[str, Any], admitted: Mapping[str, str] | None = None
             id="an action on every resource but some",
         ),
         pytest.param(
-            {"Effect": "Allow", "Action": DESCRIBE, "Resource": {"Fn::If": ["Condition", "*", BUCKET]}},
-            {},
-            [on_every_resource(DESCRIBE)],
-            id="an action on every resource under a condition",
-        ),
-        pytest.param(
             {"Effect": "Allow", "Action": DESCRIBE, "Resource": [BUCKET, {"Ref": "Parameter"}]},
             {},
             [on_every_resource(DESCRIBE)],
@@ -354,9 +346,7 @@ def found_in(resource: dict[str, Any], admitted: Mapping[str, str] | None = None
             [on_every_resource(DESCRIBE)],
             id="an action on the name of a resource",
         ),
-        pytest.param(
-            {"Fn::If": ["Condition", {}, {}]}, {}, [NOT_WRITTEN_OUT], id="a statement that is not written out"
-        ),
+        pytest.param({"Ref": "Statement"}, {}, [NOT_WRITTEN_OUT], id="a statement that is not written out"),
     ],
 )
 def test_detects_a_wildcard(
@@ -380,7 +370,7 @@ def test_detects_a_wildcard(
                     "Resource": [
                         {"Fn::Join": ["", ["arn:", {"Ref": "AWS::Partition"}, ":s3:::", {"Ref": "Parameter"}, "/*"]]},
                         {"Fn::Sub": "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/example-${AWS::Region}"},
-                        {"Fn::If": ["Condition", BUCKET, {"Ref": "Topic"}]},
+                        {"Ref": "Topic"},
                     ],
                 }
             ),
