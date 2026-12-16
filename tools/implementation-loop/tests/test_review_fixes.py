@@ -456,7 +456,7 @@ class Finding14Budget(FixCase):
         self.epic(2)
         self.run_engine()
         self.assertEqual(self.phase(2), Phase.DONE)
-        answered = [c for c in self.agents.calls if c[0] != "explore" and c[2] == 2]
+        answered = [c for c in self.agents.calls if c[2] == 2]
         b = self.store.budget(2)
         self.assertEqual(b["calls"], len(answered))
         self.assertEqual(len([e for e in self.events("agent_attempt", 2) if e["outcome"] == "answered"]), len(answered))

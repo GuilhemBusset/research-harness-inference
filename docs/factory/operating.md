@@ -216,9 +216,9 @@ ADR 0001, amendment 15) when the issue's deliverables name a protected path, whe
 already changes one, or from the examiner bound on (above): the hard cases get the stronger model,
 and Fable's usage limit is kept for them.
 
-Each Claude call also stops at a budget of its own, by role (`loop.toml`: explore $2, plan $8,
-build $25); a call that stops there is charged and not tried again. The dollar figures are
-provisional: they are set from what the first epic is measured to cost (ADR 0001, decision 8).
+Each Claude call also stops at a budget of its own, by role (`loop.toml`: plan $8, build $25); a
+call that stops there is charged and not tried again. The dollar figures are provisional: they are
+set from what the first epic is measured to cost (ADR 0001, decision 8).
 `status` shows what each issue has cost so far. Spending any ceiling ends the issue `failed`
 with the cause `ceiling`.
 

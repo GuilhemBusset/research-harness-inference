@@ -519,9 +519,9 @@ class LaunchSiteTests(SandboxCase):
             if cmd[1:3] == ["mcp", "list"]:
                 return subprocess.CompletedProcess(cmd, 0, "[]", "")
             if cmd[0] == "codex":
-                Path(cmd[cmd.index("-o") + 1]).write_text('{"notes": "ok"}')
+                Path(cmd[cmd.index("-o") + 1]).write_text('{"ok": true}')
                 return subprocess.CompletedProcess(cmd, 0, "", "")
-            return subprocess.CompletedProcess(cmd, 0, json.dumps({"structured_output": {"notes": "ok"}}), "")
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"structured_output": {"ok": True}}), "")
         self.assertIs(environment.vendor_reachable("claude", runner), True)
         self.assertIs(environment.vendor_reachable("codex", runner), True)
         self.assertEqual([(l.vendor, l.argv[0]) for l in self.recorder.launches],
@@ -584,7 +584,7 @@ class RefusalTests(SandboxCase):
     def test_no_agent_starts(self):
         for vendor in ("claude", "codex"):
             with self.subTest(vendor), self.assertRaises(sandbox.SandboxUnavailable):
-                self.agents.call(vendor, "explore", self.tmp, "prompt", 28)
+                self.agents.call(vendor, "plan", self.tmp, "prompt", 28)
         self.assertFalse(self.ran.exists(), "neither CLI was started")
         self.assertEqual(self.meter.outcomes(), ["unavailable", "unavailable"], "charged to nothing, and not left pending")
 
@@ -610,7 +610,7 @@ class RefusalTests(SandboxCase):
         sandbox.use(None)
         with mock.patch.object(sandbox.shutil, "which", return_value=None):
             with self.assertRaises(sandbox.SandboxUnavailable):
-                self.agents.call("claude", "explore", self.tmp, "prompt", 28)
+                self.agents.call("claude", "plan", self.tmp, "prompt", 28)
             with self.assertRaises(sandbox.SandboxUnavailable):
                 verify.run_check(self.tmp, CheckSpec(criterion="D1", command=f"touch {self.ran}"), "a" * 40, self.tmp / "w")
         self.assertFalse(self.ran.exists())

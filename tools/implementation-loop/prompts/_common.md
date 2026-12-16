@@ -50,9 +50,3 @@ Its ledger: every item below must end up proven by a test, a command, the examin
 (only for a capability the host lacks) left to the owner with the agents' part done.
 
 {{ledger}}
-
-Shared context gathered at the start of the run:
-
-<context>
-{{context}}
-</context>

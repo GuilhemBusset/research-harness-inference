@@ -27,24 +27,17 @@
 #               there and is not tried again. Provisional values (ADR 0001, decision 8): they are
 #               set from the first epic's measured cost. Codex reports tokens, not dollars.
 #
-# Explorers are cheap fact-finders; every other role works at high effort. Each issue has a
-# persistent call ceiling and a dollar ceiling (config.py, ADR 0012, ADR 0001); every call's cost
-# and tokens are logged to <run dir>/agents.jsonl.
+# Every role works at high effort. Each issue has a persistent call ceiling and a dollar ceiling
+# (config.py, ADR 0012, ADR 0001); every call's cost and tokens are logged to
+# <run dir>/agents.jsonl.
 #
 # Roles here (ADR 0001, decision 2, amendments 13, 15 and 16): with operator `claude`, plan runs on
 # Claude Opus with no fallback, so a refused plan waits as an outage, as a refused ordinary build
 # does; build runs on Claude Opus, its escalated calls (above) on Fable, and an escalated build runs
-# on Opus while Fable refuses calls. Explore runs on a cheap Claude model. Triage, examine, decide and
-# arbitrate go to the other vendor, Codex, on its default model; the escalated calls of examine,
-# decide and arbitrate (above) run on Codex `gpt-6.3-astra`, and on `gpt-6.2-astra` while 6.3
-# refuses calls.
-
-[roles.explore]
-effort = "low"
-timeout_s = 900
-claude_model = "sonnet"
-codex_model = ""
-max_budget_usd = 2
+# on Opus while Fable refuses calls. Triage, examine, decide and arbitrate go to the other vendor,
+# Codex, on its default model; the escalated calls of examine, decide and arbitrate (above) run on
+# Codex `gpt-6.3-astra`, and on `gpt-6.2-astra` while 6.3 refuses calls. The doctor's smoke call has
+# its own settings in environment.py, not a role here (ADR 0001, amendment 20).
 
 [roles.plan]
 effort = "high"

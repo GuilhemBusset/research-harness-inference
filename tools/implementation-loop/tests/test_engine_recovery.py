@@ -73,14 +73,6 @@ class HappyPathRegressions(RecoveryCase):
         self.assertLess(first_merged, second_start, f"#{second} must wait for #{first} to leave the writing phases")
         self.assertEqual((self.phase(2), self.phase(3)), (Phase.DONE, Phase.DONE))
 
-    def test_explorers_read_the_issues_themselves(self):
-        # #21: an explorer wrote "I could not read issue #21's text or its 8 ledger items"
-        self.add_work(2, "docs/a.txt", "alpha")
-        self.epic(2)
-        self.run_engine()
-        briefing = [c for c in self.agents.calls if c[0] == "explore"][0][3]
-        self.assertIn("`docs/a.txt` contains `alpha`.", briefing)
-
 
 class RoundRegressions(RecoveryCase):
     def test_a_failed_verification_is_fed_back_to_the_builder(self):

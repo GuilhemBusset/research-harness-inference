@@ -88,7 +88,7 @@ repository's requirements:
    for a person" with recovery paths that were paid for in real failures, and each rival proposal,
    read closely, describes building it again.
 
-2. **Roles: Fable builds, the other vendor examines.** `explore` stays on a cheap Claude model;
+2. **Roles: Fable builds, the other vendor examines.** `explore` stays on a cheap Claude model (until amendment 20);
    `plan` (until amendment 16) and `build` run on `claude-fable-5-2` (`loop.toml`, operator
    `claude`; since amendment 15, `build` runs on Claude Opus and escalates to Fable). Triage,
    examination, request decisions and arbitration stay with Codex on the owner's default Codex
@@ -521,6 +521,28 @@ are recorded here as proposed and are part of what the owner approves.
     ran on it. A merge with a conflict still goes back to the builder, and the head that resolves
     it is examined, as is any other change; a head that `scripts/ship.sh` makes at the push is
     still verified before the merge.
+20. **No run context and no explore role (2026-12-16, #1281).** A run whose root had no saved
+    context sent four questions to four `explore` calls (Claude, `sonnet`) over a briefing of the
+    plan and up to 6,000 characters of each work item's body, saved their notes as the run's
+    context, and gave that context to every later prompt. From 2026-12-09 to 2026-12-14, 444
+    explore calls cost $32.38 and held up the start of the runs for 46.5 minutes in all, a
+    median of 23 s each. The context was a median of 16.7 k characters: 50% of every plan prompt,
+    42% of every triage prompt, 35% of every build prompt and 20% of every examination prompt.
+    It restated the issue, which every prompt already holds, and `AGENTS.md`, which both CLIs
+    load from the worktree anyway, and no outcome of the period traces back to it. The explore
+    role, its prompt and its schema go, and so do the run context, the prompts' `<context>`
+    block and the 8 calls that the run's ceiling added for the explorers: the run's ceiling is
+    now the issues' call ceilings times `run_ceiling_factor`. A run state saved with a context
+    still loads; the context is not read. The doctor's smoke call (`implement doctor --smoke`),
+    which the supervisor also makes to tell whether an outage is over, asked for the `explore`
+    role. It is now a read-only call of its own, `smoke`, whose settings `environment.py`
+    installs on the agents that make it: low effort, Claude's `sonnet` and Codex's default
+    model, a $2 budget, the doctor's 900 s timeout or the timeout the supervisor's probe gives.
+    It asks `Do not use any tool. Return {"ok": true}.` and is answered with the `smoke` schema
+    (`{"ok": true}`). It stays one structured call to each CLI: Claude with `--json-schema`, the
+    read-only tools and `--permission-mode dontAsk`; Codex with `codex exec --sandbox
+    read-only`, an output schema and its MCP servers disabled. `smoke` is not a role of a run:
+    it is in neither the adapter's default roles nor `loop.toml`.
 
 ## Verified and taken on trust
 

@@ -64,7 +64,9 @@ and `run` and `supervise` both refuse to start, before they read an issue
 | `node` | WARN: `node` is not one of the majors the CDK CLI supports (22 or 24). |
 
 `--canary` runs only the canary and prints everything it tried and saw. `--smoke` adds one small
-real call to each vendor, inside the sandbox; it runs only when no line failed.
+real call to each vendor, inside the sandbox; it runs only when no line failed. It is the read-only
+`smoke` call, whose settings (`sonnet` for Claude, low effort, a $2 budget) `environment.py` holds
+rather than `loop.toml`; the supervisor makes the same call to tell whether an outage is over.
 
 ## Live agents
 
@@ -74,7 +76,7 @@ the answer validated against the role's schema
 (`implement_loop/schemas.py`), retried twice on failure, and recorded with its prompt, answer,
 duration and cost under `<run dir>/calls/` and `agents.jsonl`. Prompts are in `prompts/`;
 per-role effort, models and timeouts in `loop.toml`. Here the operator is `claude`: `plan` and
-`build` run on Claude Opus (`claude-opus-5-5`), `explore` on a cheap Claude model, and every
+`build` run on Claude Opus (`claude-opus-5-5`), and every
 examiner role on Codex with its default model (ADR 0001, decision 2 and amendments 15 and 16). A build is escalated to `claude_escalated_model` (Fable) when the issue's
 deliverables name a protected path, when its branch already changes one, or once the issue has
 been examined `Caps.examiner_bound` times since its latest plan; the engine passes the count, the
@@ -93,7 +95,7 @@ as an outage if it is still refused.
 
 | Role | Vendor | Access |
 | --- | --- | --- |
-| explore, plan, triage, arbitrate | builder (explore, plan) / examiner (triage, arbitrate) | read-only tools (Claude) / read-only sandbox (Codex) |
+| plan, triage, arbitrate | builder (plan) / examiner (triage, arbitrate) | read-only tools (Claude) / read-only sandbox (Codex) |
 | build | builder | edits the issue worktree, runs anything, network; Claude's commit, push, `gh`, `aws` and `cdk deploy` commands are denied |
 | examine, decide | examiner | anything, network, in a disposable worktree deleted afterwards |
 
@@ -228,8 +230,8 @@ Budgets: a persistent per-issue call ceiling (S 20, M 30, L 45; infra ×1.5), a 
 ceiling over what the vendors report (S $40, M $70, L $120; infra ×1.5; `config.USD_CEILINGS`), an
 infrastructure budget of 10 failed attempts, and the progress rule (two rounds that change nothing
 bring a replan on the branch, two more end the issue `failed`). Conflicts with `main` cost no
-round. Each Claude call also carries `--max-budget-usd` from its role (`loop.toml`: explore 2,
-plan 8, build 25); a call that stops there is charged and not tried again. Codex reports tokens,
+round. Each Claude call also carries `--max-budget-usd` from its role (`loop.toml`: plan 8,
+build 25); a call that stops there is charged and not tried again. Codex reports tokens,
 not dollars, so its side is bounded by calls. The dollar figures are provisional until the first
 epic's cost is read from `agents.jsonl` (ADR 0001, decision 8); `status` shows what each issue
 cost. A `failed` issue (a ceiling spent, no progress, a failed deployment that could not be reverted,

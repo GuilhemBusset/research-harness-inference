@@ -93,6 +93,19 @@ class LegacyStateTests(unittest.TestCase):
                 self.assertEqual((st.phase, st.wait), (new, None))
                 self.assertFalse(hasattr(st, "attempts"))
 
+    def test_a_run_state_saved_with_a_context_still_loads_and_a_new_one_has_none(self):
+        """Engines up to 1.2.25 saved notes gathered at the run's start as its context."""
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = Path(tmp) / "saved"
+            saved.mkdir()
+            (saved / "state.json").write_text(json.dumps({
+                "version": 1, "context": "the notes of the run's start", "meta": {"root": 7},
+                "issues": {"7": {"number": 7, "phase": "build", "branch": "loop/issue-7"}}}))
+            store = RunStore(saved)
+            self.assertEqual((store.issue(7).phase, store.issue(7).branch), (Phase.BUILD, "loop/issue-7"))
+            self.assertEqual(store.state["meta"], {"root": 7})
+            self.assertNotIn("context", RunStore(Path(tmp) / "new").state)
+
     def test_state_that_recorded_a_ci_rerun_still_loads(self):
         """Engines that re-ran a failed required check kept the heads re-run; the field is gone."""
         st = IssueState.from_dict({"number": 6, "phase": "land", "head_sha": "abc", "ci_rerun_heads": ["abc"]})

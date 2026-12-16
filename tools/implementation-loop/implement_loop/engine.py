@@ -158,12 +158,6 @@ PHASE_LABEL = {
     Phase.LAND: "loop:landing", Phase.MERGED: "loop:merged", DEPLOYING: "loop:merged",
     Phase.DELIVERED: "loop:delivered", Phase.WAITING: "loop:waiting", Phase.FAILED: "loop:failed",
 }
-EXPLORE_QUESTIONS = (
-    "The issue graph and acceptance criteria: what must be true when this run is done?",
-    "Existing material and conventions these issues must follow (ADRs, AGENTS.md, guides).",
-    "Build, check and CI tooling: how is work validated in this repo today?",
-    "External references the issues cite: what do they establish that the work depends on?",
-)
 MERGE_QUEUE = "merge-queue"
 STANDBY_PLANS = 1   # plans prepared beyond what the free writer slots can take (`Engine._admit_plans`)
 REVIVED_FEEDBACK = 8   # the most entries of a failed round's feedback a revival keeps after its note (#85)
@@ -290,12 +284,9 @@ class Engine:
             self._reconcile()
             stopped = False
             try:
-                self._context()
                 stopped = self._loop()
                 if not stopped:
                     self._mark_blocked()
-            except CeilingReached as e:   # the run's own ceiling, reached while gathering context
-                self.store.event("run_ceiling", error=str(e))
             finally:
                 self._release_claims()
             self._discharge_delivered()
@@ -323,7 +314,7 @@ class Engine:
 
     def _run_ceiling(self) -> int:
         return int(sum(ceiling(self.plan.issues[n].size, False) for n in self.plan.work)
-                   * self.caps.run_ceiling_factor) + 8   # + the explorers
+                   * self.caps.run_ceiling_factor)
 
     def before(self, issue: int | None, role: str, vendor: str) -> None:
         """Refuse a call the issue's or the run's ceiling no longer covers; journal the attempt
@@ -632,16 +623,6 @@ class Engine:
             st.owner_landing = None                        # again; the branch's own record stays with the branch
         st.phase = Phase.PENDING
 
-    def _context(self) -> None:
-        if self.store.state.get("context"):
-            return
-        briefing = report.render_briefing(self.plan)
-        with ThreadPoolExecutor(max_workers=self.caps.max_parallel_agents) as pool:
-            notes = list(pool.map(lambda q: self.agents.explore(self.op, q, briefing), EXPLORE_QUESTIONS))
-        self.store.state["context"] = "\n\n".join(notes)
-        self.store.save()
-        self.store.event("context_gathered", explorers=len(notes))
-
     # ------------------------------------------------------------------ loop
     def _loop(self) -> bool:
         running: dict[int, Future] = {}
@@ -839,8 +820,8 @@ class Engine:
         st = self.store.issue(n)
         facts = {"lacks": self.lacks, "invariants": list(self.invariants), "repair": self.repair,
                  "decisions": st.decisions[-20:], "operator": self.op, "other": self.other}
-        return IssueRequest(issue=self.plan.issues[n], spec=self.plan.specs[n],
-                            context=self.store.state.get("context") or "", feedback=list(feedback or []), facts=facts)
+        return IssueRequest(issue=self.plan.issues[n], spec=self.plan.specs[n], feedback=list(feedback or []),
+                            facts=facts)
 
     def _item_text(self, n: int) -> dict[str, str]:
         return {i.id: i.text for i in self.plan.specs[n].ledger}

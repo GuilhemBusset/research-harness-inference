@@ -65,7 +65,7 @@ class ClaudeEscalationTests(unittest.TestCase):
         it = issue(*(deliverables or ("docs/notes.md",)))
         facts = {"invariants": list(INVARIANTS), "examinations": examinations,
                  "examiner_bound": Caps().examiner_bound, "base_ref": base_ref}
-        req = IssueRequest(issue=it, spec=parse(it), context="", facts=facts)
+        req = IssueRequest(issue=it, spec=parse(it), facts=facts)
         return self.agents.build("claude", req, {"items": []}, self.repo, [])
 
     def models(self):
