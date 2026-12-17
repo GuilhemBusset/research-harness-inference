@@ -8,6 +8,7 @@ import builtins
 import dataclasses
 import io
 import os
+import re
 import subprocess
 import types
 from datetime import UTC, datetime
@@ -16,8 +17,8 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from provider_trials.__main__ import ROOT, _checkout, _run
-from provider_trials.results import PrivateEvidence, Provider, write_evidence
+from provider_trials.__main__ import ROOT, Host, _checkout, _private, _run
+from provider_trials.results import Field, PrivateEvidence, Provider, write_evidence
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -125,6 +126,7 @@ def test_a_state_folder_the_doctor_accepts_receives_evidence(machine: Any) -> No
 def test_untracked_code_in_the_checkout_is_a_local_change(machine: Any, tmp_path: Path) -> None:
     checkout = tmp_path / "pinned"
     subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+    checkout.chmod(0o755)  # what the runbook's `chmod -R go-w` leaves, whatever the umask
     (checkout / ".git" / "info").mkdir(exist_ok=True)
     (checkout / ".git" / "info" / "exclude").write_text(".venv/\n__pycache__/\n*.pyc\n", encoding="utf-8")
     package = checkout / "tools" / "provider_trials"
@@ -137,6 +139,21 @@ def test_untracked_code_in_the_checkout_is_a_local_change(machine: Any, tmp_path
         (package / name).touch()
         assert [d.render() for d in _checkout(host)] == ["error checkout-modified checkout"]
         (package / name).unlink()
+
+
+def test_the_runbooks_profile_setup_gives_folders_the_doctor_accepts_under_a_shared_umask(tmp_path: Path) -> None:
+    guide = (ROOT / "docs" / "runbooks" / "provider-trials.md").read_text(encoding="utf-8")
+    setup = next(b for b in re.findall(r"```sh\n(.*?)```", guide, re.DOTALL) if "example.toml" in b and "upcloud.toml" in b)
+    # Ubuntu's default umask, and a parent that the uv installer already left group-writable.
+    (tmp_path / ".local").mkdir(mode=0o775)
+    (tmp_path / ".local").chmod(0o775)
+    env = {"HOME": str(tmp_path), "PATH": os.environ["PATH"]}
+    subprocess.run(["bash", "-ec", setup], cwd=ROOT, env=env, umask=0o002, check=True)
+    host = Host.current()
+    config, state = tmp_path / ".config" / "rhi-provider-trials", tmp_path / ".local" / "state" / "rhi-provider-trials"
+    assert _private(state, Field.STATE, host, folder=True) == []
+    for name in ("upcloud.toml", "nebius.toml"):
+        assert _private(config / name, Field.PROFILE, host, folder=False) == []
 
 
 def test_the_profiles_of_this_checkout_are_refused(machine: Any) -> None:

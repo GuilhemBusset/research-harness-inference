@@ -181,10 +181,16 @@ profile, the state folder or a provider's message into an issue, a pull request,
    with the new hash, never an edit in place. The doctor refuses a checkout with local changes.
 5. **Write a placeholder profile per provider, in the operator's shell.** Each profile is one
    provider's table of `tools/provider_trials/example.toml`. It goes in a 0600 file under a 0700
-   folder of the operator's. The state folder is made the same way:
+   folder of the operator's. The state folder is made the same way. Ubuntu's default umask lets
+   the operator's group write in new folders, and the doctor refuses a profile or state folder
+   whose parent others may change. So the block first sets a private umask, then removes group
+   and other write access from the parents, which `install -d` or the uv installer may already
+   have created:
 
    ```sh
+   umask 077
    install -d -m 0700 ~/.config/rhi-provider-trials ~/.local/state/rhi-provider-trials
+   chmod go-w ~/.config ~/.local ~/.local/state
    install -m 0600 /dev/null ~/.config/rhi-provider-trials/upcloud.toml
    install -m 0600 /dev/null ~/.config/rhi-provider-trials/nebius.toml
    sed -n '/^\[upcloud\]/,/^$/p' tools/provider_trials/example.toml > ~/.config/rhi-provider-trials/upcloud.toml
@@ -212,7 +218,7 @@ profile, the state folder or a provider's message into an issue, a pull request,
 
    | Finding | Fix |
    | --- | --- |
-   | `unsafe-permissions profile`, `credential_file` or `state` | `chmod 0600` the file, `chmod 0700` its folder or the state folder |
+   | `unsafe-permissions profile`, `credential_file` or `state` | `chmod 0600` the file, `chmod 0700` its folder or the state folder. If the state folder is already 0700, its parent is the cause: `chmod go-w ~/.local/state`. Both change modes only, never content |
    | `unsafe-permissions checkout` | `chmod -R go-w ~/research-harness-inference` |
    | `operator-access-missing <field>` | The operator cannot read the file or write in the folder: `chmod 0600` the file, `chmod 0700` the folder |
    | `wrong-kind <field>` | A file where a folder belongs, or the reverse. The state folder, and its `runs` folder, must be real folders, not links: see "Recover" before you move anything |
