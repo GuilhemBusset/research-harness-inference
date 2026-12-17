@@ -18,6 +18,7 @@ that call them.** No agent runs them.
 | `cdk synth` and the synthesis tests | Node.js 24 with npm, as `node` on the `PATH` | The version [`.node-version`](../.node-version) names; Node 22 works too, and the CDK supports no other. See [Node and the CDK CLI](#node-and-the-cdk-cli) |
 | `scripts/check.sh container-tests` | A container runtime that answers `docker info` | Only for the tests under `tests/container/`, which CI runs. `fast` and `all` do not need it |
 | The evaluation's trial image | The same container runtime, and `uv` | Only on the host an operator runs trials from. See [The evaluation's trial image](#the-evaluations-trial-image) |
+| The provider trials' doctor (`python -m tools.provider_trials`) | Ubuntu under WSL2 with systemd running and the clock synchronised, `git`, and uv 0.11.28, all for a dedicated operator user | Only on the owner's host that runs provider trials. No container runtime, GPU, provider CLI or administrator login. See [The provider trials' host](#the-provider-trials-host) |
 | `setup/owner-setup.sh` | The AWS CLI with the owner's credentials, `gh` logged in as a repository admin, `uv`, and the CDK CLI for its bootstrap step | The owner's one-time steps. Its `--dry-run` needs `uv` alone |
 | Spikes S12 to S16, which the owner runs by hand | AWS's Session Manager plugin, `session-manager-plugin`, at 1.2.764.0 or later; an OpenSSH client, `ssh` and `ssh-keygen`, at 8.5 or later for spike S14; the owner's own AWS credentials and a region, which the SDK takes from the environment; `uv` | On the owner's machine, or the host that runs the spikes, against the fixture the pipeline deployed. On Linux x86-64, `setup/install-session-manager-plugin.sh` installs the plugin for the current user, without sudo. 1.2.764.0 is the oldest plugin AWS supports (`docs/design/evidence.md`, E37). [`spikes/hosts_fixture.py`](../spikes/hosts_fixture.py) refuses to start without the two programs, and run alone, `uv run --locked python spikes/hosts_fixture.py`, it checks the machine and the fixture: it launches one small host, enrols it, connects to it once with `ssh` through the plugin, and terminates it. The key pairs and the known-hosts files it makes are in one temporary folder of the system's, readable by the owner alone, which it removes when it ends. Spike S14 alone needs OpenSSH 8.5 or later, the first whose `ssh` takes the keys it knows from a command (`KnownHostsCommand`): its logins give a host's SSH public host key to `ssh` so, and write it to no file, and it launches nothing with an `ssh` that does not know that option. S13's script, [`spikes/s13_hand_off.py`](../spikes/s13_hand_off.py), whose run `linux` also copies files with `scp`, of the same OpenSSH client, and writes 1 GiB to that temporary folder for one of them, also checks once, when a run starts and before its first session, that the plugin has no logging configuration, a `seelog.xml` beside the `seelog.xml.template` of its install folder, `/usr/local/sessionmanagerplugin`: with one, the plugin's log could hold the address of each session, and the script starts no session and asks the owner to move the file aside. An install of AWS's makes no such file. The script does not look again during the run: the machine is the owner's. S12's script, [`spikes/s12_launch_to_prompt.py`](../spikes/s12_launch_to_prompt.py), makes the same one look, with S13's check, before its first launch, and with such a file it launches nothing and says the same. S13's client run is the one thing here that runs on macOS and on Windows, with the same four programs under the names each system gives them ([`docs/measurements/s13.md`](../docs/measurements/s13.md)); on Windows the plugin's logging configuration is looked for in `Amazon\SessionManagerPlugin` under `%ProgramFiles%` and beside the plugin, and the record writer, [`spikes/hosts_record.py`](../spikes/hosts_record.py), which cannot lock a folder there, makes and leaves one empty file in the system's temporary folder, named `rhi-records-` and a digest of the path of the records' folder, with the suffix `.lock`, and holds a lock on it while it writes |
 
@@ -153,6 +154,61 @@ then checks the recipe, the locks and the inventory against the pins.
 `tests/container/test_evaluate_image.py` builds the image and runs it; CI's job `container-tests`
 runs that test.
 
+## The provider trials' host
+
+The provider trials ([`docs/design/external-coursework-gpus.md`](../docs/design/external-coursework-gpus.md),
+sections 5 to 7) run from the owner's Ubuntu host under WSL2. They run as one dedicated operator,
+never as an agent. [`docs/runbooks/provider-trials.md`](../docs/runbooks/provider-trials.md) walks
+through each step. This section lists what that host installs, and where.
+
+**Prerequisites, locked.** WSL 2 with a distribution of Ubuntu, systemd on (`[boot] systemd = true`
+in `/etc/wsl.conf`), the clock synchronised, `git`, `ca-certificates`, `curl`, and uv at the
+version CI pins (0.11.28). The project's Python and packages come from `uv sync --locked`, at the
+versions and hashes in `uv.lock`. The doctor uses only the standard library. No provider's CLI is
+installed, globally or otherwise, and no step needs a general administrator login. The owner's
+`sudo` creates the operator, once. The checkout's tools need no container runtime and no GPU.
+
+**Isolation.** File modes keep apart different users, not two processes of one user. So the
+isolation is a separate Linux user:
+
+- The operator is its own user (`rhi-trials`): no password, no `sudo`, and a home that is 0700.
+  The owner reaches it only with `sudo -iu rhi-trials` from the owner's own account, and `sudo`
+  asks for the password.
+- Agents run as another user. That user has no password-free `sudo`, and is given no shell,
+  terminal or socket of the operator's process.
+- The operator's checkout is its own clone of a reviewed commit, detached, and writable by
+  nobody else (`chmod -R go-w`). Agents work in clones of their own. The doctor refuses a
+  checkout that another user owns or may write, or that has local changes.
+- Profiles, state and credentials are 0600 files in 0700 folders under the operator's home, on
+  the distribution's Linux file system. None is in the checkout, another git work tree or a
+  Windows mount (`/mnt`); the doctor refuses each of these.
+- Windows interoperability is off in the distribution (`[interop] enabled = false`). With it on,
+  any process could start `wsl.exe -u root`. The Windows account that runs WSL is trusted: only
+  the owner signs in to it.
+
+**Installation.** As the owner: `sudo apt-get install git ca-certificates curl`, the two
+`/etc/wsl.conf` settings, then `sudo useradd --create-home --user-group rhi-trials`. As the
+operator: uv's installer for 0.11.28, into `~/.local/bin`; the clone into
+`~/research-harness-inference`; `uv sync --locked`, which installs into that checkout's `.venv/`
+and uv's cache in `~/.cache/uv`. The setup fetches from the network: Ubuntu's mirrors,
+`astral.sh`, GitHub, and PyPI. The doctor itself runs offline.
+
+| What | Where |
+| --- | --- |
+| uv | `~/.local/bin/uv` of the operator, from Astral's installer for 0.11.28 |
+| The checkout and its environment | `~/research-harness-inference` of the operator, and its `.venv/` |
+| The profiles, one per provider | `~/.config/rhi-provider-trials/<provider>.toml` of the operator, 0600, from `tools/provider_trials/example.toml` |
+| A credential file a profile references | Beside the profiles, 0600. Its path is in the profile; its content is never in a profile, an argument or a command's output |
+| The state: private run evidence and cleanup records | `~/.local/state/rhi-provider-trials/` of the operator (`XDG_STATE_HOME`), 0700 |
+
+**Removal.** Remove the state folder only after every trial's cleanup is confirmed at its
+provider: the folder is the trial's own record of what it created. Its runbook says how to
+confirm it. In order, as the operator, remove the checkout (with its `.venv/`), uv's cache
+(`uv cache clean`) and uv (`~/.local/bin/uv` and `~/.local/bin/uvx`). Then remove the profiles and
+credential files, after revoking each credential at its provider. Then the owner removes the user
+with `sudo userdel --remove rhi-trials`, which deletes its home and anything left in it. The two
+`/etc/wsl.conf` settings may stay.
+
 ## `git-hooks.sh`: activate the git hooks (every clone, after the green light)
 
 ```sh
@@ -257,6 +313,7 @@ when the script ends: it needs no `uv sync` first, and leaves no `.venv` and no 
 | Git hooks | Checked in under `.githooks/`; `git-hooks.sh` points this clone's `.git/config` at them |
 | GitHub ruleset | `pr-only-main.json`; applied to the `origin` repository only when an admin runs `apply-ruleset.sh` |
 | The owner's walkthrough | `owner-setup.sh` installs nothing. While it runs, uv installs the project's own dependencies, at the versions in `uv.lock`, into a temporary folder outside the working tree, which the script removes. Its values step writes one file, for the owner alone: the scanner's list of local values, which is the file `HYGIENE_LOCAL_VALUES` names or else `research-harness-inference/hygiene-values` under the owner's configuration folder (`XDG_CONFIG_HOME`, by default `.config` in the home directory). It refuses a list inside the working tree |
+| The provider trials' host | Nothing in this repository installs anything on it. The operator user, uv, the checkout, the profiles and the state are set up by the owner as [The provider trials' host](#the-provider-trials-host) lists, outside every agent's reach, and removed in the order it gives |
 | Spike S12's state | `spikes/s12_launch_to_prompt.py` installs nothing. On the owner's machine it writes one file, after each launch of its day-long run, so that the run survives an interruption: `research-harness-inference/s12.json` under the owner's state folder (`XDG_STATE_HOME`, by default `.local/state` in the home directory). The file holds numbers and the commit, and no launch ID, instance ID, address or key. The script refuses a state path inside the working tree. Beside the state file it makes one empty file, `s12.lock`, which it leaves, and holds an exclusive lock on it for its whole run: a second start from the same state folder launches nothing. The lock covers no other state folder or machine: one run of S12 at a time is the owner's to keep. The owner removes the state file to start a run over ([`docs/measurements/s12.md`](../docs/measurements/s12.md)) |
 | Hygiene scanner | Checked in under `tools/hygiene/` (standard-library Python); installs nothing |
 | Implement loop | Checked in under `tools/implementation-loop/` (standard-library Python); where its run state and worktrees live is described in `docs/factory/operating.md` |

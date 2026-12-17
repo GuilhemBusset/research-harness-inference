@@ -1,0 +1,28 @@
+# The shape of a provider trial's profile (tools/provider_trials/config.py), placeholders only.
+#
+# A real profile holds ONE of the two tables below, in its own file under the operator's private
+# configuration folder, never in this checkout or on a Windows mount, with mode 0600
+# (docs/runbooks/provider-trials.md). `doctor` accepts a value in angle brackets and reports it;
+# `probe` refuses one.
+
+[upcloud]
+scope = "<sub-account>"                # the private scope: the provider's sub-account for trials
+site = "<zone>"                        # where: one zone
+shape = "<gpu-plan>"                   # on what: one GPU plan
+image_digest = "<engine-image-digest>" # the release: sha256: and 64 hex digits
+model_revision = "<model-revision>"    # the release: the model's 40-hex revision
+credential_file = "<credential-file>"  # a reference: the absolute path of a 0600 file, never its content
+deadline_minutes = 60                  # at most 240
+max_hourly_usd = 5.0                   # at most 20
+max_total_usd = 10.0                   # at most 100
+
+[nebius]
+scope = "<project>"
+site = "<region>"
+shape = "<gpu-platform-preset>"
+image_digest = "<engine-image-digest>"
+model_revision = "<model-revision>"
+credential_file = "<credential-file>"
+deadline_minutes = 60
+max_hourly_usd = 5.0
+max_total_usd = 10.0

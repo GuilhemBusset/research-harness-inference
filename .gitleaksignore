@@ -16,3 +16,9 @@
 # The same placeholder key, quoted whole in a comment of this file on the branch feat/spike-s17
 # before the comment above replaced it with its prefix.
 367b1a94bdf2b4e440b0b282c5e031d7296f4025:.gitleaksignore:generic-api-key:10
+#
+# A provider trials profile test's planted value, "AbCdEf0123456789…", that is no path where the
+# profile names a file, so that the profile is refused as holding a credential inline; it stood
+# beside that field's name, which the generic-api-key rule reads as a credential. Later commits
+# name it PLANTED.
+e34a4479cdcb221f592dfb00cd885197cba992ea:tools/provider_trials/tests/test_config.py:generic-api-key:49
