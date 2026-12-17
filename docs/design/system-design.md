@@ -1,14 +1,16 @@
 # System design: an inference endpoint for the coding-agent cursus, provisioned by session
 
-- **Status:** Accepted ([ADR 0002](../adr/0002-accept-the-system-design.md)), amended by [ADR 0003](../adr/0003-sessions-only-and-usage-logged.md) and [ADR 0004](../adr/0004-agent-hosts.md). Section 15 lists the decisions that are the owner's, settled and open.
+- **Status:** Accepted ([ADR 0002](../adr/0002-accept-the-system-design.md)), amended by [ADR 0003](../adr/0003-sessions-only-and-usage-logged.md), [ADR 0004](../adr/0004-agent-hosts.md) and [ADR 0005](../adr/0005-multicloud-coursework.md). Section 15 lists the decisions that are the owner's, settled and open.
 - **Date:** 2026-11-13
 - **Evidence:** a claim marked `[E n]` is traced in [`evidence.md`](evidence.md), with its source and how far it was verified. A claim marked `[S n]` is an assumption that a named validation spike must confirm (section 12).
 
 ## 0. Summary
 
-Students of the coding-agent cursus point their harnesses (Claude Code, Codex CLI, OpenCode, Pi, their own SDK scripts, and the research skill packs that run inside them) at one HTTPS endpoint. It serves them during class sessions. The instructor books each session with one command: a number of GPU machines, from a start time to an end time. The instructor can add or remove machines, move the times and stop the session; none of these machines runs outside a session, and nothing scales by load. Between sessions, and whenever the endpoint is down, students use their own subscriptions to hosted models. The instructor watches everything in Grafana: the machines a session requested, those AWS has delivered, each machine's telemetry, and what each serves against what this design predicts. All of it is Python CDK, deployed only by AWS CodePipeline, in a repository that can be public.
+Students of the coding-agent cursus point their harnesses (Claude Code, Codex CLI, OpenCode, Pi, their own SDK scripts, and the research skill packs that run inside them) at one HTTPS endpoint. It serves them during class sessions. The instructor books each session with one command: a number of GPU machines, from a start time to an end time. The instructor can add or remove machines, move the times and stop the session; none of these machines runs outside a session, and nothing scales by load. Between sessions, and whenever the endpoint is down, students use their own subscriptions to hosted models. The instructor watches everything in Grafana: the machines a session requested, those in service across providers, each machine's telemetry, and what each serves against what this design predicts. All of it is Python CDK, deployed only by AWS CodePipeline, in a repository that can be public.
 
-A small always-on **gateway** authenticates each student's API key, serves it only while its pool has a session, validates the request, logs what it used and forwards it to a **pool** of GPU instances. Each pool is an EC2 Auto Scaling group with a minimum of zero, running one vLLM server per machine. One small **scaler** function is the only thing that changes a pool's size: every minute it sets each pool to what its session asks for, and to zero when it has none. AWS does not always have a GPU to give, so an instance that is asked for stays asked for until it arrives, and the instructor books ahead of the class. Metrics from every machine and from the gateway go to Amazon Managed Service for Prometheus; Grafana reads them.
+A small always-on **gateway** authenticates each student's API key, serves it only while its pool has a session, validates the request, logs what it used and forwards it to a **pool** of GPU instances. Each GPU pool runs one vLLM server per machine and scales down to zero. One small **scaler** function is the only thing that changes a pool's size: every minute it sets each pool to what its session asks for, and to zero when it has none. The instructor books ahead because neither quota nor supply is assured. Metrics from every machine and from the gateway go to Amazon Managed Service for Prometheus; Grafana reads them.
+
+**Coursework across clouds.** The [fleet extension](external-coursework-gpus.md) specifies how one session can use up to twelve GPUs across AWS, Nebius and UpCloud. The default keeps each success and tries the next provider for the shortfall. Instructors can pin an exact mix. Only qualified sites participate. Throughout this document the EC2 group rules describe pools without the extension, including the [current deployment](../architecture/sessions-and-fleet.md). The extension governs enrolled coursework, including explicitly AWS-only bookings.
 
 That nothing runs outside a session, and that no student's request starts a machine, is said of the inference pools. A student can also launch a **host**, a machine without a GPU on which their coding agents run, and hosts are a subsystem with a design of its own, [`agent-hosts.md`](agent-hosts.md): "the agent hosts design" below, whose section n reads beside section n here. A student's `rhi host up` starts a host whenever launches are open, during a session or outside one, because a host is also where agents run on the student's own subscription (its decision 13). What a host's agents ask of the endpoint is served, as for any client, only during a session.
 
@@ -16,7 +18,7 @@ Five findings shape the rest:
 
 1. **The model is chosen for the harnesses, and it fits one GPU.** What Claude Code and Codex demand of a model (232,000 tokens of context, tool calls on nested schemas, its own reasoning accepted back, images) points to one model that fits a single GPU: Qwen3.8-27B, Apache-2.0, on one 96 GB GPU at $3.36 an hour `[E5][E28]`. Whether to serve it at 8 bits or at 4 is settled by measurement. A larger sibling on four GPUs, at $16.57 an hour, is the upgrade if one GPU per instance cannot carry a session, which phase 2 measures, and if its licence allows (section 4.2). The engine is vLLM alone: Ray Serve would add a layer that lacks two of the three routes the harnesses use (section 4.6).
 2. **vLLM speaks the three wire formats the harnesses need** (Anthropic Messages, OpenAI Responses, OpenAI Chat Completions) `[E3][E15]`, so the gateway does not translate between formats. **But no open model works in Claude Code through vLLM unchanged** `[E28]`. For the chosen model, Claude Code's default request is refused and every turn recomputes the whole conversation unless two things in the request are rewritten, and a PDF ends the session unless a third is. The gateway already parses every request, because the engine's request surface is too large to hand to forty students unfiltered `[E23]`; it also carries a small per-model table of such rewrites (section 6.2).
-3. **GPU capacity cannot be had at the moment it is needed, so sessions are booked ahead.** Over one day, the coursework pool's instance type had no capacity for 21 to 37 minutes on six of the nine occasions the pool asked for a machine, at every time of day, and the stopped standby instance failed to start all five times it was called `[E32]`. No client can be held that long `[E12]`, and a stopped instance holds no hardware: only a running one does. So no student's request starts a pool's machine, and no pool scales by load. The instructor asks for a session's machines hours ahead, Auto Scaling keeps asking until AWS delivers them, and they run until the session ends. A launch itself takes an estimated 3 to 13 minutes (section 5.2).
+3. **GPU capacity cannot be had at the moment it is needed, so sessions are booked ahead.** Over one day, the coursework pool's instance type had no capacity for 21 to 37 minutes on six of the nine occasions the pool asked for a machine, at every time of day, and the stopped standby instance failed to start all five times it was called `[E32]`. No client can be held that long `[E12]`, and a stopped instance holds no hardware: only a running one does. So no student's request starts a pool's machine, and no pool scales by load. The instructor asks for a session's machines hours ahead, the scaler keeps seeking missing capacity, and they run until the session ends. A launch itself takes an estimated 3 to 13 minutes (section 5.2).
 4. **What one instance serves is an estimate until this project measures it.** With eight agents generating at once, each stream should get 15 to 22 tokens per second, which is at the edge of acceptable, and a turn whose transcript is cached should start within a second or two. One instance should carry 10 to 20 students working hands-on, and 4 to 8 when each runs several agents, as the second session's research packs do (section 4.7). Nobody has published a measurement of this model on this instance type, so those numbers are arithmetic checked against measurements on other GPUs `[E29]`. Spike `[S5]` replaces them, and the inference dashboard shows the prediction beside the measurement (section 7.2).
 5. **The always-on platform costs more than the GPUs.** The course is five sessions, 12 live hours in total `[E25]`. On the coursework pool, with each session booked two hours ahead, that is about $74 of GPU time per instance for the whole course, against about $150 a month for the endpoint while it is up, which `parked` removes between uses (section 11). The cost question for the owner is the floor, not the fleet.
 
@@ -26,7 +28,7 @@ Five findings shape the rest:
 | --- | --- | --- |
 | Model | Qwen3.8-27B at 8 bits on one 96 GB GPU; Qwen3.8-Flash-Next on four only if phase 2 shows the need, licence permitting | The only candidate that meets what the harnesses demand on one GPU |
 | Engine | vLLM alone, behind an engine contract; no Ray Serve | vLLM serves the harnesses' routes itself; Ray Serve lacks two of them and pins an older vLLM |
-| Compute | One EC2 Auto Scaling group per pool, min 0, no warm pool | It keeps asking for a session's instances until AWS has them; control of drivers and images |
+| Compute | One group per ordinary pool. One bounded set of allocations for multicloud coursework | Keep partial supply without duplicating an outstanding request |
 | Scaling | One scaler function sets each pool to what its session asks; nothing scales by load | GPU capacity cannot be had at the moment a student asks `[E32]`; one writer, testable without AWS |
 | Serving | Only during sessions the instructor books: a number of instances per pool, a start and an end; students use their own subscriptions otherwise | GPU time follows the class, and every session ends by itself |
 | Usage and cost | Token counts logged per request, never enforced; AWS Budgets alerts; the fleet cap | The instructor decides what runs; nothing stops a class on its own |
@@ -62,7 +64,7 @@ Five findings shape the rest:
 - A1. 10 to 40 students, one instructor who is the only admin. The real number is a decision in section 15.
 - A2. Five biweekly sessions, the first of four hours and the others of two: 12 live hours over about nine weeks `[E25]`. The endpoint serves only during sessions; for homework, students use their own subscriptions to hosted models.
 - A3. Traffic is agentic: long streamed responses, tool calls, many sequential requests per run, minutes of silence between bursts. Every request re-sends the whole transcript, so input outweighs output about a hundred to one, and nine-tenths of it repeats the previous request `[E31]`. Section 4.7 puts numbers on this.
-- A4. One AWS account, one region. The region comes from the deploying credentials, never from the repository.
+- A4. One AWS account and region host the platform. The region comes from the deploying credentials. Only the [coursework fleet extension](external-coursework-gpus.md) admits approved external GPU sites and their private links, artifacts and cleanup.
 - A5. The owner can register a domain name (about $15 a year).
 
 ### Non-goals
@@ -70,7 +72,7 @@ Five findings shape the rest:
 - Multi-node model replicas (one replica is one instance; the largest has 8 GPUs).
 - Training or fine-tuning.
 - A general multi-provider LLM gateway, or translation between wire formats.
-- A second region.
+- A second AWS region or moving the gateway, control plane or Grafana to another cloud.
 - A separate staging environment (section 8.5 says what replaces it).
 
 ## 2. Architecture
@@ -95,7 +97,7 @@ flowchart LR
   end
   subgraph fleet[Fleet: instances only during sessions]
     IALB[Internal ALB<br/>four routes only]
-    ASG[Model pool<br/>Auto Scaling group]
+    ASG[Model pool<br/>EC2 group or enrolled coursework fleet]
   end
   S3[(S3 model store)]
   AMP[(Managed Prometheus)]
@@ -111,9 +113,9 @@ flowchart LR
   ISS --> DDB
   GW --> DDB
   GW -- validated request --> IALB --> ASG
-  SC -- set desired capacity --> ASG
+  SC -- allocate session capacity --> ASG
   SC -- read the sessions --> DDB
-  ASG -- weights --> S3
+  ASG -- AWS weights --> S3
   ASG -- metrics --> AMP
   GW -- metrics --> AMP
   SC -- metrics --> AMP
@@ -128,7 +130,7 @@ flowchart LR
 | Key issuer | Lambda behind the ALB | on request | Separate privileges from the data path |
 | Scaler | Lambda, reserved concurrency 1, run every minute and after each session command | always, cents | One writer of pool size; pure decision logic |
 | State | DynamoDB on demand | always, cents | Atomic counters and conditional writes; nothing to run |
-| Model pools | EC2 Auto Scaling, launch templates | during sessions | Section 4.5 |
+| Model pools | EC2 groups or explicitly allocated coursework workers | during sessions | Section 4.5 and [fleet extension §3](external-coursework-gpus.md#3-what-changes-in-the-scaler) |
 | Pool routing | Internal Application Load Balancer | always | Health checks, draining, least-outstanding routing with stickiness per student (section 5.5), and a second route allow-list in front of the engine |
 | Model store | S3 with a gateway VPC endpoint | always, cents | Cheapest at rest; streaming from S3 is within seconds of local disk `[E11]` |
 | Metrics | Amazon Managed Service for Prometheus | usage-priced | Section 7 |
@@ -141,7 +143,7 @@ flowchart LR
 
 **During a session.** The harness sends a request with its API key. The public ALB terminates TLS. The gateway hashes the key, finds the student, checks that the pool has a session and an instance in service (section 5.6), takes a concurrency slot, validates and rewrites the request body, and sends it to the internal ALB. The ALB sends it to the instance that served that student's previous turn, or, for a student it has not seen, to the instance with the fewest requests in flight (section 5.5). The response streams back through the gateway, which reads token usage from it as it passes, logs it and releases the slot.
 
-**Before it.** The instructor books the session, and the request path has no part in starting a machine:
+**Before it.** The instructor books the session. The diagram shows an EC2 group. [The coursework path](external-coursework-gpus.md#4-one-request-path) substitutes a private relay per engine behind the same internal ALB. In both paths the booking starts machines independently of requests.
 
 ```mermaid
 sequenceDiagram
@@ -202,7 +204,7 @@ Engine settings that are part of the contract for vLLM: usage telemetry off, Hug
 
 ### 4.2 The model, and the pools that serve it
 
-A **pool** is one model on one family of instance types. It is declared in configuration and becomes one Auto Scaling group, one target group and one dashboard row.
+A **pool** has one model, one target group and one dashboard row. An ordinary pool uses one Auto Scaling group. Enrolled coursework uses equivalent single-GPU shapes across approved providers. The group example below remains valid without the extension.
 
 ```toml
 [pools.coursework]
@@ -215,7 +217,7 @@ target_concurrency = 8                 # requests an engine runs at once
 drain_seconds = 300                    # what a request has to finish when its instance leaves
 ```
 
-`max_instances` is the cap on what a session may ask of the pool, and the group's maximum size. Nothing in a pool's entry starts a machine: a session does (section 5.6).
+`max_instances` is the cap on what a session may ask of the pool, and the maximum size of a group where one exists. Enrolled coursework has the further combined limit of twelve. A session starts the machines (section 5.6).
 
 Students choose a pool by model name. Moving to another model is a new pool entry and a merge.
 
@@ -277,6 +279,8 @@ What the owner should take from this:
 - **The model is a configuration entry.** A model that meets the first table better replaces this one with a merge and a pass of `[S3]`. Qwen has announced a next generation with no weights yet `[E28]`.
 
 ### 4.3 What happens on an instance
+
+Sections 4.3–4.5 describe the group lifecycle. For enrolled coursework [extension §§3–5](external-coursework-gpus.md#3-what-changes-in-the-scaler) replace group launches, hooks and instance discovery with explicit allocation and authenticated readiness. All workers use the same release and download loader. The model bucket keeps its VPC restriction.
 
 The launch template names an AWS-published GPU machine image by ID, read from an SSM parameter in the owner's account. A promotion job changes that parameter only after a canary start on the new image passes, so an unrelated merge can never change the driver under a pinned engine. That canary start is the one GPU instance that runs outside a session (section 11.3): the owner starts the job, which launches one instance from the pool's launch template, outside the group, and terminates it. The image must list the pool's instance family, and the promotion job refuses a pool whose family it does not list. The image is AWS's base GPU image with the open-source NVIDIA driver on Ubuntu 22.04. Its release of 10 November 2026 lists G6e, G7e, P5 and P5en `[E10]`.
 
@@ -446,6 +450,8 @@ A session's number of instances is therefore the instructor's to set when bookin
 
 ### 5.1 One writer: the scaler
 
+For enrolled coursework, [the allocation rules](external-coursework-gpus.md#3-what-changes-in-the-scaler) replace the group actions, supply readings, retry and drain rules here and in §§5.2–5.4. The scaler alone decides placement. The executor checks the shared limit before granting a slot and holds it through cancellation or deletion. Sections 5.3 and 5.5 still govern the student response and affinity.
+
 If the admin's commands, CloudWatch alarms and scheduled actions could each change a pool's size, they would race: a read-then-write on desired capacity, a stop undone by the next alarm. So one function decides, and only it writes.
 
 The **scaler** is a Lambda that runs one invocation at a time: every minute, and once more when the admin CLI has written a session, so that a command takes effect within seconds. It does not scale by load. It reconciles: each run reads the same inputs and sets every pool to the size its session asks for.
@@ -521,6 +527,8 @@ A request never starts a machine, so the gateway holds none: it forwards a reque
 
 ### 5.4 When capacity is not there
 
+For a progressive coursework booking, keep healthy machines in service and advance only confirmed gaps to the next eligible provider. An uncertain launch still occupies a slot. With an explicit mix, retry within the missing share. All providers contribute to the same status and shortfall alarm. The following details describe AWS group retries.
+
 Capacity for a GPU type comes and goes. Over one day the coursework pool asked for an instance nine times: three times it had one at once, and six times it waited between 21 and 37 minutes, at every time of day `[E32]`. With more zones and more instance types, a gap of half an hour still left every listed type without capacity in every zone `[E32]`. The design does not try to be faster than AWS. It asks early, and it keeps asking.
 
 - **An instance asked for stays asked for.** The scaler sets the group's desired capacity to what the session asks and leaves it there. Auto Scaling launches what AWS has capacity for, and makes the request again for the rest, by itself, until it arrives `[E32]`. Nothing gives up: not after an hour, and not when the class has begun. In the record of `[E32]`, every instance asked for arrived.
@@ -564,6 +572,7 @@ Affinity does not help when the cache itself is full: the engine evicts the pref
 
 The endpoint serves students during class sessions only, and a person decides each one: there is no schedule in configuration, and nothing starts by itself. A **session** is a booking of one pool: a number of instances, a start and an end. A session bounds what the endpoint serves, not when a host runs: a student can launch a host outside a session, and its inference key, like every key, is served only during one (agent hosts design, decision 13). For homework, and whenever the endpoint is down or not ready, students use their own subscriptions to hosted models; nothing here stands in for them.
 
+- **Coursework placement.** [Extension §2](external-coursework-gpus.md#2-placement-belongs-to-the-session) adds an optional `--mix` to the same booking. With the extension enabled, `session start 12 --for 4h` fills progressively. Adding `--mix aws=4,nebius=4,upcloud=4` pins the split. Placement and size change atomically. Status includes each provider's contribution.
 - **One record per pool,** in the pool-state table, beside the scaler's own records: the number of instances, the start, the end, and who last wrote it and when. It is not in configuration, because configuration is applied only by a pipeline run, and a session must take effect within seconds, also while deployments wait. It survives deployments, and no deployment writes it. A pool with no record has no session.
 - **A session is active from its start to its end.** While it is, the scaler keeps the pool at its number of instances (section 5.1), and the gateway serves every student on that pool as soon as an instance is in service (section 5.3). Before and after, the pool is at zero and the gateway answers `no_session`. There is nothing else to set: no switch beside the record, and no mode per pool. A pool that should not run is a pool nobody books.
 - **Each reader decides from the record and its own clock.** The gateway reads the records every 5 seconds, keeps the last value it read when a read fails, and reads no session until its first read succeeds. The scaler reads them on every run.
@@ -574,7 +583,7 @@ The endpoint serves students during class sessions only, and a person decides ea
   | `session start <instances> --until <time>` | Books the pool, from now or from `--from <time>`, to the end, given as a time or as a length (`--for 6h`) |
   | `session set` | Changes what it is given and keeps the rest: `--instances`, up or down; `--until` or `--for`, to end later or sooner; `--from`, to move a start that has not passed |
   | `session stop` | Ends the session now; `--all` ends every pool's |
-  | `session status` | For each pool: its session and who set it; the instances requested, asked of AWS, waiting for capacity and since when, starting and in service; the cause of the last failed launch (section 5.4) |
+  | `session status` | For each pool: its session and who set it; the instances requested, sought, waiting for capacity and since when, starting and in service; the cause of the last failed launch (section 5.4) |
 
   Each takes `--pool`, and acts on the default pool without it. A time is an hour and a minute in the configured time zone, the next time the clock reads it, or a full date and time. A command asks the scaler for a run, so it applies within seconds, and it writes only if the record still reads what the command read, so it never overwrites a change it did not see.
 - **Bounds.** Every session has an end: no command leaves one open. The end is at most `session_max_hours`, 12 by default, after the later of the start and the moment of the command, so a session nobody remembers ends by itself, and keeping one longer is a deliberate act each time. The number of instances is from 1 to the pool's `max_instances`, which the fleet cap of `tests/policy/` and the GPU quota bound in turn (section 11.3). A pool has one session at a time: `start` is refused while one is booked or active. The scaler and the gateway apply the same bounds to every record they read, so a record written by any other means cannot ask for more.
@@ -679,12 +688,16 @@ Cognito was considered and rejected: it has no GitHub provider, because GitHub's
 
 ### 6.5 Edge and network
 
+The [coursework relay](external-coursework-gpus.md#4-one-request-path) is the ALB's private target for an enrolled worker. Only the authenticated relay reaches that worker's listener. The engine is local to the worker. Student seats have no access to the private links. Sections 6.1–6.4 and the four allowed routes stay unchanged.
+
 - **TLS and domain.** A public ALB with an ACM certificate on the owner's domain, the TLS 1.3 security policy AWS recommends, `ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09` at the time of writing, pinned by a policy test (the CDK default still allows TLS 1.1 `[E26]`), and no listener on port 80: a redirect would mean the key already crossed in cleartext. CloudFront's default domain was rejected because its origin timeout breaks non-streaming generations `[E14]`; API Gateway caps streams at 15 minutes and meters requests, not tokens `[E14]`.
 - **WAF.** A per-address rate limit (generous: a campus shares one address), tighter rules scoped to the issuer and Grafana, and the AWS reputation list. A fifth rule limits the NAT gateway's address, and the general rate limit excludes that address: every host reaches the endpoint through it, so a class's hosts are one address, with a limit of their own (agent hosts design, section 6.5). No body-inspection rule groups: the cross-site-scripting rule blocks real coding prompts `[E18]`. Request sampling is off or masks the key headers; otherwise API keys would sit in WAF samples in cleartext `[E26]`.
 - **Network.** The VPC spans the zones the configuration lists, with a public and a private subnet in each, and the region's first three by name when it lists none. The list exists because an instance type is not offered in every zone: each pool's group spans only the zones its pool lists, some of the VPC's (section 5.4), and the VPC gains a zone when a pool is to launch in one outside the first three. The load balancers, the gateway's tasks and Grafana's span every zone. A zone is only ever appended to the list: each subnet is named and addressed after its zone's position, so an appended zone adds its two subnets and leaves the existing subnets, their route tables and their routes as they are, and a zone moved or removed would replace subnets in use. An append does update, in place, what spans every zone: the S3 gateway endpoint gains the new private route table, both load balancers gain the new zone's subnet, and the gateway's and Grafana's services gain the new private subnet, which starts a deployment of each, new tasks starting before the old ones stop. No template names a zone: the first three are the first three CloudFormation lists for the deploying region, and a further one is that region followed by the zone's last letter. GPU instances and Fargate tasks are in private subnets with one NAT gateway, in the first zone, for outbound calls. No security group for an instance or task admits traffic from the internet; a test asserts it. A host's security group is its student's seat, and for seats the rule is restated and asserted whole: a seat's only ingress is itself, no other group names a seat or admits a range that covers the private subnets, and nothing but the hosts' launch path puts an interface in a seat (agent hosts design, sections 6.5 and 8.3). The public ALB reaches only the gateway, the issuer, Grafana and the hosts API; only the gateway reaches the internal ALB; only the internal ALB reaches port 8000.
 - **Why not save the NAT gateway.** Without it, instances need public addresses, and a security group would be the only thing between the internet and an engine with unauthenticated routes. Outbound-only IPv6 would remove the $37 a month without that exposure; whether every AWS service used here answers on IPv6 is an optional spike, not a dependency.
 
 ### 6.6 Privacy
+
+Before serving students externally, apply [the processor and location controls](external-coursework-gpus.md#5-release-isolation-and-shutdown) and name the approved sites and processors in the signed notice. Inference content crosses the link even though account records stay in AWS.
 
 - Prompts and responses are not stored. On a shared engine, the per-student cache salt keeps one student's cached prefixes from being probed by another `[E23]`.
 - What is kept: usage metadata per student, and source addresses in load balancer, WAF and gateway logs. All of it is personal data.
@@ -696,6 +709,8 @@ Cognito was considered and rejected: it has no GitHub provider, because GitHub's
 - A one-page notice for students names the controller, what is logged, where (AWS, GitHub), for how long, and whether usage counts toward grading. For hosts it also says that launches and connections are logged, that the owner of the account can reach a host, as any instance of the account, and that a host's traffic leaves from the course's address (agent hosts design, section 6.6). If students are in the EU, the owner picks an EU region before the first login (section 15).
 
 ## 7. Observability
+
+For enrolled coursework [extension §6](external-coursework-gpus.md#6-status-grafana-and-cost) replaces the group sources below. Preserve one pool total and the existing dashboard views. Use authenticated relay samples, independent inventory for alarms and actual per-attempt billing intervals for estimates. The AWS bill covers only AWS.
 
 ### 7.1 Pipeline
 
@@ -858,6 +873,8 @@ Students install the CLI with one `uv tool install` command from this repository
 
 ### 8.2 Pipeline
 
+For enrolled coursework, [extension §7](external-coursework-gpus.md#7-deployment-and-acceptance) extends the deployment hold through outstanding operations and cleanup. Automated bookings and image checks share the same allocation limit.
+
 CDK Pipelines on CodePipeline V2, superseded execution `[E20]`. A stage holds one execution at a time. An execution that waits in front of a stage while another holds it is overtaken by a newer one that reaches the same point: the waiting one ends `Superseded`, and the newer one deploys a commit of `main` that holds it. An execution is never superseded inside a stage, so an execution in the deployment hold of the stage `Rhi` deploys its own commit once the session ends; the merges that gather in front of `Rhi` meanwhile end with one execution, the newest, which deploys its commit and the configuration SSM holds. A failed deployment therefore names a batch of commits, its own and those it covers. Queued mode was dropped: an execution stopped by hand, to let a newer one through, left its commit pending for good `[E20]`.
 
 1. **Source.** GitHub through a CodeConnections connection created by the pipeline stack. It starts pending; the owner authorizes it once, for this repository only. Push to `main` only.
@@ -881,6 +898,8 @@ CodeBuild is never triggered by a pull request. On a public repository that woul
 ty is beta and changes diagnostics between releases `[E20]`. It is pinned exactly and is a blocking gate; version bumps arrive as their own pull request.
 
 ### 8.4 The trust boundary
+
+For enrolled coursework only, transfer the EC2 launch right for that pool from group and promotion paths to the bounded executor. Include its precise permissions, the site identities, expiry, private routes and shared cap in the [extension's policy checks](external-coursework-gpus.md#7-deployment-and-acceptance). No gateway, student or engine gains a launch right.
 
 **A merge to `main` is deployment rights in the AWS account.** The pipeline deploys every merge, and updates itself first. The controls, from the outside in:
 
@@ -1006,6 +1025,8 @@ Levers, in order of effect:
 - Outbound IPv6 instead of the NAT gateway ($37), after its spike.
 
 ### 11.3 Guardrails
+
+For enrolled coursework the hard cap includes unresolved, starting, serving and retiring grants on every provider. Independent expiry and [provider spending alarms](external-coursework-gpus.md#6-status-grafana-and-cost) complement AWS Budgets. The numerical estimates in §11.1 use AWS rates.
 
 Nothing here stops a class on its own because of cost. The instructor books each session and decides its size and its hours; the system keeps to them, logs what was used and alerts. Software that enforces budgets would buy little at this scale: the GPU time a course costs follows from the sessions booked (section 11.1), and the instructor books each of them.
 
@@ -1169,6 +1190,7 @@ Numbers the sections above leave to configuration. Each is a default, not a deci
 | Student's concurrent requests | 4 |
 | `Retry-After` | 30 s for `warming`, 60 s for `capacity_unavailable`, 5 s for `concurrency_limit` |
 | Heartbeats | Every 5 s from each instance; ignored after 20 s |
+| Coursework placement when enrolled | Progressive across approved providers in configured order, initially AWS, Nebius, UpCloud. At most twelve in total. See [the extension](external-coursework-gpus.md) |
 | Drain | 300 s for a pool, 1800 s for the gateway |
 | Stickiness on a pool's target group (section 5.5) | 3600 s, renewed by every request |
 | Launch hook timeout until a launch has been measured (S1) | 15 minutes for the coursework pool |
