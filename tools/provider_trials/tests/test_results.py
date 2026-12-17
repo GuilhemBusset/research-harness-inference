@@ -174,3 +174,13 @@ def test_the_evidence_is_written_privately_and_never_replaced(tmp_path: Any) -> 
     state.chmod(0o755)
     with pytest.raises(PermissionError):
         write_evidence(_evidence(), state)
+
+
+def test_no_evidence_is_written_into_a_git_work_tree(tmp_path: Any) -> None:
+    state = tmp_path / "state"
+    (state / "runs" / ".git").mkdir(parents=True)
+    for folder in (state, state / "runs"):
+        folder.chmod(0o700)
+    with pytest.raises(PermissionError):
+        write_evidence(_evidence(), state)
+    assert not list(state.rglob("*.json"))

@@ -159,8 +159,13 @@ profile, the state folder or a provider's message into an issue, a pull request,
 
    ```sh
    curl -LsSf https://astral.sh/uv/0.11.28/install.sh | sh
+   . "$HOME/.local/bin/env"
    uv --version
    ```
+
+   The installer writes `~/.local/bin/env`, which puts `~/.local/bin` on the `PATH`. Sourcing it
+   makes `uv` available in this shell at once. A new login shell of the operator finds it without
+   that step.
 
    No provider's CLI is installed, globally or otherwise. A probe is Python code of the checkout.
 4. **Clone the pinned checkout, in the operator's shell.** Check out the reviewed commit, detached,
@@ -209,12 +214,15 @@ profile, the state folder or a provider's message into an issue, a pull request,
    | --- | --- |
    | `unsafe-permissions profile`, `credential_file` or `state` | `chmod 0600` the file, `chmod 0700` its folder or the state folder |
    | `unsafe-permissions checkout` | `chmod -R go-w ~/research-harness-inference` |
+   | `operator-access-missing <field>` | The operator cannot read the file or write in the folder: `chmod 0600` the file, `chmod 0700` the folder |
+   | `wrong-kind <field>` | A file where a folder belongs, or the reverse. The state folder, and its `runs` folder, must be real folders, not links: see "Recover" before you move anything |
+   | `path-unusable <field>` | The path cannot be looked up, for example a name too long: give the profile a short path under `~/.config` |
    | `wrong-owner <field>` | The file is not the operator's: recreate it as the operator, as in step 5. Never `chown` a file someone else wrote |
    | `tracked-path <field>` | The path is in the checkout or in another git work tree: move it under `~/.config` or `~/.local/state` |
    | `shared-path <field>` | The path is on a Windows or network mount: move it to the Linux file system |
    | `missing-path <field>` | Create it as in step 5. For the state folder, see "Recover" first |
    | `storage-low state` | Free space on the distribution's disk. Never by removing the state folder |
-   | `checkout-modified checkout` | `git status`, then return to `$commit` as in step 4 |
+   | `checkout-modified checkout` | A change, an untracked file, or an ignored file under `tools/provider_trials/` other than `__pycache__`: see them with `git status --untracked-files=all --ignored`, then return to `$commit` as in step 4. A probe runs only the pinned commit's code |
    | `missing-prerequisite uv`, `git`, `systemd` or `clock` | Steps 1 and 3, or "Clock" below |
    | `bound-invalid <field>`, `invalid-value <field>`, `missing-field <field>`, `unknown-field profile` | Fix the profile against `tools/provider_trials/example.toml` |
    | `url-value-refused <field>`, `credential-inline-refused credential_file` | A profile names no URL and holds no credential: put the credential in its own file and its path in the profile |

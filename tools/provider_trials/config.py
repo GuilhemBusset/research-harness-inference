@@ -92,7 +92,9 @@ def _text(field: Field, value: object, operation: Operation) -> list[Diagnostic]
 def _bound(field: Field, value: object) -> list[Diagnostic]:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return [Diagnostic(Code.BOUND_INVALID, field)]
-    if (field == Field.DEADLINE_MINUTES and not isinstance(value, int)) or not math.isfinite(value):
+    if field == Field.DEADLINE_MINUTES and not isinstance(value, int):
+        return [Diagnostic(Code.BOUND_INVALID, field)]
+    if isinstance(value, float) and not math.isfinite(value):  # an int of any size compares exactly, unconverted
         return [Diagnostic(Code.BOUND_INVALID, field)]
     return [] if 0 < value <= BOUNDS[field] else [Diagnostic(Code.BOUND_INVALID, field)]
 
@@ -128,6 +130,6 @@ def load(path: Path, operation: Operation) -> tuple[Profile | None, list[Diagnos
     try:
         with path.open("rb") as file:
             document = tomllib.load(file)
-    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError):
+    except (OSError, ValueError):  # TOMLDecodeError and UnicodeDecodeError are ValueErrors
         return None, [Diagnostic(Code.PROFILE_UNREADABLE, Field.PROFILE)]  # the parser's message may quote the file
     return parse(document, operation)

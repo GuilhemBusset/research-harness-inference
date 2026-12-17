@@ -11,12 +11,14 @@ provider, an extra argument, a URL, or what looks like a credential (an option n
 **doctor** is offline. It checks the host and one profile, and reads nothing secret:
 
 - the profile (`config.py`) for the operation;
-- the profile, the credential file it references, and the state folder: each must be the
-  operator's (the running user's), open to nobody else (no group or other bits), and in no git
-  work tree, this checkout included, and on no shared or Windows mount. For the credential file,
-  only its metadata is read, never its content;
+- the profile, the credential file it references, and the state folder (with its `runs` folder,
+  once there): each must be the operator's (the running user's), open to nobody else (no group or
+  other bits), open to the operator (a file readable, a folder rwx and no link, as
+  `results.write_evidence` requires), and in no git work tree, this checkout included, and on no
+  shared or Windows mount. For the credential file, only its metadata is read, never its content;
 - the state folder: it has room for evidence;
-- the checkout: it is the operator's, writable by nobody else, and has no local change;
+- the checkout: it is the operator's, writable by nobody else, and has no local change, no
+  untracked file, and no ignored file in this package but Python's byte-code cache;
 - the prerequisites: `uv` and `git` on the `PATH`, systemd running, and the clock synchronised.
 
 **probe** runs the same checks with the profile's stricter rules (no placeholder), then hands the
@@ -38,7 +40,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import config
-from .results import Code, Diagnostic, Field, Outcome, Provider, Severity, render
+from .results import Code, Diagnostic, Field, Outcome, Provider, Severity, in_work_tree, render
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -46,6 +48,7 @@ if TYPE_CHECKING:
 
 ROOT = Path(__file__).resolve().parents[2]
 PROBES = {Provider.UPCLOUD: "probe_upcloud", Provider.NEBIUS: "probe_nebius"}
+PACKAGE = "tools/provider_trials"
 STATE_FOLDER = "rhi-provider-trials"
 MIN_FREE_BYTES = 512 * 2**20
 # File systems another machine or Windows can write to: nothing private lives on one.
@@ -114,9 +117,12 @@ def _inside(path: Path, root: Path) -> bool:
 
 
 def _location(path: Path, field: Field, host: Host) -> list[Diagnostic]:
-    resolved = path.resolve()  # a link into the checkout or onto a mount counts where it leads
+    try:
+        resolved = path.resolve()  # a link into the checkout or onto a mount counts where it leads
+        work_tree = in_work_tree(resolved)
+    except OSError:  # a name too long, a loop: its message would quote the path
+        return [Diagnostic(Code.PATH_UNUSABLE, field)]
     found = []
-    work_tree = any((folder / ".git").exists() for folder in (resolved, *resolved.parents))
     if work_tree or _inside(resolved, host.checkout.resolve()):
         found.append(Diagnostic(Code.TRACKED_PATH, field))
     if any(_inside(resolved, root.resolve()) for root in host.shared_roots):
@@ -126,18 +132,23 @@ def _location(path: Path, field: Field, host: Host) -> list[Diagnostic]:
 
 def _private(path: Path, field: Field, host: Host, *, folder: bool) -> list[Diagnostic]:
     """Metadata only: the file or folder exists, is the operator's and nobody else's, in a folder
-    that nobody else may change."""
+    that nobody else may change, and the operator may read the file, or use the folder to write
+    evidence. A folder is the folder itself, never a link to one, as `results.write_evidence`
+    requires."""
     try:
-        info, parent = path.stat(), path.resolve().parent.stat()
+        info, parent = (path.lstat() if folder else path.stat()), path.resolve().parent.stat()
     except OSError:
         return [Diagnostic(Code.MISSING_PATH, field)]
-    found = []
     if stat.S_ISDIR(info.st_mode) != folder or not (folder or stat.S_ISREG(info.st_mode)):
-        found.append(Diagnostic(Code.WRONG_KIND, field))
+        return [Diagnostic(Code.WRONG_KIND, field)]
+    found = []
     if info.st_uid != host.uid:
         found.append(Diagnostic(Code.WRONG_OWNER, field))
     if info.st_mode & 0o077 or parent.st_mode & 0o022 or parent.st_uid not in (host.uid, 0):
         found.append(Diagnostic(Code.UNSAFE_PERMISSIONS, field))
+    needed = 0o700 if folder else 0o400
+    if info.st_mode & needed != needed:
+        found.append(Diagnostic(Code.ACCESS_MISSING, field))
     return found
 
 
@@ -154,10 +165,22 @@ def _checkout(host: Host) -> list[Diagnostic]:
     git = shutil.which("git", path=host.path)
     if git is None:
         return [*found, Diagnostic(Code.MISSING_PREREQUISITE, Field.GIT)]
-    status = host.run([git, "-C", str(host.checkout), "status", "--porcelain", "--untracked-files=no"])
-    if status.returncode != 0 or status.stdout.strip():
+    # Every change, untracked files included, and ignored files where a probe would be imported
+    # from: code that is not the pinned commit's is never dispatched to.
+    argv = [git, "-C", str(host.checkout), "status", "--porcelain", "--untracked-files=all", "--ignored=matching"]
+    status = host.run(argv)
+    if status.returncode != 0 or any(_foreign(line) for line in status.stdout.splitlines()):
         found.append(Diagnostic(Code.CHECKOUT_MODIFIED, Field.CHECKOUT))
     return found
+
+
+def _foreign(line: str) -> bool:
+    """A line of `git status --porcelain --ignored` that is not the pinned commit's: any change, or
+    an ignored file in the package, other than Python's byte-code cache (used only beside its source)."""
+    if not line.startswith("!! "):
+        return bool(line.strip())
+    path = line.removeprefix("!! ").strip('"')
+    return path.startswith(f"{PACKAGE}/") and "__pycache__" not in path.split("/")
 
 
 def _prerequisites(host: Host) -> list[Diagnostic]:
@@ -183,7 +206,10 @@ def doctor(path: Path, operation: config.Operation, host: Host) -> tuple[config.
     if profile is not None and (credential := profile.credential_path) is not None:
         found += _location(credential, Field.CREDENTIAL_FILE, host)
         found += _private(credential, Field.CREDENTIAL_FILE, host, folder=False)
-    state = _location(host.state, Field.STATE, host) + _private(host.state, Field.STATE, host, folder=True)
+    state = []
+    runs = host.state / "runs"  # where `results.write_evidence` writes, once it exists
+    for folder in (host.state, *([runs] if os.path.lexists(runs) else [])):
+        state += _location(folder, Field.STATE, host) + _private(folder, Field.STATE, host, folder=True)
     if not state and host.free_bytes(host.state) < MIN_FREE_BYTES:
         state.append(Diagnostic(Code.STORAGE_LOW, Field.STATE))
     found += state + _checkout(host) + _prerequisites(host)
@@ -195,20 +221,20 @@ def doctor(path: Path, operation: config.Operation, host: Host) -> tuple[config.
 
 
 def parse_argv(argv: Sequence[str]) -> tuple[str, Provider | None, Path] | Diagnostic:
-    """The command, its provider and the profile's path, or why the words are refused."""
+    """The command, its provider and the profile's path, or why the words are refused. The value
+    of `--profile=PATH` is checked as a word of its own, like that of `--profile PATH`."""
+    inline = "--profile="
+    argv = [part for word in argv for part in (["--profile", word.removeprefix(inline)] if word.startswith(inline) else [word])]
     for word in argv:
         if URL_WORD.search(word):
             return Diagnostic(Code.URL_ARGUMENT)
-        option = word.startswith("-") and not word.startswith("--profile=")
-        if (option and CREDENTIAL_WORD.search(word)) or ("=" in word and not word.startswith("--profile=")):
+        if (word.startswith("-") and CREDENTIAL_WORD.search(word)) or "=" in word:
             return Diagnostic(Code.CREDENTIAL_ARGUMENT)
     words, profile, rest = [], None, list(argv)
     while rest:
         word = rest.pop(0)
         if word == "--profile" and rest and profile is None:
             profile = rest.pop(0)
-        elif word.startswith("--profile=") and profile is None:
-            profile = word.removeprefix("--profile=")
         else:
             words.append(word)
     if not profile or profile.startswith("-"):
@@ -252,7 +278,10 @@ def main(
         return 2
     command, provider, path = parsed
     host = host or Host.current()
-    profile, found = doctor(path, "probe" if provider else "doctor", host)
+    try:
+        profile, found = doctor(path, "probe" if provider else "doctor", host)
+    except (OSError, ValueError):  # whatever the file system says may quote the path: it is not shown
+        profile, found = None, [Diagnostic(Code.PATH_UNUSABLE)]
     if provider is not None and profile is not None and profile.provider != provider:
         found, profile = [*found, Diagnostic(Code.PROVIDER_MISMATCH, Field.PROFILE)], None
     for diagnostic in found:

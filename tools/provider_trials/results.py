@@ -87,6 +87,8 @@ class Code(StrEnum):
     WRONG_KIND = "wrong-kind"
     WRONG_OWNER = "wrong-owner"
     UNSAFE_PERMISSIONS = "unsafe-permissions"
+    ACCESS_MISSING = "operator-access-missing"
+    PATH_UNUSABLE = "path-unusable"
     TRACKED_PATH = "tracked-path"
     SHARED_PATH = "shared-path"
     STORAGE_LOW = "storage-low"
@@ -168,14 +170,27 @@ class PrivateEvidence:
     deleted: int
 
 
+def in_work_tree(path: Path) -> bool:
+    """Whether `path`, where it leads, is in a git work tree (a `.git` folder or file above it)."""
+    resolved = path.resolve()
+    return any((folder / ".git").exists() for folder in (resolved, *resolved.parents))
+
+
+def private_folder(info: os.stat_result, uid: int) -> bool:
+    """A folder's own metadata (`lstat`: a link is no folder) is the operator's private folder:
+    the operator's, open to them (rwx) and to nobody else. The doctor and `write_evidence` agree."""
+    mode = info.st_mode
+    return stat.S_ISDIR(mode) and info.st_uid == uid and stat.S_IMODE(mode) & 0o777 == 0o700
+
+
 def write_evidence(evidence: PrivateEvidence, state: Path) -> Path:
-    """Write the evidence as a new 0600 file under `state/runs`, which must be the operator's and
-    private (0700). Nothing is replaced, and the file's name is random, not a time or an ID."""
+    """Write the evidence as a new 0600 file under `state/runs`. Both folders must be the
+    operator's private folders (0700, no link) and in no git work tree, checked where the file
+    goes. Nothing is replaced, and the file's name is random, not a time or an ID."""
     runs = state / "runs"
     runs.mkdir(mode=0o700, exist_ok=True)
     for folder in (state, runs):
-        info = folder.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        if not private_folder(folder.lstat(), os.getuid()) or in_work_tree(folder):
             raise PermissionError("the evidence folder is not the operator's private folder")
     path = runs / f"{secrets.token_hex(8)}.json"
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)

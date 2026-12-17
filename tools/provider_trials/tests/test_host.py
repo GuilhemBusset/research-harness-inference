@@ -8,13 +8,16 @@ import builtins
 import dataclasses
 import io
 import os
+import subprocess
 import types
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from provider_trials.__main__ import ROOT
+from provider_trials.__main__ import ROOT, _checkout, _run
+from provider_trials.results import PrivateEvidence, Provider, write_evidence
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -44,6 +47,16 @@ def _work_tree(machine: Any) -> Path:
     return machine.profile(folder=machine.root / "repo")
 
 
+def _linked_state(machine: Any) -> None:
+    real = machine.host.state.rename(machine.root / "private-state")
+    machine.host.state.symlink_to(real)
+
+
+def _runs_in_a_work_tree(machine: Any) -> None:
+    (machine.host.state / "runs" / ".git").mkdir(parents=True)
+    (machine.host.state / "runs").chmod(0o700)
+
+
 # Each case changes the prepared host, and may return the profile to check instead of the good one.
 CASES: dict[str, tuple[Callable[[Any], object], str]] = {
     # Permissions and ownership.
@@ -53,6 +66,9 @@ CASES: dict[str, tuple[Callable[[Any], object], str]] = {
     "credential readable by the group": (lambda m: m.credential.chmod(0o640), "unsafe-permissions credential_file"),
     "checkout writable by others": (lambda m: m.host.checkout.chmod(0o777), "unsafe-permissions checkout"),
     "someone else's files": (lambda m: _with(m, uid=os.getuid() + 1), "wrong-owner profile"),
+    "credential the operator cannot read": (lambda m: m.credential.chmod(0), "operator-access-missing credential_file"),
+    "state the operator cannot write": (lambda m: m.host.state.chmod(0o500), "operator-access-missing state"),
+    "state is a link": (_linked_state, "wrong-kind state"),
     # Shared and tracked paths.
     "profile in a git work tree": (_work_tree, "tracked-path profile"),
     "profile in the checkout": (lambda m: m.profile(folder=m.host.checkout), "tracked-path profile"),
@@ -63,7 +79,13 @@ CASES: dict[str, tuple[Callable[[Any], object], str]] = {
     ),
     "state in the checkout": (lambda m: _state(m, m.host.checkout / "state"), "tracked-path state"),
     "state on a Windows mount": (lambda m: _state(m, m.root / "mnt" / "state"), "shared-path state"),
+    "evidence folder in a git work tree": (_runs_in_a_work_tree, "tracked-path state"),
     "checkout with local changes": (lambda m: m.child("git", 0, " M app.py\n"), "checkout-modified checkout"),
+    "ignored code in the package": (
+        lambda m: m.child("git", 0, "!! tools/provider_trials/probe_nebius.pyc\n"),
+        "checkout-modified checkout",
+    ),
+    "a profile path the system cannot look up": (lambda m: Path("private-" + "x" * 300), "path-unusable profile"),
     # Missing prerequisites.
     "no uv": (lambda m: (Path(m.host.path) / "uv").unlink(), "missing-prerequisite uv"),
     "no git": (lambda m: (Path(m.host.path) / "git").unlink(), "missing-prerequisite git"),
@@ -80,10 +102,41 @@ def test_the_doctor_diagnoses_an_unsafe_host(machine: Any, case: str) -> None:
     profile = machine.profile()
     change, expected = CASES[case]
     changed = change(machine)
-    code, out = machine.cli("doctor", "--profile", changed if isinstance(changed, Path) else profile)
+    try:
+        code, out = machine.cli("doctor", "--profile", changed if isinstance(changed, Path) else profile)
+    finally:
+        for path, mode in ((machine.credential, 0o600), (machine.host.state, 0o700)):
+            if path.exists():
+                path.chmod(mode)  # so that pytest can clean up
     assert code == 1
     assert f"error {expected}" in out.splitlines()
     assert out.endswith("doctor: failed\n")
+    assert "private-x" not in out
+
+
+def test_a_state_folder_the_doctor_accepts_receives_evidence(machine: Any) -> None:
+    (machine.host.state / "runs").mkdir(mode=0o700)
+    machine.child("git", 0, "!! .venv/\n!! tools/provider_trials/__pycache__/\n")  # what a used checkout ignores
+    assert machine.cli("doctor", "--profile", machine.profile())[0] == 0
+    evidence = PrivateEvidence(Provider.NEBIUS, datetime.now(UTC), "scope", {}, {}, {}, {}, {}, "test", (), 0, 0)
+    assert write_evidence(evidence, machine.host.state).is_file()
+
+
+def test_untracked_code_in_the_checkout_is_a_local_change(machine: Any, tmp_path: Path) -> None:
+    checkout = tmp_path / "pinned"
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+    (checkout / ".git" / "info").mkdir(exist_ok=True)
+    (checkout / ".git" / "info" / "exclude").write_text(".venv/\n__pycache__/\n*.pyc\n", encoding="utf-8")
+    package = checkout / "tools" / "provider_trials"
+    (package / "__pycache__").mkdir(parents=True)
+    (package / "__pycache__" / "config.cpython-313.pyc").touch()
+    (checkout / ".venv").mkdir()
+    host = dataclasses.replace(machine.host, checkout=checkout, path=os.environ["PATH"], run=_run)
+    assert _checkout(host) == []
+    for name in ("probe_upcloud.py", "probe_nebius.pyc"):
+        (package / name).touch()
+        assert [d.render() for d in _checkout(host)] == ["error checkout-modified checkout"]
+        (package / name).unlink()
 
 
 def test_the_profiles_of_this_checkout_are_refused(machine: Any) -> None:
@@ -109,6 +162,7 @@ def test_the_profiles_of_this_checkout_are_refused(machine: Any) -> None:
         ("max_total_usd", float("nan")),
         ("max_total_usd", 1000),
         ("max_total_usd", True),
+        ("max_total_usd", 10**310),
     ],
 )
 def test_the_doctor_refuses_malformed_bounds(machine: Any, field: str, value: Any) -> None:
@@ -193,6 +247,8 @@ def test_a_probe_is_dispatched_only_with_its_own_complete_profile(machine: Any) 
         (["doctor", "--profile", "p.toml", "--token", "x"], "credential-argument-refused"),
         (["probe", "upcloud", "--profile", "p.toml", "--api-key"], "credential-argument-refused"),
         (["probe", "upcloud", "--profile", "p.toml", "password=x"], "credential-argument-refused"),
+        (["doctor", "--profile=token=x"], "credential-argument-refused"),
+        (["doctor", "--profile=file:/tmp/p.toml"], "url-argument-refused"),
     ],
 )
 def test_only_the_fixed_commands_are_accepted(machine: Any, argv: list[str], expected: str) -> None:
