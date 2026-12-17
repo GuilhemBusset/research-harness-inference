@@ -1,0 +1,290 @@
+# Provider trials: the operator host, its profiles and the offline doctor
+
+A provider trial qualifies an external GPU site, UpCloud or Nebius, before any student uses it
+([design](../design/external-coursework-gpus.md), sections 5 to 7). The trials are run by the
+operator from the owner's existing Ubuntu host under WSL2, outside CI/CD. Nothing in the pipeline
+starts one.
+
+This guide sets that host up once, and recovers it after a terminal loss, a Windows sleep, a
+`wsl --shutdown` or a reboot. Its one command is the **offline doctor**,
+`uv run --locked python -m tools.provider_trials doctor`. It checks the host and one profile, and
+it reads no secret and opens no connection. The probes, `probe upcloud` and `probe nebius`, are
+dispatched to their modules. Until later changes add those modules, the probes fail closed with
+`error probe-unavailable probe`.
+
+**The boundary.** The trials run as one dedicated Linux user, the *operator* (here `rhi-trials`).
+That user owns:
+
+- a clean checkout of a reviewed commit, which agents cannot modify;
+- the private profiles;
+- the private state;
+- the credentials the probes will read.
+
+All of this lives on the distribution's Linux file system, outside the checkout and outside every
+Windows mount (`/mnt/...`). A file mode cannot keep apart two processes of the same user, so no
+agent ever runs as the operator. No agent is given a shell, `sudo`, a terminal or a socket of the
+operator's process. The operator's tools stay out of agents' reach in the same way
+([evaluation](agent-session-evaluation.md) draws the same line for its driver).
+
+The Windows account that runs WSL is trusted. Whoever signs in to it can become any Linux user of
+the distribution (`wsl -u root`) and can read its virtual disk. Only the owner signs in to it, and
+no agent runs a Windows program under it.
+
+The host controls a trial, and it may stop at any time. It is never what bounds a disposable
+GPU: each trial's deadline and the provider-side cleanup do that (design, section 5, "Loss of AWS
+or a site"). Stopping this host leaves cleanup to run, and removing state here never replaces it.
+
+**How the steps are written.** The block before each command says which account runs it: the
+owner's own Linux account, which has `sudo`, or the operator's shell, which you open from it with
+`sudo -iu rhi-trials`. Commands in the operator's shell run from the checkout's root,
+`~/research-harness-inference`, unless they `cd` there first. The commands use shell variables of
+your own:
+
+- `$commit`: the reviewed commit of `main` that you trial, a full 40-hex hash;
+- `$agent_user`: the Linux user your coding agents run as;
+- `$repository`: the repository's `owner/name` on GitHub.
+
+Never type a credential into a command, an argument or the shell's history. Never paste a
+profile, the state folder or a provider's message into an issue, a pull request, a chat or CI.
+
+## When
+
+- **Once, before the first trial on this host**, and again after the distribution is reinstalled
+  or restored.
+- **Before every probe**: the doctor is the first step of each trial session.
+- **After a terminal loss, a Windows sleep, a `wsl --shutdown` or a reboot**: see Act, "Recover".
+- **When the doctor reports a finding**: the table in Act, step 6, says what to fix.
+
+## Check
+
+1. **The Windows side, from the owner's Windows account.** WSL2 runs a distribution of Ubuntu
+   whose Linux file system holds the home folders. The owner alone signs in to this Windows
+   account. Under it, no agent runs a Windows program, and no other person holds a session. In
+   PowerShell, `wsl --version` shows WSL 2.0 or later, and `wsl --list --verbose` shows the
+   distribution at version 2.
+2. **systemd runs in the distribution**
+   ([Microsoft](https://devblogs.microsoft.com/commandline/systemd-support-is-now-available-in-wsl/)).
+   In the owner's Linux shell, this prints `systemd`:
+
+   ```sh
+   ps -p 1 -o comm=
+   ```
+
+3. **The clock is synchronised.** This prints `yes`:
+
+   ```sh
+   timedatectl show --property=NTPSynchronized --value
+   ```
+
+   A Windows sleep can leave the WSL clock behind. A wrong clock breaks TLS during setup, and it
+   breaks the relative times a trial records.
+4. **Storage.** The operator's home is on the distribution's own file system, never under `/mnt`.
+   It has room for the checkout, its environment and uv's cache: about 3 GiB. The doctor also
+   requires 512 MiB free in the state folder.
+
+   ```sh
+   df -h --output=source,fstype,avail ~
+   ```
+
+   The type shows `ext4`, not `9p` or `drvfs`.
+5. **Network, for setup only.** Each setup step below fetches what it installs, over outbound HTTPS:
+
+   | Step | What it fetches, and from where |
+   | --- | --- |
+   | Act, step 1 | Ubuntu's packages (`git`, `ca-certificates`, `curl`) from the distribution's mirrors |
+   | Act, step 3 | uv's pinned release, from `astral.sh` and GitHub's release downloads |
+   | Act, step 4 | The repository, from `github.com` |
+   | Act, step 4 | `uv sync --locked`: the Python of `.python-version` from GitHub's release downloads, and every locked package, by hash, from `pypi.org` and `files.pythonhosted.org` |
+
+   Behind a proxy, set `HTTPS_PROXY` in the shell for these steps only. Name resolution is WSL's,
+   in `/etc/resolv.conf`. Check that both sites answer before you start:
+
+   ```sh
+   curl -sSfI https://pypi.org/simple/ > /dev/null && curl -sSfI https://github.com/ > /dev/null && echo reachable
+   ```
+
+   **The doctor itself needs no network.** It reads local files and local system state only. The
+   doctor runs with `--offline` below, so uv stops rather than downloading anything that is
+   missing. A probe will need its provider's API, and later guides will name it. Nothing in this
+   guide does.
+
+## Act
+
+### Set up the host (once)
+
+1. **Prepare the distribution, in the owner's Linux shell.** Install the packages:
+
+   ```sh
+   sudo apt-get update && sudo apt-get install --yes git ca-certificates curl
+   ```
+
+   Then turn on systemd and turn off Windows interoperability. With interoperability on, any
+   process of the distribution, an agent's included, could start `wsl.exe -u root` and become any
+   user. Edit `/etc/wsl.conf` with `sudoedit` so that it holds:
+
+   ```ini
+   [boot]
+   systemd = true
+
+   [interop]
+   enabled = false
+   appendWindowsPath = false
+   ```
+
+   Then restart the distribution from PowerShell with `wsl --shutdown`, and open it again. If your
+   agents need Windows programs, run them in another distribution. Never turn interoperability
+   back on in this one.
+2. **Create the operator, in the owner's Linux shell.** The operator has no password and no
+   `sudo`, and is in no group of yours. Its home is closed to everyone else:
+
+   ```sh
+   sudo useradd --create-home --shell /bin/bash --user-group rhi-trials
+   sudo chmod 0700 ~rhi-trials
+   ```
+
+   The agents' user must not reach the operator. Neither the `sudo` group nor a rule in
+   `/etc/sudoers.d/` may let `$agent_user` run anything without a password. List the user's rules:
+
+   ```sh
+   sudo -l -U "$agent_user"
+   ```
+
+   The output says that the user may not run `sudo`, or lists rules with no `NOPASSWD`. If agents
+   run as your own account, your `sudo` asks for your password every time, and you never type it
+   in an agent's terminal. Open the operator's shell only from the owner's account, with
+   `sudo -iu rhi-trials`.
+3. **Install uv for the operator, in the operator's shell.** Install the version CI pins
+   (`.github/workflows/ci.yml`), in the operator's `~/.local/bin`. This needs no administrator and
+   installs nothing system-wide:
+
+   ```sh
+   curl -LsSf https://astral.sh/uv/0.11.28/install.sh | sh
+   uv --version
+   ```
+
+   No provider's CLI is installed, globally or otherwise. A probe is Python code of the checkout.
+4. **Clone the pinned checkout, in the operator's shell.** Check out the reviewed commit, detached,
+   and close the checkout to everyone else:
+
+   ```sh
+   git clone "https://github.com/$repository.git" ~/research-harness-inference
+   cd ~/research-harness-inference && git checkout --detach "$commit" && chmod -R go-w . && uv sync --locked
+   ```
+
+   The checkout is the operator's and nobody else can write to it. Agents work in their own
+   clones. To move to another reviewed commit, run `git fetch` and then `git checkout --detach`
+   with the new hash, never an edit in place. The doctor refuses a checkout with local changes.
+5. **Write a placeholder profile per provider, in the operator's shell.** Each profile is one
+   provider's table of `tools/provider_trials/example.toml`. It goes in a 0600 file under a 0700
+   folder of the operator's. The state folder is made the same way:
+
+   ```sh
+   install -d -m 0700 ~/.config/rhi-provider-trials ~/.local/state/rhi-provider-trials
+   install -m 0600 /dev/null ~/.config/rhi-provider-trials/upcloud.toml
+   install -m 0600 /dev/null ~/.config/rhi-provider-trials/nebius.toml
+   sed -n '/^\[upcloud\]/,/^$/p' tools/provider_trials/example.toml > ~/.config/rhi-provider-trials/upcloud.toml
+   sed -n '/^\[nebius\]/,$p' tools/provider_trials/example.toml > ~/.config/rhi-provider-trials/nebius.toml
+   ```
+
+   Leave the values in angle brackets as they are until a probe exists. The doctor reports each
+   one as a `notice placeholder`, and a probe refuses them. When a value is filled in, the
+   operator edits the file with an editor, and never by `echo` or an argument.
+   `credential_file` is the absolute path of a 0600 file in the same private folder. It is only
+   a reference: the doctor looks at the file's owner and mode, never its content. Keep the
+   deadline and the cost limits at or under the caps that `tools/provider_trials/config.py`
+   holds: 240 minutes, $20 an hour and $100 a trial.
+6. **Run the offline doctor, in the operator's shell, once per profile:**
+
+   ```sh
+   cd ~/research-harness-inference && uv run --locked --offline python -m tools.provider_trials doctor --profile ~/.config/rhi-provider-trials/upcloud.toml
+   cd ~/research-harness-inference && uv run --locked --offline python -m tools.provider_trials doctor --profile ~/.config/rhi-provider-trials/nebius.toml
+   ```
+
+   It prints one line per finding, `error <code> <field>` or `notice <code> <field>`, then
+   `doctor: passed` (exit 0) or `doctor: failed` (exit 1). A line never holds a value, a path or
+   a message. A refused command line prints `usage-refused`, `url-argument-refused` or
+   `credential-argument-refused` and exits 2.
+
+   | Finding | Fix |
+   | --- | --- |
+   | `unsafe-permissions profile`, `credential_file` or `state` | `chmod 0600` the file, `chmod 0700` its folder or the state folder |
+   | `unsafe-permissions checkout` | `chmod -R go-w ~/research-harness-inference` |
+   | `wrong-owner <field>` | The file is not the operator's: recreate it as the operator, as in step 5. Never `chown` a file someone else wrote |
+   | `tracked-path <field>` | The path is in the checkout or in another git work tree: move it under `~/.config` or `~/.local/state` |
+   | `shared-path <field>` | The path is on a Windows or network mount: move it to the Linux file system |
+   | `missing-path <field>` | Create it as in step 5. For the state folder, see "Recover" first |
+   | `storage-low state` | Free space on the distribution's disk. Never by removing the state folder |
+   | `checkout-modified checkout` | `git status`, then return to `$commit` as in step 4 |
+   | `missing-prerequisite uv`, `git`, `systemd` or `clock` | Steps 1 and 3, or "Clock" below |
+   | `bound-invalid <field>`, `invalid-value <field>`, `missing-field <field>`, `unknown-field profile` | Fix the profile against `tools/provider_trials/example.toml` |
+   | `url-value-refused <field>`, `credential-inline-refused credential_file` | A profile names no URL and holds no credential: put the credential in its own file and its path in the profile |
+
+### Recover
+
+Recovery never deletes live state. The state folder, `~/.local/state/rhi-provider-trials`, and
+every file in it stay as they are, whatever the doctor says. A trial's evidence and its cleanup
+record are there, and no later change can rebuild them from anywhere else. Fix the cause, then run
+the doctor again (step 6).
+
+- **Terminal loss.** A closed window or a lost SSH session stops the doctor, which keeps nothing
+  and changes nothing. Open the operator's shell again and rerun it. When probes exist, a probe
+  cut short has its own deadline and its provider-side cleanup, and both run without this host.
+- **Windows sleep.** The WSL virtual machine is frozen with Windows and resumes with it. When it
+  resumes, check the clock (below) before anything else. If no WSL terminal stays open, WSL also
+  stops the virtual machine after its idle timeout, and every process of the distribution stops
+  with it. Keep the operator's terminal open, and keep Windows from sleeping, for the length of a
+  trial.
+- **`wsl --shutdown` and reboot.** Every Linux process stops, and the distribution's file system
+  keeps the checkout, the profiles and the state. Nothing restarts by itself: no unit or timer is
+  installed. Open the distribution, then the operator's shell, and run the doctor.
+- **Clock.** If `timedatectl show --property=NTPSynchronized --value` prints `no`, restart the
+  time service from the owner's shell, wait a minute and look again:
+
+  ```sh
+  sudo systemctl restart systemd-timesyncd
+  timedatectl status
+  ```
+
+  If it stays unsynchronised after a resume, `sudo hwclock --hctosys` sets the system time from
+  the virtual machine's clock. Never change the time zone or set the clock by hand.
+- **Permissions.** Apply the table's fixes to the one file or folder named. Never `chmod -R` the
+  home folder, and never loosen a mode to make a check pass.
+- **Storage.** Free space elsewhere: uv's cache (`uv cache prune`, as the operator) or your own
+  files. The state folder is never what you remove. If the distribution's disk is full, grow its
+  virtual disk from Windows (`wsl --manage <distribution> --resize <size>`).
+- **Network.** Only setup and `uv sync --locked` need it (Check, step 5). If they fail, fix the
+  proxy or the name resolution and run them again. Both are safe to repeat, and neither touches
+  the profiles or the state.
+
+## Verify
+
+1. In the operator's shell, each profile's doctor ends with `doctor: passed`. A placeholder
+   profile also lists a `notice placeholder` line for each value still in angle brackets.
+2. The checkout is the reviewed commit, unchanged. This prints `$commit`'s hash and nothing else:
+
+   ```sh
+   cd ~/research-harness-inference && git rev-parse HEAD && git status --porcelain
+   ```
+
+3. The private folders are the operator's alone. Each line shows `drwx------` or `-rw-------`
+   and `rhi-trials`:
+
+   ```sh
+   ls -ld ~ ~/.config/rhi-provider-trials ~/.local/state/rhi-provider-trials
+   ls -l ~/.config/rhi-provider-trials
+   ```
+
+4. The agents' user can reach none of it. In the owner's shell, this prints `closed`:
+
+   ```sh
+   sudo -u "$agent_user" test -r ~rhi-trials/.config/rhi-provider-trials/upcloud.toml || echo closed
+   ```
+
+5. A probe fails closed until its module exists. In the operator's shell, this prints
+   `probe: failed`, and exits 1. With a complete profile, the line before it is
+   `error probe-unavailable probe`. With placeholders, the doctor's `placeholder-refused` lines come
+   first, and the probe is never imported:
+
+   ```sh
+   cd ~/research-harness-inference && uv run --locked --offline python -m tools.provider_trials probe upcloud --profile ~/.config/rhi-provider-trials/upcloud.toml
+   ```
