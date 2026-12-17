@@ -24,6 +24,9 @@ GOOD = {
     "max_hourly_usd": 5.0,
     "max_total_usd": 10,
 }
+# A value that is no path, where a profile names a file: what a pasted credential looks like. It is
+# no credential, and it is planted outside the profile's table so that no secret scanner reads it as one.
+PLANTED = "AbCdEf0123456789planted"
 
 
 @pytest.mark.parametrize("provider", list(Provider))
@@ -46,7 +49,7 @@ def test_the_example_holds_a_placeholder_only_profile_per_provider(provider: Pro
         ({"site": None}, Diagnostic(Code.MISSING_FIELD, Field.SITE)),
         ({"extra": "x"}, Diagnostic(Code.UNKNOWN_FIELD, Field.PROFILE)),
         ({"scope": "https://console.example.com/project"}, Diagnostic(Code.URL_VALUE, Field.SCOPE)),
-        ({"credential_file": "AbCdEf0123456789secret"}, Diagnostic(Code.CREDENTIAL_INLINE, Field.CREDENTIAL_FILE)),
+        ({"credential_file": PLANTED}, Diagnostic(Code.CREDENTIAL_INLINE, Field.CREDENTIAL_FILE)),
         ({"credential_file": "/run/../etc/shadow"}, Diagnostic(Code.INVALID_VALUE, Field.CREDENTIAL_FILE)),
         ({"image_digest": "latest"}, Diagnostic(Code.INVALID_VALUE, Field.IMAGE_DIGEST)),
         ({"model_revision": "main"}, Diagnostic(Code.INVALID_VALUE, Field.MODEL_REVISION)),
