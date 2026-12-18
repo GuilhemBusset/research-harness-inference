@@ -55,6 +55,8 @@ def _responses() -> dict[str, Any]:
                 ]
             }
         },
+        # The public template catalog: the fake answers `/storage/<uuid>` from it, and lists it a
+        # page (the API's default, 25) at a time.
         "/storage/template": {
             "storages": {
                 "storage": [
@@ -106,10 +108,18 @@ class FakeApi:
         self.responses = _responses()
         self.sent: list[tuple[str, str, dict[str, str], float]] = []
 
+    def _storage(self, path: str) -> Any:
+        catalog = self.responses["/storage/template"]["storages"]["storage"]
+        if path == "/storage/template":
+            return {"storages": {"storage": catalog[:25]}}
+        found = [t for t in catalog if t["uuid"] == path.removeprefix("/storage/")]
+        return {"storage": found[0]} if found else (404, {"error": {"error_code": "STORAGE_NOT_FOUND"}}, {})
+
     def __call__(self, request: Any, timeout: float) -> upcloud.Reply:
         self.sent.append((request.get_method(), request.full_url, dict(request.header_items()), timeout))
         path = urllib.parse.urlsplit(request.full_url).path.removeprefix("/1.3")
-        answer = self.responses[path]
+        listed = path in self.responses and path != "/storage/template"
+        answer = self._storage(path) if path.startswith("/storage/") and not listed else self.responses[path]
         if callable(answer):
             answer = answer()
         if isinstance(answer, BaseException):
@@ -195,6 +205,10 @@ def _template(**changes: Any) -> Any:
     return lambda api: api.responses["/storage/template"]["storages"]["storage"][0].update(changes)
 
 
+def _catalog(api: FakeApi) -> list[dict[str, Any]]:
+    return api.responses["/storage/template"]["storages"]["storage"]
+
+
 def _offering(value: str) -> Any:
     def change(api: FakeApi) -> None:
         for plan in api.responses["/plan"]["plans"]["plan"]:
@@ -227,6 +241,8 @@ CASES: dict[str, tuple[Any, dict[str, str], str, str]] = {
     "boot tier below the disk": (_account(gpus=2, storage_maxiops=1), {}, "error quota-exhausted storage", "no_capacity"),
     "storage below the disk": (_account(gpus=2, storage_total=1), {}, "error quota-exhausted storage", "no_capacity"),
     "image in error": (_template(state="error"), {}, "error option-unsupported image", "unsupported"),
+    "image absent": (lambda api: _catalog(api).clear(), {}, "error option-unsupported image", "unsupported"),
+    "image size unreported": (lambda api: _catalog(api)[0].pop("size"), {}, "error response-unusable image", "unknown"),
     "plan no longer offered": (_offering("no"), {}, "error option-unsupported plan", "unsupported"),
     "no stock: plan omitted": (
         _set("/device/availability", {ZONE: {"gpu_plans": {}}}),
@@ -290,15 +306,29 @@ def test_each_reason_not_to_proceed_is_told_apart(machine: Any, api: FakeApi, ca
     assert len(paths) == len(set(paths))
 
 
+def test_the_image_is_found_however_long_the_catalog(machine: Any, api: FakeApi) -> None:
+    image = _catalog(api)[0]
+    others = [dict(image, uuid=f"01000000-0000-4000-8000-{i:012x}", title="Other OS") for i in range(25)]
+    _catalog(api)[:] = [*others, image]  # past the first page of a list
+    _, lines, summary, _ = _probe(machine)
+    assert summary["outcome"] == "passed", lines
+
+
 def test_unknown_is_recorded_as_unknown_never_as_zero(machine: Any, api: FakeApi) -> None:
     _account()(api)
     _dated(date=AN_HOUR_AGO)(api)
     del api.responses["/account/resource-usage"]["gpus"]
     del api.responses["/price"]["prices"]["currency"]
+    # Exactly the 20 GiB minimum left: without the template's size, that may not hold the disk.
+    del _catalog(api)[0]["size"]
+    api.responses["/account/resource-usage"]["storage_maxiops"] = LIMITS["storage_maxiops"] - upcloud.BOOT_MIN_GIB
     code, lines, summary, evidence = _probe(machine)
     assert (code, summary["outcome"]) == (1, "unknown")
     assert {"error quota-unreported quota", "error observation-stale availability"} <= set(lines)
+    assert "error response-unusable image" in lines
     settings = evidence["settings"]
+    assert settings["storage"]["boot_disk_min_gib"] == "unknown"
+    assert settings["allowance"]["resources"]["storage_maxiops"]["needed"] == "unknown"
     assert (settings["allowance"]["gpu_limit"], settings["allowance"]["gpus_used"]) == ("unknown", "unknown")
     assert settings["availability"]["deployable_units"] == "unknown"
     assert settings["pricing"]["currency"] == "unknown"

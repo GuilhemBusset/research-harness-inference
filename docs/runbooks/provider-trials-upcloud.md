@@ -61,19 +61,40 @@ not say: find out in the Control Panel or from support, and never guess.
 ### 1. Isolate a workspace
 
 A new account is not needed if the existing one can hold a workspace that is used for trials
-only.
+only. UpCloud says each workspace keeps its own resources (servers, storage, networks), its own
+billing details, payment methods and credits, its own resource quotas, and its own SSH keys,
+initialization scripts and API tokens. So "works much like a separate UpCloud account"
+([Workspaces](https://upcloud.com/docs/getting-started/workspaces/), "What each workspace keeps
+to itself" and "Billing and credits"). UpCloud marks Workspaces as beta, outside its standard SLAs.
 
-| Console | Setting | Success |
+**Create the workspace**, as an organization owner or admin
+([Manage workspaces](https://upcloud.com/docs/getting-started/workspaces/workspace-management/)):
+
+1. Click the workspace menu, top left of the Control Panel, under the UpCloud logo.
+2. Click **Create workspace**. Select the **Organisation** and enter a **Workspace name**, for
+   example `trials`. Click **Create**. The **Workspaces** page opens with the new workspace in
+   the list, and you are still in your current workspace.
+3. Switch to it: click the workspace menu, then the new workspace under **Workspaces**.
+
+During the free trial, an organization can have one workspace. To create a second one, UpCloud
+asks for a first payment in the workspace. This guide makes no payment. If the menu refuses to
+create a workspace for that reason, record **billing eligibility** as an **open** manual
+prerequisite (Verify, step 3) and stop. If a workspace already holds nothing but trials, select
+it instead of creating one.
+
+**Check it**, in the trial workspace's settings (profile menu, top right, **Settings**; or hover
+over the workspace in the workspace menu and click its **Settings** icon):
+
+| Tab | Setting | Success |
 | --- | --- | --- |
-| The workspace menu, top left of the Control Panel, under the UpCloud logo | Select the workspace for the trials. If you have none, create one. The exact label of the create action is unknown: take it from the menu | The workspace has no servers, storage, networks or members other than the owner and the probe's member (step 2) |
-| The workspace's settings, **Members** tab | Only the owner, and later the probe's member | No other member, no pending invitation |
-| The workspace's settings, **API tokens** tab | No token made by an Owner or Full access member | Such a token reaches everything in the workspace and outlives its creator: delete any you find |
+| **Overview** | **Quotas**: the workspace's resource limits and its usage of them | The limits are listed. The usage is 0: no servers, storage or networks yet |
+| **Billing** | The workspace's balance, automated and one-time payments, saved cards and payment history | Read only, for step 5. Change nothing |
+| **Members** | Only the owner, and later the probe's member (step 2) | No other member, no pending invitation |
+| **API tokens** | No token made by an Owner or Full access member | Such a token reaches everything in the workspace and outlives its creator: delete any you find |
 
-The workspace keeps the trials' resources apart from everything else. It does **not** make the
-probe read-only (step 2). If the existing account cannot hold such a workspace, stop: a new
-account is an owner decision outside this guide. Whether a workspace's billing, limits and GPU
-allowance are separate from the rest of the organisation's is unknown. Ask support (step 5)
-before you rely on it.
+The workspace keeps the trials' resources, bill and quotas apart from everything else. It does
+**not** make the probe read-only (step 2). If the existing account cannot hold such a workspace,
+stop: a new account is an owner decision outside this guide.
 
 ### 2. Give the probe a Limited access member, a token and a profile
 
@@ -91,7 +112,7 @@ Limited access member "Create new resources", and custom access only adds what e
 resources and billing it may work with. So the probe's token holds create authority that no
 console setting removes, and an empty workspace does not change that. What keeps the probe from
 writing is its own code: `GET` to a fixed list of paths, which its tests prove. That is not a
-provider-side restriction. Until UpCloud confirms one in writing (support, step 5), record the
+provider-side restriction. Until UpCloud confirms one in writing (support, step 6), record the
 manual prerequisite **read-only authorization** as **blocked** in the decision (Verify, step 3).
 Keep everything else as narrow as UpCloud allows:
 
@@ -183,12 +204,27 @@ credits cannot pay for them. On-demand GPU servers need a payment of at least ha
 the promotional credits. Each account gets a limited number of GPUs, based on its history
 ([availability](https://upcloud.com/docs/products/gpu-servers/availability/)).
 
-- In the Control Panel, as the owner, check that the account has a payment method and has paid
-  as that rule asks. The billing page's exact labels are unknown. Do not add credit or pay as
-  part of this guide. If something is missing, it is a manual prerequisite for the owner's
-  decision.
-- The API does not say whether the account is eligible. The probe reports what it can read
-  (step 6). Eligibility stays unknown until the owner confirms it.
+Billing is per workspace. Each workspace needs its own payment information, and credits belong to
+one workspace: they cannot be used or moved in another. A new workspace starts with a balance of
+zero, whatever another workspace holds
+([Workspaces](https://upcloud.com/docs/getting-started/workspaces/), "Billing and credits"). So
+eligibility is checked in the trial workspace itself, never in the organization's other ones:
+
+1. As the owner, switch to the trial workspace (step 1) and open its settings, **Billing** tab.
+2. Read the balance, the saved cards, the automated payments and the payment history. Success: a
+   payment method is saved in this workspace, and its payment history shows the payment the rule
+   above asks for.
+3. On the **Overview** tab, **Billing details** holds the invoicing name, address and VAT or GST
+   number. Read it; change nothing.
+
+Do not add credit, add a card, set up automated payments or pay as part of this guide. If a
+payment method or the payment is missing, record **billing eligibility** as an **open** manual
+prerequisite (Verify, step 3). Making it is the owner's decision, outside this guide. Whether
+the rule's "half the value of the promotional credits" counts per workspace or per organization
+is unknown: ask support (step 6).
+
+The API does not report eligibility. The probe reports only what it can read (step 6), so
+eligibility stays as the owner records it.
 
 ### 6. Quota and inventory: what the probe reads
 
@@ -196,7 +232,7 @@ the promotional credits. Each account gets a limited number of GPUs, based on it
 | --- | --- | --- |
 | `/1.3/account` | `200`, and `username` equals the profile's `scope` | The name, and `resource_limits` |
 | `/1.3/plan` | The profile's plan is listed: `family` `gpu`, `gpu_model` an RTX PRO 6000, `gpu_amount` 1, no `SPOT`, `current_offering` `yes` | Cores, memory, card, count, offering |
-| `/1.3/storage/template` | The template `01000000-0000-4000-8000-000030700200`, Ubuntu Server 24.04 LTS with NVIDIA drivers and CUDA, is listed and its `state` is `online` | Its title, state, size and license |
+| `/1.3/storage/01000000-0000-4000-8000-000030700200` | The template's own details ("Get storage details", one answer, no list to page through): Ubuntu Server 24.04 LTS with NVIDIA drivers and CUDA, `type` `template`, `state` `online`, with its `size` in GiB. A `404` means the template does not exist: `option-unsupported image`. No `size` means the boot disk's minimum is unknown: `response-unusable image`, and the outcome is `unknown` | Its title, state, size and license |
 | `/1.3/network/?zone=<site>` | A utility or private network in the zone, so the VM needs no public interface. Without a private network, the probe prints `notice private-network-missing network` | The count of each kind |
 | `/1.3/price` | The zone is listed, with `storage_maxiops`, the boot disk's tier | The price list's `currency`, the plan's rate, the boot disk's rate per GiB, the IPv4 and backup rates |
 | `/1.3/account/resource-usage` | `200`, with a count for each limit below | The account's usage of each |
@@ -207,9 +243,10 @@ The probe keeps these apart, and never reads an unknown as zero:
 
 - the **allowance**: `resource_limits.gpus`, and the limits a server of the plan also consumes:
   `cores` and `memory` (against the plan's), `storage_maxiops` and `storage_total` (against the
-  boot disk's minimum, 20 GiB or the template's size). A limit below what one VM needs is
-  `quota-exhausted`. A limit the account does not report is `quota-unreported`, and the outcome
-  is `unknown`;
+  boot disk's minimum, 20 GiB or the template's size if larger). A limit below what one VM needs
+  is `quota-exhausted`. A limit the account does not report is `quota-unreported`, and the outcome
+  is `unknown`. A need the probe cannot establish (the template reports no size, the plan no cores
+  or memory) is `response-unusable` on the resource that omits it, and the outcome is `unknown`;
 - the **usage**: the account's own count of each, from `/1.3/account/resource-usage`. A limit
   minus its usage below what one VM needs is `quota-exhausted`. Usage that is refused, or lacks a
   count, is `quota-unreported usage`;
@@ -235,9 +272,11 @@ billed apart from the plan:
 **Asking for more access by hand.** The only way to more GPUs is UpCloud's support (24/7 chat,
 or the support page linked from the documentation): "Contact support if you need access to more
 GPUs than are currently available to your account." Ask in the owner's session, never from the
-probe's member. An increase is an owner decision, outside this guide. Ask support the same way
-whether a workspace's allowance is separate, whether a Limited access member can be kept from
-creating resources, and whether the account's terms differ from the published billing rule.
+probe's member. The workspace's **Overview** tab, **Quotas**, says the same for every limit: "To
+raise a limit, contact support." An increase is an owner decision, outside this guide. Ask
+support the same way whether a Limited access member can be kept from creating resources,
+whether the GPU payment rule counts per workspace, and whether the account's terms differ from
+the published billing rule.
 
 ### Recover from denied or missing access
 
@@ -259,7 +298,7 @@ The probe prints `error <code> <field>` lines, then the summary. A code never ca
 | `quota-exhausted <quota, cores, memory, storage>` | The allowance is below one VM's need, or used up | Blocked. Look for orphans ("Before any write", step 4). Raising the allowance is an owner decision |
 | `no-stock availability` | Nothing deployable on the plan in the zone now | Blocked for now. Try again later, or check the other zone |
 | `observation-stale availability` | The report is older than two minutes, or its time is unreadable | Run again. If it persists, the host's clock (operator host guide, "Clock") |
-| `response-unusable <field>` | The answer is not the documented shape | Inconclusive. Read the path by hand (step 2) and compare it with the API reference |
+| `response-unusable <field>` | The answer is not the documented shape, or it lacks what one VM's need is computed from (the template's `size`, the plan's cores or memory) | Inconclusive. Read the path by hand (step 2) and compare it with the API reference. Never assume the 20 GiB minimum is enough |
 | `rate-limited <field>` | UpCloud answered `429` | Wait a few minutes. The probe never retries |
 | `api-unavailable <field>` | A timeout, a `5xx`, a redirect, a refused connection, or the probe's own deadline | Check, step 2, then UpCloud's status page |
 | `notice private-network-missing network` | The zone has no private SDN network in the workspace | A manual prerequisite of "Before any write". Do not create one under this guide |

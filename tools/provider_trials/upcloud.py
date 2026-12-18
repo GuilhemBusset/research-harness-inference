@@ -13,9 +13,9 @@ Two stages, in order:
 - **preflight**: the token's account is the profile's `scope` (the isolated workspace); the
   profile's `shape` is a plan the account sees, currently offered, and it is the full, non-Spot
   plan with exactly one RTX PRO 6000 (every RTX PRO 6000 Blackwell carries 96 GB; the plan API
-  reports no memory); the NVIDIA image template is listed and `online`; the zone has a utility or
-  private network, so the VM needs no public interface; the zone's price list offers the boot
-  disk's storage tier.
+  reports no memory); the NVIDIA image template, read directly by its UUID, is `online` and
+  reports its size (the boot disk's minimum); the zone has a utility or private network, so the VM
+  needs no public interface; the zone's price list offers the boot disk's storage tier.
 - **quota**: kept apart. The account's allowance (`resource_limits`: GPUs, cores, memory, the boot
   tier's storage and all storage), the account's usage of each (`/account/resource-usage`), the
   servers this token can see (inventory, recorded but never taken for usage), the GPUs the
@@ -68,6 +68,8 @@ if TYPE_CHECKING:
     from .config import Profile
 
 API = "https://api.upcloud.com/1.3"
+# Ubuntu Server 24.04 LTS (with NVIDIA drivers & CUDA), the GPU guide's public template.
+GPU_TEMPLATE = "01000000-0000-4000-8000-000030700200"
 # The only paths the probe may read. Nothing else is ever requested, and only with GET.
 READS = frozenset(
     {
@@ -75,7 +77,7 @@ READS = frozenset(
         "/account/resource-usage",
         "/plan",
         "/price",
-        "/storage/template",
+        f"/storage/{GPU_TEMPLATE}",  # the template's own details: no list, so no page to miss
         "/network/",
         "/server",
         "/device/availability",
@@ -90,8 +92,6 @@ SERVER_PAGE = 100  # a full page may hide more servers: the visible inventory is
 
 GPU_MODEL = "RTXPRO6000"  # the card's name, upper case, letters and digits only
 GPU_MEMORY = "96 GB: every RTX PRO 6000 Blackwell carries 96 GB; the plan API reports no memory"
-# Ubuntu Server 24.04 LTS (with NVIDIA drivers & CUDA), the GPU guide's public template.
-GPU_TEMPLATE = "01000000-0000-4000-8000-000030700200"
 BOOT_TIER = "maxiops"  # the GPU guide's default tier for the boot disk, billed apart from the plan
 BOOT_MIN_GIB = 20  # the smallest boot disk the GPU guide allows
 TOKEN = re.compile(r"[A-Za-z0-9._~+/=-]{8,1024}")
@@ -170,10 +170,17 @@ class Session:
     messages: list[str] = dataclasses.field(default_factory=list)  # what the provider said: private
 
     def get(
-        self, path: str, field: Field, query: Mapping[str, str | int] | None = None, *, optional: bool = False
+        self,
+        path: str,
+        field: Field,
+        query: Mapping[str, str | int] | None = None,
+        *,
+        optional: bool = False,
+        absent_ok: bool = False,
     ) -> tuple[dict[str, Any], Reply] | None:
-        """The JSON object at `path`, or None for an optional read that is forbidden or absent.
-        Everything else that is not a 200 with a JSON object ends the stage."""
+        """The JSON object at `path`, or None for an optional read that is forbidden or absent, or
+        for a read `absent_ok` that answers 404. Everything else that is not a 200 with a JSON
+        object ends the stage."""
         if path not in READS:
             raise ValueError("not a read path")  # a programming error, never a provider's answer
         remaining = self.deadline - time.monotonic()
@@ -206,7 +213,7 @@ class Session:
             raise Stop(Outcome.UNKNOWN, Diagnostic(Code.RATE_LIMITED, field))
         if reply.status == 401 or (reply.status == 403 and not optional):
             raise Stop(Outcome.DENIED, Diagnostic(Code.ACCESS_DENIED, field))
-        if optional and reply.status in (403, 404):
+        if (optional and reply.status in (403, 404)) or (absent_ok and reply.status == 404):
             return None
         if reply.status >= 500 or 300 <= reply.status < 400:
             raise Stop(Outcome.UNKNOWN, Diagnostic(Code.API_UNAVAILABLE, field))
@@ -297,12 +304,20 @@ class Probe:
     costs: dict[str, float] = dataclasses.field(default_factory=dict)
     plans: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
     limits: dict[str, Any] = dataclasses.field(default_factory=dict)
-    needs: dict[str, tuple[int | None, Field]] = dataclasses.field(default_factory=dict)
+    # What one VM needs of each limit: the amount (None when it cannot be established), the limit's
+    # field, and the field of the resource that sets the amount.
+    needs: dict[str, tuple[int | None, Field, Field]] = dataclasses.field(default_factory=dict)
 
     def _read(
-        self, path: str, field: Field, query: Mapping[str, str | int] | None = None, *, optional: bool = False
+        self,
+        path: str,
+        field: Field,
+        query: Mapping[str, str | int] | None = None,
+        *,
+        optional: bool = False,
+        absent_ok: bool = False,
     ) -> tuple[dict[str, Any], Reply] | None:
-        return self.session.get(path, field, query, optional=optional)
+        return self.session.get(path, field, query, optional=optional, absent_ok=absent_ok)
 
     def preflight(self) -> Outcome:
         profile = self.profile
@@ -335,11 +350,15 @@ class Probe:
             raise Stop(Outcome.UNSUPPORTED, Diagnostic(Code.OPTION_UNSUPPORTED, Field.PLAN))
         self.hardware.update(gpu_memory=GPU_MEMORY, spot="no", plan_storage_gib=str(plan.get("storage_size")))
 
-        templates = self._shape(
-            self._read("/storage/template", Field.IMAGE), Field.IMAGE, lambda d: _items(d, "storages", "storage")
-        )
-        image = next((t for t in templates if t.get("uuid") == GPU_TEMPLATE and t.get("type") == "template"), None)
-        if image is None or "NVIDIA" not in str(image.get("title", "")).upper():
+        # The template's own details (`GET /storage/{uuid}`): one answer, whatever the catalog's
+        # length. A 404 is UpCloud's "the storage does not exist".
+        read = self._read(f"/storage/{GPU_TEMPLATE}", Field.IMAGE, absent_ok=True)
+        image = None if read is None else self._shape(read, Field.IMAGE, lambda d: d["storage"])
+        if image is not None and not isinstance(image, dict):
+            raise Stop(Outcome.UNKNOWN, Diagnostic(Code.RESPONSE_UNUSABLE, Field.IMAGE))
+        if image is None or image.get("uuid") != GPU_TEMPLATE or image.get("type") != "template":
+            raise Stop(Outcome.UNSUPPORTED, Diagnostic(Code.OPTION_UNSUPPORTED, Field.IMAGE))
+        if "NVIDIA" not in str(image.get("title", "")).upper():
             raise Stop(Outcome.UNSUPPORTED, Diagnostic(Code.OPTION_UNSUPPORTED, Field.IMAGE))
         self.hardware.update(image_template=GPU_TEMPLATE, image_title=str(image.get("title")))
         self.hardware["image_state"] = str(image.get("state"))
@@ -347,13 +366,16 @@ class Probe:
             raise Stop(Outcome.UNKNOWN, Diagnostic(Code.RESPONSE_UNUSABLE, Field.IMAGE))
         if image["state"] != "online":  # error, maintenance, an operation under way: not usable now
             raise Stop(Outcome.UNSUPPORTED, Diagnostic(Code.OPTION_UNSUPPORTED, Field.IMAGE))
-        boot_min_gib = max(BOOT_MIN_GIB, _count(image.get("size")) or 0)
+        # The boot disk holds the template: without the template's size, its minimum is unknown,
+        # and so is whether the storage allowance fits it (quota, below), never a guess.
+        image_gib = _count(image.get("size"))
+        boot_min_gib = None if image_gib is None else max(BOOT_MIN_GIB, image_gib)
         self.needs = {
-            "gpus": (1, Field.QUOTA),
-            "cores": (_count(plan.get("core_number")), Field.CORES),
-            "memory": (_count(plan.get("memory_amount")), Field.MEMORY),
-            f"storage_{BOOT_TIER}": (boot_min_gib, Field.STORAGE),
-            "storage_total": (boot_min_gib, Field.STORAGE),
+            "gpus": (1, Field.QUOTA, Field.PLAN),
+            "cores": (_count(plan.get("core_number")), Field.CORES, Field.PLAN),
+            "memory": (_count(plan.get("memory_amount")), Field.MEMORY, Field.PLAN),
+            f"storage_{BOOT_TIER}": (boot_min_gib, Field.STORAGE, Field.IMAGE),
+            "storage_total": (boot_min_gib, Field.STORAGE, Field.IMAGE),
         }
 
         networks = self._shape(
@@ -389,7 +411,8 @@ class Probe:
         self.settings["storage"] = {
             "boot_disk_tier": BOOT_TIER,
             "offered_in_zone": isinstance(storage_price, dict),
-            "boot_disk_min_gib": boot_min_gib,
+            "template_size_gib": UNKNOWN if image_gib is None else image_gib,
+            "boot_disk_min_gib": UNKNOWN if boot_min_gib is None else boot_min_gib,
         }
         if not isinstance(storage_price, dict):
             raise Stop(Outcome.UNSUPPORTED, Diagnostic(Code.OPTION_UNSUPPORTED, Field.STORAGE))
@@ -443,7 +466,7 @@ class Probe:
         if usage is None:
             found.append((Outcome.UNKNOWN, Diagnostic(Code.QUOTA_UNREPORTED, Field.USAGE)))
         allowance: dict[str, Any] = {}
-        for key, (need, field) in self.needs.items():
+        for key, (need, field, source) in self.needs.items():
             limit = _count(self.limits.get(key))
             used = _count(usage.get(key)) if usage is not None else None
             allowance[key] = {
@@ -453,8 +476,10 @@ class Probe:
             }
             if limit is not None and need is not None and limit < need:
                 found.append((Outcome.NO_CAPACITY, Diagnostic(Code.QUOTA_EXHAUSTED, field)))
-            elif limit is None or need is None:
+            elif limit is None:
                 found.append((Outcome.UNKNOWN, Diagnostic(Code.QUOTA_UNREPORTED, field)))
+            elif need is None:  # what one VM needs is not known: the plan or the template omits it
+                found.append((Outcome.UNKNOWN, Diagnostic(Code.RESPONSE_UNUSABLE, source)))
             elif used is None:
                 if usage is not None:
                     found.append((Outcome.UNKNOWN, Diagnostic(Code.QUOTA_UNREPORTED, Field.USAGE)))
