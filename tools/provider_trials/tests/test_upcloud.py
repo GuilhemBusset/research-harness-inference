@@ -7,6 +7,7 @@ from __future__ import annotations
 import copy
 import email.utils
 import json
+import time
 import urllib.parse
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -21,6 +22,7 @@ SHAPE = "GPU-16xCPU-80GB-1xRTXPRO6000"
 CURRENCY = "XTS"  # the ISO code reserved for tests
 RATE = 271.8281
 MESSAGE = "provider-message-sentinel-9d2e"
+LIMITS = {"cores": 200, "memory": 524288, "storage_maxiops": 10240, "storage_total": 40960}
 
 
 def _plan(name: str, model: str, amount: int) -> dict[str, Any]:
@@ -33,16 +35,15 @@ def _plan(name: str, model: str, amount: int) -> dict[str, Any]:
         "memory_amount": 81920,
         "storage_size": 0,
         "storage_tier": None,
+        "current_offering": "yes",
     }
 
 
 def _responses() -> dict[str, Any]:
     """Each read path's answer: a JSON body, or (status, body, headers), or an exception."""
     return {
-        "/account": {
-            "account": {"username": SCOPE, "resource_limits": {"cores": 200, "gpus": 2, "storage_maxiops": 10240}}
-        },
-        f"/account/details/{SCOPE}": {"account": {"currency": CURRENCY, "phone": "+000.0", "city": MESSAGE}},
+        "/account": {"account": {"username": SCOPE, "credits": 125, "resource_limits": {**LIMITS, "gpus": 2}}},
+        "/account/resource-usage": {"gpus": 1, "cores": 8, "memory": 65536, "storage_maxiops": 50, "storage_total": 50},
         "/plan": {
             "plans": {
                 "plan": [
@@ -60,6 +61,7 @@ def _responses() -> dict[str, Any]:
                     {
                         "uuid": upcloud.GPU_TEMPLATE,
                         "type": "template",
+                        "state": "online",
                         "size": 20,
                         "license": 0,
                         "title": "Ubuntu Server 24.04 LTS (with NVIDIA drivers & CUDA)",
@@ -78,6 +80,7 @@ def _responses() -> dict[str, Any]:
         },
         "/price": {
             "prices": {
+                "currency": CURRENCY,
                 "zone": [
                     {
                         "name": ZONE,
@@ -89,8 +92,13 @@ def _responses() -> dict[str, Any]:
             }
         },
         "/server": {"servers": {"server": [{"plan": "GPU-8xCPU-64GB-1xL40S", "state": "stopped", "zone": ZONE}]}},
-        "/device/availability": {"gpu_plans": [{"plan": SHAPE, "amount": 3}]},
+        "/device/availability": _supply(3),
     }
+
+
+def _supply(amount: int, plan: str = SHAPE) -> dict[str, Any]:
+    """The Device API's documented shape: the zone, then each plan's deployable units."""
+    return {ZONE: {"gpu_plans": {plan: {"amount": amount}}}}
 
 
 class FakeApi:
@@ -102,6 +110,8 @@ class FakeApi:
         self.sent.append((request.get_method(), request.full_url, dict(request.header_items()), timeout))
         path = urllib.parse.urlsplit(request.full_url).path.removeprefix("/1.3")
         answer = self.responses[path]
+        if callable(answer):
+            answer = answer()
         if isinstance(answer, BaseException):
             raise answer
         status, body, headers = answer if isinstance(answer, tuple) else (200, answer, {})
@@ -135,7 +145,7 @@ def test_the_documented_command_only_reads_and_keeps_every_value_private(machine
     for method, url, headers, timeout in api.sent:
         parts = urllib.parse.urlsplit(url)
         assert (method, parts.scheme, parts.netloc) == ("GET", "https", "api.upcloud.com")
-        assert parts.path.removeprefix("/1.3").startswith(upcloud.READS)
+        assert parts.path.removeprefix("/1.3") in upcloud.READS
         assert headers["Authorization"] == f"Bearer {secret}"
         assert secret not in url and 0 < timeout <= upcloud.REQUEST_TIMEOUT_S
     assert len(api.sent) <= upcloud.MAX_REQUESTS
@@ -145,15 +155,14 @@ def test_the_documented_command_only_reads_and_keeps_every_value_private(machine
     settings = evidence["settings"]
     assert settings["pricing"]["currency"] == CURRENCY
     assert evidence["costs"]["plan_hourly_rate"] == RATE
-    assert settings["pricing"]["started_hour_rounding"] == "unknown"
+    assert "every started hour is billed as a full hour" in settings["pricing"]["started_hour_rounding"]
     assert settings["pricing"]["extras"]["boot_disk"]["total"] == "unknown"
-    assert settings["allowance"]["gpu_limit"] == 2
-    assert settings["usage"]["gpus_held"] == 1
+    assert (settings["allowance"]["gpu_limit"], settings["allowance"]["gpus_used"]) == (2, 1)
+    assert settings["inventory"]["gpus_held"] == 1  # what the token sees, apart from the account's usage
     assert settings["availability"]["deployable_units"] == 3
     assert settings["availability"]["fresh"] is True
     assert settings["availability"]["clock"].startswith("local receipt")  # the API sent no Date
     assert settings["allocation"].startswith("not attempted")
-    assert MESSAGE not in json.dumps(evidence)  # nothing personal is kept from the account's details
     assert evidence["hardware"]["plan"] == SHAPE
 
 
@@ -164,17 +173,34 @@ def _set(path: str, value: Any) -> Any:
 def _account(**limits: Any) -> Any:
     def change(api: FakeApi) -> None:
         account = copy.deepcopy(api.responses["/account"])
-        account["account"]["resource_limits"] = {"cores": 200, "storage_maxiops": 10240, **limits}
+        account["account"]["resource_limits"] = {**LIMITS, **limits}
         api.responses["/account"] = account
 
     return change
 
 
 def _dated(**headers: str) -> Any:
-    return _set("/device/availability", (200, {"gpu_plans": [{"plan": SHAPE, "amount": 3}]}, headers))
+    return _set("/device/availability", (200, _supply(3), headers))
 
 
 AN_HOUR_AGO = email.utils.format_datetime(datetime.now(UTC) - timedelta(hours=1), usegmt=True)
+
+
+def _usage_at_limit(api: FakeApi) -> None:
+    api.responses["/account/resource-usage"]["gpus"] = 2
+    api.responses["/server"] = {"servers": {"server": []}}
+
+
+def _template(**changes: Any) -> Any:
+    return lambda api: api.responses["/storage/template"]["storages"]["storage"][0].update(changes)
+
+
+def _offering(value: str) -> Any:
+    def change(api: FakeApi) -> None:
+        for plan in api.responses["/plan"]["plans"]["plan"]:
+            plan["current_offering"] = value
+
+    return change
 
 
 def _plans_without_shape(api: FakeApi) -> None:
@@ -194,19 +220,28 @@ CASES: dict[str, tuple[Any, dict[str, str], str, str]] = {
     "plans forbidden": (_set("/plan", (403, {"error": MESSAGE}, {})), {}, "error access-denied plan", "denied"),
     "missing quota data": (_account(), {}, "error quota-unreported quota", "unknown"),
     "zero quota": (_account(gpus=0), {}, "error quota-exhausted quota", "no_capacity"),
+    "usage unreported": (_set("/account/resource-usage", (403, {}, {})), {}, "error quota-unreported usage", "unknown"),
+    "usage at the limit, nothing visible": (_usage_at_limit, {}, "error quota-exhausted quota", "no_capacity"),
+    "cores below the plan": (_account(gpus=2, cores=1), {}, "error quota-exhausted cores", "no_capacity"),
+    "memory below the plan": (_account(gpus=2, memory=1), {}, "error quota-exhausted memory", "no_capacity"),
+    "boot tier below the disk": (_account(gpus=2, storage_maxiops=1), {}, "error quota-exhausted storage", "no_capacity"),
+    "storage below the disk": (_account(gpus=2, storage_total=1), {}, "error quota-exhausted storage", "no_capacity"),
+    "image in error": (_template(state="error"), {}, "error option-unsupported image", "unsupported"),
+    "plan no longer offered": (_offering("no"), {}, "error option-unsupported plan", "unsupported"),
     "no stock: plan omitted": (
-        _set("/device/availability", {"gpu_plans": []}),
+        _set("/device/availability", {ZONE: {"gpu_plans": {}}}),
         {},
         "error no-stock availability",
         "no_capacity",
     ),
-    "no stock: zero units": (
-        _set("/device/availability", {"gpu_plans": [{"plan": SHAPE, "amount": 0}]}),
-        {},
-        "error no-stock availability",
-        "no_capacity",
-    ),
+    "no stock: zero units": (_set("/device/availability", _supply(0)), {}, "error no-stock availability", "no_capacity"),
     "availability missing": (_set("/device/availability", {}), {}, "error response-unusable availability", "unknown"),
+    "availability keyed by unknown names": (
+        _set("/device/availability", _supply(2, plan="nvidia-a10")),
+        {},
+        "error response-unusable availability",
+        "unknown",
+    ),
     "wrong card": (
         lambda api: None,
         {"shape": "GPU-8xCPU-64GB-1xL40S"},
@@ -258,8 +293,22 @@ def test_each_reason_not_to_proceed_is_told_apart(machine: Any, api: FakeApi, ca
 def test_unknown_is_recorded_as_unknown_never_as_zero(machine: Any, api: FakeApi) -> None:
     _account()(api)
     _dated(date=AN_HOUR_AGO)(api)
+    del api.responses["/account/resource-usage"]["gpus"]
+    del api.responses["/price"]["prices"]["currency"]
     code, lines, summary, evidence = _probe(machine)
     assert (code, summary["outcome"]) == (1, "unknown")
     assert {"error quota-unreported quota", "error observation-stale availability"} <= set(lines)
-    assert evidence["settings"]["allowance"]["gpu_limit"] == "unknown"
-    assert evidence["settings"]["availability"]["deployable_units"] == "unknown"
+    settings = evidence["settings"]
+    assert (settings["allowance"]["gpu_limit"], settings["allowance"]["gpus_used"]) == ("unknown", "unknown")
+    assert settings["availability"]["deployable_units"] == "unknown"
+    assert settings["pricing"]["currency"] == "unknown"
+
+
+def test_the_deadline_bounds_a_reply_that_never_ends(machine: Any, api: FakeApi, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(upcloud, "DEADLINE_S", 0.3)
+    api.responses["/device/availability"] = lambda: time.sleep(1.5) or _supply(3)
+    begun = time.monotonic()
+    code, lines, summary, _ = _probe(machine)
+    assert time.monotonic() - begun < 1.2
+    assert (code, summary["outcome"]) == (1, "unknown")
+    assert "error api-unavailable availability" in lines

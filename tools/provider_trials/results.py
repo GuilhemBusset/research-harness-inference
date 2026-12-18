@@ -144,6 +144,8 @@ class Field(StrEnum):
     STORAGE = "storage"
     PRICE = "price"
     QUOTA = "quota"
+    CORES = "cores"
+    MEMORY = "memory"
     USAGE = "usage"
     AVAILABILITY = "availability"
 

@@ -5,26 +5,30 @@
 It asks UpCloud's API 1.3 (https://developers.upcloud.com/1.3/) whether the profile's zone could
 host one trial VM, and it changes nothing: every request is an HTTPS GET to a fixed list of read
 paths, with the scoped token from `credential_file` in its `Authorization` header only. Each
-request has its own timeout, the run has a deadline and a cap on requests, and nothing is retried.
+request has its own timeout and the run a wall-clock deadline, both enforced on the whole
+exchange (connection, headers and body), with a cap on requests; nothing is retried.
 
 Two stages, in order:
 
 - **preflight**: the token's account is the profile's `scope` (the isolated workspace); the
-  profile's `shape` is a plan the account sees, and it is the full, non-Spot plan with exactly one
-  RTX PRO 6000 (every RTX PRO 6000 Blackwell carries 96 GB; the plan API reports no memory); the
-  NVIDIA image template is listed; the zone has a utility or private network, so the VM needs no
-  public interface; the zone's price list offers the boot disk's storage tier.
-- **quota**: four things kept apart. The account's GPU allowance (`resource_limits`), the GPUs its
-  servers already hold (usage, from the server inventory), the GPUs the provider reports as
-  deployable now on the plan in the zone (availability), and when that report was observed (the
-  provider's `Date`, else this host's receipt, less any cache `Age`). A
-  limit the API does not report is unknown, never zero. No stock is a fresh, well-formed
-  availability list for the zone that omits the plan or gives it no unit; a list that is missing,
-  malformed or stale is unknown. Actual allocation is never claimed: this probe creates nothing.
+  profile's `shape` is a plan the account sees, currently offered, and it is the full, non-Spot
+  plan with exactly one RTX PRO 6000 (every RTX PRO 6000 Blackwell carries 96 GB; the plan API
+  reports no memory); the NVIDIA image template is listed and `online`; the zone has a utility or
+  private network, so the VM needs no public interface; the zone's price list offers the boot
+  disk's storage tier.
+- **quota**: kept apart. The account's allowance (`resource_limits`: GPUs, cores, memory, the boot
+  tier's storage and all storage), the account's usage of each (`/account/resource-usage`), the
+  servers this token can see (inventory, recorded but never taken for usage), the GPUs the
+  provider reports as deployable now on the plan in the zone (availability), and when that report
+  was observed (the provider's `Date`, else this host's receipt, less any cache `Age`). A limit or
+  a usage the API does not report is unknown, never zero; so is an availability report that is
+  missing, malformed or stale. No stock is a fresh report for the zone that gives the plan 0, or
+  omits it while naming only plans the account knows. Actual allocation is never claimed: this
+  probe creates nothing.
 
 The terminal gets fixed-vocabulary diagnostics (`results.Code`, `results.Field`) and the summary.
 Everything else (the account's name, the plan's details, the observation time, the hourly rate,
-the currency, the billing unit, the extras still unknown, the provider's own messages) goes to the
+the currency, the billing rule, the extras still unknown, the provider's own messages) goes to the
 private evidence under the state folder (`results.write_evidence`).
 """
 
@@ -35,6 +39,7 @@ import email.utils
 import http.client
 import json
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -64,22 +69,24 @@ if TYPE_CHECKING:
 
 API = "https://api.upcloud.com/1.3"
 # The only paths the probe may read. Nothing else is ever requested, and only with GET.
-READS = (
-    "/account",
-    "/account/details/",
-    "/plan",
-    "/price",
-    "/storage/template",
-    "/network/",
-    "/server",
-    "/device/availability",
+READS = frozenset(
+    {
+        "/account",
+        "/account/resource-usage",
+        "/plan",
+        "/price",
+        "/storage/template",
+        "/network/",
+        "/server",
+        "/device/availability",
+    }
 )
 REQUEST_TIMEOUT_S = 10.0
 DEADLINE_S = 60.0
 MAX_REQUESTS = 10
 MAX_BODY_BYTES = 4 * 2**20
 FRESH_S = 120  # an availability report older than this, by the provider's clock, is stale
-SERVER_PAGE = 100  # a full page may hide more servers: usage is then unknown
+SERVER_PAGE = 100  # a full page may hide more servers: the visible inventory is then incomplete
 
 GPU_MODEL = "RTXPRO6000"  # the card's name, upper case, letters and digits only
 GPU_MEMORY = "96 GB: every RTX PRO 6000 Blackwell carries 96 GB; the plan API reports no memory"
@@ -90,6 +97,7 @@ BOOT_MIN_GIB = 20  # the smallest boot disk the GPU guide allows
 TOKEN = re.compile(r"[A-Za-z0-9._~+/=-]{8,1024}")
 UNKNOWN = "unknown"
 NOT_ATTEMPTED = "not attempted: a read-only probe allocates nothing and proves no allocation"
+STARTED_HOUR = "every started hour is billed as a full hour (UpCloud's GPU pricing; design, section 6)"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -120,6 +128,28 @@ def _send(request: urllib.request.Request, timeout: float) -> Reply:
             return Reply(error.code, headers, error.read(MAX_BODY_BYTES + 1))
 
 
+def _within(request: urllib.request.Request, timeout: float) -> Reply:
+    """`_send`, given at most `timeout` seconds of wall clock for the whole exchange. A socket
+    timeout bounds each wait on the socket, not a body that trickles in: the exchange runs on a
+    daemon thread, and one that has not finished in time is abandoned as a timeout."""
+    box: list[Reply | BaseException] = []
+
+    def exchange() -> None:
+        try:
+            box.append(_send(request, timeout))
+        except BaseException as error:  # noqa: BLE001 - handed back to the caller, which sorts it
+            box.append(error)
+
+    worker = threading.Thread(target=exchange, name="upcloud-read", daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if not box:
+        raise TimeoutError("the exchange outlasted its bound")
+    if isinstance(box[0], BaseException):
+        raise box[0]
+    return box[0]
+
+
 class Stop(Exception):
     """A stage ends here, with this outcome and diagnostic."""
 
@@ -144,7 +174,7 @@ class Session:
     ) -> tuple[dict[str, Any], Reply] | None:
         """The JSON object at `path`, or None for an optional read that is forbidden or absent.
         Everything else that is not a 200 with a JSON object ends the stage."""
-        if not path.startswith(READS) or ".." in path:
+        if path not in READS:
             raise ValueError("not a read path")  # a programming error, never a provider's answer
         remaining = self.deadline - time.monotonic()
         if len(self.requests) >= MAX_REQUESTS or remaining <= 0:
@@ -162,11 +192,14 @@ class Session:
         record: dict[str, Any] = {"path": path, "query": dict(query or {}), "status": None}
         self.requests.append(record)
         try:
-            reply = _send(request, min(REQUEST_TIMEOUT_S, remaining))
+            reply = _within(request, min(REQUEST_TIMEOUT_S, remaining))
         except (OSError, http.client.HTTPException, ValueError) as error:  # timeouts, TLS and URLError are OSErrors
             self.messages.append(f"{path}: {type(error).__name__}")
             raise Stop(Outcome.UNKNOWN, Diagnostic(Code.API_UNAVAILABLE, field)) from None
         record["status"] = reply.status
+        if time.monotonic() > self.deadline:
+            self.messages.append(f"{path}: the probe's deadline passed")
+            raise Stop(Outcome.UNKNOWN, Diagnostic(Code.API_UNAVAILABLE, field))
         if reply.status != 200:
             self.messages.append(f"{path}: {reply.status} {reply.body[:2000].decode('utf-8', 'replace')}")
         if reply.status == 429:
@@ -208,33 +241,34 @@ def _full_single_card(plan: Mapping[str, Any]) -> bool:
     if not isinstance(name, str) or not isinstance(model, str):
         return False
     spot = "SPOT" in name.upper().split("-")
-    family_ok = plan.get("family", "gpu") == "gpu"
     return (
-        family_ok
+        plan.get("family") == "gpu"
         and not spot
         and _count(plan.get("gpu_amount")) == 1
         and GPU_MODEL in re.sub(r"[^A-Z0-9]", "", model.upper())
     )
 
 
-def _gpu_plans(data: Mapping[str, Any]) -> dict[str, int]:
-    """The availability report: deployable units per plan. The GPU guide describes `gpu_plans`
-    listing each plan with a free GPU and its `amount`; any other shape is unusable."""
-    found = data.get("gpu_plans")
-    if found is None and len(data) == 1 and isinstance(wrapper := next(iter(data.values())), dict):
-        found = wrapper.get("gpu_plans")
-    if isinstance(found, dict) and len(found) == 1:
-        found = next(iter(found.values()))
-    if not isinstance(found, list):
+def _deployable(data: Mapping[str, Any], site: str, shape: str, known: Mapping[str, Any]) -> int:
+    """The units the availability report gives the plan in the zone. The documented shape is
+    `{"<zone>": {"gpu_plans": {"<plan>": {"amount": <n>}}}}`. A plan the zone's map omits has 0
+    only when every name in the map is a plan the account knows: a map keyed otherwise cannot say
+    anything about the plan, and is unusable."""
+    zone = data.get(site)
+    offered = zone.get("gpu_plans") if isinstance(zone, dict) else None
+    if not isinstance(offered, dict):
         raise Unusable
-    plans: dict[str, int] = {}
-    for entry in found:
-        name = entry.get("plan", entry.get("name")) if isinstance(entry, dict) else None
+    amounts: dict[str, int] = {}
+    for name, entry in offered.items():
         amount = _count(entry.get("amount")) if isinstance(entry, dict) else None
-        if not isinstance(name, str) or amount is None or name in plans:
+        if amount is None:
             raise Unusable
-        plans[name] = amount
-    return plans
+        amounts[name] = amount
+    if shape in amounts:
+        return amounts[shape]
+    if all(name in known for name in amounts):
+        return 0
+    raise Unusable
 
 
 def _observed_at(reply: Reply, received: datetime) -> tuple[datetime | None, str]:
@@ -263,6 +297,7 @@ class Probe:
     costs: dict[str, float] = dataclasses.field(default_factory=dict)
     plans: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
     limits: dict[str, Any] = dataclasses.field(default_factory=dict)
+    needs: dict[str, tuple[int | None, Field]] = dataclasses.field(default_factory=dict)
 
     def _read(
         self, path: str, field: Field, query: Mapping[str, str | int] | None = None, *, optional: bool = False
@@ -280,12 +315,6 @@ class Probe:
         if username != profile.scope:
             raise Stop(Outcome.DENIED, Diagnostic(Code.WRONG_SCOPE, Field.SCOPE))
         self.limits = limits
-        # The currency is the only field kept from the account's details: the rest is personal.
-        details = self._read(f"/account/details/{username}", Field.PRICE, optional=True)
-        about = details[0].get("account") if details else None
-        currency = about.get("currency") if isinstance(about, dict) else None
-        pricing: dict[str, Any] = {"currency": currency if isinstance(currency, str) else UNKNOWN}
-        self.settings["pricing"] = pricing
 
         plans = self._shape(self._read("/plan", Field.PLAN), Field.PLAN, lambda d: _items(d, "plans", "plan"))
         self.plans = {p["name"]: p for p in plans if isinstance(p.get("name"), str)}
@@ -298,9 +327,12 @@ class Probe:
             gpu_amount=str(plan.get("gpu_amount")),
             cores=str(plan.get("core_number")),
             memory_mib=str(plan.get("memory_amount")),
+            current_offering=str(plan.get("current_offering")),
         )
         if not _full_single_card(plan):
             raise Stop(Outcome.UNSUPPORTED, Diagnostic(Code.SHAPE_UNSUPPORTED, Field.SHAPE))
+        if plan.get("current_offering") != "yes":
+            raise Stop(Outcome.UNSUPPORTED, Diagnostic(Code.OPTION_UNSUPPORTED, Field.PLAN))
         self.hardware.update(gpu_memory=GPU_MEMORY, spot="no", plan_storage_gib=str(plan.get("storage_size")))
 
         templates = self._shape(
@@ -309,9 +341,20 @@ class Probe:
         image = next((t for t in templates if t.get("uuid") == GPU_TEMPLATE and t.get("type") == "template"), None)
         if image is None or "NVIDIA" not in str(image.get("title", "")).upper():
             raise Stop(Outcome.UNSUPPORTED, Diagnostic(Code.OPTION_UNSUPPORTED, Field.IMAGE))
-        template_gib = _count(image.get("size"))
-        boot_min_gib = max(BOOT_MIN_GIB, template_gib or 0)
         self.hardware.update(image_template=GPU_TEMPLATE, image_title=str(image.get("title")))
+        self.hardware["image_state"] = str(image.get("state"))
+        if "state" not in image:
+            raise Stop(Outcome.UNKNOWN, Diagnostic(Code.RESPONSE_UNUSABLE, Field.IMAGE))
+        if image["state"] != "online":  # error, maintenance, an operation under way: not usable now
+            raise Stop(Outcome.UNSUPPORTED, Diagnostic(Code.OPTION_UNSUPPORTED, Field.IMAGE))
+        boot_min_gib = max(BOOT_MIN_GIB, _count(image.get("size")) or 0)
+        self.needs = {
+            "gpus": (1, Field.QUOTA),
+            "cores": (_count(plan.get("core_number")), Field.CORES),
+            "memory": (_count(plan.get("memory_amount")), Field.MEMORY),
+            f"storage_{BOOT_TIER}": (boot_min_gib, Field.STORAGE),
+            "storage_total": (boot_min_gib, Field.STORAGE),
+        }
 
         networks = self._shape(
             self._read("/network/", Field.NETWORK, {"zone": profile.site}),
@@ -331,27 +374,33 @@ class Probe:
         if not private:
             self.diagnostics.append(Diagnostic(Code.PRIVATE_NETWORK_MISSING, Field.NETWORK))
 
-        zones = self._shape(self._read("/price", Field.PRICE), Field.PRICE, lambda d: _items(d, "prices", "zone"))
+        read = self._read("/price", Field.PRICE)
+        zones = self._shape(read, Field.PRICE, lambda d: _items(d, "prices", "zone"))
+        currency = self._shape(read, Field.PRICE, lambda d: d["prices"]).get("currency")
+        pricing: dict[str, Any] = {
+            "currency": currency if isinstance(currency, str) and re.fullmatch(r"[A-Z]{3}", currency) else UNKNOWN,
+            "currency_source": "the price list's currency",
+        }
+        self.settings["pricing"] = pricing
         prices = next((z for z in zones if z.get("name") == profile.site), None)
         if prices is None:
             raise Stop(Outcome.UNSUPPORTED, Diagnostic(Code.OPTION_UNSUPPORTED, Field.SITE))
         storage_price = prices.get(f"storage_{BOOT_TIER}")
-        tier_limit = limits.get(f"storage_{BOOT_TIER}")
         self.settings["storage"] = {
             "boot_disk_tier": BOOT_TIER,
             "offered_in_zone": isinstance(storage_price, dict),
             "boot_disk_min_gib": boot_min_gib,
-            "account_tier_limit": tier_limit if _count(tier_limit) is not None else UNKNOWN,
         }
-        if not isinstance(storage_price, dict) or _count(tier_limit) == 0:
+        if not isinstance(storage_price, dict):
             raise Stop(Outcome.UNSUPPORTED, Diagnostic(Code.OPTION_UNSUPPORTED, Field.STORAGE))
         self._pricing(pricing, prices, image)
         return Outcome.PASSED
 
     def _pricing(self, pricing: dict[str, Any], prices: Mapping[str, Any], image: Mapping[str, Any]) -> None:
-        """The plan's hourly rate and what is billed apart from it, private. The API states the
-        currency's account and an hourly billing; the unit of `price` and whether a started hour
-        is billed in full are not in the API reference: unknown until the owner confirms them."""
+        """The plan's hourly rate and what is billed apart from it, private. The billing rule is
+        UpCloud's published one: by the hour, each started hour in full. The unit of `price`, and
+        what an account's own terms may change, are not in the API: unknown until the owner
+        confirms them."""
         rate = prices.get(f"server_plan_{self.profile.shape}")
         price = rate.get("price") if isinstance(rate, dict) else None
         if isinstance(price, int | float) and not isinstance(price, bool):
@@ -365,9 +414,10 @@ class Probe:
 
         pricing.update(
             plan_hourly_rate=self.costs.get("plan_hourly_rate", UNKNOWN),
-            price_unit="as the API reports it; the reference does not state it",
-            billing_unit="hour (API reference: resources are billed by the hour)",
-            started_hour_rounding=UNKNOWN,
+            price_unit="as the price list reports it; the API reference does not state it",
+            billing_unit="hour",
+            started_hour_rounding=STARTED_HOUR,
+            account_exceptions=UNKNOWN,
             stopped_server_charges="the boot disk and any public address keep billing (GPU FAQ)",
             extras={
                 "boot_disk": {
@@ -385,40 +435,54 @@ class Probe:
 
     def quota(self) -> Outcome:
         profile = self.profile
-        gpu_keys = [key for key in self.limits if "gpu" in key.lower()]
-        limit = _count(self.limits[gpu_keys[0]]) if len(gpu_keys) == 1 else None
-        servers = self._shape(
-            self._read("/server", Field.USAGE, {"limit": SERVER_PAGE, "offset": 0}),
-            Field.USAGE,
-            lambda d: _items(d, "servers", "server"),
-        )
-        usage: int | None = 0
-        for server in servers:
-            name = str(server.get("plan"))
-            plan = self.plans.get(name)
-            # A GPU plan the plan list does not describe holds an unknown number of GPUs.
-            held = _count(plan.get("gpu_amount", 0)) if plan else (None if name.startswith("GPU") else 0)
-            usage = None if usage is None or held is None else usage + held
-        if len(servers) >= SERVER_PAGE:
-            usage = None  # a full page may not be the whole inventory
-        self.settings["allowance"] = {
-            "gpu_limit": UNKNOWN if limit is None else limit,
-            "source": "account resource_limits",
-        }
-        self.settings["usage"] = {
-            "gpus_held": UNKNOWN if usage is None else usage,
-            "servers_listed": len(servers),
-            "counts": "every server of a GPU plan, stopped ones included",
-        }
+        found: list[tuple[Outcome, Diagnostic]] = []
         self.settings["allocation"] = NOT_ATTEMPTED
 
-        found: list[tuple[Outcome, Diagnostic]] = []
-        if limit is None:
-            found.append((Outcome.UNKNOWN, Diagnostic(Code.QUOTA_UNREPORTED, Field.QUOTA)))
-        elif usage is None:
+        read = self._read("/account/resource-usage", Field.USAGE, optional=True)
+        usage = read[0] if read else None
+        if usage is None:
             found.append((Outcome.UNKNOWN, Diagnostic(Code.QUOTA_UNREPORTED, Field.USAGE)))
-        elif limit - usage < 1:
-            found.append((Outcome.NO_CAPACITY, Diagnostic(Code.QUOTA_EXHAUSTED, Field.QUOTA)))
+        allowance: dict[str, Any] = {}
+        for key, (need, field) in self.needs.items():
+            limit = _count(self.limits.get(key))
+            used = _count(usage.get(key)) if usage is not None else None
+            allowance[key] = {
+                "limit": UNKNOWN if limit is None else limit,
+                "used": UNKNOWN if used is None else used,
+                "needed": UNKNOWN if need is None else need,
+            }
+            if limit is not None and need is not None and limit < need:
+                found.append((Outcome.NO_CAPACITY, Diagnostic(Code.QUOTA_EXHAUSTED, field)))
+            elif limit is None or need is None:
+                found.append((Outcome.UNKNOWN, Diagnostic(Code.QUOTA_UNREPORTED, field)))
+            elif used is None:
+                if usage is not None:
+                    found.append((Outcome.UNKNOWN, Diagnostic(Code.QUOTA_UNREPORTED, Field.USAGE)))
+            elif limit - used < need:
+                found.append((Outcome.NO_CAPACITY, Diagnostic(Code.QUOTA_EXHAUSTED, field)))
+        self.settings["allowance"] = {
+            "source": "account resource_limits, and /account/resource-usage for what is used",
+            "gpu_limit": allowance["gpus"]["limit"],
+            "gpus_used": allowance["gpus"]["used"],
+            "resources": allowance,
+        }
+
+        # What this token can see: kept apart from the account's usage, never a substitute for it.
+        listed = self._read("/server", Field.USAGE, {"limit": SERVER_PAGE, "offset": 0}, optional=True)
+        visible: dict[str, Any] = {"servers_listed": UNKNOWN, "gpus_held": UNKNOWN, "complete": False}
+        if listed is not None:
+            servers = self._shape(listed, Field.USAGE, lambda d: _items(d, "servers", "server"))
+            held: int | None = 0
+            for server in servers:
+                plan = self.plans.get(str(server.get("plan")))
+                gpus = _count(plan.get("gpu_amount", 0)) if plan else None  # a plan it cannot name: unknown
+                held = None if held is None or gpus is None else held + gpus
+            visible.update(
+                servers_listed=len(servers),
+                gpus_held=UNKNOWN if held is None else held,
+                complete=len(servers) < SERVER_PAGE,
+            )
+        self.settings["inventory"] = visible
 
         read = self._read("/device/availability", Field.AVAILABILITY, {"zone": profile.site, "type": "gpu"})
         data, reply = read if read else ({}, None)
@@ -436,20 +500,16 @@ class Probe:
         }
         self.settings["availability"] = availability
         try:
-            zone = data.get("zone", profile.site)
-            if zone != profile.site:
-                raise Unusable
-            reported = _gpu_plans(data)
+            units = _deployable(data, profile.site, profile.shape, self.plans)
         except Unusable:
             found.append((Outcome.UNKNOWN, Diagnostic(Code.RESPONSE_UNUSABLE, Field.AVAILABILITY)))
         else:
-            availability["reported_plans"] = len(reported)
+            availability["reported_units"] = units
             if not fresh:
                 found.append((Outcome.UNKNOWN, Diagnostic(Code.OBSERVATION_STALE, Field.AVAILABILITY)))
             else:
-                # Fresh and well formed: a plan the list omits has no free GPU in the zone now.
-                availability["deployable_units"] = reported.get(profile.shape, 0)
-                if availability["deployable_units"] < 1:
+                availability["deployable_units"] = units
+                if units < 1:
                     found.append((Outcome.NO_CAPACITY, Diagnostic(Code.NO_STOCK, Field.AVAILABILITY)))
         self.diagnostics += [diagnostic for _, diagnostic in found]
         outcomes = {outcome for outcome, _ in found}
