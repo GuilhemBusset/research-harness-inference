@@ -1,6 +1,6 @@
 """The operator CLI on a stand-in host (`machine`, in conftest.py), offline: the doctor diagnoses
 what makes the host or a profile unsafe without reading a secret, and a probe whose module is not
-there fails closed."""
+there fails closed. UpCloud's probe itself is tested in test_upcloud.py."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from provider_trials.__main__ import ROOT, Host, _checkout, _private, _run
+from provider_trials.__main__ import PROBES, ROOT, Host, _checkout, _private, _run
 from provider_trials.results import Field, PrivateEvidence, Provider, write_evidence
 
 if TYPE_CHECKING:
@@ -207,8 +207,10 @@ def test_the_doctor_and_the_probe_never_read_the_credential(machine: Any, monkey
     monkeypatch.setenv("UPCLOUD_PASSWORD", secret)
     monkeypatch.setenv("NEBIUS_IAM_TOKEN", secret)
     profile = machine.profile()
+    # The dispatcher reads no credential either: only a provider's module does (test_upcloud.py).
+    dispatched = machine.profile("nebius")
 
-    outputs = [machine.cli("doctor", "--profile", profile)[1], machine.cli("probe", "upcloud", "--profile", profile)[1]]
+    outputs = [machine.cli("doctor", "--profile", profile)[1], machine.cli("probe", "nebius", "--profile", dispatched)[1]]
 
     assert str(profile) in opened
     assert str(machine.credential) not in opened
@@ -228,11 +230,11 @@ def test_a_probe_without_its_module_fails_closed(machine: Any, provider: str) ->
         1,
         "error probe-unavailable probe\nprobe: failed\n",
     )
-    assert asked == [f"provider_trials.probe_{provider}"]
-    # The real import finds no module either: this change provides none.
-    assert machine.cli("probe", provider, "--profile", profile)[0] == 1
+    assert asked == [f"provider_trials.{PROBES[Provider(provider)]}"]
+    if provider == "nebius":  # the real import finds no Nebius module either: none exists yet
+        assert machine.cli("probe", provider, "--profile", profile)[0] == 1
     # A module that is there without an entry point is refused the same way.
-    empty = types.ModuleType(f"provider_trials.probe_{provider}")
+    empty = types.ModuleType(asked[0])
     assert machine.cli("probe", provider, "--profile", profile, importer=lambda name: empty)[1].startswith(
         "error probe-unavailable probe\n"
     )

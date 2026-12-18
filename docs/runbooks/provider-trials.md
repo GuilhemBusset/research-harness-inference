@@ -9,8 +9,9 @@ This guide sets that host up once, and recovers it after a terminal loss, a Wind
 `wsl --shutdown` or a reboot. Its one command is the **offline doctor**,
 `uv run --locked python -m tools.provider_trials doctor`. It checks the host and one profile, and
 it reads no secret and opens no connection. The probes, `probe upcloud` and `probe nebius`, are
-dispatched to their modules. Until later changes add those modules, the probes fail closed with
-`error probe-unavailable probe`.
+dispatched to their modules. `probe upcloud` is UpCloud's read-only preflight, set up and run
+with [its own guide](provider-trials-upcloud.md). Nebius has no module yet: its probe fails
+closed with `error probe-unavailable probe`.
 
 **The boundary.** The trials run as one dedicated Linux user, the *operator* (here `rhi-trials`).
 That user owns:
@@ -105,8 +106,8 @@ profile, the state folder or a provider's message into an issue, a pull request,
 
    **The doctor itself needs no network.** It reads local files and local system state only. The
    doctor runs with `--offline` below, so uv stops rather than downloading anything that is
-   missing. A probe will need its provider's API, and later guides will name it. Nothing in this
-   guide does.
+   missing. A probe needs its provider's API: [UpCloud's guide](provider-trials-upcloud.md)
+   names it. Nothing in this guide does.
 
 ## Act
 
@@ -197,7 +198,8 @@ profile, the state folder or a provider's message into an issue, a pull request,
    sed -n '/^\[nebius\]/,$p' tools/provider_trials/example.toml > ~/.config/rhi-provider-trials/nebius.toml
    ```
 
-   Leave the values in angle brackets as they are until a probe exists. The doctor reports each
+   Leave the values in angle brackets as they are until the provider's guide fills them in
+   ([UpCloud](provider-trials-upcloud.md), Act, step 2). The doctor reports each
    one as a `notice placeholder`, and a probe refuses them. When a value is filled in, the
    operator edits the file with an editor, and never by `echo` or an argument.
    `credential_file` is the absolute path of a 0600 file in the same private folder. It is only
@@ -241,8 +243,9 @@ record are there, and no later change can rebuild them from anywhere else. Fix t
 the doctor again (step 6).
 
 - **Terminal loss.** A closed window or a lost SSH session stops the doctor, which keeps nothing
-  and changes nothing. Open the operator's shell again and rerun it. When probes exist, a probe
-  cut short has its own deadline and its provider-side cleanup, and both run without this host.
+  and changes nothing. Open the operator's shell again and rerun it. UpCloud's probe only reads,
+  so one cut short leaves nothing behind: rerun it. A later probe that creates has its own
+  deadline and its provider-side cleanup, and both run without this host.
 - **Windows sleep.** The WSL virtual machine is frozen with Windows and resumes with it. When it
   resumes, check the clock (below) before anything else. If no WSL terminal stays open, WSL also
   stops the virtual machine after its idle timeout, and every process of the distribution stops
@@ -300,5 +303,7 @@ the doctor again (step 6).
    first, and the probe is never imported:
 
    ```sh
-   cd ~/research-harness-inference && uv run --locked --offline python -m tools.provider_trials probe upcloud --profile ~/.config/rhi-provider-trials/upcloud.toml
+   cd ~/research-harness-inference && uv run --locked --offline python -m tools.provider_trials probe nebius --profile ~/.config/rhi-provider-trials/nebius.toml
    ```
+
+   The UpCloud probe is verified with [its own guide](provider-trials-upcloud.md), Verify.

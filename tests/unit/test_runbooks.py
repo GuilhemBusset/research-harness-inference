@@ -43,6 +43,7 @@ RUNBOOKS = [
     "hosts-will-not-start.md",
     "p5-qualification.md",
     "provider-trials.md",
+    "provider-trials-upcloud.md",
 ]
 SECTIONS = ["when", "check", "act", "verify"]
 SHELLS = {"sh", "bash", "shell", "console"}  # a fence's info string, or none, that marks commands
