@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from provider_trials.controller import CLEANUP_MAX, Crash
+from provider_trials.controller import CLEANUP_MAX, Crash, Resource
 from provider_trials.journal import CLEAN, Journal, JournalError, OperationStatus, Phase
 from provider_trials.results import Code, Outcome, Provider
 
@@ -177,6 +177,28 @@ def test_an_empty_listing_never_releases_a_create_it_has_not_seen_deleted(bench:
     assert bench.creates == 2  # one per approval
 
 
+def test_a_returned_identity_never_releases_a_create_the_provider_shows_pending(bench: Bench) -> None:
+    ref = bench.approve(max_duration_minutes=1).ref
+    bench.approve(provider="nebius", attempt="attempt-0002")
+    bench.cloud.create_mode, bench.cloud.late_after = "lose", 7200  # still scheduled for two hours
+    submit = bench.cloud.create
+
+    def asynchronous(request: Any) -> Resource:  # the identity it will have, before it exists
+        try:
+            return submit(request)
+        except TimeoutError:
+            return Resource("server-1", request.scope, request.attempt)
+
+    bench.cloud.create = asynchronous
+    bench.run()
+    trial = bench.journal.get(ref)
+    assert (trial.phase, trial.observed) == (Phase.UNRESOLVED, OperationStatus.PENDING.value)
+    assert _codes(bench.run("nebius")) == [Code.ATTEMPT_OUTSTANDING]
+    assert bench.creates == 1
+    bench.clock.sleep(7200)  # it lands under that identity: deleted, confirmed gone, then released
+    assert bench.reconcile(ref).phase == Phase.DELETED and not bench.cloud.live
+
+
 def test_a_succeeded_create_never_seen_stays_outstanding(bench: Bench) -> None:
     ref = bench.approve().ref
     bench.journal.consume(Provider.UPCLOUD, bench.clock.now())
@@ -214,6 +236,22 @@ def test_a_journal_that_contradicts_itself_refuses_every_create(bench: Bench, ch
     for provider in ("upcloud", "nebius"):
         assert _codes(bench.run(provider)) == [Code.JOURNAL_DAMAGED]
     assert bench.creates == created and bench.journal.damaged()
+
+
+@pytest.mark.parametrize("records", [[], {}, "trial"], ids=["empty list", "object", "text"])
+def test_an_initialized_journal_without_its_records_refuses_every_create(bench: Bench, records: Any) -> None:
+    bench.approve()
+    bench.cloud.delete_sticks = True  # the first attempt stays unresolved, its server live
+    bench.run()
+    path = bench.state / "trials" / "journal.json"
+    data = json.loads(path.read_text())
+    data["trials"] = records
+    path.write_text(json.dumps(data))
+    with pytest.raises(JournalError) as lost:
+        bench.approve(provider="nebius", attempt="attempt-0002")
+    assert lost.value.code == Code.JOURNAL_DAMAGED
+    assert _codes(bench.run("nebius")) == [Code.JOURNAL_DAMAGED]
+    assert bench.creates == 1 and bench.cloud.live and json.loads(path.read_text())["trials"] == records  # kept as it was
 
 
 def test_losing_the_whole_journal_folder_refuses_creates(bench: Bench) -> None:

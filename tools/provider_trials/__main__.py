@@ -45,7 +45,8 @@ not there, or has no `run`, fails closed: Nebius has none yet.
   launch authority nor the plan's expiry. `reconcile` at a terminal also takes the operator's
   resolution of an attempt that stays unresolved, or of a lost journal, once the provider's
   records are checked. It is not asked for, and none is recorded, while the cleaner's last answer
-  shows the create still pending or something of the attempt still listed.
+  shows the create still pending, something of the attempt still listed, or a resource of it that
+  was sent a delete and not confirmed gone (`unconfirmed <count>`).
 - `run` exits 0 only for a trial that passed, was deleted, and whose evidence was written.
 
 Every command, the doctor's included, uses one state folder: `.local/state/rhi-provider-trials`
@@ -352,6 +353,7 @@ def _plan(path: Path, host: Host, now: datetime) -> tuple[plans.Plan | None, lis
 
 
 def show(trial: Trial) -> None:
+    unconfirmed = set(trial.deleting) - set(trial.gone)  # sent a delete, not yet confirmed gone
     print(f"trial {trial.ref} {trial.provider or '-'} {trial.phase}")
     for line in (
         f"reason {trial.reason}" if trial.reason else "",
@@ -359,6 +361,7 @@ def show(trial: Trial) -> None:
         f"observed operation {trial.observed or '-'} listed {'-' if trial.listed is None else trial.listed}"
         if trial.phase == Phase.UNRESOLVED
         else "",
+        f"unconfirmed {len(unconfirmed)}" if trial.outstanding and unconfirmed else "",
         f"evidence runs/{trial.evidence}" if trial.evidence else "",
         f"summary {trial.summary}" if trial.summary else "",
     ):
@@ -377,8 +380,8 @@ def _reconcile(ref: str, journal: Journal, importer: Callable[[str], ModuleType]
         show(journal.get(ref))
         return 0
     trial = controller.reconcile(ref, journal=journal, importer=importer, clock=clock)
-    # The operator's word never outweighs the provider's: a create it shows pending, or anything
-    # of the attempt it still lists, keeps the attempt outstanding.
+    # The operator's word never outweighs the provider's: a create it shows pending, anything of
+    # the attempt it still lists, or a resource it has not confirmed gone keeps the attempt outstanding.
     if trial.resolvable and ask(question) == ref:
         trial = journal.resolve(ref, clock.now())
     show(trial)

@@ -331,7 +331,7 @@ provider-side expiry and its own billing alerts are the backstops.
 
    | Phase | Meaning |
    | --- | --- |
-   | `deleted` | Created, then sent a delete, and a later listing shows nothing of the attempt. With `"outcome": "passed"` in its summary, the trial passed |
+   | `deleted` | Created, its operation ended, each resource confirmed gone by the provider's lookup by identity, and a later listing shows nothing of the attempt. With `"outcome": "passed"` in its summary, the trial passed |
    | `cancelled-before-dispatch` | Nothing was submitted. `reason` names the refusal or the cancellation |
    | `rejected` | The provider refused the create without allocating anything |
    | `unresolved` | Something of the attempt may still exist, and it may still be billed: see "Resolve an unresolved attempt" |
@@ -344,8 +344,8 @@ provider-side expiry and its own billing alerts are the backstops.
 
    A pending approval is withdrawn (`withdrawn`) and never runs. A running attempt shows
    `cancel-requested`. The controller stops at its next poll, during readiness or the synthetic
-   check, and never starts the check once cancelled. Then it cleans up. Look again with `status` until the phase is `deleted` or
-   `unresolved`.
+   check, and never starts the check once cancelled. Then it cleans up. Look again with `status`
+   until the phase is `deleted` or `unresolved`.
 7. **Retrieve the private result, in the operator's shell.** `status` prints
    `evidence runs/<file>` and the summary. The evidence, in
    `~/.local/state/rhi-provider-trials/runs/<file>`, holds the scope, the times, the costs and the
@@ -418,9 +418,11 @@ A trial is `unresolved` when nothing proves that what it may have created is gon
 released by a timeout or by an empty list alone. `reason` says why:
 
 - `create-uncertain`: the create's reply was lost, and its record shows no conclusive answer;
-- `cleanup-unresolved`: a resource was still listed when the cleanup deadline came;
-- `cleanup-blocked`: the scope changed, or the cleanup credential no longer works. Cleanup never
-  goes to another scope.
+- `cleanup-unresolved`: when the cleanup deadline came, a resource was still listed, the
+  provider's lookup still found one that was sent a delete, or the create was still pending;
+- `cleanup-blocked`: the scope changed, the cleanup credential no longer works, or a resource
+  identity the attempt knew now names something that is not the attempt's. Cleanup never goes to
+  another scope, and never deletes what is not the attempt's.
 
 1. Run `reconcile "$ref"` in the operator's shell. It reads the original create's record, lists
    the plan's scope for the attempt's identity, deletes what it finds and polls for up to 15
@@ -429,8 +431,9 @@ released by a timeout or by an empty list alone. `reason` says why:
    credential at another scope.
 
    `status` and `reconcile` print `observed operation <status> listed <count>`: the cleaner's last
-   answers. While the create is `pending`, or the count is above zero, the provider itself shows
-   the attempt alive. `reconcile` keeps it outstanding and does not ask for a resolution: run it
+   answers, and `unconfirmed <count>` for resources that were sent a delete that the provider's
+   lookup has not yet confirmed gone. A delete sent is not a deletion. While the create is
+   `pending`, or either count is above zero, the provider itself shows the attempt alive. `reconcile` keeps it outstanding and does not ask for a resolution: run it
    again later, until the operation has ended and its resources are deleted.
 2. If it stays `unresolved`, check the provider's own records, in its console as the owner, for
    the plan's scope: the operation or audit history for a create carrying the attempt's identity,
@@ -438,8 +441,8 @@ released by a timeout or by an empty list alone. `reason` says why:
    billing for the trial's hours. Delete there anything left of the attempt, in that scope only.
 3. When the provider's records show nothing of the attempt left, run `reconcile "$ref"` again at a
    terminal and retype the reference when asked. The phase becomes `resolved-by-operator`, and the
-   next approval may run. It only asks when its own answers show neither a pending create nor a
-   listed resource. A delayed create can still land after the console looked empty, so check that
+   next approval may run. It only asks when its own answers show neither a pending create, nor a
+   listed resource, nor an unconfirmed delete. A delayed create can still land after the console looked empty, so check that
    its operation has ended, not just that the inventory is empty.
 
 **A lost journal.** If `status` or `run` prints `journal-damaged journal`, the journal was

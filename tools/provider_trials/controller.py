@@ -13,13 +13,16 @@ sections 3.1-3.3 and 5; docs/runbooks/provider-trials.md, "Run one trial").
   in an SDK or elsewhere. A `Rejected` is the provider's conclusive refusal. Any other exception
   is a lost reply.
 - `WorkerChannel.ready`, `check` and `result`: readiness; starting the one synthetic check, which
-  returns at once; and its result, `None` while it runs. The controller polls both on its own
-  clock, so a worker that hangs never holds shutdown past a deadline.
-- `Cleaner.operation`, `list_owned` and `delete`: the original create's record, the resources
-  labelled with the attempt's identity, and their deletion. These use the cleanup credential
-  alone, so they work after launch authority expires. A `ScopeChanged` or `AccessExpired` stops
-  cleanup, which never goes to another scope. An operation record that cannot be read is an
-  unknown outcome: the inventory is still listed and what it shows is still deleted.
+  returns at once; and its result, `None` while it runs. The controller polls them on its own
+  clock, and each call is bounded by the stage's deadline: a call that has not returned by then is
+  abandoned to a daemon thread, so a worker that hangs never holds shutdown past a deadline.
+- `Cleaner.operation`, `list_owned`, `lookup` and `delete`: the original create's record, the
+  resources labelled with the attempt's identity, one resource as the provider describes it now
+  (`None` when the provider conclusively has no such resource), and its deletion. They are bound to
+  the plan's scope and use the cleanup credential alone, so they work after launch authority
+  expires. A `ScopeChanged` or `AccessExpired` stops cleanup, which never goes to another scope. An
+  operation record that cannot be read is an unknown outcome: the inventory is still listed and
+  what it shows is still deleted.
 
 The module also declares `writes`, the write operations it performs. It must declare, and the plan
 must approve, at least `plan.REQUIRED_WRITES`, and the plan must approve each it declares.
@@ -29,11 +32,11 @@ re-check at dispatch, persist the submission marker, re-check once more (a suspe
 marker was written may have outlived the plan or the guard), one create, the reply's resource
 checked against the plan's scope and the attempt, readiness, the synthetic check, result
 collection, shutdown and inventory reconciliation, then the private evidence and the summary
-(`results`). Every wait has a deadline. A stage gets at most its own bound (`READINESS_MAX`,
+(`results`). The create is sent only while its own deadline is still ahead. Every wait has a deadline. A stage gets at most its own bound (`READINESS_MAX`,
 `CHECK_MAX`), and none goes past the run's deadline: the earliest of the maximum duration, the
 absolute expiry less the cleanup window, and the moment the next billing increment would take the
-spend past the ceiling with the cleanup allowance reserved. Before the check starts, the
-cancellation and the deadlines are checked again. That ceiling limits admission and starts
+spend past the ceiling with the cleanup allowance reserved. Once readiness is journaled and before
+the check starts, the cancellation and the deadlines are checked again. That ceiling limits admission and starts
 shutdown early, but it is no hard billing cap: a provider outage can still incur charges. A trial
 whose evidence cannot be written has no summary and does not pass.
 
@@ -49,9 +52,12 @@ refusal leaves the attempt cancelled before dispatch, and only the journal and t
 touched.
 
 **Cleanup** (`settle`, also `reconcile`) reads the original create's record and the attempt's
-inventory, deletes what is listed and the resource the create's reply named, records each delete
-before sending it, and polls until a listing taken after the deletes lets the journal conclude
-(`journal.conclude`). Until then, and at its deadline, the attempt stays outstanding: cleanup
+inventory, then looks up by identity what is listed and every resource known from the journal (the
+create's reply, each delete sent). A resource that is not the plan's scope's and the attempt's is
+never deleted: cleanup stops, blocked. What is still there is deleted, each delete recorded before
+it is sent; what the lookup no longer finds is recorded as confirmed gone. It polls until a listing
+taken after the deletes, with every known resource confirmed gone and the create's operation no
+longer pending, lets the journal conclude (`journal.conclude`). Until then, and at its deadline, the attempt stays outstanding: cleanup
 pending or unresolved, with the cleaner's last answers recorded for the operator's resolution.
 
 `FakeClock` and `FakeCloud` at the end stand in for time and a provider in tests and rehearsals.
@@ -61,6 +67,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import threading
 import time
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Protocol
@@ -182,6 +189,7 @@ class WorkerChannel(Protocol):
 class Cleaner(Protocol):
     def operation(self, attempt: str) -> OperationStatus: ...
     def list_owned(self, attempt: str) -> tuple[Resource, ...]: ...
+    def lookup(self, ident: str) -> Resource | None: ...
     def delete(self, resource: Resource) -> None: ...
 
 
@@ -201,7 +209,7 @@ _METHODS = {
     "guard": ("arm", "disarm"),
     "launcher": ("create",),
     "channel": ("ready", "check", "result"),
-    "cleaner": ("operation", "list_owned", "delete"),
+    "cleaner": ("operation", "list_owned", "lookup", "delete"),
 }
 
 
@@ -229,6 +237,29 @@ class Report:
     trial: Trial | None
     summary: Summary | None = None
     diagnostics: tuple[Diagnostic, ...] = ()
+
+
+def bounded(call: Callable[[], object], seconds: float) -> tuple[bool, object]:
+    """Call `call` for at most `seconds` of real time: `(True, answer)`, or `(False, None)` when it
+    has not returned by then, in which case it is left to finish, or not, in a daemon thread.
+    What it raises is raised here."""
+    box: dict[str, object] = {}
+
+    def target() -> None:
+        try:
+            box["answer"] = call()
+        except BaseException as error:  # noqa: BLE001 - handed to the caller, whatever it is
+            box["error"] = error
+
+    worker = threading.Thread(target=target, daemon=True)
+    worker.start()
+    worker.join(max(seconds, 0.0))
+    if worker.is_alive():
+        return False, None
+    error = box.get("error")
+    if isinstance(error, BaseException):
+        raise error
+    return True, box.get("answer")
 
 
 # The trial modules: a fixed table, imported only when needed.
@@ -370,9 +401,12 @@ class _Driver:
         if found:
             return self._refuse(found, armed=True)
         self._advance(Phase.SUBMITTING, dispatched_at=dispatched.isoformat())
-        # Once more after the marker: writing it may have been suspended past the plan or the guard.
+        # Once more after the marker: writing it may have been suspended past the plan, the guard,
+        # or the create's own deadline.
         now = self.clock.now()
         found = static_checks(self.plan, now) + proof_checks(self.plan, proof, now, self._run_deadline(dispatched))
+        if now >= self._create_deadline(dispatched):
+            found.append(Diagnostic(Code.DEADLINE_REACHED, Field.PLAN))
         if found or self._cancelled():
             _disarm(self.hooks, self.plan)
             reason = found[0].code if found else Code.CANCELLED
@@ -387,7 +421,7 @@ class _Driver:
 
     def _create(self, dispatched: datetime) -> Resource | None:
         p = self.plan
-        deadline = min(dispatched + READINESS_MAX, self._run_deadline(dispatched))
+        deadline = self._create_deadline(dispatched)
         request = CreateRequest(p.attempt, GENERATION, p.scope, p.site, p.shape, p.image_digest, p.model_revision, deadline)
         try:
             resource = self.hooks.launcher.create(request)
@@ -411,6 +445,9 @@ class _Driver:
         self._advance(Phase.CREATED, resource=resource.ident)
         return resource
 
+    def _create_deadline(self, dispatched: datetime) -> datetime:
+        return min(dispatched + READINESS_MAX, self._run_deadline(dispatched))
+
     def _run_deadline(self, dispatched: datetime) -> datetime:
         return min(
             dispatched + timedelta(minutes=self.plan.max_duration_minutes),
@@ -424,10 +461,14 @@ class _Driver:
 
     def _wait(self, poll: Callable[[], object], deadline: datetime) -> object | None:
         """Poll until `poll` answers (not None, not False), cancellation, or `deadline`; never sleep
-        past the deadline. An answer that raises is no answer yet."""
+        past the deadline, and never wait on one call past it either. An answer that raises is no
+        answer yet."""
         while True:
+            remaining = (deadline - self.clock.now()).total_seconds()
+            if remaining <= 0 or self._cancelled():
+                return None
             try:
-                answer = poll()
+                _, answer = bounded(poll, remaining)
             except Exception:  # noqa: BLE001 - not there yet, as far as anyone can tell
                 answer = None
             if answer is not None and answer is not False:
@@ -450,12 +491,19 @@ class _Driver:
             return self._stop(Stage.BOOT, started, code, Outcome.FAILED)
         self._record(Stage.BOOT, Outcome.PASSED, started)
         self._advance(Phase.READY)
+        # Writing READY may have waited: cancellation and time again, right before the workload.
         started = self.clock.now()
+        if self._cancelled():
+            return self._stop(Stage.ENGINE, started, Code.CANCELLED, Outcome.CANCELLED)
         check_deadline = min(started + CHECK_MAX, run_deadline)
+        if started >= check_deadline:
+            return self._stop(Stage.ENGINE, started, Code.DEADLINE_REACHED, Outcome.FAILED)
         try:
-            self.hooks.channel.check(resource, check_deadline)
+            began, _ = bounded(lambda: self.hooks.channel.check(resource, check_deadline), (check_deadline - started).total_seconds())
         except Exception:  # noqa: BLE001 - a check that did not start did not pass
             return self._stop(Stage.ENGINE, started, Code.CHECK_FAILED, Outcome.FAILED)
+        if not began:
+            return self._stop(Stage.ENGINE, started, Code.DEADLINE_REACHED, Outcome.FAILED)
         answer = self._wait(lambda: self.hooks.channel.result(resource), check_deadline)
         result = answer if isinstance(answer, CheckResult) else None
         self.check_detail = result.detail if result else ""
@@ -531,6 +579,9 @@ def settle(journal: Journal, ref: str, plan: plans.Plan, hooks: Hooks, clock: Cl
         seen = observed.value if observed else None
         return journal.advance(ref, Phase.UNRESOLVED, clock.now(), reason=code.value, observed=seen, listed=listed_count)
 
+    def owned(resource: Resource) -> bool:
+        return (resource.scope, resource.attempt) == (plan.scope, plan.attempt)
+
     while True:
         try:
             try:
@@ -540,18 +591,29 @@ def settle(journal: Journal, ref: str, plan: plans.Plan, hooks: Hooks, clock: Cl
             except Exception:  # noqa: BLE001, S110 - an unknown outcome: the inventory still decides
                 pass
             listed = hooks.cleaner.list_owned(plan.attempt)
-            if any((r.scope, r.attempt) != (plan.scope, plan.attempt) for r in listed):
+            if not all(owned(r) for r in listed):
                 raise ScopeChanged
             listed_count = len(listed)
-            targets = {r.ident: r for r in listed}
-            if trial.resource is not None and trial.resource not in trial.deleting:  # the reply's, even if not listed
-                targets.setdefault(trial.resource, Resource(trial.resource, plan.scope, plan.attempt))
-            if targets:
-                deleting = tuple(sorted({*trial.deleting, *targets}))
-                trial = journal.advance(ref, None, clock.now(), deleting=deleting)  # before the deletes are sent
-                for resource in targets.values():
-                    hooks.cleaner.delete(resource)
-            else:  # a listing taken after every recorded delete
+            # What is listed, and every resource the journal knows of that is not confirmed gone, as
+            # the provider describes it now: never deleted unless it is this scope's and attempt's.
+            present: dict[str, Resource] = {}
+            absent: set[str] = set()
+            for ident in sorted({r.ident for r in listed} | (trial.known - set(trial.gone))):
+                current = hooks.cleaner.lookup(ident)
+                if current is None:
+                    absent.add(ident)
+                elif current.ident != ident or not owned(current):
+                    raise ScopeChanged
+                else:
+                    present[ident] = current
+            gone = tuple(sorted((set(trial.gone) | absent) - set(present)))
+            seen = observed.value if observed else None
+            deleting = tuple(sorted({*trial.deleting, *present}))
+            # Before the deletes are sent: the intent, and what the lookups confirmed gone.
+            trial = journal.advance(ref, None, clock.now(), deleting=deleting, gone=gone, observed=seen, listed=listed_count)
+            for resource in present.values():
+                hooks.cleaner.delete(resource)
+            if not present and not listed:  # a listing taken after every recorded delete
                 trial = journal.conclude(ref, observed or OperationStatus.UNKNOWN, listed_empty=True, now=clock.now())
                 if not trial.outstanding:
                     _disarm(hooks, plan)
@@ -665,7 +727,10 @@ class FakeCloud:
     armed: set[str] = dataclasses.field(default_factory=set)
     check_started: dict[str, datetime] = dataclasses.field(default_factory=dict)
 
+    bound: str | None = None  # the scope the cleaner was built for: the plan's
+
     def hooks(self, plan: plans.Plan) -> Hooks:
+        self.bound = plan.scope
         return Hooks(self, self, self, self, self, self.writes, self.create_retries)
 
     def _enter(self, name: str) -> None:
@@ -689,7 +754,7 @@ class FakeCloud:
         return resource
 
     def _cleanup_access(self) -> None:
-        if self.scope_changed:
+        if self.scope_changed or (self.bound is not None and self.scope != self.bound):
             raise ScopeChanged
         if self._expired(self.cleanup_expires):
             raise AccessExpired
@@ -762,7 +827,15 @@ class FakeCloud:
             return tuple(dataclasses.replace(r, scope="another-project") for r in owned)
         return owned
 
+    def lookup(self, ident: str) -> Resource | None:
+        """The resource by its identity, whoever owns it, as a provider's get would answer."""
+        self._enter("lookup")
+        self._cleanup_access()
+        self._land()
+        return self.live.get(ident)
+
     def delete(self, resource: Resource) -> None:
+        """By identity alone, as a provider's delete would: the controller checks ownership first."""
         self._enter("delete")
         self._cleanup_access()
         if not self.delete_sticks:

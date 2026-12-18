@@ -19,19 +19,21 @@ frozen plan and its digest, then the attempt's phase. `consume` selects exactly 
 approval for a provider and consumes it for good, and only while no attempt is outstanding, for
 either provider. `Phase` lists the phases. Only three release an attempt and admit the next:
 cancelled before dispatch (nothing was submitted), rejected (the provider refused without
-allocating, and nothing was ever seen of it), and deleted (the create succeeded, each resource
-it is known to have made was sent a delete, and a listing taken after the deletes shows nothing).
-`conclude` decides between them from what the cleaner found, and a timeout or an empty list alone
-never releases one. A cancellation before dispatch is also allowed from the submission marker,
+allocating, and nothing was ever seen of it), and deleted (the create's operation has ended, each
+resource it is known to have made is confirmed gone by the provider's lookup by identity, and a
+listing taken after the deletes shows nothing). A delete sent is only an intent (`deleting`); its
+confirmation is separate (`gone`). `conclude` decides between them from what the cleaner found,
+and a timeout, an empty list or a delete sent never releases one, nor does anything while the
+provider shows the create still pending. A cancellation before dispatch is also allowed from the submission marker,
 by the process that wrote it and has not called the create (`revoke_marker`). An attempt that
 stays unresolved is released only by the operator's resolution after checking the provider's
-records (`resolve`), and never while the cleaner's last answer showed the create still pending or
-something of the attempt still listed.
+records (`resolve`), and never while the cleaner's last answer showed the create still pending,
+something of the attempt still listed, or a resource of it not confirmed gone.
 
 **Damage.** Once a marker exists, a missing `trials/` folder or `journal.json`, an unreadable one,
 or one whose records contradict themselves (a phase that is not where the record's history leads,
 a step no transition allows, a provider or attempt other than the frozen plan's, two outstanding
-attempts) refuses everything (`journal-damaged`): nothing is overwritten and no create is
+attempts, a record collection that is not a list, or no record at all) refuses everything (`journal-damaged`): nothing is overwritten and no create is
 admitted. `recover_after_loss` keeps the damaged file aside and starts again, once the operator
 has reconciled against the provider's records.
 """
@@ -111,7 +113,7 @@ _HISTORY_STEPS = {
     | ({Phase.RESOLVED} if phase == Phase.UNRESOLVED else set())
     for phase in Phase
 }
-_FIELDS = frozenset({"reason", "resource", "guard", "dispatched_at", "evidence", "summary", "deleting", "observed", "listed"})
+_FIELDS = frozenset({"reason", "resource", "guard", "dispatched_at", "evidence", "summary", "deleting", "gone", "observed", "listed"})
 _TEXT_FIELDS = ("reason", "resource", "guard", "dispatched_at", "evidence", "summary", "observed")
 
 
@@ -138,7 +140,8 @@ class Trial:
     evidence: str | None = None  # the private evidence's file name, under runs/
     summary: str | None = None  # the rendered summary
     history: tuple[tuple[str, str], ...] = ()  # (phase, ISO time)
-    deleting: tuple[str, ...] = ()  # the resources a delete was sent for, recorded before it was sent
+    deleting: tuple[str, ...] = ()  # the resources a delete was sent for, recorded before it was sent: an intent
+    gone: tuple[str, ...] = ()  # the resources the provider's lookup by identity confirmed gone
     observed: str | None = None  # the cleaner's last answered lookup of the create (an OperationStatus)
     listed: int | None = None  # how many resources of the attempt its last listing showed
 
@@ -147,30 +150,44 @@ class Trial:
         return self.phase in OUTSTANDING
 
     @property
+    def known(self) -> frozenset[str]:
+        """Every resource the attempt is known to have made: the reply's, and each a delete was sent for."""
+        return frozenset({*self.deleting, *([self.resource] if self.resource is not None else [])})
+
+    @property
     def resolvable(self) -> bool:
         """Whether the operator's word may release it: unresolved, and the cleaner's last answers
-        show neither a create still pending nor anything of the attempt still listed."""
-        return self.phase == Phase.UNRESOLVED and self.observed != OperationStatus.PENDING and not self.listed
+        show neither a create still pending, nor anything of the attempt still listed, nor a known
+        resource not confirmed gone."""
+        return (
+            self.phase == Phase.UNRESOLVED
+            and self.observed != OperationStatus.PENDING
+            and not self.listed
+            and self.known <= set(self.gone)
+        )
 
 
 def _encode(trial: Trial) -> dict[str, Any]:
     data = dataclasses.asdict(trial)
     data["history"] = [list(step) for step in trial.history]
     data["deleting"] = list(trial.deleting)
+    data["gone"] = list(trial.gone)
     return data
 
 
 def _decode(data: dict[str, Any]) -> Trial:
     provider = None if data["provider"] is None else Provider(data["provider"])
     history = tuple((str(phase), str(at)) for phase, at in data["history"])
-    if not isinstance(data.get("deleting", []), list):
+    if not isinstance(data.get("deleting", []), list) or not isinstance(data.get("gone", []), list):
         raise TypeError("a malformed record")
-    deleting = tuple(data.get("deleting", []))
-    values: dict[str, Any] = {**data, "provider": provider, "phase": Phase(data["phase"]), "history": history, "deleting": deleting}
+    deleting, gone = tuple(data.get("deleting", [])), tuple(data.get("gone", []))
+    values: dict[str, Any] = {
+        **data, "provider": provider, "phase": Phase(data["phase"]), "history": history, "deleting": deleting, "gone": gone
+    }
     trial = Trial(**values)
     if type(trial.generation) is not int or type(trial.cancel_requested) is not bool:
         raise TypeError("a malformed record")
-    texts = (trial.ref, trial.attempt, trial.digest, trial.plan, *trial.deleting)
+    texts = (trial.ref, trial.attempt, trial.digest, trial.plan, *trial.deleting, *trial.gone)
     if not all(type(v) is str for v in texts) or not all(getattr(trial, f) is None or type(getattr(trial, f)) is str for f in _TEXT_FIELDS):
         raise TypeError("a malformed record")
     if not (trial.listed is None or type(trial.listed) is int) or not (trial.observed is None or trial.observed in set(OperationStatus)):
@@ -196,9 +213,9 @@ def _consistent(trial: Trial) -> bool:
         return False
     if not isinstance(frozen, dict) or (frozen.get("provider"), frozen.get("attempt")) != (trial.provider.value, trial.attempt):
         return False
-    if trial.phase == Phase.DELETED and (not trial.deleting or (trial.resource is not None and trial.resource not in trial.deleting)):
+    if trial.phase == Phase.DELETED and (not trial.known or not trial.known <= set(trial.gone)):
         return False
-    return not (trial.phase == Phase.REJECTED and (trial.resource is not None or trial.deleting))
+    return not (trial.phase == Phase.REJECTED and (trial.resource is not None or trial.deleting or trial.gone))
 
 
 def _validated(trials: list[Trial]) -> list[Trial]:
@@ -272,7 +289,11 @@ class Journal:
             saved = json.loads(path.read_text(encoding="utf-8"))
             if saved["schema_version"] != SCHEMA_VERSION:
                 raise JournalError(Code.JOURNAL_DAMAGED)
-            trials = [_decode(item) for item in saved["trials"]]
+            records = saved["trials"]
+            # Written with its first record and never shortened: an empty or malformed collection is damage.
+            if not isinstance(records, list) or not records:
+                raise JournalError(Code.JOURNAL_DAMAGED)
+            trials = [_decode(item) for item in records]
         except (OSError, KeyError, TypeError, ValueError, AttributeError) as error:
             raise JournalError(Code.JOURNAL_DAMAGED) from error
         return _validated(trials)
@@ -360,20 +381,20 @@ class Journal:
     def conclude(self, ref: str, operation: OperationStatus, listed_empty: bool, now: datetime) -> Trial:
         """Release the attempt only on conclusive evidence, from a listing (`listed_empty`) the
         caller took after every delete it recorded: rejected, when the provider's record says so and
-        nothing of the attempt was ever seen; deleted, when the create succeeded (its record says so,
-        or its reply named the resource), each resource known to be the attempt's was sent a delete,
-        and nothing is listed. A success never seen in a listing or a reply stays outstanding: an
-        empty list may only be late. Anything else leaves it as it is."""
+        nothing of the attempt was ever seen; deleted, when the create's operation has ended (its
+        record says it succeeded, or a resource of it was seen and sent a delete, and the record does
+        not say pending), every resource known to be the attempt's is confirmed gone (`gone`), and
+        nothing is listed. A success never seen, a delete sent but not confirmed, or a create the
+        provider still shows pending stays outstanding: an empty list may only be late, and a
+        returned identifier may name what is still being made. Anything else leaves it as it is."""
 
         def change(trial: Trial) -> Trial:
-            if trial.phase not in _CONCLUDES_FROM or not listed_empty:
+            if trial.phase not in _CONCLUDES_FROM or not listed_empty or operation == OperationStatus.PENDING:
                 return trial
-            unseen = trial.resource is None and not trial.deleting
-            if operation == OperationStatus.REJECTED and unseen:
+            if operation == OperationStatus.REJECTED and not (trial.known or trial.gone):
                 return self._step(trial, Phase.REJECTED, now)
-            succeeded = operation == OperationStatus.SUCCEEDED or trial.resource is not None
-            all_deleted = trial.deleting and (trial.resource is None or trial.resource in trial.deleting)
-            if succeeded and all_deleted:
+            ended = operation == OperationStatus.SUCCEEDED or (operation == OperationStatus.UNKNOWN and trial.deleting)
+            if ended and trial.known and trial.known <= set(trial.gone):
                 return self._step(trial, Phase.DELETED, now)
             return trial
 
@@ -384,7 +405,7 @@ class Journal:
         wrote it, and checked again after writing it, knows that nothing was sent."""
 
         def change(trial: Trial) -> Trial:
-            if trial.phase != Phase.SUBMITTING or trial.resource is not None or trial.deleting:
+            if trial.phase != Phase.SUBMITTING or trial.resource is not None or trial.deleting or trial.gone:
                 raise JournalError(Code.ATTEMPT_OUTSTANDING)
             return self._step(trial, Phase.CANCELLED_BEFORE_DISPATCH, now, reason=reason)
 
@@ -403,7 +424,8 @@ class Journal:
     def resolve(self, ref: str, now: datetime) -> Trial:
         """The operator's resolution of an unresolved attempt, after checking the provider's
         operation history and inventory (docs/runbooks/provider-trials.md). Refused while the
-        cleaner's last answers show the create pending or something of the attempt listed."""
+        cleaner's last answers show the create pending, something of the attempt listed, or a known
+        resource not confirmed gone."""
 
         def change(trial: Trial) -> Trial:
             if not trial.resolvable:  # not unresolved, or the provider still shows it pending or listed

@@ -6,6 +6,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import stat
+import time
 import types
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -39,7 +40,8 @@ def test_a_trial_runs_every_stage_once_and_ends_with_its_resource_confirmed_gone
     calls = bench.cloud.calls
     order = [calls.index(name) for name in ("probe", "arm", "create", "ready", "check", "delete")]
     assert order == sorted(order)
-    assert calls[-1] == "disarm" and calls[-2] == "list"  # the last list found nothing, then the guard was disarmed
+    # The last list found nothing and the lookup confirmed the server gone; then the guard was disarmed.
+    assert calls[-3:] == ["list", "lookup", "disarm"]
     assert not bench.cloud.live
     trial = bench.journal.get(ref)
     assert trial.phase == Phase.DELETED
@@ -175,22 +177,59 @@ def test_a_trial_that_stops_early_still_ends_deleted(bench: Bench, plan: dict[st
     assert bench.creates == 1 and not bench.cloud.live
 
 
-def test_a_suspension_while_the_marker_is_written_creates_nothing_once_expired(bench: Bench, monkeypatch: pytest.MonkeyPatch) -> None:
-    ref = bench.approve().ref
+def _suspend_after(bench: Bench, monkeypatch: pytest.MonkeyPatch, written: Phase, then: Callable[[str], None]) -> None:
+    """Run `then(ref)` right after the journal records `written`: a host suspended, or a cancel, there."""
     advance = bench.journal.advance
 
     def suspended(ref: str, phase: Phase | None, *args: Any, **kwargs: Any) -> Any:
         trial = advance(ref, phase, *args, **kwargs)
-        if phase == Phase.SUBMITTING:
-            bench.clock.sleep(2 * 86400)  # the host slept past the plan's expiry and the guard's
+        if phase == written:
+            then(ref)
         return trial
 
     monkeypatch.setattr(bench.journal, "advance", suspended)
+
+
+SUSPENSIONS = {
+    # The host slept past the plan's expiry and the guard's.
+    "past the plan's expiry": ({}, 2 * 86400, Code.PLAN_EXPIRED),
+    # Plan and guard still valid, but a one-minute trial has no execution time left.
+    "past the create's deadline": ({"max_duration_minutes": 1}, 75, Code.DEADLINE_REACHED),
+}
+
+
+@pytest.mark.parametrize(("plan", "seconds", "code"), SUSPENSIONS.values(), ids=SUSPENSIONS.keys())
+def test_a_suspension_while_the_marker_is_written_creates_nothing_once_out_of_time(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch, plan: dict[str, Any], seconds: int, code: Code
+) -> None:
+    ref = bench.approve(**plan).ref
+    _suspend_after(bench, monkeypatch, Phase.SUBMITTING, lambda ref: bench.clock.sleep(seconds))
     report = bench.run(journal=bench.journal)
-    assert Code.PLAN_EXPIRED in [d.code for d in report.diagnostics]
+    assert code in [d.code for d in report.diagnostics]
     assert "create" not in bench.cloud.calls and bench.cloud.calls[-1] == "disarm"
     trial = bench.journal.get(ref)
-    assert (trial.phase, trial.reason) == (Phase.CANCELLED_BEFORE_DISPATCH, Code.PLAN_EXPIRED.value)
+    assert (trial.phase, trial.reason) == (Phase.CANCELLED_BEFORE_DISPATCH, code.value)
+
+
+@pytest.mark.parametrize("event", ["cancel", "suspend"])
+def test_the_check_never_starts_once_cancelled_or_out_of_time_after_readiness_is_recorded(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch, event: str
+) -> None:
+    ref = bench.approve(max_duration_minutes=1).ref
+    bench.cloud.ready_after = 0
+
+    def then(ref: str) -> None:
+        if event == "cancel":
+            bench.journal.request_cancel(ref, bench.clock.now())
+        else:
+            bench.clock.sleep(75)
+
+    _suspend_after(bench, monkeypatch, Phase.READY, then)
+    bench.run(journal=bench.journal)
+    assert "check" not in bench.cloud.calls
+    trial = bench.journal.get(ref)
+    code = Code.CANCELLED if event == "cancel" else Code.DEADLINE_REACHED
+    assert (trial.phase, trial.reason) == (Phase.DELETED, code.value) and not bench.cloud.live
 
 
 def test_a_plan_must_approve_the_writes_every_trial_makes(bench: Bench) -> None:
@@ -225,6 +264,22 @@ def test_a_hanging_check_never_holds_shutdown_past_the_deadline(bench: Bench) ->
         bench.cloud.on[name] = lambda name=name: seen.setdefault(name, bench.clock.now())
     bench.run()
     assert seen["delete"] - seen["create"] <= timedelta(minutes=1)
+    assert not bench.cloud.live
+
+
+def test_a_stalled_worker_call_never_holds_shutdown_past_the_check_deadline(bench: Bench, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Real time: the worker's result call itself blocks, and the controller must not wait on it.
+    bench.clock = bench.cloud.clock = controller.SystemClock()
+    bench.approve(expires_at=datetime.now(UTC) + timedelta(days=1))
+    monkeypatch.setattr(controller, "CHECK_MAX", timedelta(seconds=0.25))
+    monkeypatch.setattr(controller, "POLL_SECONDS", 0.05)
+    bench.cloud.ready_after = bench.cloud.arm_seconds = 0
+    seen: dict[str, float] = {}
+    bench.cloud.on["check"] = lambda: seen.setdefault("check", time.monotonic())
+    bench.cloud.on["result"] = lambda: time.sleep(2)
+    bench.cloud.on["delete"] = lambda: seen.setdefault("delete", time.monotonic())
+    bench.run()
+    assert seen["delete"] - seen["check"] < 1.5
     assert not bench.cloud.live
 
 
@@ -281,6 +336,55 @@ def test_blocked_cleanup_stays_unresolved_and_deletes_nowhere_else(bench: Bench,
     assert "delete" not in bench.cloud.calls and bench.cloud.live
     assert report.summary is not None and report.summary.outcome == Outcome.CLEANUP_PENDING
     assert bench.reconcile(ref).phase == Phase.UNRESOLVED  # still blocked: still unresolved
+
+
+@pytest.mark.parametrize("delete", ["times out", "returns"])
+def test_a_delete_the_provider_has_not_confirmed_never_reads_as_clean(bench: Bench, delete: str) -> None:
+    ref = bench.approve().ref
+    bench.cloud.delete_sticks = True
+    if delete == "times out":
+        bench.cloud.on["delete"] = lambda: (_ for _ in ()).throw(TimeoutError())
+    listing, stale = bench.cloud.list_owned, [()]
+
+    def lagging(attempt: str) -> Any:  # one empty listing right after the first delete
+        return stale.pop() if bench.cloud.calls.count("delete") == 1 and stale else listing(attempt)
+
+    bench.cloud.list_owned = lagging
+    report = bench.run()
+    trial = bench.journal.get(ref)
+    assert bench.cloud.live and trial.outstanding and trial.phase == Phase.UNRESOLVED
+    assert trial.deleting and not trial.gone  # the intent, never taken for the confirmation
+    assert report.summary is not None and report.summary.outcome == Outcome.CLEANUP_PENDING
+    assert bench.cloud.armed  # the provider-side guard stays until the deletion is confirmed
+    with pytest.raises(controller.JournalError):
+        bench.journal.resolve(ref, bench.clock.now())  # nor may the operator's word release it
+
+
+def _reused_identity(bench: Bench, scope: str | None) -> list[controller.Resource]:
+    """During the check, the server's identity comes to name another attempt's resource, in the
+    plan's scope or, with `scope`, in the project the provider now reports."""
+    foreign: list[controller.Resource] = []
+
+    def switch() -> None:
+        ident = next(iter(bench.cloud.live))
+        if scope is not None:
+            bench.cloud.scope = scope
+        foreign.append(controller.Resource(ident, bench.cloud.scope, "other-attempt"))
+        bench.cloud.live = {ident: foreign[0]}
+        bench.cloud.operations.clear()
+
+    bench.cloud.on["check"] = switch
+    return foreign
+
+
+@pytest.mark.parametrize("scope", [None, "other-project"], ids=["same scope", "changed project"])
+def test_cleanup_never_deletes_a_resource_that_is_no_longer_the_attempts(bench: Bench, scope: str | None) -> None:
+    ref = bench.approve().ref
+    foreign = _reused_identity(bench, scope)
+    bench.run()
+    assert foreign and list(bench.cloud.live.values()) == foreign and "delete" not in bench.cloud.calls
+    trial = bench.journal.get(ref)
+    assert (trial.phase, trial.reason) == (Phase.UNRESOLVED, Code.CLEANUP_BLOCKED.value)
 
 
 def test_a_resource_that_does_not_go_stays_unresolved_after_the_cleanup_deadline(bench: Bench) -> None:
