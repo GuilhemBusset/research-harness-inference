@@ -1,4 +1,4 @@
-# Provider trials: the operator host, its profiles and the offline doctor
+# Provider trials: the operator host, the offline doctor and one trial
 
 A provider trial qualifies an external GPU site, UpCloud or Nebius, before any student uses it
 ([design](../design/external-coursework-gpus.md), sections 5 to 7). The trials are run by the
@@ -6,11 +6,16 @@ operator from the owner's existing Ubuntu host under WSL2, outside CI/CD. Nothin
 starts one.
 
 This guide sets that host up once, and recovers it after a terminal loss, a Windows sleep, a
-`wsl --shutdown` or a reboot. Its one command is the **offline doctor**,
+`wsl --shutdown` or a reboot. Its first command is the **offline doctor**,
 `uv run --locked python -m tools.provider_trials doctor`. It checks the host and one profile, and
 it reads no secret and opens no connection. The probes, `probe upcloud` and `probe nebius`, are
 dispatched to their modules. Until later changes add those modules, the probes fail closed with
 `error probe-unavailable probe`.
+
+It then runs **one trial** from an owner-approved plan, under a supervisor that outlives the
+terminal (Act, "Run one trial"), and rehearses a disconnect and a restart offline first. A trial
+is dispatched to its provider's module, `trial_upcloud` or `trial_nebius`. Until later changes add
+them, `run` fails closed with `error trial-unavailable trial` and consumes nothing.
 
 **The boundary.** The trials run as one dedicated Linux user, the *operator* (here `rhi-trials`).
 That user owns:
@@ -233,6 +238,204 @@ profile, the state folder or a provider's message into an issue, a pull request,
    | `bound-invalid <field>`, `invalid-value <field>`, `missing-field <field>`, `unknown-field profile` | Fix the profile against `tools/provider_trials/example.toml` |
    | `url-value-refused <field>`, `credential-inline-refused credential_file` | A profile names no URL and holds no credential: put the credential in its own file and its path in the profile |
 
+### Run one trial
+
+A trial runs exactly one attempt that the owner approved: one scope, one site, one single-GPU
+shape, the approved image and model, a price and billing increment, a maximum duration, an
+absolute expiry and a spend ceiling that includes a cleanup allowance. The controller
+(`tools/provider_trials/controller.py`) then runs without anyone: preflight, arming the
+provider-side expiry, one create, readiness, the synthetic check, result collection, shutdown and
+inventory reconciliation. Its journal, in `~/.local/state/rhi-provider-trials/trials/`, allows one
+outstanding attempt at a time across both providers. Each approval is used once.
+
+**The ceiling is no billing cap.** Preflight refuses a plan whose worst case, which rounds the
+maximum duration up to whole billing increments and adds every other charge's bound and the
+cleanup allowance, exceeds the ceiling. While the trial runs, it shuts down early before the next
+increment would pass the ceiling. Nothing here can stop a provider's billing: an outage at the
+provider, or a delete that the provider does not carry out, can still incur charges. The
+provider-side expiry and its own billing alerts are the backstops.
+
+1. **Write the plan, in the operator's shell.** Copy the example to a private file, then fill it
+   in with an editor:
+
+   ```sh
+   umask 077
+   install -m 0600 tools/provider_trials/example-plan.toml ~/.config/rhi-provider-trials/plan.toml
+   ```
+
+   Each `attempt` is new: an attempt identity is approved once, ever. The two credential files are
+   0600 files in the same private folder. The cleanup credential may only list and delete, and
+   needs no launch authority. Give every charge in `[trial.charges]` an explicit bound. A charge
+   without one is an uncertain cost, and the plan is refused.
+2. **Review the exact plan, in the operator's shell:**
+
+   ```sh
+   uv run --locked --offline python -m tools.provider_trials plan --plan ~/.config/rhi-provider-trials/plan.toml
+   ```
+
+   It prints `digest sha256:...`, then `estimate_usd <worst case> ceiling_usd <ceiling>`, then
+   `plan: passed`. Read the plan file itself, and compare the estimate with what the owner agreed
+   to. A finding such as `plan-expired plan`, `estimate-exceeds-bounds plan` or
+   `cost-uncertain plan` means that the file must be fixed, never approved as it is.
+3. **Authorize it, in the operator's shell, at a terminal:**
+
+   ```sh
+   uv run --locked --offline python -m tools.provider_trials approve --plan ~/.config/rhi-provider-trials/plan.toml
+   ```
+
+   Retype the digest that `plan` printed. Approval records a frozen copy of the plan and prints
+   `trial <ref> <provider> pending`. Keep `<ref>`, a 16-hex private reference, in the operator's
+   own notes, never in an issue, a pull request or a chat. Edits to the file after this change
+   nothing: a run uses the frozen copy, and refuses it as `plan-changed` if its digest no longer
+   matches. For another plan, `cancel <ref>` withdraws this approval, and a new attempt is
+   approved. Without a terminal, or with another digest, the approval fails with
+   `operator-confirmation-missing plan`.
+4. **Keep WSL running, from the owner's Windows account.** WSL stops the distribution, and every
+   process in it, a while after its last terminal closes. A hidden WSL process keeps it running
+   for the trial. In PowerShell:
+
+   ```powershell
+   $keepalive = Start-Process wsl.exe -ArgumentList '--distribution', '<distribution>', '--exec', 'sleep', 'infinity' -WindowStyle Hidden -PassThru
+   ```
+
+   Also set Windows to never sleep while on power, for the length of the trial. When the trial
+   ends, run `Stop-Process -Id $keepalive.Id` and restore the sleep setting.
+5. **Start the supervisor, from the owner's Linux shell.** The trial runs as the operator in a
+   transient systemd unit. Closing the terminal does not stop it, and it is never restarted by
+   itself:
+
+   ```sh
+   operator_home=$(getent passwd rhi-trials | cut -d: -f6)
+   sudo systemd-run --unit=rhi-trial --uid=rhi-trials --gid=rhi-trials --collect --property=UMask=0077 \
+     --working-directory="$operator_home/research-harness-inference" \
+     "$operator_home/.local/bin/uv" run --locked --offline python -m tools.provider_trials run upcloud
+   ```
+
+   Use `nebius` for the other provider. `run` takes the provider and nothing else. It consumes the
+   one pending approval for that provider, and refuses with `approval-missing journal` or
+   `approval-ambiguous journal` when there is not exactly one, or with
+   `attempt-outstanding journal` while another attempt, for either provider, is not settled. uv's
+   `--offline` only stops uv from downloading packages: the trial module reaches its provider's
+   API. Follow it with `sudo systemctl status rhi-trial` and `sudo journalctl -u rhi-trial`. The
+   unit prints only codes, phases and the reference. In the operator's shell, `status` shows the
+   journal:
+
+   ```sh
+   uv run --locked --offline python -m tools.provider_trials status "$ref"
+   ```
+
+   The phases, in order, are `consumed`, `submitting`, `created`, `ready` and `cleanup-pending`.
+   A run ends in one of these phases:
+
+   | Phase | Meaning |
+   | --- | --- |
+   | `deleted` | Created, then deleted, and the provider lists nothing of the attempt. With `"outcome": "passed"` in its summary, the trial passed |
+   | `cancelled-before-dispatch` | Nothing was submitted. `reason` names the refusal or the cancellation |
+   | `rejected` | The provider refused the create without allocating anything |
+   | `unresolved` | Something of the attempt may still exist, and it may still be billed: see "Resolve an unresolved attempt" |
+
+6. **Cancel, in the operator's shell:**
+
+   ```sh
+   uv run --locked --offline python -m tools.provider_trials cancel "$ref"
+   ```
+
+   A pending approval is withdrawn (`withdrawn`) and never runs. A running attempt shows
+   `cancel-requested`. The controller stops at its next poll, during readiness or after the
+   synthetic check, and then cleans up. Look again with `status` until the phase is `deleted` or
+   `unresolved`.
+7. **Retrieve the private result, in the operator's shell.** `status` prints
+   `evidence runs/<file>` and the summary. The evidence, in
+   `~/.local/state/rhi-provider-trials/runs/<file>`, holds the scope, the times, the costs and the
+   check's transcript. Read it there, with `less`, and never copy it out of the operator's
+   account. Only the summary's allow-listed fields (the provider, each stage's outcome, relative
+   times and counts) may be shared, and only by the owner.
+
+### Rehearse a disconnect and a restart (offline)
+
+Rehearse before the first trial on this host, and after the host's setup changes. The rehearsal
+uses the same controller, journal and commands, against a fake provider whose inventory is kept on
+disk (`tools/provider_trials/rehearsal.py`). It opens no connection and bills nothing. Its journal,
+evidence and inventory are kept in `~/.local/state/rhi-provider-trials/rehearsal/`, apart from the
+real journal. Its fake server takes ten minutes to become ready, which leaves time to disconnect.
+
+1. **Run the controller's tests, in the operator's shell.** These include the restart,
+   cancellation and lost-reply cases, all on fake time:
+
+   ```sh
+   uv run --locked --offline pytest -p no:cacheprovider tools/provider_trials
+   ```
+
+2. **Approve a rehearsal attempt, in the operator's shell.** This prints
+   `trial <ref> upcloud pending`. Set `ref` to that reference:
+
+   ```sh
+   uv run --locked --offline python -m tools.provider_trials.rehearsal approve
+   ```
+
+3. **Start it under the supervisor, from the owner's Linux shell,** with the keep-alive of step 4
+   above running:
+
+   ```sh
+   operator_home=$(getent passwd rhi-trials | cut -d: -f6)
+   sudo systemd-run --unit=rhi-trial-rehearsal --uid=rhi-trials --gid=rhi-trials --collect --property=UMask=0077 \
+     --working-directory="$operator_home/research-harness-inference" \
+     "$operator_home/.local/bin/uv" run --locked --offline python -m tools.provider_trials.rehearsal run
+   ```
+
+4. **Close every WSL terminal, then open a new one.** `sudo systemctl status rhi-trial-rehearsal`
+   still shows the unit active, and in the operator's shell this prints
+   `trial <ref> upcloud created`:
+
+   ```sh
+   uv run --locked --offline python -m tools.provider_trials.rehearsal status "$ref"
+   ```
+
+5. **Stop WSL within the ten minutes,** in PowerShell with `wsl --shutdown`, then open the
+   distribution and the operator's shell again. The unit is gone and nothing restarted it.
+   `rehearsal status "$ref"` still prints `trial <ref> upcloud created`: the journal kept the
+   attempt, and the fake's inventory kept its server.
+6. **Pick it up, in the operator's shell.** `rehearsal reconcile "$ref"` lists the fake server by
+   the attempt's identity, deletes it and prints `trial <ref> upcloud deleted`. A second
+   `rehearsal reconcile` changes nothing.
+7. **Rehearse a cancellation.** Repeat steps 2 and 3, then run `rehearsal cancel "$ref"` while the
+   phase is `created`. Within a minute, `rehearsal status "$ref"` prints `deleted` and
+   `reason cancelled`.
+
+A real trial interrupted in the same way is picked up the same way, with the real commands:
+`status "$ref"`, then `reconcile "$ref"`. Neither needs launch authority or an unexpired plan:
+both use the cleanup credential alone. While the attempt is outstanding, every new `run`, for
+either provider, is refused.
+
+### Resolve an unresolved attempt
+
+A trial is `unresolved` when nothing proves that what it may have created is gone. It is never
+released by a timeout or by an empty list alone. `reason` says why:
+
+- `create-uncertain`: the create's reply was lost, and its record shows no conclusive answer;
+- `cleanup-unresolved`: a resource was still listed when the cleanup deadline came;
+- `cleanup-blocked`: the scope changed, or the cleanup credential no longer works. Cleanup never
+  goes to another scope.
+
+1. Run `reconcile "$ref"` in the operator's shell. It reads the original create's record, lists
+   the plan's scope for the attempt's identity, deletes what it finds and polls for up to 15
+   minutes. A late success is deleted, never created again. For `cleanup-blocked`, first restore a
+   working cleanup credential at the same path, for the same scope. Never point the plan or the
+   credential at another scope.
+2. If it stays `unresolved`, check the provider's own records, in its console as the owner, for
+   the plan's scope: the operation or audit history for a create carrying the attempt's identity,
+   the inventory (servers, volumes, addresses, images) for anything labelled with it, and the
+   billing for the trial's hours. Delete there anything left of the attempt, in that scope only.
+3. When the provider's records show nothing of the attempt left, run `reconcile "$ref"` again at a
+   terminal and retype the reference when asked. The phase becomes `resolved-by-operator`, and the
+   next approval may run.
+
+**A lost journal.** If `status` or `run` prints `journal-damaged journal`, the journal was
+initialized and is now missing or unreadable. Every create is refused until it is reconciled. Never
+delete or edit anything under `trials/`. Check the provider's records, as in step 2, for every
+attempt in the operator's notes, then run `reconcile "$ref"` at a terminal with the last reference
+and retype it. The damaged file is kept beside the new journal as `journal.json.damaged-<suffix>`.
+
 ### Recover
 
 Recovery never deletes live state. The state folder, `~/.local/state/rhi-provider-trials`, and
@@ -243,14 +446,17 @@ the doctor again (step 6).
 - **Terminal loss.** A closed window or a lost SSH session stops the doctor, which keeps nothing
   and changes nothing. Open the operator's shell again and rerun it. When probes exist, a probe
   cut short has its own deadline and its provider-side cleanup, and both run without this host.
+  A trial under its supervisor keeps running: look at it with `status "$ref"`.
 - **Windows sleep.** The WSL virtual machine is frozen with Windows and resumes with it. When it
   resumes, check the clock (below) before anything else. If no WSL terminal stays open, WSL also
   stops the virtual machine after its idle timeout, and every process of the distribution stops
-  with it. Keep the operator's terminal open, and keep Windows from sleeping, for the length of a
-  trial.
+  with it. Keep the keep-alive of Act, "Run one trial", step 4, running, and keep Windows from
+  sleeping, for the length of a trial.
 - **`wsl --shutdown` and reboot.** Every Linux process stops, and the distribution's file system
   keeps the checkout, the profiles and the state. Nothing restarts by itself: no unit or timer is
-  installed. Open the distribution, then the operator's shell, and run the doctor.
+  installed. Open the distribution, then the operator's shell, and run the doctor. If a trial was
+  running, its supervisor is gone and the attempt is still in the journal: run `status "$ref"`,
+  then `reconcile "$ref"`, as the rehearsal does (Act, "Rehearse a disconnect and a restart").
 - **Clock.** If `timedatectl show --property=NTPSynchronized --value` prints `no`, restart the
   time service from the owner's shell, wait a minute and look again:
 

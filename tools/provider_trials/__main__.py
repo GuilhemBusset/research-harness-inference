@@ -24,13 +24,40 @@ provider, an extra argument, a URL, or what looks like a credential (an option n
 **probe** runs the same checks with the profile's stricter rules (no placeholder), then hands the
 profile to its provider's module, `probe_upcloud` or `probe_nebius`, imported only then. A module
 that is not there, or has no `run`, fails closed: this change provides neither.
+
+**A trial** (`controller.py`, `journal.py`) has six more commands:
+
+    uv run --locked python -m tools.provider_trials plan --plan <plan>
+    uv run --locked python -m tools.provider_trials approve --plan <plan>
+    uv run --locked python -m tools.provider_trials run {upcloud,nebius}
+    uv run --locked python -m tools.provider_trials {status,cancel,reconcile} <ref>
+
+- `plan` checks a private plan file (`plan.py`) and prints its digest and worst-case estimate.
+- `approve` is the operator's alone: the plan passes the doctor's private-file checks, the state
+  folder is the operator's, and at a terminal the operator retypes the digest. It records one
+  pending approval with a frozen copy of the plan, and prints its private reference.
+- `run` takes a provider and nothing else: no path, endpoint, image or command. Its trial module,
+  `trial_upcloud` or `trial_nebius`, is imported first and only then. A module that is not there,
+  or lacks a hook, the guard included, fails closed before any approval is consumed. Then the one
+  pending approval for that provider is consumed and the trial runs (`controller.run`).
+- `status`, `cancel` and `reconcile` act on an attempt by its reference, and check neither the
+  launch authority nor the plan's expiry. `reconcile` at a terminal also takes the operator's
+  resolution of an attempt that stays unresolved, or of a lost journal, once the provider's
+  records are checked.
+
+Every command, the doctor's included, uses one state folder: `.local/state/rhi-provider-trials`
+under the operator's home as the account database gives it (`operator_state`). No variable of the
+caller's environment, `HOME` or `XDG_STATE_HOME` among them, can move it, so every invocation of
+the operator locks and reads the same journal, whichever provider it names.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import importlib
+import json
 import os
+import pwd
 import re
 import shutil
 import stat
@@ -39,11 +66,14 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import config
+from . import config, controller
+from . import plan as plans
+from .journal import Journal, JournalError, Phase, Trial
 from .results import Code, Diagnostic, Field, Outcome, Provider, Severity, in_work_tree, render
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
+    from datetime import datetime
     from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -53,7 +83,15 @@ STATE_FOLDER = "rhi-provider-trials"
 MIN_FREE_BYTES = 512 * 2**20
 # File systems another machine or Windows can write to: nothing private lives on one.
 SHARED_FILESYSTEMS = frozenset({"9p", "drvfs", "v9fs", "virtiofs", "cifs", "smb3", "nfs", "nfs4", "fuse.sshfs"})
-USAGE = "usage: python -m tools.provider_trials {doctor | probe {upcloud,nebius}} --profile PATH"
+USAGE = (
+    "usage: python -m tools.provider_trials {doctor | probe {upcloud,nebius}} --profile PATH\n"
+    "       python -m tools.provider_trials {plan | approve} --plan PATH\n"
+    "       python -m tools.provider_trials run {upcloud,nebius}\n"
+    "       python -m tools.provider_trials {status | cancel | reconcile} REF"
+)
+REF = re.compile(r"[0-9a-f]{16}")
+OPTIONS = {"doctor": "--profile", "probe": "--profile", "plan": "--plan", "approve": "--plan"}
+BY_REFERENCE = frozenset({"status", "cancel", "reconcile"})
 CREDENTIAL_WORD = re.compile(r"token|secret|passw|credential|api.?key|private.?key|bearer|auth", re.IGNORECASE)
 URL_WORD = re.compile(r"://|^(?:https?|ftp|ssh|file|s3):|^www\.", re.IGNORECASE)
 
@@ -73,18 +111,22 @@ class Host:
 
     @classmethod
     def current(cls) -> Host:
-        state_home = os.environ.get("XDG_STATE_HOME", "")
-        base = Path(state_home) if state_home.startswith("/") else Path.home() / ".local" / "state"
         return cls(
             uid=os.getuid(),
             checkout=ROOT,
-            state=base / STATE_FOLDER,
+            state=operator_state(),
             path=os.environ.get("PATH", ""),
             shared_roots=_shared_roots(),
             systemd=lambda: Path("/run/systemd/system").is_dir(),  # as sd_booted(3) tells
             run=_run,
             free_bytes=lambda path: shutil.disk_usage(path).free,
         )
+
+
+def operator_state() -> Path:
+    """The state folder of the running user, from the account database: no variable of the
+    caller's environment moves it."""
+    return Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local" / "state" / STATE_FOLDER
 
 
 def _shared_roots() -> tuple[Path, ...]:
@@ -220,29 +262,50 @@ def doctor(path: Path, operation: config.Operation, host: Host) -> tuple[config.
 # The command line.
 
 
-def parse_argv(argv: Sequence[str]) -> tuple[str, Provider | None, Path] | Diagnostic:
-    """The command, its provider and the profile's path, or why the words are refused. The value
-    of `--profile=PATH` is checked as a word of its own, like that of `--profile PATH`."""
-    inline = "--profile="
-    argv = [part for word in argv for part in (["--profile", word.removeprefix(inline)] if word.startswith(inline) else [word])]
+@dataclasses.dataclass(frozen=True)
+class Command:
+    name: str
+    provider: Provider | None = None
+    path: Path | None = None
+    ref: str | None = None
+
+
+def parse_argv(argv: Sequence[str]) -> Command | Diagnostic:
+    """The command and its one argument, or why the words are refused. The value of
+    `--profile=PATH` or `--plan=PATH` is checked as a word of its own, like that of `--plan PATH`."""
+    split = []
     for word in argv:
+        option = next((o for o in ("--profile", "--plan") if word.startswith(o + "=")), None)
+        split += [option, word.removeprefix(option + "=")] if option else [word]
+    for word in split:
         if URL_WORD.search(word):
             return Diagnostic(Code.URL_ARGUMENT)
         if (word.startswith("-") and CREDENTIAL_WORD.search(word)) or "=" in word:
             return Diagnostic(Code.CREDENTIAL_ARGUMENT)
-    words, profile, rest = [], None, list(argv)
+    words, options, rest = [], {}, list(split)
     while rest:
         word = rest.pop(0)
-        if word == "--profile" and rest and profile is None:
-            profile = rest.pop(0)
+        if word in ("--profile", "--plan") and rest and word not in options:
+            options[word] = rest.pop(0)
         else:
             words.append(word)
-    if not profile or profile.startswith("-"):
+    name, providers = (words or [""])[0], {p.value for p in Provider}
+    option = OPTIONS.get(name)
+    if option is not None:
+        value = options.pop(option, None)
+        if options or not value or value.startswith("-"):
+            return Diagnostic(Code.USAGE)
+        if words in (["doctor"], ["plan"], ["approve"]):
+            return Command(name, path=Path(value))
+        if len(words) == 2 and name == "probe" and words[1] in providers:
+            return Command(name, Provider(words[1]), Path(value))
         return Diagnostic(Code.USAGE)
-    if words == ["doctor"]:
-        return "doctor", None, Path(profile)
-    if len(words) == 2 and words[0] == "probe" and words[1] in {p.value for p in PROBES}:
-        return "probe", Provider(words[1]), Path(profile)
+    if options or len(words) != 2:
+        return Diagnostic(Code.USAGE)
+    if name == "run" and words[1] in providers:
+        return Command(name, Provider(words[1]))
+    if name in BY_REFERENCE and REF.fullmatch(words[1]):
+        return Command(name, ref=words[1])
     return Diagnostic(Code.USAGE)
 
 
@@ -262,10 +325,124 @@ def _probe(provider: Provider, profile: config.Profile, host: Host, importer: Ca
     return 0 if summary.outcome == Outcome.PASSED else 1
 
 
+def ask_operator(prompt: str) -> str | None:
+    """The operator's answer at a terminal; None where there is no terminal to ask at."""
+    if not sys.stdin.isatty():
+        return None
+    try:
+        return input(prompt).strip()
+    except EOFError:
+        return None
+
+
+def _plan(path: Path, host: Host, now: datetime) -> tuple[plans.Plan | None, list[Diagnostic]]:
+    """A private plan file, checked like a profile, then its own rules and its time and bounds."""
+    try:
+        found = _location(path, Field.PLAN, host) + _private(path, Field.PLAN, host, folder=False)
+    except (OSError, ValueError):
+        return None, [Diagnostic(Code.PATH_UNUSABLE, Field.PLAN)]
+    if found:
+        return None, sorted(set(found))
+    plan, found = plans.load(path)
+    found += controller.static_checks(plan, now) if plan else []
+    return (None if found else plan), sorted(set(found))
+
+
+def show(trial: Trial) -> None:
+    print(f"trial {trial.ref} {trial.provider or '-'} {trial.phase}")
+    for line in (
+        f"reason {trial.reason}" if trial.reason else "",
+        "cancel-requested" if trial.cancel_requested and trial.outstanding else "",
+        f"evidence runs/{trial.evidence}" if trial.evidence else "",
+        f"summary {trial.summary}" if trial.summary else "",
+    ):
+        if line:
+            print(line)
+
+
+def _reconcile(ref: str, journal: Journal, importer: Callable[[str], ModuleType], clock: controller.Clock, ask: Callable[[str], str | None]) -> int:
+    question = "After checking the provider's operation history and inventory, retype the reference to record its resolution: "
+    if journal.damaged():
+        print(Diagnostic(Code.JOURNAL_DAMAGED, Field.JOURNAL).render())
+        if ask(question) != ref:
+            print("reconcile: unresolved")
+            return 1
+        journal.recover_after_loss(ref, clock.now())
+        show(journal.get(ref))
+        return 0
+    trial = controller.reconcile(ref, journal=journal, importer=importer, clock=clock)
+    if trial.phase == Phase.UNRESOLVED and ask(question) == ref:
+        trial = journal.resolve(ref, clock.now())
+    show(trial)
+    return 1 if trial.outstanding else 0
+
+
+def trial_command(
+    command: Command,
+    host: Host,
+    importer: Callable[[str], ModuleType],
+    clock: controller.Clock,
+    ask: Callable[[str], str | None],
+) -> int:
+    """A trial command in `host.state`'s journal; a refusal is printed as its code."""
+    try:
+        return _trial_command(command, host, importer, clock, ask)
+    except (JournalError, controller.Refused) as refusal:
+        diagnostic = refusal.diagnostic if isinstance(refusal, controller.Refused) else Diagnostic(refusal.code, Field.JOURNAL)
+        print(diagnostic.render())
+        print(f"{command.name}: failed")
+        return 1
+
+
+def _trial_command(
+    command: Command,
+    host: Host,
+    importer: Callable[[str], ModuleType],
+    clock: controller.Clock,
+    ask: Callable[[str], str | None],
+) -> int:
+    journal = Journal(host.state, host.uid)
+    if command.path is not None:
+        plan, found = _plan(command.path, host, clock.now())
+        for diagnostic in found:
+            print(diagnostic.render())
+        if plan is None:
+            print(f"{command.name}: failed")
+            return 1
+        print(f"digest {plan.digest}")
+        print(f"estimate_usd {plans.estimate(plan)} ceiling_usd {plan.spend_ceiling_usd}")
+        if command.name == "plan":
+            print("plan: passed")
+            return 0
+        if ask("Retype the plan's digest to approve this exact plan: ") != plan.digest:
+            print(Diagnostic(Code.NOT_OPERATOR, Field.PLAN).render())
+            print("approve: failed")
+            return 1
+        trial = journal.approve(plan.provider, plan.attempt, json.dumps(plan.canonical(), sort_keys=True), plan.digest, clock.now())
+        show(trial)
+        return 0
+    if command.provider is not None:
+        report = controller.run(command.provider, journal=journal, state=host.state, importer=importer, clock=clock)
+        for diagnostic in report.diagnostics:
+            print(diagnostic.render())
+        if report.trial is not None:
+            show(report.trial)
+        passed = report.summary is not None and report.summary.outcome == Outcome.PASSED
+        return 0 if passed and report.trial is not None and report.trial.phase == Phase.DELETED else 1
+    assert command.ref is not None
+    if command.name == "reconcile":
+        return _reconcile(command.ref, journal, importer, clock, ask)
+    trial = journal.request_cancel(command.ref, clock.now()) if command.name == "cancel" else journal.get(command.ref)
+    show(trial)
+    return 0
+
+
 def main(
     argv: Sequence[str] | None = None,
     host: Host | None = None,
     importer: Callable[[str], ModuleType] = importlib.import_module,
+    clock: controller.Clock | None = None,
+    ask: Callable[[str], str | None] = ask_operator,
 ) -> int:
     words = sys.argv[1:] if argv is None else argv
     if list(words) in (["-h"], ["--help"]):
@@ -276,8 +453,11 @@ def main(
         print(parsed.render())
         print(USAGE)
         return 2
-    command, provider, path = parsed
     host = host or Host.current()
+    if parsed.name not in ("doctor", "probe"):
+        return trial_command(parsed, host, importer, clock or controller.SystemClock(), ask)
+    command, provider, path = parsed.name, parsed.provider, parsed.path
+    assert path is not None
     try:
         profile, found = doctor(path, "probe" if provider else "doctor", host)
     except (OSError, ValueError):  # whatever the file system says may quote the path: it is not shown

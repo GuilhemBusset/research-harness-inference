@@ -59,6 +59,7 @@ class Outcome(StrEnum):
     NO_CAPACITY = "no_capacity"
     UNKNOWN = "unknown"
     CLEANUP_PENDING = "cleanup_pending"
+    CANCELLED = "cancelled"
 
 
 class Severity(StrEnum):
@@ -95,6 +96,33 @@ class Code(StrEnum):
     MISSING_PREREQUISITE = "missing-prerequisite"
     CHECKOUT_MODIFIED = "checkout-modified"
     PROBE_UNAVAILABLE = "probe-unavailable"
+    # A trial (controller.py, journal.py).
+    TRIAL_UNAVAILABLE = "trial-unavailable"
+    PLAN_INVALID = "plan-invalid"
+    NOT_OPERATOR = "operator-confirmation-missing"
+    APPROVAL_MISSING = "approval-missing"
+    APPROVAL_AMBIGUOUS = "approval-ambiguous"
+    ATTEMPT_OUTSTANDING = "attempt-outstanding"
+    ATTEMPT_BUSY = "attempt-busy"
+    UNKNOWN_REFERENCE = "unknown-reference"
+    JOURNAL_DAMAGED = "journal-damaged"
+    STATE_UNSAFE = "state-unsafe"
+    PLAN_EXPIRED = "plan-expired"
+    PLAN_CHANGED = "plan-changed"
+    WRITE_UNAPPROVED = "write-unapproved"
+    SCOPE_UNSAFE = "scope-unsafe"
+    SITE_UNVERIFIED = "site-unverified"
+    GUARD_STALE = "guard-evidence-stale"
+    COST_UNCERTAIN = "cost-uncertain"
+    ESTIMATE_EXCEEDED = "estimate-exceeds-bounds"
+    CANCELLED = "cancelled"
+    CREATE_REJECTED = "create-rejected"
+    CREATE_UNCERTAIN = "create-uncertain"
+    READINESS_TIMEOUT = "readiness-timeout"
+    CHECK_FAILED = "synthetic-check-failed"
+    DEADLINE_REACHED = "deadline-reached"
+    CLEANUP_UNRESOLVED = "cleanup-unresolved"
+    CLEANUP_BLOCKED = "cleanup-blocked"
 
 
 NOTICES = frozenset({Code.PLACEHOLDER})
@@ -120,6 +148,10 @@ class Field(StrEnum):
     SYSTEMD = "systemd"
     CLOCK = "clock"
     PROBE = "probe"
+    PLAN = "plan"
+    TRIAL = "trial"
+    JOURNAL = "journal"
+    GUARD = "guard"
 
 
 @dataclasses.dataclass(frozen=True, order=True)

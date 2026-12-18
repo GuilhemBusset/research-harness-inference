@@ -1,0 +1,29 @@
+# The shape of a trial's plan (tools/provider_trials/plan.py), placeholders only.
+#
+# A real plan describes exactly one attempt. It lives in its own 0600 file under the operator's
+# private configuration folder, never in this checkout or on a Windows mount
+# (docs/runbooks/provider-trials.md, "Run one trial"). `plan` refuses a value in angle brackets.
+
+[trial]
+attempt = "attempt-0001"                               # a new one per plan, 8 to 40 of a-z, 0-9 and -: the label of what it creates
+provider = "upcloud"                                   # upcloud or nebius
+scope = "<sub-account-or-project>"                     # the isolated scope the trial may use, and nothing else
+site = "<zone-or-region>"
+shape = "<single-gpu-shape>"
+image_digest = "<engine-image-digest>"                 # sha256: and 64 hex digits
+model_revision = "<model-revision>"                    # the model's 40-hex revision
+launch_credential_file = "<launch-credential-file>"    # absolute path of a 0600 file: create and arm
+cleanup_credential_file = "<cleanup-credential-file>"  # absolute path of a 0600 file: list and delete only
+unit_price_usd_per_hour = 2.0                          # the shape's price, as the provider lists it today
+billing_increment_seconds = 3600                       # how it is billed: a started increment is paid in full
+max_duration_minutes = 60                              # at most 240
+expires_at = 2027-01-01T00:00:00Z                      # absolute: no start or run after it
+spend_ceiling_usd = 10.0                               # at most 100, cleanup allowance included
+cleanup_allowance_usd = 1.0
+approved_writes = ["arm-expiry", "create-server", "delete-server"]  # what the trial module may write
+
+[trial.charges]  # an explicit bound, in dollars for the whole trial, for each other charge
+storage = 0.5
+network = 0.5
+helper = 0.0
+other = 0.0
