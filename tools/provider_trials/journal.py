@@ -5,7 +5,8 @@
 caller names the state folder, and the CLI takes it from the operator's account entry, never from
 the environment (`__main__.operator_state`), so every command of the operator reads the same
 journal. It holds `journal.json` (the state), `initialized` (written before the first state), and
-two lock files.
+two lock files. A second marker, `trials.initialized`, is written beside the folder, in the state
+folder itself, before the first state: losing the whole `trials/` folder shows too.
 
 **Transitions.** Each change reads the state, checks it and writes it whole under an exclusive
 `flock` of `lock`: to a file beside it, flushed, renamed over it, and the folder flushed. Two
@@ -18,15 +19,21 @@ frozen plan and its digest, then the attempt's phase. `consume` selects exactly 
 approval for a provider and consumes it for good, and only while no attempt is outstanding, for
 either provider. `Phase` lists the phases. Only three release an attempt and admit the next:
 cancelled before dispatch (nothing was submitted), rejected (the provider refused without
-allocating, and nothing is listed), and deleted (the create is final and nothing is listed).
+allocating, and nothing was ever seen of it), and deleted (the create succeeded, each resource
+it is known to have made was sent a delete, and a listing taken after the deletes shows nothing).
 `conclude` decides between them from what the cleaner found, and a timeout or an empty list alone
-never releases one. An attempt that stays unresolved is released only by the operator's
-resolution after checking the provider's records (`resolve`).
+never releases one. A cancellation before dispatch is also allowed from the submission marker,
+by the process that wrote it and has not called the create (`revoke_marker`). An attempt that
+stays unresolved is released only by the operator's resolution after checking the provider's
+records (`resolve`), and never while the cleaner's last answer showed the create still pending or
+something of the attempt still listed.
 
-**Damage.** Once `initialized` exists, a missing or unreadable `journal.json` refuses everything
-(`journal-damaged`): nothing is overwritten and no create is admitted. `recover_after_loss` keeps
-the damaged file aside and starts again, once the operator has reconciled against the provider's
-records.
+**Damage.** Once a marker exists, a missing `trials/` folder or `journal.json`, an unreadable one,
+or one whose records contradict themselves (a phase that is not where the record's history leads,
+a step no transition allows, a provider or attempt other than the frozen plan's, two outstanding
+attempts) refuses everything (`journal-damaged`): nothing is overwritten and no create is
+admitted. `recover_after_loss` keeps the damaged file aside and starts again, once the operator
+has reconciled against the provider's records.
 """
 
 from __future__ import annotations
@@ -34,8 +41,10 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import fcntl
+import itertools
 import json
 import os
+import re
 import secrets
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
@@ -50,6 +59,8 @@ if TYPE_CHECKING:
 SCHEMA_VERSION = 1
 FOLDER = "trials"
 _JOURNAL, _MARKER, _LOCK, _DRIVER = "journal.json", "initialized", "lock", "driver.lock"
+OUTER_MARKER = "trials.initialized"  # in the state folder, beside `trials/`
+_REF = re.compile(r"[0-9a-f]{16}")
 
 
 class Phase(StrEnum):
@@ -91,7 +102,17 @@ _STEPS = {
     Phase.UNRESOLVED: {Phase.UNRESOLVED},
 }
 _CONCLUDES_FROM = frozenset({Phase.SUBMITTING, Phase.CLEANUP_PENDING, Phase.UNRESOLVED})
-_FIELDS = frozenset({"reason", "resource", "guard", "dispatched_at", "evidence", "summary"})
+# Every step a record's history may hold: `advance`'s, and the releases of `conclude`,
+# `revoke_marker` and `resolve`.
+_HISTORY_STEPS = {
+    phase: {*_STEPS.get(phase, set())}
+    | ({Phase.REJECTED, Phase.DELETED} if phase in _CONCLUDES_FROM else set())
+    | ({Phase.CANCELLED_BEFORE_DISPATCH} if phase == Phase.SUBMITTING else set())
+    | ({Phase.RESOLVED} if phase == Phase.UNRESOLVED else set())
+    for phase in Phase
+}
+_FIELDS = frozenset({"reason", "resource", "guard", "dispatched_at", "evidence", "summary", "deleting", "observed", "listed"})
+_TEXT_FIELDS = ("reason", "resource", "guard", "dispatched_at", "evidence", "summary", "observed")
 
 
 class JournalError(Exception):
@@ -117,26 +138,74 @@ class Trial:
     evidence: str | None = None  # the private evidence's file name, under runs/
     summary: str | None = None  # the rendered summary
     history: tuple[tuple[str, str], ...] = ()  # (phase, ISO time)
+    deleting: tuple[str, ...] = ()  # the resources a delete was sent for, recorded before it was sent
+    observed: str | None = None  # the cleaner's last answered lookup of the create (an OperationStatus)
+    listed: int | None = None  # how many resources of the attempt its last listing showed
 
     @property
     def outstanding(self) -> bool:
         return self.phase in OUTSTANDING
 
+    @property
+    def resolvable(self) -> bool:
+        """Whether the operator's word may release it: unresolved, and the cleaner's last answers
+        show neither a create still pending nor anything of the attempt still listed."""
+        return self.phase == Phase.UNRESOLVED and self.observed != OperationStatus.PENDING and not self.listed
+
 
 def _encode(trial: Trial) -> dict[str, Any]:
     data = dataclasses.asdict(trial)
     data["history"] = [list(step) for step in trial.history]
+    data["deleting"] = list(trial.deleting)
     return data
 
 
 def _decode(data: dict[str, Any]) -> Trial:
     provider = None if data["provider"] is None else Provider(data["provider"])
     history = tuple((str(phase), str(at)) for phase, at in data["history"])
-    values: dict[str, Any] = {**data, "provider": provider, "phase": Phase(data["phase"]), "history": history}
+    if not isinstance(data.get("deleting", []), list):
+        raise TypeError("a malformed record")
+    deleting = tuple(data.get("deleting", []))
+    values: dict[str, Any] = {**data, "provider": provider, "phase": Phase(data["phase"]), "history": history, "deleting": deleting}
     trial = Trial(**values)
     if type(trial.generation) is not int or type(trial.cancel_requested) is not bool:
         raise TypeError("a malformed record")
+    texts = (trial.ref, trial.attempt, trial.digest, trial.plan, *trial.deleting)
+    if not all(type(v) is str for v in texts) or not all(getattr(trial, f) is None or type(getattr(trial, f)) is str for f in _TEXT_FIELDS):
+        raise TypeError("a malformed record")
+    if not (trial.listed is None or type(trial.listed) is int) or not (trial.observed is None or trial.observed in set(OperationStatus)):
+        raise TypeError("a malformed record")
     return trial
+
+
+def _consistent(trial: Trial) -> bool:
+    """Whether a record agrees with itself: its history is a path the transitions allow and ends
+    at its phase, its provider and attempt are its frozen plan's, and a release has its evidence."""
+    if not _REF.fullmatch(trial.ref) or not trial.history:
+        return False
+    phases = [step[0] for step in trial.history]
+    if any(p not in set(Phase) for p in phases) or phases[-1] != trial.phase:
+        return False
+    if trial.provider is None:  # the record of a lost journal's resolution, and nothing else
+        return phases == [Phase.RESOLVED] and (trial.attempt, trial.plan, trial.digest) == (f"lost-{trial.ref}", "{}", "")
+    if phases[0] != Phase.PENDING or any(Phase(b) not in _HISTORY_STEPS[Phase(a)] for a, b in itertools.pairwise(phases)):
+        return False
+    try:
+        frozen = json.loads(trial.plan)
+    except ValueError:
+        return False
+    if not isinstance(frozen, dict) or (frozen.get("provider"), frozen.get("attempt")) != (trial.provider.value, trial.attempt):
+        return False
+    if trial.phase == Phase.DELETED and (not trial.deleting or (trial.resource is not None and trial.resource not in trial.deleting)):
+        return False
+    return not (trial.phase == Phase.REJECTED and (trial.resource is not None or trial.deleting))
+
+
+def _validated(trials: list[Trial]) -> list[Trial]:
+    unique = len({t.ref for t in trials}) == len({t.attempt for t in trials}) == len(trials)
+    if not unique or sum(t.outstanding for t in trials) > 1 or not all(_consistent(t) for t in trials):
+        raise JournalError(Code.JOURNAL_DAMAGED)
+    return trials
 
 
 def _sync(path: Path) -> None:
@@ -166,11 +235,13 @@ class Journal:
 
     # The files.
 
-    def _ready_folder(self) -> None:
+    def _ready_folder(self, *, recovering: bool = False) -> None:
         try:
             if not private_folder(self.state.lstat(), self.uid) or in_work_tree(self.state):
                 raise JournalError(Code.STATE_UNSAFE)
             if not os.path.lexists(self.folder):
+                if os.path.lexists(self.state / OUTER_MARKER) and not recovering:
+                    raise JournalError(Code.JOURNAL_DAMAGED)  # initialized, and the whole folder is gone
                 self.folder.mkdir(mode=0o700)
                 _sync(self.state)
             if not private_folder(self.folder.lstat(), self.uid):
@@ -179,8 +250,8 @@ class Journal:
             raise JournalError(Code.STATE_UNSAFE) from error
 
     @contextlib.contextmanager
-    def _locked(self, name: str = _LOCK, *, wait: bool = True) -> Generator[None]:
-        self._ready_folder()
+    def _locked(self, name: str = _LOCK, *, wait: bool = True, recovering: bool = False) -> Generator[None]:
+        self._ready_folder(recovering=recovering)
         fd = os.open(self.folder / name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
             try:
@@ -194,19 +265,22 @@ class Journal:
     def _read(self) -> list[Trial]:
         path = self.folder / _JOURNAL
         if not path.exists():
-            if (self.folder / _MARKER).exists():
+            if (self.folder / _MARKER).exists() or (self.state / OUTER_MARKER).exists():
                 raise JournalError(Code.JOURNAL_DAMAGED)
             return []
         try:
             saved = json.loads(path.read_text(encoding="utf-8"))
             if saved["schema_version"] != SCHEMA_VERSION:
                 raise JournalError(Code.JOURNAL_DAMAGED)
-            return [_decode(item) for item in saved["trials"]]
-        except (OSError, KeyError, TypeError, ValueError) as error:
+            trials = [_decode(item) for item in saved["trials"]]
+        except (OSError, KeyError, TypeError, ValueError, AttributeError) as error:
             raise JournalError(Code.JOURNAL_DAMAGED) from error
+        return _validated(trials)
 
     def _write(self, trials: list[Trial]) -> None:
-        if not (self.folder / _MARKER).exists():  # before the first state: from now on, its loss shows
+        if not (self.state / OUTER_MARKER).exists():  # before the first state: from now on, its loss shows
+            _write_whole(self.state / OUTER_MARKER, "initialized\n")
+        if not (self.folder / _MARKER).exists():
             _write_whole(self.folder / _MARKER, "initialized\n")
         saved = {"schema_version": SCHEMA_VERSION, "trials": [_encode(t) for t in trials]}
         _write_whole(self.folder / _JOURNAL, json.dumps(saved, indent=1, sort_keys=True) + "\n")
@@ -284,18 +358,35 @@ class Journal:
         return self._change(ref, change)
 
     def conclude(self, ref: str, operation: OperationStatus, listed_empty: bool, now: datetime) -> Trial:
-        """Release the attempt only on conclusive evidence: nothing of it is listed, and the
-        original create is final (succeeded, so what it made is gone) or was conclusively rejected.
-        Anything else leaves it as it is."""
+        """Release the attempt only on conclusive evidence, from a listing (`listed_empty`) the
+        caller took after every delete it recorded: rejected, when the provider's record says so and
+        nothing of the attempt was ever seen; deleted, when the create succeeded (its record says so,
+        or its reply named the resource), each resource known to be the attempt's was sent a delete,
+        and nothing is listed. A success never seen in a listing or a reply stays outstanding: an
+        empty list may only be late. Anything else leaves it as it is."""
 
         def change(trial: Trial) -> Trial:
             if trial.phase not in _CONCLUDES_FROM or not listed_empty:
                 return trial
-            if operation == OperationStatus.REJECTED and trial.resource is None:
+            unseen = trial.resource is None and not trial.deleting
+            if operation == OperationStatus.REJECTED and unseen:
                 return self._step(trial, Phase.REJECTED, now)
-            if operation == OperationStatus.SUCCEEDED:
+            succeeded = operation == OperationStatus.SUCCEEDED or trial.resource is not None
+            all_deleted = trial.deleting and (trial.resource is None or trial.resource in trial.deleting)
+            if succeeded and all_deleted:
                 return self._step(trial, Phase.DELETED, now)
             return trial
+
+        return self._change(ref, change)
+
+    def revoke_marker(self, ref: str, now: datetime, reason: str) -> Trial:
+        """Withdraw the submission marker before the create was called: only the process that
+        wrote it, and checked again after writing it, knows that nothing was sent."""
+
+        def change(trial: Trial) -> Trial:
+            if trial.phase != Phase.SUBMITTING or trial.resource is not None or trial.deleting:
+                raise JournalError(Code.ATTEMPT_OUTSTANDING)
+            return self._step(trial, Phase.CANCELLED_BEFORE_DISPATCH, now, reason=reason)
 
         return self._change(ref, change)
 
@@ -311,10 +402,11 @@ class Journal:
 
     def resolve(self, ref: str, now: datetime) -> Trial:
         """The operator's resolution of an unresolved attempt, after checking the provider's
-        operation history and inventory (docs/runbooks/provider-trials.md)."""
+        operation history and inventory (docs/runbooks/provider-trials.md). Refused while the
+        cleaner's last answers show the create pending or something of the attempt listed."""
 
         def change(trial: Trial) -> Trial:
-            if trial.phase != Phase.UNRESOLVED:
+            if not trial.resolvable:  # not unresolved, or the provider still shows it pending or listed
                 raise JournalError(Code.ATTEMPT_OUTSTANDING if trial.outstanding else Code.UNKNOWN_REFERENCE)
             return self._step(trial, Phase.RESOLVED, now)
 
@@ -333,7 +425,7 @@ class Journal:
         """After the journal was lost or damaged and the operator reconciled the attempt `ref`
         against the provider's records: keep the damaged file aside, never deleted, and start a
         journal that records that resolution."""
-        with self._locked():
+        with self._locked(recovering=True):
             try:
                 self._read()
             except JournalError as error:

@@ -4,6 +4,7 @@ time are fakes (`conftest.Bench`)."""
 
 from __future__ import annotations
 
+import json
 import threading
 from datetime import timedelta
 from typing import Any
@@ -155,3 +156,75 @@ def test_a_late_success_is_deleted_never_recreated(bench: Bench, late: timedelta
     assert trial.phase == Phase.DELETED
     assert bench.cloud.calls.count("create") == 1 and bench.cloud.calls.count("delete") >= 1
     assert not bench.cloud.live
+
+
+def test_an_empty_listing_never_releases_a_create_it_has_not_seen_deleted(bench: Bench) -> None:
+    ref = bench.approve().ref
+    bench.approve(provider="nebius", attempt="attempt-0002")
+    bench.cloud.create_mode, bench.cloud.late_after = "lose", 0  # the lost create lands at once
+    listings = bench.cloud.list_owned
+    late = [()]  # the first listing does not show it yet
+
+    def lagging(attempt: str) -> Any:
+        return late.pop() if late else listings(attempt)
+
+    bench.cloud.list_owned = lagging
+    bench.run()
+    # The create succeeded and the first list was empty: only a delete, then an empty list, releases it.
+    assert bench.journal.get(ref).phase == Phase.DELETED
+    assert "delete" in bench.cloud.calls and not bench.cloud.live
+    assert bench.run("nebius").trial.phase == Phase.DELETED
+    assert bench.creates == 2  # one per approval
+
+
+def test_a_succeeded_create_never_seen_stays_outstanding(bench: Bench) -> None:
+    ref = bench.approve().ref
+    bench.journal.consume(Provider.UPCLOUD, bench.clock.now())
+    bench.journal.advance(ref, Phase.SUBMITTING, bench.clock.now())
+    trial = bench.journal.conclude(ref, OperationStatus.SUCCEEDED, listed_empty=True, now=bench.clock.now())
+    assert trial.phase == Phase.SUBMITTING
+
+
+def _edit(bench: Bench, change: Any) -> None:
+    path = bench.state / "trials" / "journal.json"
+    data = json.loads(path.read_text())
+    change(data["trials"])
+    path.write_text(json.dumps(data))
+
+
+def _released_without_history(trials: list[dict[str, Any]]) -> None:
+    for record in trials:
+        if record["phase"] == "unresolved":
+            record["phase"] = "deleted"
+
+
+def _another_provider(trials: list[dict[str, Any]]) -> None:
+    trials[0]["provider"] = "nebius"
+
+
+@pytest.mark.parametrize("change", [_released_without_history, _another_provider], ids=["phase", "provider"])
+def test_a_journal_that_contradicts_itself_refuses_every_create(bench: Bench, change: Any) -> None:
+    bench.approve()
+    bench.approve(provider="nebius", attempt="attempt-0002")
+    if change is _released_without_history:
+        bench.cloud.delete_sticks = True  # the first attempt stays unresolved
+        bench.run()
+    created = bench.creates
+    _edit(bench, change)
+    for provider in ("upcloud", "nebius"):
+        assert _codes(bench.run(provider)) == [Code.JOURNAL_DAMAGED]
+    assert bench.creates == created and bench.journal.damaged()
+
+
+def test_losing_the_whole_journal_folder_refuses_creates(bench: Bench) -> None:
+    ref = bench.approve().ref
+    bench.cloud.delete_sticks = True
+    bench.run()
+    (bench.state / "trials").rename(bench.state / "elsewhere")
+    with pytest.raises(JournalError) as lost:
+        bench.approve(provider="nebius", attempt="attempt-0002")
+    assert lost.value.code == Code.JOURNAL_DAMAGED
+    assert _codes(bench.run("nebius")) == [Code.JOURNAL_DAMAGED]
+    assert not (bench.state / "trials").exists() and bench.creates == 1
+    bench.journal.recover_after_loss(ref, bench.clock.now())  # the operator's, after the provider's records
+    assert bench.journal.get(ref).phase == Phase.RESOLVED

@@ -13,13 +13,16 @@ A plan is one private TOML file of the operator's with one table, `[trial]`, sha
 - `max_duration_minutes` and `expires_at` (a TOML date-time with an offset): how long it may run,
   and the absolute moment after which it may not start or run;
 - `spend_ceiling_usd` and `cleanup_allowance_usd`: the most it may cost, cleanup included;
-- `approved_writes`: the write operations the provider's trial module may perform;
+- `approved_writes`: the write operations the provider's trial module may perform. It must hold
+  at least `REQUIRED_WRITES`, the writes the controller itself always makes;
 - `[trial.charges]`: an explicit private bound, in dollars for the whole trial, for each of
   `storage`, `network`, `helper` and `other`. A missing one is an uncertain cost.
 
 `parse` checks the shape and the caps of `config.py`. A placeholder is refused. `digest` is the
 digest of the plan's canonical form: an approval freezes that form and its digest, and a run
-refuses a frozen plan whose digest no longer matches (`controller.preflight`).
+refuses a frozen plan whose digest no longer matches (`controller.preflight`). `estimate` and
+`billable_seconds` count in exact decimals, the numbers as written, so that no rounding admits a
+plan that cannot pay for what it may run.
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ import math
 import re
 import tomllib
 from datetime import datetime
+from fractions import Fraction
 from typing import TYPE_CHECKING, Any
 
 from . import config
@@ -43,6 +47,9 @@ CHARGES = ("storage", "network", "helper", "other")
 ATTEMPT = re.compile(r"[a-z0-9][a-z0-9-]{7,39}")
 WRITE = re.compile(r"[a-z][a-z0-9-]{1,40}")
 BILLING_INCREMENT_MAX_SECONDS = 3600
+# What every trial writes, whatever its module: arming (and disarming) the provider-side expiry, the
+# one create, and cleanup's delete.
+REQUIRED_WRITES = frozenset({"arm-expiry", "create-server", "delete-server"})
 TEXT = {
     "scope": Field.SCOPE,
     "site": Field.SITE,
@@ -135,6 +142,8 @@ def parse_table(table: object) -> tuple[Plan | None, list[Diagnostic]]:
     writes = table["approved_writes"]
     if not isinstance(writes, list) or not all(isinstance(w, str) and WRITE.fullmatch(w) for w in writes):
         found.append(invalid)
+    elif not REQUIRED_WRITES <= set(writes):
+        found.append(Diagnostic(Code.WRITE_UNAPPROVED, Field.PLAN))
     charges = table["charges"]
     bounds = {key: _number(charges.get(key), config.TOTAL_MAX_USD, False, True) for key in CHARGES} if isinstance(charges, dict) else {}
     if not isinstance(charges, dict) or set(charges) != set(CHARGES) or None in bounds.values():
@@ -169,17 +178,35 @@ def load(path: Path) -> tuple[Plan | None, list[Diagnostic]]:
     return parse(document)
 
 
-def estimate(plan: Plan) -> float:
+def _exact(value: float) -> Fraction:
+    """A plan's number exactly as written: 0.1 is one tenth, not its nearest binary fraction."""
+    return Fraction(repr(value))
+
+
+def _per_increment(plan: Plan) -> Fraction:
+    return Fraction(plan.billing_increment_seconds, 3600) * _exact(plan.unit_price_usd_per_hour)
+
+
+def exact_estimate(plan: Plan) -> Fraction:
     """The worst case the plan admits: the instance for its whole maximum duration, rounded up to
     whole billing increments, plus every other charge's bound and the cleanup allowance."""
-    increments = math.ceil(plan.max_duration_minutes * 60 / plan.billing_increment_seconds)
-    instance = increments * plan.billing_increment_seconds / 3600 * plan.unit_price_usd_per_hour
-    return round(instance + sum(plan.charges.values()) + plan.cleanup_allowance_usd, 6)
+    increments = math.ceil(Fraction(plan.max_duration_minutes * 60, plan.billing_increment_seconds))
+    extras = sum((_exact(value) for value in plan.charges.values()), Fraction(0))
+    return increments * _per_increment(plan) + extras + _exact(plan.cleanup_allowance_usd)
+
+
+def exceeds(plan: Plan, bound: float) -> bool:
+    return exact_estimate(plan) > _exact(bound)
+
+
+def estimate(plan: Plan) -> float:
+    """The worst case, for display: rounded up to the micro-dollar, never down."""
+    return float(Fraction(math.ceil(exact_estimate(plan) * 10**6), 10**6))
 
 
 def billable_seconds(plan: Plan) -> int:
     """How long the instance may run, from its dispatch, before the next billing increment would
     take the spend past the ceiling with the other charges and the cleanup allowance reserved."""
-    left = plan.spend_ceiling_usd - sum(plan.charges.values()) - plan.cleanup_allowance_usd
-    per_increment = plan.billing_increment_seconds / 3600 * plan.unit_price_usd_per_hour
-    return max(0, math.floor(left / per_increment + 1e-9)) * plan.billing_increment_seconds
+    extras = sum((_exact(value) for value in plan.charges.values()), Fraction(0))
+    left = _exact(plan.spend_ceiling_usd) - extras - _exact(plan.cleanup_allowance_usd)
+    return max(0, math.floor(left / _per_increment(plan))) * plan.billing_increment_seconds

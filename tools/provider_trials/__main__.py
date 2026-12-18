@@ -22,8 +22,9 @@ provider, an extra argument, a URL, or what looks like a credential (an option n
 - the prerequisites: `uv` and `git` on the `PATH`, systemd running, and the clock synchronised.
 
 **probe** runs the same checks with the profile's stricter rules (no placeholder), then hands the
-profile to its provider's module, `probe_upcloud` or `probe_nebius`, imported only then. A module
-that is not there, or has no `run`, fails closed: this change provides neither.
+profile to its provider's module, `upcloud` (the read-only preflight of
+docs/runbooks/provider-trials-upcloud.md) or `probe_nebius`, imported only then. A module that is
+not there, or has no `run`, fails closed: Nebius has none yet.
 
 **A trial** (`controller.py`, `journal.py`) has six more commands:
 
@@ -43,7 +44,9 @@ that is not there, or has no `run`, fails closed: this change provides neither.
 - `status`, `cancel` and `reconcile` act on an attempt by its reference, and check neither the
   launch authority nor the plan's expiry. `reconcile` at a terminal also takes the operator's
   resolution of an attempt that stays unresolved, or of a lost journal, once the provider's
-  records are checked.
+  records are checked. It is not asked for, and none is recorded, while the cleaner's last answer
+  shows the create still pending or something of the attempt still listed.
+- `run` exits 0 only for a trial that passed, was deleted, and whose evidence was written.
 
 Every command, the doctor's included, uses one state folder: `.local/state/rhi-provider-trials`
 under the operator's home as the account database gives it (`operator_state`). No variable of the
@@ -77,7 +80,7 @@ if TYPE_CHECKING:
     from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[2]
-PROBES = {Provider.UPCLOUD: "probe_upcloud", Provider.NEBIUS: "probe_nebius"}
+PROBES = {Provider.UPCLOUD: "upcloud", Provider.NEBIUS: "probe_nebius"}
 PACKAGE = "tools/provider_trials"
 STATE_FOLDER = "rhi-provider-trials"
 MIN_FREE_BYTES = 512 * 2**20
@@ -353,6 +356,9 @@ def show(trial: Trial) -> None:
     for line in (
         f"reason {trial.reason}" if trial.reason else "",
         "cancel-requested" if trial.cancel_requested and trial.outstanding else "",
+        f"observed operation {trial.observed or '-'} listed {'-' if trial.listed is None else trial.listed}"
+        if trial.phase == Phase.UNRESOLVED
+        else "",
         f"evidence runs/{trial.evidence}" if trial.evidence else "",
         f"summary {trial.summary}" if trial.summary else "",
     ):
@@ -371,7 +377,9 @@ def _reconcile(ref: str, journal: Journal, importer: Callable[[str], ModuleType]
         show(journal.get(ref))
         return 0
     trial = controller.reconcile(ref, journal=journal, importer=importer, clock=clock)
-    if trial.phase == Phase.UNRESOLVED and ask(question) == ref:
+    # The operator's word never outweighs the provider's: a create it shows pending, or anything
+    # of the attempt it still lists, keeps the attempt outstanding.
+    if trial.resolvable and ask(question) == ref:
         trial = journal.resolve(ref, clock.now())
     show(trial)
     return 1 if trial.outstanding else 0
@@ -427,7 +435,7 @@ def _trial_command(
             print(diagnostic.render())
         if report.trial is not None:
             show(report.trial)
-        passed = report.summary is not None and report.summary.outcome == Outcome.PASSED
+        passed = report.summary is not None and report.summary.outcome == Outcome.PASSED and not report.diagnostics
         return 0 if passed and report.trial is not None and report.trial.phase == Phase.DELETED else 1
     assert command.ref is not None
     if command.name == "reconcile":

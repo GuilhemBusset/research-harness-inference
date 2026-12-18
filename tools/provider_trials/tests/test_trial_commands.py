@@ -180,6 +180,30 @@ def test_reconcile_records_the_operators_resolution_only_at_a_terminal(cli: Cli,
     assert code == 0 and out.startswith(f"trial {ref} upcloud resolved-by-operator\n")
 
 
+def test_reconcile_never_takes_the_operators_word_over_a_create_the_provider_shows_pending(cli: Cli, bench: Any) -> None:
+    ref = bench.approve().ref
+    bench.approve(provider="nebius", attempt="attempt-0002")
+    bench.cloud.create_mode, bench.cloud.late_after = "lose", 7200  # still scheduled for two hours
+    cli("run", "upcloud")
+    cli.answer = ref
+    code, out = cli("reconcile", ref)
+    assert code == 1 and f"trial {ref} upcloud unresolved\n" in out and "observed operation pending listed 0\n" in out
+    assert cli("run", "nebius") == (1, "error attempt-outstanding journal\n")
+    assert bench.creates == 1
+    bench.clock.sleep(7200)  # it lands: reconcile deletes it, and only then does the lock go
+    assert cli("reconcile", ref)[1].startswith(f"trial {ref} upcloud deleted\n")
+    assert not bench.cloud.live
+
+
+def test_a_trial_whose_evidence_cannot_be_kept_does_not_pass(cli: Cli, bench: Any) -> None:
+    ref = bench.approve().ref
+    (bench.state / "runs").touch()  # no folder for the evidence
+    code, out = cli("run", "upcloud")
+    trial = bench.journal.get(ref)
+    assert code == 1 and "error state-unsafe state" in out and "passed" not in out
+    assert (trial.phase, trial.evidence, trial.summary) == (Phase.DELETED, None, None)
+
+
 def test_reconcile_of_a_lost_journal_needs_the_operator(cli: Cli, bench: Any) -> None:
     ref = bench.approve().ref
     (bench.state / "trials" / "journal.json").unlink()

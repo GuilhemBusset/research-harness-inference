@@ -9,8 +9,9 @@ This guide sets that host up once, and recovers it after a terminal loss, a Wind
 `wsl --shutdown` or a reboot. Its first command is the **offline doctor**,
 `uv run --locked python -m tools.provider_trials doctor`. It checks the host and one profile, and
 it reads no secret and opens no connection. The probes, `probe upcloud` and `probe nebius`, are
-dispatched to their modules. Until later changes add those modules, the probes fail closed with
-`error probe-unavailable probe`.
+dispatched to their modules. `probe upcloud` is UpCloud's read-only preflight, set up and run
+with [its own guide](provider-trials-upcloud.md). Nebius has no module yet: its probe fails
+closed with `error probe-unavailable probe`.
 
 It then runs **one trial** from an owner-approved plan, under a supervisor that outlives the
 terminal (Act, "Run one trial"), and rehearses a disconnect and a restart offline first. A trial
@@ -110,8 +111,8 @@ profile, the state folder or a provider's message into an issue, a pull request,
 
    **The doctor itself needs no network.** It reads local files and local system state only. The
    doctor runs with `--offline` below, so uv stops rather than downloading anything that is
-   missing. A probe will need its provider's API, and later guides will name it. Nothing in this
-   guide does.
+   missing. A probe needs its provider's API: [UpCloud's guide](provider-trials-upcloud.md)
+   names it. Nothing in this guide does.
 
 ## Act
 
@@ -202,7 +203,8 @@ profile, the state folder or a provider's message into an issue, a pull request,
    sed -n '/^\[nebius\]/,$p' tools/provider_trials/example.toml > ~/.config/rhi-provider-trials/nebius.toml
    ```
 
-   Leave the values in angle brackets as they are until a probe exists. The doctor reports each
+   Leave the values in angle brackets as they are until the provider's guide fills them in
+   ([UpCloud](provider-trials-upcloud.md), Act, step 2). The doctor reports each
    one as a `notice placeholder`, and a probe refuses them. When a value is filled in, the
    operator edits the file with an editor, and never by `echo` or an argument.
    `credential_file` is the absolute path of a 0600 file in the same private folder. It is only
@@ -329,7 +331,7 @@ provider-side expiry and its own billing alerts are the backstops.
 
    | Phase | Meaning |
    | --- | --- |
-   | `deleted` | Created, then deleted, and the provider lists nothing of the attempt. With `"outcome": "passed"` in its summary, the trial passed |
+   | `deleted` | Created, then sent a delete, and a later listing shows nothing of the attempt. With `"outcome": "passed"` in its summary, the trial passed |
    | `cancelled-before-dispatch` | Nothing was submitted. `reason` names the refusal or the cancellation |
    | `rejected` | The provider refused the create without allocating anything |
    | `unresolved` | Something of the attempt may still exist, and it may still be billed: see "Resolve an unresolved attempt" |
@@ -341,15 +343,18 @@ provider-side expiry and its own billing alerts are the backstops.
    ```
 
    A pending approval is withdrawn (`withdrawn`) and never runs. A running attempt shows
-   `cancel-requested`. The controller stops at its next poll, during readiness or after the
-   synthetic check, and then cleans up. Look again with `status` until the phase is `deleted` or
+   `cancel-requested`. The controller stops at its next poll, during readiness or the synthetic
+   check, and never starts the check once cancelled. Then it cleans up. Look again with `status` until the phase is `deleted` or
    `unresolved`.
 7. **Retrieve the private result, in the operator's shell.** `status` prints
    `evidence runs/<file>` and the summary. The evidence, in
    `~/.local/state/rhi-provider-trials/runs/<file>`, holds the scope, the times, the costs and the
    check's transcript. Read it there, with `less`, and never copy it out of the operator's
    account. Only the summary's allow-listed fields (the provider, each stage's outcome, relative
-   times and counts) may be shared, and only by the owner.
+   times and counts) may be shared, and only by the owner. If the run printed
+   `state-unsafe state`, the evidence could not be written: there is no summary, the run failed
+   whatever the phase says, and the phase still tells whether cleanup finished. Fix the state
+   folder (run the doctor) before the next trial.
 
 ### Rehearse a disconnect and a restart (offline)
 
@@ -422,19 +427,29 @@ released by a timeout or by an empty list alone. `reason` says why:
    minutes. A late success is deleted, never created again. For `cleanup-blocked`, first restore a
    working cleanup credential at the same path, for the same scope. Never point the plan or the
    credential at another scope.
+
+   `status` and `reconcile` print `observed operation <status> listed <count>`: the cleaner's last
+   answers. While the create is `pending`, or the count is above zero, the provider itself shows
+   the attempt alive. `reconcile` keeps it outstanding and does not ask for a resolution: run it
+   again later, until the operation has ended and its resources are deleted.
 2. If it stays `unresolved`, check the provider's own records, in its console as the owner, for
    the plan's scope: the operation or audit history for a create carrying the attempt's identity,
    the inventory (servers, volumes, addresses, images) for anything labelled with it, and the
    billing for the trial's hours. Delete there anything left of the attempt, in that scope only.
 3. When the provider's records show nothing of the attempt left, run `reconcile "$ref"` again at a
    terminal and retype the reference when asked. The phase becomes `resolved-by-operator`, and the
-   next approval may run.
+   next approval may run. It only asks when its own answers show neither a pending create nor a
+   listed resource. A delayed create can still land after the console looked empty, so check that
+   its operation has ended, not just that the inventory is empty.
 
 **A lost journal.** If `status` or `run` prints `journal-damaged journal`, the journal was
-initialized and is now missing or unreadable. Every create is refused until it is reconciled. Never
-delete or edit anything under `trials/`. Check the provider's records, as in step 2, for every
-attempt in the operator's notes, then run `reconcile "$ref"` at a terminal with the last reference
-and retype it. The damaged file is kept beside the new journal as `journal.json.damaged-<suffix>`.
+initialized and is now missing, unreadable, or inconsistent with itself (a record whose phase
+its history does not lead to, or whose provider is not its plan's). The `trials.initialized`
+marker beside `trials/` also shows when the whole folder is gone. Every create is refused until it
+is reconciled. Never delete or edit anything under `trials/`, nor the marker. Check the
+provider's records, as in step 2, for every attempt in the operator's notes, then run
+`reconcile "$ref"` at a terminal with the last reference and retype it. The damaged file is kept
+beside the new journal as `journal.json.damaged-<suffix>`.
 
 ### Recover
 
@@ -444,9 +459,10 @@ record are there, and no later change can rebuild them from anywhere else. Fix t
 the doctor again (step 6).
 
 - **Terminal loss.** A closed window or a lost SSH session stops the doctor, which keeps nothing
-  and changes nothing. Open the operator's shell again and rerun it. When probes exist, a probe
-  cut short has its own deadline and its provider-side cleanup, and both run without this host.
-  A trial under its supervisor keeps running: look at it with `status "$ref"`.
+  and changes nothing. Open the operator's shell again and rerun it. UpCloud's probe only reads,
+  so one cut short leaves nothing behind: rerun it. A later probe that creates has its own
+  deadline and its provider-side cleanup, and both run without this host. A trial under its
+  supervisor keeps running: look at it with `status "$ref"`.
 - **Windows sleep.** The WSL virtual machine is frozen with Windows and resumes with it. When it
   resumes, check the clock (below) before anything else. If no WSL terminal stays open, WSL also
   stops the virtual machine after its idle timeout, and every process of the distribution stops
@@ -506,5 +522,7 @@ the doctor again (step 6).
    first, and the probe is never imported:
 
    ```sh
-   cd ~/research-harness-inference && uv run --locked --offline python -m tools.provider_trials probe upcloud --profile ~/.config/rhi-provider-trials/upcloud.toml
+   cd ~/research-harness-inference && uv run --locked --offline python -m tools.provider_trials probe nebius --profile ~/.config/rhi-provider-trials/nebius.toml
    ```
+
+   The UpCloud probe is verified with [its own guide](provider-trials-upcloud.md), Verify.

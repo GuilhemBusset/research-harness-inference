@@ -48,6 +48,8 @@ def test_a_trial_runs_every_stage_once_and_ends_with_its_resource_confirmed_gone
     assert stat.S_IMODE(evidence.stat().st_mode) == 0o600
     assert json.loads(evidence.read_text())["deleted"] == 1
     assert json.loads(trial.summary)["outcome"] == "passed"
+    cleanup = report.summary.stages[-1]
+    assert cleanup.end_s > cleanup.start_s  # cleanup's own time: a delete, then a later listing
     # Bounded by fake time: readiness, the check and cleanup took minutes, not the hour allowed.
     assert bench.clock.now() - START < timedelta(minutes=10)
 
@@ -102,6 +104,7 @@ REFUSALS: dict[str, tuple[dict[str, Any], Callable[[Bench], None] | dict[str, An
     "changed billing increment": ({}, {"increment": 60}, Code.PLAN_CHANGED),
     "unapproved write": ({}, {"writes": frozenset({"create-server", "create-volume"})}, Code.WRITE_UNAPPROVED),
     "implicit create retries": ({}, {"create_retries": 3}, Code.WRITE_UNAPPROVED),
+    "no write declared": ({}, {"writes": frozenset()}, Code.WRITE_UNAPPROVED),
     "another scope": ({}, {"reported_scope": "another-project"}, Code.SCOPE_UNSAFE),
     "another site": ({}, {"site": "site-2"}, Code.SCOPE_UNSAFE),
     "scope not isolated": ({}, {"isolated": False}, Code.SCOPE_UNSAFE),
@@ -117,6 +120,12 @@ REFUSALS: dict[str, tuple[dict[str, Any], Callable[[Bench], None] | dict[str, An
     "uncertain charge": ({}, {"categories": frozenset({"instance", "storage", "snapshots"})}, Code.COST_UNCERTAIN),
     "estimate over ceiling": ({"spend_ceiling_usd": 3.5}, {}, Code.ESTIMATE_EXCEEDED),
     "rounded increments over ceiling": ({"max_duration_minutes": 61, "spend_ceiling_usd": 5.0}, {}, Code.ESTIMATE_EXCEEDED),
+    # $2/h by the minute: one minute costs $0.0333..., and $2 more is reserved; $2.033333 is short of it.
+    "first increment unaffordable": (
+        {"max_duration_minutes": 1, "billing_increment_seconds": 60, "spend_ceiling_usd": 2.033333},
+        {"increment": 60},
+        Code.ESTIMATE_EXCEEDED,
+    ),
 }
 
 
@@ -164,6 +173,83 @@ def test_a_trial_that_stops_early_still_ends_deleted(bench: Bench, plan: dict[st
     assert report.summary is not None and report.summary.outcome != Outcome.PASSED
     assert (report.summary.created, report.summary.deleted) == (1, 1)
     assert bench.creates == 1 and not bench.cloud.live
+
+
+def test_a_suspension_while_the_marker_is_written_creates_nothing_once_expired(bench: Bench, monkeypatch: pytest.MonkeyPatch) -> None:
+    ref = bench.approve().ref
+    advance = bench.journal.advance
+
+    def suspended(ref: str, phase: Phase | None, *args: Any, **kwargs: Any) -> Any:
+        trial = advance(ref, phase, *args, **kwargs)
+        if phase == Phase.SUBMITTING:
+            bench.clock.sleep(2 * 86400)  # the host slept past the plan's expiry and the guard's
+        return trial
+
+    monkeypatch.setattr(bench.journal, "advance", suspended)
+    report = bench.run(journal=bench.journal)
+    assert Code.PLAN_EXPIRED in [d.code for d in report.diagnostics]
+    assert "create" not in bench.cloud.calls and bench.cloud.calls[-1] == "disarm"
+    trial = bench.journal.get(ref)
+    assert (trial.phase, trial.reason) == (Phase.CANCELLED_BEFORE_DISPATCH, Code.PLAN_EXPIRED.value)
+
+
+def test_a_plan_must_approve_the_writes_every_trial_makes(bench: Bench) -> None:
+    plan, found = plans.parse_table({**bench.plan, "approved_writes": ["create-server"]})
+    assert plan is None and [d.code for d in found] == [Code.WRITE_UNAPPROVED]
+
+
+LATE_READINESS: dict[str, tuple[dict[str, Any], dict[str, Any], Code]] = {
+    "cancelled as it became ready": ({}, {"ready_after": 0, "cancel": "ready"}, Code.CANCELLED),
+    "ready only at the deadline": ({"max_duration_minutes": 1}, {"ready_after": 60}, Code.DEADLINE_REACHED),
+}
+
+
+@pytest.mark.parametrize(("plan", "cloud", "code"), LATE_READINESS.values(), ids=LATE_READINESS.keys())
+def test_readiness_never_starts_the_check_once_cancelled_or_out_of_time(
+    bench: Bench, plan: dict[str, Any], cloud: dict[str, Any], code: Code
+) -> None:
+    ref = bench.approve(**plan).ref
+    for key, value in cloud.items():
+        _cancel_on(bench, ref, value) if key == "cancel" else setattr(bench.cloud, key, value)
+    bench.run()
+    trial = bench.journal.get(ref)
+    assert (trial.phase, trial.reason) == (Phase.DELETED, code.value)
+    assert "check" not in bench.cloud.calls
+
+
+def test_a_hanging_check_never_holds_shutdown_past_the_deadline(bench: Bench) -> None:
+    bench.approve(max_duration_minutes=1)
+    bench.cloud.ready_after, bench.cloud.check_seconds = 0, 3600
+    seen: dict[str, datetime] = {}
+    for name in ("create", "delete"):
+        bench.cloud.on[name] = lambda name=name: seen.setdefault(name, bench.clock.now())
+    bench.run()
+    assert seen["delete"] - seen["create"] <= timedelta(minutes=1)
+    assert not bench.cloud.live
+
+
+def test_an_unreadable_operation_record_still_cleans_up_by_inventory(bench: Bench) -> None:
+    ref = bench.approve().ref
+    bench.cloud.on["operation"] = lambda: (_ for _ in ()).throw(TimeoutError())
+    bench.run()
+    # The create's reply named the server: deleted, then listed no more, it is released.
+    assert bench.journal.get(ref).phase == Phase.DELETED and not bench.cloud.live
+
+
+def test_a_reply_naming_another_scope_or_attempt_is_never_used(bench: Bench) -> None:
+    ref = bench.approve().ref
+    create = bench.cloud.create
+
+    def misdirected(request: controller.CreateRequest) -> controller.Resource:
+        return dataclasses.replace(create(request), scope="another-project", attempt="attempt-0002")
+
+    bench.cloud.create = misdirected
+    bench.run()
+    assert not {"ready", "check"} & set(bench.cloud.calls)
+    trial = bench.journal.get(ref)
+    # The original attempt is reconciled by its own identity, and its server deleted in its scope.
+    assert (trial.phase, trial.reason, trial.resource) == (Phase.DELETED, Code.CREATE_UNCERTAIN.value, None)
+    assert not bench.cloud.live
 
 
 def test_cleanup_runs_after_the_launch_credential_expired(bench: Bench) -> None:
@@ -244,3 +330,6 @@ def test_the_ceiling_bounds_the_running_time_to_whole_increments_it_can_pay(benc
     # $2.00 left after $1.00 of other charges and $1.00 of cleanup: six ten-minute increments at $2/h.
     assert plans.billable_seconds(plan) == 3600
     assert plans.estimate(plan) == 4.0
+    # As written, not as binary fractions: $0.30 of charges fits a $0.30 room exactly.
+    tenths, _ = plans.parse_table({**bench.plan, "charges": {"storage": 0.1, "network": 0.2, "helper": 0.0, "other": 0.0}, "spend_ceiling_usd": 3.3})
+    assert tenths is not None and not plans.exceeds(tenths, 3.3) and plans.exceeds(tenths, 3.299999)

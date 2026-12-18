@@ -123,13 +123,30 @@ class Code(StrEnum):
     DEADLINE_REACHED = "deadline-reached"
     CLEANUP_UNRESOLVED = "cleanup-unresolved"
     CLEANUP_BLOCKED = "cleanup-blocked"
+    # What a provider's read-only probe may say: each names the provider resource it read.
+    CREDENTIAL_UNREADABLE = "credential-unreadable"
+    ACCESS_DENIED = "access-denied"
+    WRONG_SCOPE = "wrong-scope"
+    ENTITLEMENT_MISSING = "entitlement-missing"
+    SHAPE_UNSUPPORTED = "shape-unsupported"
+    OPTION_UNSUPPORTED = "option-unsupported"
+    RESPONSE_UNUSABLE = "response-unusable"
+    QUOTA_UNREPORTED = "quota-unreported"
+    QUOTA_EXHAUSTED = "quota-exhausted"
+    NO_STOCK = "no-stock"
+    OBSERVATION_STALE = "observation-stale"
+    RATE_LIMITED = "rate-limited"
+    API_UNAVAILABLE = "api-unavailable"
+    PRIVATE_NETWORK_MISSING = "private-network-missing"
+    PRICE_UNREPORTED = "price-unreported"
 
 
-NOTICES = frozenset({Code.PLACEHOLDER})
+NOTICES = frozenset({Code.PLACEHOLDER, Code.PRIVATE_NETWORK_MISSING, Code.PRICE_UNREPORTED})
 
 
 class Field(StrEnum):
-    """The only things a diagnostic may name: a profile's known keys and the host's parts."""
+    """The only things a diagnostic may name: a profile's known keys, the host's parts, and the
+    provider's resources a probe reads."""
 
     PROFILE = "profile"
     SCOPE = "scope"
@@ -152,6 +169,16 @@ class Field(StrEnum):
     TRIAL = "trial"
     JOURNAL = "journal"
     GUARD = "guard"
+    ACCOUNT = "account"
+    IMAGE = "image"
+    NETWORK = "network"
+    STORAGE = "storage"
+    PRICE = "price"
+    QUOTA = "quota"
+    CORES = "cores"
+    MEMORY = "memory"
+    USAGE = "usage"
+    AVAILABILITY = "availability"
 
 
 @dataclasses.dataclass(frozen=True, order=True)

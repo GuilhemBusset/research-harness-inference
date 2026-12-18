@@ -12,23 +12,30 @@ sections 3.1-3.3 and 5; docs/runbooks/provider-trials.md, "Run one trial").
 - `Launcher.create`: the one create. The module declares `create_retries = 0`: no implicit retry,
   in an SDK or elsewhere. A `Rejected` is the provider's conclusive refusal. Any other exception
   is a lost reply.
-- `WorkerChannel.ready` and `check`: readiness, and the one synthetic check.
+- `WorkerChannel.ready`, `check` and `result`: readiness; starting the one synthetic check, which
+  returns at once; and its result, `None` while it runs. The controller polls both on its own
+  clock, so a worker that hangs never holds shutdown past a deadline.
 - `Cleaner.operation`, `list_owned` and `delete`: the original create's record, the resources
   labelled with the attempt's identity, and their deletion. These use the cleanup credential
   alone, so they work after launch authority expires. A `ScopeChanged` or `AccessExpired` stops
-  cleanup, which never goes to another scope.
+  cleanup, which never goes to another scope. An operation record that cannot be read is an
+  unknown outcome: the inventory is still listed and what it shows is still deleted.
 
-The module also declares `writes`, the write operations it performs. The plan must approve each.
+The module also declares `writes`, the write operations it performs. It must declare, and the plan
+must approve, at least `plan.REQUIRED_WRITES`, and the plan must approve each it declares.
 
 **The sequence** (`run`): consume the one pending approval (journal), preflight, arm cleanup,
-re-check at dispatch, persist the submission marker, one create, readiness, the synthetic check,
-result collection, shutdown and inventory reconciliation, then the private evidence and the
-summary (`results`). Every wait has a deadline. A stage gets at most its own bound
-(`READINESS_MAX`, `CHECK_MAX`), and none goes past the run's deadline: the earliest of the
-maximum duration, the absolute expiry less the cleanup window, and the moment the next billing
-increment would take the spend past the ceiling with the cleanup allowance reserved. That
-ceiling limits admission and starts shutdown early, but it is no hard billing cap: a provider
-outage can still incur charges.
+re-check at dispatch, persist the submission marker, re-check once more (a suspension while the
+marker was written may have outlived the plan or the guard), one create, the reply's resource
+checked against the plan's scope and the attempt, readiness, the synthetic check, result
+collection, shutdown and inventory reconciliation, then the private evidence and the summary
+(`results`). Every wait has a deadline. A stage gets at most its own bound (`READINESS_MAX`,
+`CHECK_MAX`), and none goes past the run's deadline: the earliest of the maximum duration, the
+absolute expiry less the cleanup window, and the moment the next billing increment would take the
+spend past the ceiling with the cleanup allowance reserved. Before the check starts, the
+cancellation and the deadlines are checked again. That ceiling limits admission and starts
+shutdown early, but it is no hard billing cap: a provider outage can still incur charges. A trial
+whose evidence cannot be written has no summary and does not pass.
 
 **Preflight** refuses, before anything is created: an expired plan, or one that does not leave room
 for its maximum duration and cleanup; a changed plan (another digest than the approval's, or a
@@ -42,8 +49,10 @@ refusal leaves the attempt cancelled before dispatch, and only the journal and t
 touched.
 
 **Cleanup** (`settle`, also `reconcile`) reads the original create's record and the attempt's
-inventory, deletes what is listed, and polls until the journal can conclude (`journal.conclude`).
-Until then, and at its deadline, the attempt stays outstanding: cleanup pending or unresolved.
+inventory, deletes what is listed and the resource the create's reply named, records each delete
+before sending it, and polls until a listing taken after the deletes lets the journal conclude
+(`journal.conclude`). Until then, and at its deadline, the attempt stays outstanding: cleanup
+pending or unresolved, with the cleaner's last answers recorded for the operator's resolution.
 
 `FakeClock` and `FakeCloud` at the end stand in for time and a provider in tests and rehearsals.
 """
@@ -166,7 +175,8 @@ class Launcher(Protocol):
 
 class WorkerChannel(Protocol):
     def ready(self, resource: Resource) -> bool: ...
-    def check(self, resource: Resource, deadline: datetime) -> CheckResult: ...
+    def check(self, resource: Resource, deadline: datetime) -> None: ...
+    def result(self, resource: Resource) -> CheckResult | None: ...
 
 
 class Cleaner(Protocol):
@@ -190,7 +200,7 @@ _METHODS = {
     "probe": ("probe",),
     "guard": ("arm", "disarm"),
     "launcher": ("create",),
-    "channel": ("ready", "check"),
+    "channel": ("ready", "check", "result"),
     "cleaner": ("operation", "list_owned", "delete"),
 }
 
@@ -268,8 +278,9 @@ def static_checks(plan: plans.Plan, now: datetime) -> list[Diagnostic]:
     found = []
     if now >= plan.expires_at or now + timedelta(minutes=plan.max_duration_minutes) + CLEANUP_MAX > plan.expires_at:
         found.append(Diagnostic(Code.PLAN_EXPIRED, Field.PLAN))
-    worst = plans.estimate(plan)
-    if worst > plan.spend_ceiling_usd or worst > config.TOTAL_MAX_USD or plan.unit_price_usd_per_hour > config.HOURLY_MAX_USD:
+    # Exact: the worst case as written, never rounded down to fit, and at least one increment paid for.
+    over = plans.exceeds(plan, plan.spend_ceiling_usd) or plans.exceeds(plan, config.TOTAL_MAX_USD)
+    if over or plans.billable_seconds(plan) == 0 or plan.unit_price_usd_per_hour > config.HOURLY_MAX_USD:
         found.append(Diagnostic(Code.ESTIMATE_EXCEEDED, Field.PLAN))
     if plan.max_duration_minutes > config.DEADLINE_MAX_MINUTES:
         found.append(Diagnostic(Code.ESTIMATE_EXCEEDED, Field.PLAN))
@@ -300,7 +311,7 @@ def proof_checks(plan: plans.Plan, proof: ExpiryProof, now: datetime, run_deadli
 
 def preflight(plan: plans.Plan, hooks: Hooks, now: datetime) -> list[Diagnostic]:
     found = static_checks(plan, now)
-    if hooks.create_retries != 0 or not hooks.writes <= plan.approved_writes:
+    if hooks.create_retries != 0 or not plans.REQUIRED_WRITES <= hooks.writes <= plan.approved_writes:
         found.append(Diagnostic(Code.WRITE_UNAPPROVED, Field.TRIAL))
     if found:
         return sorted(set(found))
@@ -319,6 +330,7 @@ class _Driver:
         self.journal, self.trial, self.plan, self.hooks, self.clock = journal, trial, plan, hooks, clock
         self.stages: list[StageRecord] = []
         self.started = clock.now()
+        self.cleanup_started = self.started
         self.check_detail = ""
 
     def _record(self, stage: Stage, outcome: Outcome, started: datetime, detail: str = "") -> None:
@@ -358,9 +370,18 @@ class _Driver:
         if found:
             return self._refuse(found, armed=True)
         self._advance(Phase.SUBMITTING, dispatched_at=dispatched.isoformat())
+        # Once more after the marker: writing it may have been suspended past the plan or the guard.
+        now = self.clock.now()
+        found = static_checks(self.plan, now) + proof_checks(self.plan, proof, now, self._run_deadline(dispatched))
+        if found or self._cancelled():
+            _disarm(self.hooks, self.plan)
+            reason = found[0].code if found else Code.CANCELLED
+            self.trial = self.journal.revoke_marker(self.trial.ref, self.clock.now(), reason.value)
+            return Report(self.trial, None, tuple(sorted(set(found))) or (Diagnostic(Code.CANCELLED, Field.TRIAL),))
         resource = self._create(dispatched)
         if resource is not None:
             self._serve(resource, dispatched)
+        self.cleanup_started = self.clock.now()
         settle(self.journal, self.trial.ref, self.plan, self.hooks, self.clock)
         return self._finish(state)
 
@@ -375,6 +396,14 @@ class _Driver:
             self._advance(Phase.CLEANUP_PENDING, reason=Code.CREATE_REJECTED.value)
             return None
         except Exception:  # noqa: BLE001 - a lost reply: the attempt stays owned until reconciled
+            self._record(Stage.CREATE, Outcome.UNKNOWN, dispatched)
+            self._advance(Phase.CLEANUP_PENDING, reason=Code.CREATE_UNCERTAIN.value)
+            return None
+        if (getattr(resource, "scope", None), getattr(resource, "attempt", None)) != (p.scope, p.attempt) or not isinstance(
+            getattr(resource, "ident", None), str
+        ):
+            # Not the plan's scope or not this attempt: never used, never deleted. The original attempt
+            # is reconciled by its own identity instead.
             self._record(Stage.CREATE, Outcome.UNKNOWN, dispatched)
             self._advance(Phase.CLEANUP_PENDING, reason=Code.CREATE_UNCERTAIN.value)
             return None
@@ -393,36 +422,47 @@ class _Driver:
         self._record(stage, outcome, started, detail)
         self._advance(Phase.CLEANUP_PENDING, reason=code.value)
 
+    def _wait(self, poll: Callable[[], object], deadline: datetime) -> object | None:
+        """Poll until `poll` answers (not None, not False), cancellation, or `deadline`; never sleep
+        past the deadline. An answer that raises is no answer yet."""
+        while True:
+            try:
+                answer = poll()
+            except Exception:  # noqa: BLE001 - not there yet, as far as anyone can tell
+                answer = None
+            if answer is not None and answer is not False:
+                return answer
+            if self._cancelled() or self.clock.now() >= deadline:
+                return None
+            self.clock.sleep(min(POLL_SECONDS, (deadline - self.clock.now()).total_seconds()))
+
     def _serve(self, resource: Resource, dispatched: datetime) -> None:
         run_deadline = self._run_deadline(dispatched)
         ready_deadline = min(dispatched + READINESS_MAX, run_deadline)
         started = self.clock.now()
-        while True:
-            try:
-                ready = self.hooks.channel.ready(resource)
-            except Exception:  # noqa: BLE001 - not ready yet, as far as anyone can tell
-                ready = False
-            if ready:
-                break
-            if self._cancelled():
-                return self._stop(Stage.BOOT, started, Code.CANCELLED, Outcome.CANCELLED)
-            if self.clock.now() >= ready_deadline:
-                code = Code.DEADLINE_REACHED if ready_deadline >= run_deadline else Code.READINESS_TIMEOUT
-                return self._stop(Stage.BOOT, started, code, Outcome.FAILED)
-            self.clock.sleep(min(POLL_SECONDS, max(1.0, (ready_deadline - self.clock.now()).total_seconds())))
+        ready = self._wait(lambda: self.hooks.channel.ready(resource), ready_deadline)
+        # Ready or not, cancellation and time are checked before the workload starts.
+        if self._cancelled():
+            return self._stop(Stage.BOOT, started, Code.CANCELLED, Outcome.CANCELLED)
+        now = self.clock.now()
+        if not ready or now >= ready_deadline:
+            code = Code.DEADLINE_REACHED if now >= run_deadline or ready_deadline >= run_deadline else Code.READINESS_TIMEOUT
+            return self._stop(Stage.BOOT, started, code, Outcome.FAILED)
         self._record(Stage.BOOT, Outcome.PASSED, started)
         self._advance(Phase.READY)
         started = self.clock.now()
         check_deadline = min(started + CHECK_MAX, run_deadline)
         try:
-            result = self.hooks.channel.check(resource, check_deadline)
-        except Exception:  # noqa: BLE001 - a check that did not answer did not pass
-            result = CheckResult(passed=False)
-        self.check_detail = result.detail
+            self.hooks.channel.check(resource, check_deadline)
+        except Exception:  # noqa: BLE001 - a check that did not start did not pass
+            return self._stop(Stage.ENGINE, started, Code.CHECK_FAILED, Outcome.FAILED)
+        answer = self._wait(lambda: self.hooks.channel.result(resource), check_deadline)
+        result = answer if isinstance(answer, CheckResult) else None
+        self.check_detail = result.detail if result else ""
         if self._cancelled():
-            return self._stop(Stage.ENGINE, started, Code.CANCELLED, Outcome.CANCELLED, result.detail)
-        if self.clock.now() > check_deadline:
-            return self._stop(Stage.ENGINE, started, Code.DEADLINE_REACHED, Outcome.FAILED, result.detail)
+            return self._stop(Stage.ENGINE, started, Code.CANCELLED, Outcome.CANCELLED, self.check_detail)
+        if result is None or self.clock.now() > check_deadline:
+            return self._stop(Stage.ENGINE, started, Code.DEADLINE_REACHED, Outcome.FAILED, self.check_detail)
         if not result.passed:
             return self._stop(Stage.ENGINE, started, Code.CHECK_FAILED, Outcome.FAILED, result.detail)
         self._record(Stage.ENGINE, Outcome.PASSED, started, result.detail)
@@ -433,7 +473,8 @@ class _Driver:
         self.trial = self.journal.get(self.trial.ref)
         clean = self.trial.phase in CLEAN
         ended = self.clock.now()
-        self.stages.append(StageRecord(Stage.CLEANUP, Outcome.PASSED if clean else Outcome.CLEANUP_PENDING, ended, ended, 1))
+        cleanup = Outcome.PASSED if clean else Outcome.CLEANUP_PENDING
+        self.stages.append(StageRecord(Stage.CLEANUP, cleanup, self.cleanup_started, ended, 1))
         # A resource that was made, or may have been: an outstanding attempt counts as one not yet deleted.
         created = 1 if self.trial.resource or self.trial.outstanding or self.trial.phase == Phase.DELETED else 0
         p = self.plan
@@ -451,14 +492,15 @@ class _Driver:
             created=created,
             deleted=created if self.trial.phase == Phase.DELETED else 0,
         )
-        summary = summarize(evidence)
-        found: tuple[Diagnostic, ...] = ()
         try:
             name = write_evidence(evidence, state).name
-        except OSError:
-            name, found = None, (Diagnostic(Code.STATE_UNSAFE, Field.STATE),)
+        except (OSError, ValueError):
+            # No evidence, no summary: a trial whose result was not kept does not pass. The cleanup
+            # state stays as the journal recorded it.
+            return Report(self.trial, None, (Diagnostic(Code.STATE_UNSAFE, Field.STATE),))
+        summary = summarize(evidence)
         self._advance(None, evidence=name, summary=render(summary))
-        return Report(self.trial, summary, found)
+        return Report(self.trial, summary, ())
 
 
 def _disarm(hooks: Hooks, plan: plans.Plan) -> None:
@@ -479,27 +521,47 @@ def settle(journal: Journal, ref: str, plan: plans.Plan, hooks: Hooks, clock: Cl
         trial = journal.advance(ref, Phase.CLEANUP_PENDING, clock.now())
     if not trial.outstanding:
         return trial
+    # The cleaner's last answers, kept from an earlier run: a blocked or unreadable lookup never
+    # erases what was seen.
+    observed = OperationStatus(trial.observed) if trial.observed else None
+    listed_count = trial.listed
     deadline = clock.now() + CLEANUP_MAX
+
+    def unresolved(code: Code) -> Trial:
+        seen = observed.value if observed else None
+        return journal.advance(ref, Phase.UNRESOLVED, clock.now(), reason=code.value, observed=seen, listed=listed_count)
+
     while True:
         try:
-            operation = hooks.cleaner.operation(plan.attempt)
+            try:
+                observed = hooks.cleaner.operation(plan.attempt)
+            except (ScopeChanged, AccessExpired):
+                raise
+            except Exception:  # noqa: BLE001, S110 - an unknown outcome: the inventory still decides
+                pass
             listed = hooks.cleaner.list_owned(plan.attempt)
             if any((r.scope, r.attempt) != (plan.scope, plan.attempt) for r in listed):
                 raise ScopeChanged
-            for resource in listed:
-                hooks.cleaner.delete(resource)
-        except (ScopeChanged, AccessExpired):
-            return journal.advance(ref, Phase.UNRESOLVED, clock.now(), reason=Code.CLEANUP_BLOCKED.value)
-        except Exception:  # noqa: BLE001, S110 - an unreadable answer proves nothing: look again
-            pass
-        else:
-            if not listed:
-                trial = journal.conclude(ref, operation, listed_empty=True, now=clock.now())
+            listed_count = len(listed)
+            targets = {r.ident: r for r in listed}
+            if trial.resource is not None and trial.resource not in trial.deleting:  # the reply's, even if not listed
+                targets.setdefault(trial.resource, Resource(trial.resource, plan.scope, plan.attempt))
+            if targets:
+                deleting = tuple(sorted({*trial.deleting, *targets}))
+                trial = journal.advance(ref, None, clock.now(), deleting=deleting)  # before the deletes are sent
+                for resource in targets.values():
+                    hooks.cleaner.delete(resource)
+            else:  # a listing taken after every recorded delete
+                trial = journal.conclude(ref, observed or OperationStatus.UNKNOWN, listed_empty=True, now=clock.now())
                 if not trial.outstanding:
                     _disarm(hooks, plan)
                     return trial
+        except (ScopeChanged, AccessExpired):
+            return unresolved(Code.CLEANUP_BLOCKED)
+        except Exception:  # noqa: BLE001, S110 - an unreadable answer proves nothing: look again
+            pass
         if clock.now() >= deadline:
-            return journal.advance(ref, Phase.UNRESOLVED, clock.now(), reason=Code.CLEANUP_UNRESOLVED.value)
+            return unresolved(Code.CLEANUP_UNRESOLVED)
         clock.sleep(POLL_SECONDS)
 
 
@@ -601,6 +663,7 @@ class FakeCloud:
     operations: dict[str, OperationStatus] = dataclasses.field(default_factory=dict)
     lands_at: dict[str, datetime] = dataclasses.field(default_factory=dict)
     armed: set[str] = dataclasses.field(default_factory=set)
+    check_started: dict[str, datetime] = dataclasses.field(default_factory=dict)
 
     def hooks(self, plan: plans.Plan) -> Hooks:
         return Hooks(self, self, self, self, self, self.writes, self.create_retries)
@@ -672,9 +735,16 @@ class FakeCloud:
         self._enter("ready")
         return resource.ident in self.live and self.clock.now() >= self.created_at[resource.ident] + timedelta(seconds=self.ready_after)
 
-    def check(self, resource: Resource, deadline: datetime) -> CheckResult:
+    def check(self, resource: Resource, deadline: datetime) -> None:
         self._enter("check")
-        self.clock.sleep(self.check_seconds)
+        self.check_started[resource.ident] = self.clock.now()
+
+    def result(self, resource: Resource) -> CheckResult | None:
+        """`None` until the check has run for `check_seconds`, however long that is."""
+        self._enter("result")
+        started = self.check_started.get(resource.ident)
+        if started is None or self.clock.now() < started + timedelta(seconds=self.check_seconds):
+            return None
         return CheckResult(self.check_passes and resource.ident in self.live, "synthetic check transcript")
 
     def operation(self, attempt: str) -> OperationStatus:

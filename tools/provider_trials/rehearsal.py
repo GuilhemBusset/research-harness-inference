@@ -109,7 +109,7 @@ def _durably(name: str) -> Callable[..., Any]:
     return hook
 
 
-for _name in ("probe", "arm", "disarm", "create", "ready", "check", "operation", "list_owned", "delete"):
+for _name in ("probe", "arm", "disarm", "create", "ready", "check", "result", "operation", "list_owned", "delete"):
     setattr(DurableCloud, _name, _durably(_name))
 
 
