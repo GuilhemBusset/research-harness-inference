@@ -103,7 +103,18 @@ attempt's label; a helper resource is never deleted, and nothing is while the he
 be read (`NotOwned`). The deletion's operation is followed until it is done or `DELETE_POLLS` run
 out, and kept in the private record until it is done: a lookup of a resource whose delete is still
 running answers nothing, so the attempt is not released on its absence, in this pass or any later
-one. Only a later get's NOT_FOUND counts as gone. On a helper the record is kept in its own
+one. Only a later get's NOT_FOUND counts as gone. A delete is written to the record as an intent
+(`delete_intents`) before it is sent, and the intent is withdrawn only by an answer that settles
+the call: an operation to follow, or a refusal that started nothing (NOT_FOUND, a refused
+credential, a status of `REFUSALS`). A delete whose reply was lost, or that named no operation,
+may have been taken: its intent stays, and while it does an empty inventory is no answer
+(`DeletionPending`), on the operator's host and on a helper, so no pass releases the attempt and a
+helper never publishes `clean`. For an instance, a disk or an image the project's operation list
+settles it: once the resource is not found and that list, read whole, shows no operation on it
+that is not done, the intent is withdrawn. A snapshot or an allocation has no such list, so
+nothing here can show that the lost operation ended, not even a later delete that did: the intent
+stays for good, and only the operator's word releases the attempt (`reconcile`, the reference
+retyped), after the owner has read that resource's operations in the console. On a helper the record is kept in its own
 channel state (`nebius-cleaner`), so a restarted reconciler still follows the deletes it sent; a
 delete whose operation ended successfully is kept as the cleaner's own (`retired`). A helper's
 delete is recorded with the service account its connection authenticated as, read on that
@@ -1621,11 +1632,17 @@ class Cleaner:
         return tuple(found)
 
     def list_owned(self, attempt: str) -> tuple[Resource, ...]:
-        """The attempt's inventory (`_listed`). On the operator's host, a resource the cleanup path
-        is still deleting (`_helper_deleting`) is listed with it, shown or not, and an empty
-        inventory is no answer (`DeletionPending`) while that cannot be told."""
+        """The attempt's inventory (`_listed`). An empty one is no answer (`DeletionPending`) while
+        this cleaner's record holds a delete it sent and could not follow to its end (`delete`'s
+        intent), on either host. On the operator's host, a resource the cleanup path is still
+        deleting (`_helper_deleting`) is listed with it, shown or not, and an empty inventory is no
+        answer while that cannot be told."""
         found = self._listed(attempt)
-        if attempt != self.trial.plan.attempt or self.trial.role != channels.CONTROLLER:
+        if attempt != self.trial.plan.attempt:
+            return found
+        if not found and self.trial.records().load(attempt).get("delete_intents"):
+            raise DeletionPending  # a delete Nebius may have taken, never followed to its end (`delete`)
+        if self.trial.role != channels.CONTROLLER:
             return found
         try:
             deleting = self._helper_deleting()
@@ -1777,6 +1794,10 @@ class Cleaner:
         item = self._call(f"{KINDS[kind]}.Get", {"id": rid})
         if item is None:
             self._unfinished(kind, rid)  # not found, and no operation on it that Nebius still runs
+            records, attempt = self.trial.records(), self.trial.plan.attempt
+            if kind in OPERATION_LISTS and ident in records.load(attempt).get("delete_intents", {}):
+                # The project's operation list, read whole, accounts for a delete whose reply was lost.
+                records.forget(attempt, "delete_intents", ident)
             return None
         return self._resource(kind, item)
 
@@ -1799,15 +1820,40 @@ class Cleaner:
         # connection that then sends the delete, and counts only if that connection is still the one.
         account = self._account() if self.trial.role != channels.CONTROLLER else ""
         connection = self.session.transport
-        operation = self._call(f"{service}.Delete", {"id": rid}) or {}
+        # The intent, in the record before the delete is sent: Nebius may take a delete whose reply
+        # never arrives, and nothing then names its operation. It is withdrawn only by an answer
+        # that settles this call: an operation to follow, or a refusal that started nothing. One
+        # left by an earlier call is never withdrawn here: this call's answer says nothing of that one.
+        records = self.trial.records()
+        first = resource.ident not in records.load(resource.attempt).get("delete_intents", {})
+        if first:
+            records.remember(resource.attempt, "delete_intents", resource.ident, clock.now().isoformat())
+
+        def settled() -> None:
+            if first:
+                records.forget(resource.attempt, "delete_intents", resource.ident)
+
+        try:
+            answer = self._call(f"{service}.Delete", {"id": rid})
+        except AccessExpired:
+            settled()  # the credential was refused: nothing started
+            raise
+        except CallFailed as failure:
+            if failure.status in REFUSALS:
+                settled()  # refused by its status: nothing started
+            raise  # anything else, or no answer: it may have been taken, and the intent stays
+        operation = answer or {}
         if self.session.transport is not connection:
             account = ""
-        records, ident = self.trial.records(), operation.get("id")
+        ident = operation.get("id")
         sent = {"resource": resource.ident, "operation": ident, "at": clock.now(), "account": account}
         records.append(resource.attempt, "deletes", sent)
         if not isinstance(ident, str) or not ident:
-            return  # no operation to follow: only a later get's NOT_FOUND tells
+            if answer is None:
+                settled()  # not found: nothing to delete, and nothing started
+            return  # taken with no operation named: none to follow, and the intent stays
         records.remember(resource.attempt, "pending_deletes", ident, resource.ident)
+        settled()
         for _ in range(DELETE_POLLS):  # followed to its end: only a later get's NOT_FOUND counts as gone
             if _done(operation):
                 break

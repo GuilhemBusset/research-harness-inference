@@ -746,6 +746,17 @@ missing and stop.
   cleanup account's role must therefore be able to list the project's operations: without that,
   neither the helper nor `reconcile` ever ends clean. Snapshots and allocations have no such
   list: their operations are the owner's to read in the console.
+- Every delete is written to the private record before it is sent (`delete_intents`) and stays
+  there when its reply is lost: Nebius may have taken it, and nothing then names its operation.
+  For a VM, a disk or an image the project's operation list settles it at the next pass. For a
+  snapshot or an allocation nothing the module can read does: the attempt stays `unresolved`
+  with an empty inventory, on WSL when its own delete lost its reply, and the helper's `status`
+  never shows `result clean` when the helper's did. Open that snapshot or allocation's
+  **Operations** tab in the console (its ID is in `delete_intents`, on WSL in the private record
+  below, on the helper in `nebius-cleaner/<attempt>.json` under its channel state), and retype
+  the reference at `reconcile "$ref"` only once every operation there is done. A helper left in
+  that state never shows `result clean`: once you have read its operation as done, steps 10 and
+  11 go on without it.
 - A lost create reply is never sent again: the module finds the VM by its name,
   `rhi-trial-<attempt>`, and its create operation in the project's operation list; a VM that was
   only ever seen creating keeps the create pending until that operation says how it ended.

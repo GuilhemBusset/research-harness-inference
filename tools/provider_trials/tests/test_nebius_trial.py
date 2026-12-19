@@ -1287,6 +1287,84 @@ def test_residual_disks_snapshots_and_addresses_keep_the_attempt_outstanding_unt
     assert not any(HELPER["disk"] in str(op.get("delete")) for op in rig.cloud.operations.values())
 
 
+def lose_delete_reply(cloud: Nebius, kind: str, target: str) -> Any:
+    """Nebius takes the delete of `target` and removes it, its operation never ends, and the reply
+    is lost. The call that ends that operation."""
+    answer = cloud.answer
+
+    def respond(account: str, operation: str, request: dict[str, Any]) -> dict[str, Any]:
+        result = answer(account, operation, request)
+        if operation == nebius_trial.KINDS[kind] + ".Delete" and request["id"] == target:
+            cloud.operations[result["id"]]["polls"] = 10**6
+            cloud._delete(kind, target)
+            raise CallFailed("DEADLINE_EXCEEDED", MESSAGE)
+        return result
+
+    cloud.answer = respond
+    return lambda: [op.update(polls=0) for op in cloud.operations.values() if op.get("delete") == (kind, target)]
+
+
+@pytest.mark.parametrize(("kind", "target"), [("snapshot", "computesnapshot-1"), ("allocation", "vpcallocation-1")])
+def test_a_lost_reply_to_a_snapshot_or_address_delete_is_released_only_by_the_owner(
+    rig: Rig, kind: str, target: str
+) -> None:
+    rig.rehearse()
+    ref = rig.approve()
+    rig.helper()
+    rig.cloud.left_behind = [(kind, target)]
+    lose_delete_reply(rig.cloud, kind, target)
+    code, out = rig.cli("run", "nebius")
+    # Nothing of the attempt is listed, and no operation of these kinds can be: that is no completion.
+    assert rig.cloud.labelled(ATTEMPT) == [] and list(rig.record()["delete_intents"]) == [f"{kind}:{target}"]
+    assert code == 1 and rig.trial(ref).phase == Phase.UNRESOLVED and "cleanup passed" not in out, out
+    code, out = rig.cli("reconcile", ref)
+    assert code == 1 and rig.trial(ref).phase == Phase.UNRESOLVED, out
+    code, out = rig.cli("reconcile", ref, ask=lambda question: ref)  # the owner read its operations in the console
+    assert code == 0 and rig.trial(ref).phase == Phase.RESOLVED, out
+    private(rig, out)
+
+
+@pytest.mark.parametrize(("kind", "target"), [("snapshot", "computesnapshot-1"), ("allocation", "vpcallocation-1")])
+def test_a_helper_whose_snapshot_or_address_delete_lost_its_reply_never_ends_clean(
+    rig: Rig, kind: str, target: str
+) -> None:
+    rig.approve(FIXTURE)
+    reconciler, relay = rig.helper(FIXTURE)
+    rig.cloud.left_behind = [(kind, target)]
+    end = lose_delete_reply(rig.cloud, kind, target)
+
+    def wsl_off() -> None:
+        if rig.cloud.created:
+            raise Crash
+
+    rig.clock.others.insert(0, wsl_off)
+    with pytest.raises(Crash):
+        rig.cli("run", "nebius")
+    rig.clock.others[:] = [reconciler.tick, relay.tick]
+    rig.advance(START + timedelta(hours=2))
+    assert rig.cloud.labelled(FIXTURE) == [] and reconciler.result == cleanup.Result.ATTENTION
+    end()  # even ended, that operation is nowhere the helper can read
+    restarted, _ = rig.helper(FIXTURE)
+    rig.advance(rig.clock.now() + timedelta(minutes=5))
+    assert restarted.result == cleanup.Result.ATTENTION
+    assert not any(e.body.get("result") == "clean" for e in restarted.channel.sent("reconciled"))
+
+
+def test_a_lost_reply_to_a_disk_delete_is_settled_by_the_projects_operation_list(rig: Rig) -> None:
+    rig.rehearse()
+    ref = rig.approve()
+    rig.helper()
+    rig.cloud.left_behind = [("disk", "computedisk-volume")]
+    end = lose_delete_reply(rig.cloud, "disk", "computedisk-volume")
+    code, out = rig.cli("run", "nebius")
+    assert code == 1 and rig.trial(ref).phase == Phase.UNRESOLVED and rig.record()["delete_intents"], out
+    code, out = rig.cli("reconcile", ref, ask=lambda question: ref)  # still running at Nebius: no word releases it
+    assert code == 1 and rig.trial(ref).outstanding, out
+    end()
+    code, out = rig.cli("reconcile", ref)
+    assert code == 0 and rig.trial(ref).phase == Phase.DELETED and not rig.record()["delete_intents"], out
+
+
 def test_a_resource_no_longer_labelled_as_the_attempts_is_never_deleted(rig: Rig) -> None:
     rig.rehearse()
     ref = rig.approve()
