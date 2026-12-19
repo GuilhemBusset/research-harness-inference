@@ -149,9 +149,9 @@ USER_AGENT = "rhi-provider-trials"
 
 REQUEST_TIMEOUT_S = 10.0
 DEADLINE_S = 60.0
-IMAGE_PAGES = 5  # the region's public images, a page at a time
-IMAGE_PAGE = 100  # the image service refuses a larger page_size (INVALID_ARGUMENT) where other lists take PAGE
-MAX_CALLS = 12 + IMAGE_PAGES  # the exchange, eleven reads asked once, and the image list's pages
+LIST_PAGES = 5  # the lists read page by page (public images, the project's VMs, the advice)
+SMALL_PAGE = 100  # those services refuse a larger page_size (INVALID_ARGUMENT) where other lists take PAGE
+MAX_CALLS = 10 + 3 * LIST_PAGES  # the exchange, nine reads asked once, and the three paged lists
 PAGE = 1000
 ADVICE_FRESH_S = 1800  # advice older than this, by its own timestamp, is stale
 CLOCK_SKEW_S = 120
@@ -650,21 +650,23 @@ class Probe:
             )
         )
 
-    def _public_images(self) -> dict[str, Any]:
-        """The region's public images, page by page, up to `IMAGE_PAGES`: the CUDA family can be on
-        any page. A token left after the last page keeps the list incomplete."""
+    def _pages(self, operation: str, request: Mapping[str, Any], field: Field, *, in_project: bool = True) -> dict[str, Any]:
+        """A list read `SMALL_PAGE` at a time, up to `LIST_PAGES` pages: what is sought can be on any
+        page. A token left after the last page keeps the list incomplete."""
         items: list[dict[str, Any]] = []
         token = ""
-        for _ in range(IMAGE_PAGES):
-            request: dict[str, Any] = {"region": self.profile.site, "page_size": IMAGE_PAGE}
-            if token:
-                request["page_token"] = token
-            page = self.session.read("compute.v1.ImageService.ListPublic", request, Field.IMAGE, in_project=False)
+        for _ in range(LIST_PAGES):
+            page_request = {**request, "page_size": SMALL_PAGE, **({"page_token": token} if token else {})}
+            page = self.session.read(operation, page_request, field, in_project=in_project)
             items.extend(_items(page))
             token = str(page.get("next_page_token") or "")
             if not token:
                 break
         return {"items": items, "next_page_token": token}
+
+    def _public_images(self) -> dict[str, Any]:
+        """The region's public images: the CUDA family can be on any page."""
+        return self._pages("compute.v1.ImageService.ListPublic", {"region": self.profile.site}, Field.IMAGE, in_project=False)
 
     def _image(self, data: dict[str, Any]) -> None:
         images = sorted((i for i in _items(data) if self._compatible(i)), key=lambda i: str(_get(i, "metadata", "created_at")))
@@ -791,8 +793,7 @@ class Probe:
 
     def _inventory(self, found: list[tuple[Outcome, Diagnostic]], ask: Callable[[Callable[[], Any]], Any]) -> None:
         """The project's VMs: a stopped one still holds its quota (Compute's VM lifecycle)."""
-        request = {"parent_id": self.profile.scope, "page_size": PAGE}
-        data = ask(lambda: self.session.read("compute.v1.InstanceService.List", request, Field.INVENTORY))
+        data = ask(lambda: self._pages("compute.v1.InstanceService.List", {"parent_id": self.profile.scope}, Field.INVENTORY))
         vms = _items(data) if data is not None else []
         complete = data is not None and _complete(data)
         if data is not None and not complete:
@@ -817,8 +818,9 @@ class Probe:
 
     def _advice(self, found: list[tuple[Outcome, Diagnostic]], ask: Callable[[Callable[[], Any]], Any]) -> None:
         """The Capacity Advisor's advice for a regular VM of the preset: a hint, as of its own timestamp."""
-        request = {"parent_id": self.tenant, "page_size": PAGE}
-        data = ask(lambda: self.session.read("capacity.v1.ResourceAdviceService.List", request, Field.AVAILABILITY, in_project=False))
+        data = ask(
+            lambda: self._pages("capacity.v1.ResourceAdviceService.List", {"parent_id": self.tenant}, Field.AVAILABILITY, in_project=False)
+        )
         matches = [
             item
             for item in (_items(data) if data is not None else [])
