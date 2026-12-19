@@ -85,6 +85,7 @@ class FakeUpCloud:
         self.protected_visible = False  # a protected server the trial's tokens can read: the scope is not isolated
         self.maxiops_used = 50  # GiB of the MaxIOPS allowance (10240) in use
         self.hidden_from_launch: set[str] = set()  # servers only the cleanup member's listing shows
+        self.members = {f"Bearer {LAUNCH_TOKEN}": SCOPE, f"Bearer {CLEANUP_TOKEN}": CLEANUP_ACCOUNT}
 
     @staticmethod
     def _summary(uuid: str, name: str, plan: str, labels: list[dict[str, str]]) -> dict[str, Any]:
@@ -126,7 +127,7 @@ class FakeUpCloud:
         path, query = parts.path.removeprefix("/1.3"), urllib.parse.parse_qs(parts.query)
         method = request.get_method()
         self.requests.append((method, path, query))
-        user = {f"Bearer {LAUNCH_TOKEN}": SCOPE, f"Bearer {CLEANUP_TOKEN}": CLEANUP_ACCOUNT}[request.get_header("Authorization")]
+        user = self.members[request.get_header("Authorization")]
         if user in self.denied:
             return self._answer(401)
         if self.landing and self.clock.now() >= self.landing[0]:
@@ -549,6 +550,29 @@ def _declared_owned_only(env: Env) -> None:
     env.cloud.servers.pop(HELPER)
 
 
+def _helper_with_wsls_site_file(env: Env) -> None:
+    """The helper given WSL's own site file, byte for byte: every value its cleaner applies
+    matches, but its role is `controller`, under which it keeps no baseline of its own."""
+    write = env.write_site
+
+    def copied(role: str = "controller", **changes: Any) -> Path:
+        path = write(role, **changes)
+        if role == "helper":
+            path.write_bytes(env.site.read_bytes())
+        return path
+
+    env.write_site = copied
+
+
+def _cleanup_member_replaced(env: Env) -> None:
+    """Another cleanup member since the rehearsal, on both hosts and approved, under the same keys:
+    what the first member's token was shown to do says nothing of this one's."""
+    env.cloud.members[f"Bearer {CLEANUP_TOKEN}"] = "trials-cleanup-2"
+    env.helper_site.update(cleanup_account="trials-cleanup-2")
+    env.write_site(cleanup_account="trials-cleanup-2")
+    env.approve_scope()
+
+
 def _foreign_to_launch(env: Env) -> None:
     other = "0f000000-0000-4000-8000-0000000000dd"
     env.cloud.servers[other] = env.cloud._summary(other, "someone-elses", FIXTURE_SHAPE, [])
@@ -593,6 +617,8 @@ def test_no_stock_no_quota_or_denied_access_refuses_before_the_guard_or_the_crea
         ("offline", _rekeyed_after_proof, "error rehearsal-unproven rehearsal"),
         ("offline", _helper_site(network="0f000000-0000-4000-8000-0000000000ee"), "error guard-evidence-stale guard"),
         ("offline", _helper_site(protected=[]), "error guard-evidence-stale guard"),
+        ("offline", _helper_with_wsls_site_file, "error guard-evidence-stale guard"),
+        ("offline", _cleanup_member_replaced, "error rehearsal-unproven rehearsal"),
         ("offline", _declared_owned_only, "error cleaner-unproven guard"),
         ("offline", _foreign_to_launch, "error scope-unsafe scope"),
         ("offline", lambda env: (env.write_site(price_list_rate=RATE - 1), env.approve_scope()), "error plan-changed price"),
@@ -618,6 +644,8 @@ def test_no_stock_no_quota_or_denied_access_refuses_before_the_guard_or_the_crea
         "signer-replaced-after-proof",
         "helper-on-other-network",
         "helper-protects-less",
+        "helper-with-wsls-site-file",
+        "cleanup-member-replaced",
         "owned-only-declared",
         "server-only-the-cleaner-sees",
         "price-changed",
@@ -923,7 +951,13 @@ def _served_bundle(root: Path, *, digest: str | None = None, tamper: bool = Fals
 
 @pytest.mark.parametrize(
     ("case", "markers"),
-    [("as-built", ["served-bundle-ok", "served-config-ok"]), ("other-index", []), ("tampered-file", [])],
+    [
+        ("as-built", ["served-bundle-ok", "served-config-ok"]),
+        ("other-index", []),
+        ("tampered-file", []),
+        ("partial:runtime.tar", []),  # the transfer ended early (curl's exit 18), whatever it had delivered
+        ("partial:worker.toml", ["served-bundle-ok"]),
+    ],
 )
 def test_the_documented_read_back_reports_success_only_when_every_check_passed(tmp_path: Path, case: str, markers: list[str]) -> None:
     source, work = tmp_path / "source", tmp_path / "work"
@@ -937,6 +971,7 @@ def test_the_documented_read_back_reports_success_only_when_every_check_passed(t
   local file="{source}/${{url#*/<attempt>/}}"
   [ -f "$file" ] || return 22
   if [ -n "$out" ]; then cat "$file" > "$out"; else cat "$file"; fi
+  if [ "${{url##*/}}" = "{case.removeprefix("partial:")}" ]; then return 18; fi
 }}
 """
     done = _bash(stubs + recipe, tmp_path)
@@ -1056,7 +1091,14 @@ def test_a_look_alike_of_the_bound_fixture_is_an_incident_and_is_never_deleted(e
     assert not [r for r in env.cloud.requests if second in r[1] and r[0] != "GET"]
 
 
-def test_a_disk_swapped_in_before_the_helper_looked_is_never_deleted(env: Env) -> None:
+@pytest.mark.parametrize(
+    ("swapped_in", "original"),
+    [({"size": 10}, {}), ({}, {"title": "detached-original"})],
+    ids=["another-size", "a-perfect-copy-and-the-original-renamed"],
+)
+def test_a_disk_swapped_in_before_the_helper_looked_is_never_deleted(
+    env: Env, swapped_in: dict[str, Any], original: dict[str, Any]
+) -> None:
     env.approve(FIXTURE)
     helper = env.start_helper(FIXTURE)
     lose_wsl(env)
@@ -1065,13 +1107,24 @@ def test_a_disk_swapped_in_before_the_helper_looked_is_never_deleted(env: Env) -
     device = env.cloud.servers[vm]["storage_devices"]["storage_device"][0]
     boot = env.cloud.storages[device["storage"]]
     swapped = next(env.cloud.ids)  # made later, titled as the boot disk, attached to the VM alone
-    env.cloud.storages[swapped] = {**boot, "uuid": swapped, "size": 10}
-    boot["servers"] = {"server": []}
+    env.cloud.storages[swapped] = {**boot, "uuid": swapped, **swapped_in}
+    boot.update(servers={"server": []}, **original)  # the create's own disk: detached, and still billed
     device["storage"] = swapped
     env.wait(37)
     assert swapped in env.cloud.storages and vm in env.cloud.servers
     assert not [r for r in env.cloud.requests if r[0] == "DELETE"]
-    assert helper.result == cleanup.Result.ATTENTION
+    assert helper.result == cleanup.Result.ATTENTION and cleanup.Flag.OWNERSHIP_UNCERTAIN in helper.flags
+
+
+def test_a_backup_of_another_disk_made_since_the_baseline_leaves_the_fixture_unproven(env: Env) -> None:
+    other = "0f000000-0000-4000-8000-0000000000bb"  # what was backed up is gone: the fixture's first disk, perhaps
+    env.cloud.after_create = lambda uuid, disk: env.cloud.storages.update(
+        {other: {"uuid": other, "title": "kept", "type": "backup", "origin": HELPER, "servers": {"server": []}}}
+    )
+    helper = _offline_fixture(env)
+    env.wait(35)
+    assert env.cloud.attempt_server(FIXTURE) is not None and not [r for r in env.cloud.requests if r[0] == "DELETE"]
+    assert helper.result == cleanup.Result.ATTENTION and cleanup.Flag.OWNERSHIP_UNCERTAIN in helper.flags
 
 
 def test_a_restarted_helper_still_finds_the_backup_of_the_disk_it_deleted(env: Env) -> None:

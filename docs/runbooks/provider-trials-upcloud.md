@@ -359,8 +359,15 @@ private GPU trial", step 13).
    so what is not in that baseline was made after it. A server is the attempt's under the
    identifier the create's reply returned. After a lost reply, or on the helper, it is the
    attempt's only as the one labelled server that is not in the baseline and has the attempt's
-   zone, plan, title and hostname, and exactly one disk, not in the baseline either, titled after
-   the attempt and attached to it alone. The first server and disk established are kept, in the
+   zone, plan, title and hostname, and exactly one disk, attached to it alone, titled after the
+   attempt and of the size asked for. A title and a size can be given to any disk, so that disk
+   must also be the only storage made since the baseline, besides its own backups. Any other
+   storage or backup that is not in the baseline, whatever it is called now and attached or not,
+   leaves which disk the create made unknown: nothing is deleted, the helper's result is
+   `attention` with `ownership-uncertain`, and the owner decides ("Emergency: WSL cannot
+   reconnect", item 2). The trial
+   workspace must therefore stay quiet from the preflight to the end of the attempt: create
+   nothing else in it. The first server and disk established are kept, in the
    module's private record beside the site file, across restarts. A later look-alike is not the
    attempt's: cleanup stops (`cleanup-blocked`), an incident (design, section 3.3). Before the
    cascading delete, the server is stopped and waited for. Its one storage must be the
@@ -511,7 +518,9 @@ server over the private network.
 3. **Read it back as the VM will, over HTTP**, as root on the management host. This is the
    verification that counts, before any GPU is paid for: it fetches what the startup script
    fetches, from the same address, and checks it with the same index. The checks run in a
-   subshell that stops at the first one that fails, so neither marker is printed after it:
+   subshell that stops at the first command that fails, so no marker is printed after it. Every
+   download is a command of its own, written to a file and then checked, as in the startup
+   script: a transfer that ends early stops the subshell whatever it had already delivered.
 
    ```sh
    served=$(mktemp -d /var/tmp/rhi-served.XXXXXX) && cd "$served" && (
@@ -522,13 +531,15 @@ server over the private network.
      cut -c67- bundle.sha256 | while read -r name; do mkdir -p "$(dirname "$name")"; curl -fsS --max-time 900 -o "$name" "$base/$name"; done
      sha256sum --check --strict --quiet bundle.sha256
      echo served-bundle-ok
-     curl -fsS --max-time 60 "$base/worker.toml" | grep -qx 'bundle_sha256 = "<bundle_sha256>"'
+     curl -fsS --max-time 60 -o worker.toml "$base/worker.toml"
+     grep -qx 'bundle_sha256 = "<bundle_sha256>"' worker.toml
      echo served-config-ok
    ); cd / && rm -rf "$served"
    ```
 
    Only `served-bundle-ok` and `served-config-ok`, both of them, let the trial go on. Anything
-   else, `bundle.sha256: FAILED` included, and nothing has been launched: copy it again (item 2).
+   else, `bundle.sha256: FAILED` or a `curl` error included, and nothing has been launched: copy
+   it again (item 2).
 
 `<bundle_sha256>` is the index's digest, the worker guide's step 4 `$digest`. It becomes the site
 file's `bundle_sha256`. The startup script refuses another index, and a `worker.toml` with
@@ -548,7 +559,11 @@ own `~/.local/state/rhi-provider-trials/`, with `role = "helper"` and the same v
 everything its cleaner applies to an attempt: `network`, `worker_address`, `cleanup_account`,
 `protected`, `helpers`, the cleanup path, `rehearsal_attempt` and `boot_disk_gib`. The helper's
 `armed` carries a digest of them, and WSL sends no create unless it matches its own (`guard-evidence-stale
-guard`, and the authorization is cancelled at once). The
+guard`, and the authorization is cancelled at once). The role matters as much as the values: only
+under `role = "helper"` does the cleaner record its own baseline (Before any write, item 4) when
+it first holds the authorization, and it says `armed` only once that baseline is kept. A copy of
+WSL's file on the helper (`role = "controller"`) never says `armed`, so the run ends with the
+same `guard-evidence-stale guard` and nothing is created. The
 relay's file also has the `[helper]` table (`relay_state`, `bootstrap_key`). Print the WSL file's
 digest for the approval (step 9):
 
@@ -608,13 +623,20 @@ setup's `ceiling_usd`, and the same credential files. Its `approved_writes` hold
    that fixture among the deletes UpCloud accepted from it, and became due at the deadline, not
    by a cancellation. That was within the last seven days, in the GPU plan's scope. UpCloud
    answers `404` for the fixture now. Its signer is the cleanup key the approval names (step 9).
+   Its `armed` carries the digest of what the helper's cleaner applied during the rehearsal, and
+   that must be what WSL's site file says now: the same `cleanup_account`, `network`,
+   `worker_address`, `protected`, `helpers`, cleanup path, `rehearsal_attempt` and
+   `boot_disk_gib`.
    Before that approval exists the line is `rehearsal proven cleanup_key <key>`: that key, and
    no other, goes into the approval's `cleanup_key`. A fixture the controller deleted (WSL stayed
    on), one cancelled early, one whose delete UpCloud refused, or one that vanished some other
    way prints `error rehearsal-unproven rehearsal`. Repeat the rehearsal with a new attempt in
    those cases. A new cleanup key needs its own rehearsal: every message is checked again under
    the key the channel configuration names now, so messages signed by the old key prove nothing,
-   even when an earlier check read them. The GPU run checks the same proof again.
+   even when an earlier check read them. So does a replaced cleanup member, or any other change
+   to the values listed above: what one member's token was shown to do says nothing of
+   another's, so write a new `rehearsal_attempt` in both site files and rehearse again with it.
+   The GPU run checks the same proof again.
 6. **Record privately, for A3**, as **met** or **blocked**:
    - the independent expiry: the reconciler's `clean`, while WSL was off, and `rehearsal proven`;
    - least privilege: each member's **Workspace access** and **Custom access**, each token's
@@ -668,7 +690,7 @@ create it refuses, with nothing armed and nothing created, on any of these:
 | `error option-unsupported image` | The template is not an online template of a known type |
 | `error scope-unsafe scope` | A protected server is visible, or the cleanup token is the launch member's |
 | `error option-unsupported network` | The site's private network is not in the zone |
-| `error rehearsal-unproven rehearsal` | Step 8, or a cleanup key other than the one rehearsed |
+| `error rehearsal-unproven rehearsal` | Step 8, or a cleanup key, cleanup member or cleaner configuration other than the one rehearsed |
 | `error plan-changed price` | The price list no longer reports the recorded rate |
 | `error api-unavailable scope` | A read of the scope or the baseline did not answer: run again |
 
@@ -792,7 +814,11 @@ if the reconciler itself is down:
    curl -sS --max-time 10 -H @<(auth) -X DELETE "$api/storage/<backup-uuid>"
    ```
 
-   What these print is private.
+   What these print is private. If the helper's result is `attention` with
+   `ownership-uncertain`, a disk may have been detached, renamed or replaced. The two listings
+   above show every storage and backup of the workspace, whatever its title: each one that is
+   not the helper's is the attempt's or unexplained, and the owner decides for each before
+   deleting anything.
 3. **The Control Panel**, as the owner: **Servers**, the attempt's server, **Shut down**
    (**Hard stop**), then **Delete**, with **Delete storages** and backups selected. Then
    **Storage**: no disk titled `rhi-trial-<attempt>-boot`, and no backup of it, remains.

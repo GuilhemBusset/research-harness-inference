@@ -32,6 +32,9 @@ demonstration. The helper's reconciler sends, with its `armed`, the digest of wh
 applies to the attempt (`coverage`: the network, the members, the protected and helper servers,
 the path, the fixture's attempt, the boot disk's size). The guard on WSL returns no proof unless
 it is WSL's own, and nothing is created on a helper that would refuse, or misjudge, the delete.
+The helper's cleaner says it only under a `helper` site file and once it keeps its own baseline
+for the authorization it holds (below): a copy of WSL's file on the helper, under which it would
+keep none and so prove nothing the attempt's, never says `armed` (`Cleaner.coverage`).
 
 **Before the one create** (`SiteCheck.probe`, a read; any failure is a `Refused` with a fixed
 code, and nothing is armed):
@@ -58,7 +61,9 @@ code, and nothing is armed):
 - for a GPU attempt, the independent expiry rehearsal is proven from the mailbox (`rehearsal`),
   signed by the very cleanup key the owner approved for this attempt: one authorization of the
   rehearsal attempt in this scope, issued within `REHEARSAL_MAX_AGE` and past its deadline; the
-  cleanup path's `armed`, a create it saw succeed, exactly one fixture it bound, and its `clean`
+  cleanup path's `armed`, with the coverage of this site file as it is now (the same cleanup
+  member, network, protected and helper servers and path: another member since has rehearsed
+  nothing), a create it saw succeed, exactly one fixture it bound, and its `clean`
   result due by the deadline (not by a cancellation) that names the fixture among the deletes
   UpCloud accepted from it; and UpCloud answers 404 for that fixture now. A fixture that vanished
   some other way, or whose delete UpCloud refused, proves nothing.
@@ -95,16 +100,19 @@ VM's identity and that key's attestation under the bootstrap secret.
 
 **Ownership** never rests on the mutable label, which only selects candidates, nor on a title, nor
 on a timestamp that UpCloud reports for backups alone. Each host keeps, in this module's private
-record of the attempt, the baseline: the identifiers of every server and storage the cleanup
+record of the attempt, the baseline: the identifiers of every server, storage and backup the cleanup
 token saw before the create could be sent (on WSL, in the preflight; on the helper, when it first
 enumerates for the authorization it holds, before it says `armed`). UpCloud never gives an
 identifier again, so what is not in the baseline was made after it. A server is the attempt's
 under the identifier the create's reply returned, or, when the reply was lost or on the helper
 (which never reads WSL's files), as the only labelled server in the plan's zone and plan, titled
 and named after the attempt, not in the baseline, not a protected or helper resource, with
-exactly one disk, not in the baseline either, titled after the attempt, of the size the create
-asked for, attached to it alone, and the only disk made since the baseline under that title (a
-second one, attached or not, leaves which the create made unknown).
+exactly one disk, titled after the attempt, of the size the create asked for, attached to it
+alone, and the only storage made since the baseline besides its own backups. A title and a size
+can be given to any disk, so it is the baseline that names the create's disk: any other storage or
+backup made since, whatever it is called now and attached or not (the create's disk detached and
+renamed, and a copy attached in its place), leaves which one the create made unknown, and nothing
+is adopted or deleted.
 The first identity established (server and disk) is kept in the record, and never replaced: a
 later look-alike is not the attempt's, and blocks cleanup as an incident. `delete` re-reads the
 server at the point of deletion, stops it hard and waits for `stopped`, re-reads it, then checks,
@@ -765,7 +773,9 @@ def prove_rehearsal(plan: plans.Plan, site: Site, now: datetime, api: Api, clean
         if auth.scope != plan.scope or not now - REHEARSAL_MAX_AGE <= auth.issued_at or auth.deadline > now:
             raise _fail()
         found = [e for e in wsl.receive(channels.CLEANUP) if e.body.get("nonce") == auth.nonce]
-        if wsl.gap(channels.CLEANUP) or not any(e.kind == "armed" for e in found):
+        # The helper rehearsed with what its cleaner applied then (`coverage`: the cleanup member
+        # among it). Another member, network, protected set or path since has rehearsed nothing.
+        if wsl.gap(channels.CLEANUP) or {e.body.get("coverage") for e in found if e.kind == "armed"} != {coverage(site)}:
             raise _fail()
         operations = [e.body.get("status") for e in found if e.kind == "bind-operation"]
         vms = {e.body.get("vm") for e in found if e.kind == "bind-vm"}
@@ -863,21 +873,24 @@ class Trial:
 
 
 def baseline(api: Api) -> dict[str, list[str]]:
-    """Every server and storage `api`'s member sees now, by identifier: the whole of it, or `Unanswered`."""
+    """Every server, storage and backup `api`'s member sees now, by identifier: the whole of it,
+    or `Unanswered`."""
     status, data = api.call("GET", "/server", query={"limit": SERVER_PAGE, "offset": 0})
     if status != 200:
         raise Unanswered
     servers = _list(data, "servers", "server")
-    status, data = api.call("GET", "/storage/private")
-    if status != 200:
-        raise Unanswered
-    storages = _list(data, "storages", "storage")
+    storages = []
+    for path in ("/storage/private", "/storage/backup"):
+        status, data = api.call("GET", path)
+        if status != 200:
+            raise Unanswered
+        storages += _list(data, "storages", "storage")
     if len(servers) >= SERVER_PAGE:
         raise Unanswered  # more than one page: not a whole inventory
     found = [s.get("uuid") for s in (*servers, *storages)]
     if not all(isinstance(u, str) and UUID.fullmatch(u) for u in found):
         raise Unanswered
-    return {"servers": sorted(str(s["uuid"]) for s in servers), "storages": sorted(str(s["uuid"]) for s in storages)}
+    return {"servers": sorted(str(s["uuid"]) for s in servers), "storages": sorted({str(s["uuid"]) for s in storages})}
 
 
 def demonstrate(trial: Trial, api: Api) -> tuple[int, int]:
@@ -1183,8 +1196,18 @@ class Cleaner:
         self.anchor = issued_at
 
     def coverage(self) -> str:
-        """What this cleaner applies to the attempt (`coverage`), for the reconciler's `armed`."""
-        return coverage(self.t.site)
+        """What this cleaner applies to the attempt (`coverage`), for the reconciler's `armed`:
+        said only by a helper's cleaner that holds the authorization and its own baseline for the
+        attempt. Without that baseline it could prove nothing the attempt's, and so delete
+        nothing: any other site file (WSL's own, copied to the helper) is refused
+        (`cleaner-unproven guard`), no `armed` is sent, and nothing is created."""
+        site, anchor = self.t.site, self.anchor
+        if site.role != "helper" or anchor is None:
+            raise _refuse(Code.CLEANER_UNPROVEN, Field.GUARD)
+        record = self._record() or {}
+        if not isinstance(record.get("baseline"), dict) or record.get("issued_at") != anchor.isoformat():
+            raise _refuse(Code.CLEANER_UNPROVEN, Field.GUARD)
+        return coverage(site)
 
     # The attempt's record: the baseline and the identity established, on this host.
 
@@ -1244,8 +1267,9 @@ class Cleaner:
     def _proof(self, server: dict[str, Any], record: dict[str, Any]) -> str | None:
         """The independent proof for a server no reply named, or of the disk of one a reply
         named: the attempt's zone, plan and names; made after the baseline; not a protected or
-        helper resource; private interfaces only; and one disk, made after the baseline too,
-        titled after the attempt and attached to it alone. That disk's identifier, or None."""
+        helper resource; private interfaces only; and one disk, attached to it alone, titled
+        after the attempt and of the size asked for, that is the only storage made since the
+        baseline besides its own backups. That disk's identifier, or None."""
         plan, site = self.t.plan, self.t.site
         title, disk_title = names(plan.attempt)
         base = record.get("baseline")
@@ -1275,17 +1299,20 @@ class Cleaner:
                 or _strict(storage, "servers", "server") != [uuid]
             ):
                 return None
-            # The create made one disk: another made since the baseline under its title, attached
-            # or not, leaves which one it made unknown, and so the attached one unproven.
-            status, data = self._get("/storage/private")
-            if status != 200:
-                return None
-            titled = {
-                str(s.get("uuid"))
-                for s in _list(data, "storages", "storage")
-                if s.get("title") == disk_title and s.get("uuid") not in base["storages"]
-            }
-            if titled != {disk}:
+            # The create made one disk, and nothing else makes a storage in the scope after the
+            # baseline. A title and a size can be given to any disk, so they prove nothing alone:
+            # any other storage made since the baseline, whatever it is called now and attached or
+            # not, leaves which one the create made unknown, and so the attached one unproven.
+            # Only a backup of this very disk is explained.
+            made = []
+            for path in ("/storage/private", "/storage/backup"):
+                status, data = self._get(path)
+                if status != 200:
+                    return None
+                made += [s for s in _list(data, "storages", "storage") if s.get("uuid") not in base["storages"]]
+            if not any(s.get("uuid") == disk for s in made) or any(
+                s.get("uuid") != disk and (s.get("type"), s.get("origin")) != ("backup", disk) for s in made
+            ):
                 return None
         except Unanswered:
             return None
