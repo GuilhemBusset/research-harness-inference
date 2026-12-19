@@ -287,13 +287,13 @@ class Nebius:
             return {"items": [{"spec": {"resource_id": r, "role": role}} for r, role in permits]}
         if operation == "billing.v1alpha1.CalculatorService.Estimate":
             return {"hourly_cost": {"general": {"total": {"cost": "0.9"}}}}
-        if operation == "compute.v1.InstanceService.ListOperationsByParent":
-            kind_of = "type.googleapis.com/nebius.compute.v1.CreateInstanceRequest"
-            listed = [
-                {**self._operation(i), "request": {"@type": kind_of}}
-                for i, op in self.operations.items()
-                if "create" in op
-            ]
+        if method == "ListOperationsByParent":  # every operation of that service, as a get shows each
+            listed = []
+            for ident, op in list(self.operations.items()):
+                verb, (of, target) = ("Create", ("instance", op["create"])) if "create" in op else ("Delete", op["delete"])
+                if of == kind:
+                    sent = f"type.googleapis.com/nebius.compute.v1.{verb}{of.capitalize()}Request"
+                    listed.append({**self._operation(ident), "resource_id": target, "request": {"@type": sent}})
             return {"operations": listed}
         if operation.endswith("OperationService.Get"):
             if request["id"] not in self.operations:
@@ -1115,25 +1115,31 @@ def test_a_vm_only_ever_seen_creating_and_then_gone_leaves_its_create_pending(ri
     assert cleaner.operation(ATTEMPT).status == OperationStatus.PENDING
 
 
+def unfinished_deletes(cloud: Nebius) -> Any:
+    """From now on the resources disappear and their delete operations never end; the call that ends them all."""
+    answer = cloud._operation
+
+    def unfinished(ident: str) -> dict[str, Any]:
+        op = answer(ident)
+        if "delete" in cloud.operations[ident]:
+            op.pop("status", None)
+        return op
+
+    cloud._operation = unfinished
+    return lambda: setattr(cloud, "_operation", answer)
+
+
 def test_deletes_nebius_has_not_finished_keep_the_attempt_outstanding_across_reconciliations(rig: Rig) -> None:
     rig.rehearse()
     ref = rig.approve()
     rig.helper()
-    answer = rig.cloud._operation
-
-    def unfinished(ident: str) -> dict[str, Any]:
-        op = answer(ident)
-        if "delete" in rig.cloud.operations[ident]:
-            op.pop("status", None)  # the resources disappear, their operations never end
-        return op
-
-    rig.cloud._operation = unfinished
+    end = unfinished_deletes(rig.cloud)
     rig.cli("run", "nebius")
     assert rig.trial(ref).phase == Phase.UNRESOLVED and rig.cloud.labelled(ATTEMPT) == []
     assert rig.record()["pending_deletes"]
     rig.cli("reconcile", ref)
     assert rig.trial(ref).outstanding
-    rig.cloud._operation = answer
+    end()
     code, _ = rig.cli("reconcile", ref)
     assert code == 0 and rig.trial(ref).phase == Phase.DELETED and not rig.record()["pending_deletes"]
 
@@ -1150,22 +1156,14 @@ def test_a_restarted_helper_still_waits_for_the_deletes_it_sent(rig: Rig) -> Non
     with pytest.raises(Crash):
         rig.cli("run", "nebius")
     rig.clock.others[:] = [reconciler.tick, relay.tick]
-    answer = rig.cloud._operation
-
-    def unfinished(ident: str) -> dict[str, Any]:
-        op = answer(ident)
-        if "delete" in rig.cloud.operations[ident]:
-            op.pop("status", None)  # the resources disappear, their operations never end
-        return op
-
-    rig.cloud._operation = unfinished
+    end = unfinished_deletes(rig.cloud)
     assert reconciler.authorization is not None
     rig.advance(reconciler.authorization.deadline + timedelta(seconds=1))
     assert rig.cloud.labelled(FIXTURE) == [] and reconciler.result != cleanup.Result.CLEAN
     restarted, _ = rig.helper(FIXTURE)  # the same configuration and state
     rig.clock.sleep(15)
     assert restarted.result != cleanup.Result.CLEAN
-    rig.cloud._operation = answer
+    end()
     rig.clock.sleep(15)
     assert restarted.result == cleanup.Result.CLEAN
 
@@ -1177,15 +1175,7 @@ def test_the_operator_keeps_an_attempt_while_a_delete_the_helper_sent_is_still_r
     rig.cloud.fail["compute.v1.InstanceService.Delete"] = "PERMISSION_DENIED"  # WSL's own delete is refused
     rig.cli("run", "nebius")
     rig.cloud.fail.clear()
-    answer = rig.cloud._operation
-
-    def unfinished(ident: str) -> dict[str, Any]:
-        op = answer(ident)
-        if "delete" in rig.cloud.operations[ident]:
-            op.pop("status", None)  # the resources disappear, their operations never end
-        return op
-
-    rig.cloud._operation = unfinished
+    end = unfinished_deletes(rig.cloud)
     assert helper.authorization is not None
     rig.advance(helper.authorization.deadline + timedelta(minutes=1))  # the helper deletes at expiry
     assert rig.cloud.labelled(ATTEMPT) == [] and helper.result != cleanup.Result.CLEAN
@@ -1193,11 +1183,54 @@ def test_the_operator_keeps_an_attempt_while_a_delete_the_helper_sent_is_still_r
     for word in (None, ref):  # nor does the operator's word release it
         _, out = rig.cli("reconcile", ref, ask=lambda question, word=word: word)
         assert rig.trial(ref).outstanding and rig.trial(ref).phase == Phase.UNRESOLVED, out
-    rig.cloud._operation = answer
+    end()
+    code, out = rig.cli("reconcile", ref)  # its operations are done: it has not said that these were all it sent
+    assert code == 1 and rig.trial(ref).outstanding and rig.record()["followed"], out
+    helper.tick()  # the helper sees them done too, and says so
+    assert helper.result == cleanup.Result.CLEAN
     code, out = rig.cli("reconcile", ref)
     assert code == 0 and rig.trial(ref).phase == Phase.DELETED, out
-    assert rig.record()["followed"]  # the helper's operation, read at Nebius from this host
     private(rig, out)
+
+
+@pytest.mark.parametrize("established_by", ["the helper, once its mailbox answers", "the owner, in the console"])
+def test_a_helper_that_deletes_at_expiry_and_cannot_publish_it_leaves_no_proof_that_its_deletes_ended(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, established_by: str
+) -> None:
+    rig.rehearse()
+    ref = rig.approve()
+    helper, _ = rig.helper()
+    rig.cloud.fail["compute.v1.InstanceService.Delete"] = "PERMISSION_DENIED"  # WSL's own delete is refused
+    rig.cli("run", "nebius")
+    rig.cloud.fail.clear()
+    end = unfinished_deletes(rig.cloud)
+    put, offline = helper.channel.mailbox.put, [True]
+
+    def helper_put(name: str, data: bytes) -> None:
+        if offline:
+            raise channel.MailboxError
+        put(name, data)
+
+    monkeypatch.setattr(helper.channel.mailbox, "put", helper_put)  # the helper reaches Nebius, not the mailbox
+    assert helper.authorization is not None
+    rig.advance(helper.authorization.deadline + timedelta(minutes=5))  # it deletes at expiry all the same
+    assert rig.cloud.labelled(ATTEMPT) == [] and helper.channel.undelivered()
+    rig.clock.others.clear()
+    for word in (None, ref):  # WSL reads the mailbox whole, and Nebius still lists the deletes as running
+        code, out = rig.cli("reconcile", ref, ask=lambda question, word=word: word)
+        assert code == 1 and rig.trial(ref).phase == Phase.UNRESOLVED, out
+    end()
+    code, out = rig.cli("reconcile", ref)  # nothing left to see at Nebius: still no word that the helper is done
+    assert code == 1 and rig.trial(ref).outstanding, out
+    if established_by == "the owner, in the console":
+        code, out = rig.cli("reconcile", ref, ask=lambda question: ref)
+        assert code == 0 and rig.trial(ref).phase == Phase.RESOLVED, out
+        return
+    offline.clear()
+    helper.tick()
+    assert helper.result == cleanup.Result.CLEAN and not helper.channel.undelivered()
+    code, out = rig.cli("reconcile", ref)
+    assert code == 0 and rig.trial(ref).phase == Phase.DELETED, out
 
 
 def test_an_inventory_longer_than_one_page_is_read_whole_within_the_services_page_limit(rig: Rig) -> None:

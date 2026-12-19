@@ -729,7 +729,24 @@ missing and stop.
   names the attempt's channel file), `reconcile` does not release the attempt by itself on an
   empty inventory: read the operations in the console before you retype the reference. So
   `reconcile` before step 11 removes the mailbox. The helper publishes a delete once it has
-  followed it for up to 40 seconds: after the helper's deadline, wait a minute before `reconcile`. A lost create reply is never sent again: the module finds the VM by its name,
+  followed it for up to 40 seconds, and only once the mailbox takes it: a helper that deleted
+  while the mailbox did not answer has published none of its deletes, and a mailbox that reads
+  whole does not show that. So once the helper may be deleting on its own (after its deadline, or
+  after the controller's `cancel`), `reconcile` releases the attempt by itself on an empty
+  inventory only after the helper's signed `clean` is in the mailbox, which the helper publishes
+  after every delete it sent has ended. Until then the attempt stays `unresolved`: wait for the
+  helper's `status` to show `result clean`, then `reconcile` again. If the helper is gone for
+  good, read the **Operations** tab of the attempt's VM, disks, snapshots, images and
+  allocations in the console, and retype the reference only when each is done.
+- A resource that is no longer found counts as gone only when the project's operation list shows
+  no unfinished operation on it, whoever sent it (a delete whose reply was lost, the helper's,
+  one from the console): the module reads the operation lists of VMs, disks and images with the
+  cleanup credential, on WSL and on the helper, and while one is unfinished, or the list cannot
+  be read, the attempt stays outstanding and retyping the reference does not resolve it. The
+  cleanup account's role must therefore be able to list the project's operations: without that,
+  neither the helper nor `reconcile` ever ends clean. Snapshots and allocations have no such
+  list: their operations are the owner's to read in the console.
+- A lost create reply is never sent again: the module finds the VM by its name,
   `rhi-trial-<attempt>`, and its create operation in the project's operation list; a VM that was
   only ever seen creating keeps the create pending until that operation says how it ended.
 - The private record of the create (its request's digest, operation and VM IDs, and every delete)
@@ -774,7 +791,10 @@ the helper is unreachable too), from a trusted device, in the owner's console se
    not enough: it keeps its quota and its disks keep billing.
 4. **On the helper**, if it answers: `helper rhi-trial-cleanup tools.provider_trials.cleanup once --config /etc/rhi-trial-cleanup/helper.toml`
    runs one pass at once; `status` must end at `result clean`.
-5. Once WSL is back, `reconcile "$ref"` and resolve as in step 6.6, then steps 10 and 11.
+5. Once WSL is back, `reconcile "$ref"` and resolve as in step 6.6, then steps 10 and 11. Past
+   the helper's deadline `reconcile` releases the attempt by itself only if the helper published
+   `result clean` (step 9): after a deletion by hand it is your word, once every operation of
+   step 3 is done.
 
 ### Recover
 

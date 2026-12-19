@@ -112,8 +112,15 @@ the resource, the operation and that account). On the operator's host those oper
 at Nebius too (`_helper_deleting`): while one is not done, its resource is listed as the attempt's
 and its lookup answers nothing, so neither a pass nor the operator's word releases the attempt on
 an empty inventory; and an empty inventory is no answer while the cleanup path's messages cannot
-be read whole. A delete is published once the helper's call returns, so one still being followed
-there (`DELETE_POLLS`) is not yet known here. `operation` reads the create's operation, from
+be read whole. A delete is published once the helper's call returns and the mailbox takes it, so
+one still being followed there (`DELETE_POLLS`), or sent while the mailbox took nothing, is not
+known here: once the cleanup path may be deleting on its own (this host's `cancel`, or the
+authorization's deadline), an empty inventory is an answer only after its signed `clean`, which
+it publishes after every delete it sent has ended. Until then a pass does not release the
+attempt; the operator's word can, after the owner has read the operations in the console, but
+never against what Nebius shows here: a resource that is no longer found is gone only when the
+project's operation list (instances, disks and images have one) shows no operation on it that is
+not done, whoever sent it (`_unfinished`). `operation` reads the create's operation, from
 the reply or, after a lost reply, from the project's operation list for the instance its name
 shows: a failed one is a rejected create, whatever it left (still listed and deleted). Without it,
 a running instance under the attempt's name is a create that ended, and one only ever seen
@@ -272,13 +279,6 @@ CALLS: dict[str, tuple[str, str, str, str, str]] = {
     "compute.v1.PlatformService.List": (_C, "PlatformServiceClient", "list", _C, "ListPlatformsRequest"),
     "compute.v1.InstanceService.GetByName": (_C, "InstanceServiceClient", "get_by_name", _CM, "GetByNameRequest"),
     "compute.v1.InstanceService.Create": (_C, "InstanceServiceClient", "create", _C, "CreateInstanceRequest"),
-    "compute.v1.InstanceService.ListOperationsByParent": (
-        _C,
-        "InstanceServiceClient",
-        "list_operations_by_parent",
-        _C,
-        "ListOperationsByParentRequest",
-    ),
     "compute.v1.OperationService.Get": (_C, "InstanceServiceClient", "operation_service", _CM, "GetOperationRequest"),
     "vpc.v1.OperationService.Get": (_V, "AllocationServiceClient", "operation_service", _CM, "GetOperationRequest"),
     "vpc.v1.SubnetService.Get": (_V, "SubnetServiceClient", "get", _V, "GetSubnetRequest"),
@@ -311,6 +311,11 @@ for _service, (_client, _one, _many) in _RESOURCES.items():
     CALLS[f"{_service}.List"] = (_module, _client, "list", _module, f"List{_many}Request")
     CALLS[f"{_service}.Get"] = (_module, _client, "get", _module, f"Get{_one}Request")
     CALLS[f"{_service}.Delete"] = (_module, _client, "delete", _module, f"Delete{_one}Request")
+# The kinds whose service lists a project's operations: snapshots and allocations have no such list.
+OPERATION_LISTS = {kind: f"{KINDS[kind]}.ListOperationsByParent" for kind in ("instance", "disk", "image")}
+for _kind, _listing in OPERATION_LISTS.items():
+    _client = _RESOURCES[KINDS[_kind]][0]
+    CALLS[_listing] = (_C, _client, "list_operations_by_parent", _C, "ListOperationsByParentRequest")
 WRITE_CALLS = frozenset({"compute.v1.InstanceService.Create", *(f"{service}.Delete" for service in KINDS.values())})
 
 
@@ -1590,9 +1595,7 @@ class Cleaner:
     def _create_operation(self, rid: str) -> str | None:
         """The ID of the one create operation Nebius lists in the project for instance `rid`."""
         try:
-            listed = self.session.pages(
-                "compute.v1.InstanceService.ListOperationsByParent", {"parent_id": self.scope}, "operations"
-            )
+            listed = self.session.pages(OPERATION_LISTS["instance"], {"parent_id": self.scope}, "operations")
         except CallFailed as failure:
             if failure.status in ("UNAUTHENTICATED", "PERMISSION_DENIED"):
                 raise AccessExpired from None
@@ -1639,16 +1642,25 @@ class Cleaner:
         Nebius here with this host's cleanup credential, is not done, or is no longer shown. One
         seen done is kept (`followed` in the private record) and not asked again. Empty on a
         helper, which follows its own, and where this host armed nothing. `DeletionPending` when
-        it cannot be told: no readable channel, or a gap in the cleanup path's messages."""
+        it cannot be told: no readable channel, a gap in the cleanup path's messages, or, with no
+        delete of its known to be running, a cleanup path that may be deleting on its own (this
+        host cancelled, or the authorization's deadline has passed) and has not published `clean`
+        since. It publishes a delete only once the mailbox takes it, and `clean` only after every
+        delete it sent has ended, in that order: until then a mailbox that reads whole, and names
+        no delete, says nothing of the deletes it could not publish."""
         t = self.trial
         if t.role != channels.CONTROLLER:
             return set()
         try:
             with t.lock:
                 wsl = t.channel()
-                nonces = {e.body.get("nonce") for e in wsl.sent("arm")}
+                arms = wsl.sent("arm")
+                nonces = {e.body.get("nonce") for e in arms}
+                cancelled = bool(wsl.sent("cancel"))
                 said = wsl.receive(channels.CLEANUP) if nonces else ()
                 unread = bool(nonces) and wsl.gap(channels.CLEANUP)
+            now = clock.now()
+            due = cancelled or any(now >= datetime.fromisoformat(str(e.body.get("deadline"))) for e in arms)
         except (Refused, OSError, KeyError, ValueError, TypeError, channels.MailboxError):
             raise DeletionPending from None
         if unread:
@@ -1671,6 +1683,9 @@ class Cleaner:
                 running.add(resource)
             else:
                 records.remember(attempt, "followed", operation, resource)
+        results = [e.body.get("result") for e in said if e.kind == "reconciled" and e.body.get("nonce") in nonces]
+        if due and not running and results[-1:] != ["clean"]:
+            raise DeletionPending  # it may be deleting, and nothing it published says it has ended
         return running
 
     def deletions(self, attempt: str) -> tuple[dict[str, str], ...]:
@@ -1716,6 +1731,22 @@ class Cleaner:
                 raise DeletionPending  # one Nebius no longer shows proves no end either
             self._ended(attempt, ident, operation, answer)
 
+    def _unfinished(self, kind: str, rid: str) -> None:
+        """`DeletionPending` while Nebius lists, in the project, an operation on this resource
+        that is not done, or while that list cannot be read: a delete whose reply was lost, or
+        that someone else sent (a helper that could not publish it, the console), is still
+        running, so the resource is not gone yet although a get no longer finds it. Asked only
+        of a resource that is not found, so it never delays a delete."""
+        listing = OPERATION_LISTS.get(kind)
+        if listing is None:
+            return  # no such list for a snapshot or an allocation: only the get tells
+        try:
+            listed = self.session.pages(listing, {"parent_id": self.scope}, "operations")
+        except CallFailed:
+            raise DeletionPending from None
+        if any(o.get("resource_id") == rid and not _done(o) for o in listed):
+            raise DeletionPending
+
     def retired(self, ident: str) -> bool:
         """Whether this cleaner's own delete of `ident` ended successfully at Nebius: what the
         reconciler publishes as `retired` once a get no longer finds it."""
@@ -1744,7 +1775,10 @@ class Cleaner:
         if ident in deleting:
             raise DeletionPending
         item = self._call(f"{KINDS[kind]}.Get", {"id": rid})
-        return None if item is None else self._resource(kind, item)
+        if item is None:
+            self._unfinished(kind, rid)  # not found, and no operation on it that Nebius still runs
+            return None
+        return self._resource(kind, item)
 
     def delete(self, resource: Resource) -> None:
         kind, rid = self._split(resource.ident)
