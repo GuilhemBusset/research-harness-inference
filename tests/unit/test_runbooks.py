@@ -46,6 +46,7 @@ RUNBOOKS = [
     "provider-trials-upcloud.md",
     "provider-trials-nebius.md",
     "provider-trials-expiry.md",
+    "provider-trials-worker.md",
 ]
 SECTIONS = ["when", "check", "act", "verify"]
 SHELLS = {"sh", "bash", "shell", "console"}  # a fence's info string, or none, that marks commands
@@ -102,6 +103,15 @@ def _refuses(parser: argparse.ArgumentParser, argv: list[str]) -> bool:
 
 def _is_repository_path(word: str) -> bool:
     return "/" in word and not word.startswith(("/", "~", "$", "-")) and "://" not in word
+
+
+ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _program(command: list[Word]) -> str | None:
+    """The word a command runs, as the shell finds it: the first that is not an assignment
+    (`NAME=value`, which the shell sets for the command, or in the shell when nothing follows)."""
+    return next((word.text for word in command if not ASSIGNMENT.match(word.text)), None)
 
 
 CONTROL = {"|", "|&", "||", "&&", "&", ";", ";;", ";&", ";;&", "(", ")"}
@@ -257,7 +267,7 @@ def _shows_a_repository_command(line: str) -> bool:
             words = split(bodies.pop(0), bodies)
             if any(not word.operator and word.text in CLI_NAMES for word in words):
                 return True
-            if any(_is_repository_path(command[0].text) for command in commands(words)):
+            if any(_is_repository_path(_program(command) or "") for command in commands(words)):
                 return True
     except ValueError:
         pass  # what the shell cannot read shows a command only in its raw text, searched above
@@ -283,8 +293,8 @@ def problems(text: str, root: Path = ROOT) -> list[str]:
             found.append(f"a command of this repository the check cannot read: {shown}")
         elif first in clis and _refuses(clis[first][1](), rest):
             found.append(f"{clis[first][0]} refuses: {shown}")
-        elif _is_repository_path(first) and not (root / first.removeprefix("./")).exists():
-            found.append(f"no such path in the repository: {first}")
+        elif _is_repository_path(program := _program(words) or "") and not (root / program.removeprefix("./")).exists():
+            found.append(f"no such path in the repository: {program}")
     return found
 
 
@@ -302,6 +312,9 @@ def test_detects_an_unknown_command() -> None:
     assert problems(sections + "```sh\nrhi status\nscripts/check.sh fast\n```\n") == []
     assert problems(unknown_rhi) == ["the rhi CLI refuses: rhi frobnicate coursework"]
     assert problems(missing_script) == ["no such path in the repository: scripts/no-such-script.sh"]
+    # An assignment is not the program: the word after it is, and is checked.
+    assigned = "```sh\nbundle=/opt/x\nPYTHONPATH=src:a/b scripts/no-such-script.sh\nX=a/b scripts/check.sh fast\n```\n"
+    assert problems(sections + assigned) == ["no such path in the repository: scripts/no-such-script.sh"]
     # A tilde fence is a code block too, and a backtick line inside it (here two empty substitutions,
     # which the shell reads) does not close it.
     assert problems(sections + "~~~sh\n````\nrhi frobnicate\n~~~\n") == ["the rhi CLI refuses: rhi frobnicate"]

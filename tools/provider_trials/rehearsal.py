@@ -43,19 +43,35 @@ INVENTORY = "fake-cloud.json"
 READY_AFTER = timedelta(minutes=10)
 CHECK_SECONDS = 30
 USAGE = "usage: python -m tools.provider_trials.rehearsal {approve | run | {status | cancel | reconcile} REF}"
+# What marks a rehearsal's evidence, which comes from the same controller as a real trial's and so
+# has the same origin: its attempt's prefix, its scope and its placeholder release (`compare`).
+ATTEMPT_PREFIX = "rehearsal-"
+SCOPE = "rehearsal-project"
+RELEASE = {"image_digest": "sha256:" + "0" * 64, "model_revision": "0" * 40}
+
+
+def parse(words: Sequence[str]) -> Command | None:
+    """The rehearsal's command, or None for words it refuses."""
+    words = list(words)
+    if words == ["run"]:
+        return Command("run", Provider.UPCLOUD)
+    if words == ["approve"]:
+        return Command("approve")
+    if len(words) == 2 and words[0] in ("status", "cancel", "reconcile") and REF.fullmatch(words[1]):
+        return Command(words[0], ref=words[1])
+    return None
 
 
 def rehearsal_plan(now: datetime) -> plans.Plan:
     """A plan of placeholders that the fake provider answers, valid for a day from `now`."""
     plan, found = plans.parse_table(
         {
-            "attempt": f"rehearsal-{secrets.token_hex(4)}",
+            "attempt": f"{ATTEMPT_PREFIX}{secrets.token_hex(4)}",
             "provider": Provider.UPCLOUD.value,
-            "scope": "rehearsal-project",
+            "scope": SCOPE,
             "site": "site-1",
             "shape": "gpu-1",
-            "image_digest": "sha256:" + "0" * 64,
-            "model_revision": "0" * 40,
+            **RELEASE,
             "launch_credential_file": "/nonexistent/rehearsal-launch",
             "cleanup_credential_file": "/nonexistent/rehearsal-cleanup",
             "unit_price_usd_per_hour": 2.0,
@@ -129,9 +145,8 @@ def main(
     clock: controller.Clock | None = None,
     ask: Callable[[str], str | None] = ask_operator,
 ) -> int:
-    words = list(sys.argv[1:] if argv is None else argv)
-    by_ref = len(words) == 2 and words[0] in ("status", "cancel", "reconcile") and REF.fullmatch(words[1])
-    if words not in (["approve"], ["run"]) and not by_ref:
+    command = parse(sys.argv[1:] if argv is None else argv)
+    if command is None:
         print(Diagnostic(Code.USAGE).render())
         print(USAGE)
         return 2
@@ -148,7 +163,7 @@ def main(
     def importer(name: str) -> Any:
         return rehearsal
 
-    if words == ["approve"]:
+    if command.name == "approve":
         journal = Journal(state, host.uid)
         try:
             if any(t.outstanding or t.phase == Phase.PENDING for t in journal.trials()):
@@ -160,7 +175,6 @@ def main(
             print("approve: failed")
             return 1
         return 0
-    command = Command("run", Provider.UPCLOUD) if words == ["run"] else Command(words[0], ref=words[1])
     return trial_command(command, dataclasses.replace(host, state=state), importer, clock, ask)
 
 

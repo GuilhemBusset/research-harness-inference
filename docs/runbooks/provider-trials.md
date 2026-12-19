@@ -7,7 +7,7 @@ starts one.
 
 This guide sets that host up once, and recovers it after a terminal loss, a Windows sleep, a
 `wsl --shutdown` or a reboot. Its first command is the **offline doctor**,
-`uv run --locked python -m tools.provider_trials doctor`. It checks the host and one profile, and
+`uv run --locked python -m tools.provider_trials doctor --profile <profile>`. It checks the host and one profile, and
 it reads no secret and opens no connection. The probes, `probe upcloud` and `probe nebius`, are
 dispatched to their modules: each is its provider's read-only preflight, set up and run with
 its own guide, [UpCloud's](provider-trials-upcloud.md) and [Nebius's](provider-trials-nebius.md).
@@ -44,7 +44,9 @@ or a site"). Stopping this host leaves cleanup to run, and removing state here n
 [The expiry guide](provider-trials-expiry.md) sets up that cleanup, its private mailbox and its
 site-local helper, and retrieves a trial's result after this host restarts.
 [The worker guide](provider-trials-worker.md) prepares, stages and verifies the bundle the GPU VM
-runs its one engine check from, and removes it after the trial.
+runs its one engine check from, and removes it after the trial. Once both trials have ended,
+Act, "Compare the two trials and record the decision", compares their evidence offline and walks
+the owner through one scrubbed decision per provider.
 
 **How the steps are written.** The block before each command says which account runs it: the
 owner's own Linux account, which has `sudo`, or the operator's shell, which you open from it with
@@ -66,6 +68,8 @@ profile, the state folder or a provider's message into an issue, a pull request,
 - **Before every probe**: the doctor is the first step of each trial session.
 - **After a terminal loss, a Windows sleep, a `wsl --shutdown` or a reboot**: see Act, "Recover".
 - **When the doctor reports a finding**: the table in Act, step 6, says what to fix.
+- **After both providers' trials have ended, however each ended**: Act, "Compare the two trials
+  and record the decision".
 
 ## Check
 
@@ -370,6 +374,8 @@ uses the same controller, journal and commands, against a fake provider whose in
 disk (`tools/provider_trials/rehearsal.py`). It opens no connection and bills nothing. Its journal,
 evidence and inventory are kept in `~/.local/state/rhi-provider-trials/rehearsal/`, apart from the
 real journal. Its fake server takes ten minutes to become ready, which leaves time to disconnect.
+Below, `rehearsal` before a command's words stands for
+`uv run --locked --offline python -m tools.provider_trials.rehearsal`.
 
 1. **Run the controller's tests, in the operator's shell.** These include the restart,
    cancellation and lost-reply cases, all on fake time:
@@ -409,7 +415,7 @@ real journal. Its fake server takes ten minutes to become ready, which leaves ti
    attempt, and the fake's inventory kept its server.
 6. **Pick it up, in the operator's shell.** `rehearsal reconcile "$ref"` lists the fake server by
    the attempt's identity, deletes it and prints `trial <ref> upcloud deleted`. A second
-   `rehearsal reconcile` changes nothing.
+   `rehearsal reconcile "$ref"` changes nothing.
 7. **Rehearse a cancellation.** Repeat steps 2 and 3, then run `rehearsal cancel "$ref"` while the
    phase is `created`. Within a minute, `rehearsal status "$ref"` prints `deleted` and
    `reason cancelled`.
@@ -487,6 +493,136 @@ provider's records, as in step 2, for every attempt in the operator's notes, the
 `reconcile "$ref"` at a terminal with the last reference and retype it. The damaged file is kept
 beside the new journal as `journal.json.damaged-<suffix>`.
 
+### Compare the two trials and record the decision
+
+The two trials are run apart, and each ends with its own private evidence. A site can be blocked
+at any step, for example by access, quota, stock or a refused create. That is an outcome to record,
+never a reason to stop the other site's trial. The comparison reads both evidence files offline
+and prints fixed words only. It never ranks the providers. The owner then decides, per provider,
+and records that decision, scrubbed, on the tracking issue.
+
+1. **Walk through both sites, in this order.** Each step is in its own guide, and none of them is
+   skipped because the other site passed or failed:
+   1. This guide, Act, "Set up the host" (the doctor passes for each profile), then "Rehearse a
+      disconnect and a restart".
+   2. [The expiry guide](provider-trials-expiry.md): the mailbox, the helper and the cleanup path
+      of each provider. [The worker guide](provider-trials-worker.md): the bundle for each GPU
+      plan.
+   3. [UpCloud's guide](provider-trials-upcloud.md), "Run one private GPU trial", steps 1 to 13.
+   4. [Nebius's guide](provider-trials-nebius.md), "Run one trial", steps 1 to 11.
+
+   After each GPU attempt, `status "$ref"` prints `evidence runs/<file>`. In the operator's shell,
+   set `upcloud_evidence` and `nebius_evidence` to those files, under
+   `~/.local/state/rhi-provider-trials/runs/`. A site whose trial never wrote evidence, because it
+   was blocked before a run or its plan was never approved, has no file: leave its option out.
+2. **Compare, in the operator's shell:**
+
+   ```sh
+   uv run --locked --offline python -m tools.provider_trials.compare --upcloud "$upcloud_evidence" --nebius "$nebius_evidence"
+   ```
+
+   It reads the two files and nothing else. It prints, per provider:
+   - `site <provider> present`, `missing` or `unreadable`;
+   - `stage <provider> <stage> <category>` for `preflight`, `create`, `boot`, `engine` and
+     `cleanup`. The category is `observed`, `denied`, `unsupported`, `no-supply`, `failed` or
+     `unmeasured`. A stage that never ran is `unmeasured`, never `failed`. The preflight also
+     reads the quota, and the engine check also checks the release on the device;
+   - `hardware <provider> <gpu> <count>`, or `hardware <provider> unmeasured`;
+   - `cleanup <provider> settled`, `unresolved` or `unmeasured`, and `charges <provider>
+     bounded-estimate` or `unknown`.
+
+   Then each finding, the `unproven` lines, `ranking none` and the verdict. `verdict comparable`
+   (exit 0) means only this: both sites have complete, real evidence of one release, one setting
+   and one GPU, with cleanup settled and the worst case within the ceiling. Any finding gives
+   `verdict not-comparable` (exit 1). A refused command line exits 2.
+
+   | Finding | Meaning |
+   | --- | --- |
+   | `report-missing`, `report-unreadable` | No evidence for that site, or a file that is not one evidence record of that provider |
+   | `synthetic-evidence` | The rehearsal's evidence (its attempt, its scope, its placeholder release or its `rehearsal` folder) or a fixture's. It illustrates the format and qualifies nothing |
+   | `incomplete-evidence` | A stage is not `observed` |
+   | `release-unrecorded`, `settings-unrecorded`, `hardware-unmeasured` | The evidence does not show the release, the shared settings or the GPU. The GPU is read from the shape only once that site's preflight was observed |
+   | `release-mismatch`, `settings-mismatch`, `hardware-mismatch` | Both sites show one, and they differ: another image or model, another maximum duration, or another GPU or count |
+   | `cleanup-unresolved` | The attempt is not `deleted`, `rejected` or `cancelled-before-dispatch`, or fewer resources were deleted than made. A stopped resource still bills |
+   | `charges-unknown` | No numeric worst case within the ceiling, or something may still bill |
+
+   A finding is a result, and it is recorded as one. Settle what can be settled first ("Resolve
+   an unresolved attempt", each site's reconcile and inventory steps), then compare again. Never
+   edit an evidence file, and never compare a rehearsal's evidence in place of a trial's.
+3. **Reconcile the costs privately, as the owner.** The evidence holds the plan's worst case,
+   never a charge. For each provider, read the invoice and the usage for the trial window in the
+   provider's own billing pages: UpCloud's guide, step 12, "The private charge check", and Nebius's
+   guide, step 10. Compare them with the `estimate_usd` and `ceiling_usd` that `plan` printed.
+   Include every setup resource: the helper, its disks, the network, the buckets, the bundle and
+   the fixture. Keep the figures in the operator's private notes. The tracking issue gets one
+   word per provider: **within**, **over** or **unresolved**. While anything of an attempt may
+   still be billed, the word is **unresolved**.
+4. **Record the decision**, per provider, with the template below.
+
+### What a trial measures, and what it does not
+
+A trial measures, for one VM at one site:
+
+- **readiness**: the `boot` stage, the relay's `ready` once the attested worker answered;
+- **the device**: the worker's device check of the whole card ([worker guide](provider-trials-worker.md),
+  step 8), inside the `engine` stage;
+- **the private transport**: no public interface on the VM, the mailbox's refusals and the served
+  bundle's read-back (each site guide's private record of the channel);
+- **expiry**: the provider-side cleanup, which deletes the attempt with this host off, as proven
+  by each site's rehearsal without a GPU;
+- **the contract**: `test_inference`, `test_health`, `test_metrics` and `test_bearer_secret`, and
+  `retrieve`'s `certified check passed`;
+- **teardown**: the `cleanup` stage, the phase `deleted`, each site's inventory at zero and its
+  setup resources removed.
+
+The comparison reads only the evidence file: readiness, the device and the contract (the `boot`
+and `engine` stages), and teardown. The private transport and expiry come from each site guide's
+private record. No trial proves any of the following, and no comparison can
+([design](../design/external-coursework-gpus.md), sections 6 and 7):
+
+- **the AWS relay**: no trial routes a request through the gateway, or sends heartbeats and
+  metrics to AWS;
+- **full-class capacity**: one VM is not twelve replicas, which only the combined rehearsal shows;
+- **data approvals**: a trial sends synthetic requests only, and no approval to process students'
+  data at either provider exists;
+- **cost parity**: one attempt's charges are not the class's total cost, compared with AWS
+  invoice by invoice, every extra included.
+
+A passed trial is therefore never an approval to enable a site.
+
+### The decision template
+
+One comment on the tracking issue per provider, written by the owner after reading both private
+reports. Copy the compare output's fixed lines exactly. Write only the words the template offers.
+Never write an ID, a name, an address, the region or zone, the shape, a price, a currency, a
+reference, an evidence file or its path, or a provider's message:
+
+```text
+Provider trial decision: <upcloud or nebius>
+Commit trialled: <the 40-hex commit of main>
+Compare verdict: <the verdict line, exactly as printed>
+Stages: <the five stage lines of this provider, exactly as printed>
+Findings: <each finding line, exactly as printed, or none>
+Readiness: <met, blocked or unmeasured>
+Device: <met, blocked or unmeasured>
+Private transport: <met, blocked or unmeasured>
+Expiry without this host: <met, blocked or unmeasured>
+Contract: <met, blocked or unmeasured>
+Teardown: <settled, or open with what remains, by kind only>
+Charges: <within, over or unresolved>
+Blockers: <each, named from the site guide's prerequisites, or none>
+Follow-up measurements: <each, or none>
+Not proven by any trial: AWS relay, full-class capacity, data approvals, cost parity
+Next phase: <scope it, do not scope it, or wait>, because <one sentence, no identifier>
+```
+
+Teardown is **settled** only when the comparison prints `cleanup <provider> settled` and the site
+guide's inventory and setup removal are done. An open teardown stays open in the decision,
+whatever else passed. An attempt the operator resolved by hand (`resolved-by-operator`) still
+prints `cleanup <provider> unresolved`. Write it as open, with what the provider's records showed,
+by kind only. Scoping the next phase is a decision about planning work. It enables no site, and
+nobody writes **scope it** while any cleanup is open.
+
 ### Recover
 
 Recovery never deletes live state. The state folder, `~/.local/state/rhi-provider-trials`, and
@@ -562,3 +698,13 @@ the doctor again (step 6).
 
    Each probe is verified with its own guide, Verify: [UpCloud's](provider-trials-upcloud.md) and
    [Nebius's](provider-trials-nebius.md).
+6. The comparison works offline and never shows a private value. With no evidence at all, it
+   prints both sites `missing`, every stage `unmeasured`, `ranking none` and
+   `verdict not-comparable`, and exits 1:
+
+   ```sh
+   cd ~/research-harness-inference && uv run --locked --offline python -m tools.provider_trials.compare
+   ```
+
+   Each decision comment on the tracking issue follows the template of Act, "The decision
+   template", and names no identifier, place, price or path.

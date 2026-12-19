@@ -7,7 +7,7 @@ records a decision. It also says what must be verified before anything is ever w
 [Run one trial](#run-one-trial) runs one owner-approved, single-card GPU VM from the WSL host, after
 a non-GPU rehearsal of the independent cleanup, and removes everything it set up.
 
-The probe is `uv run --locked python -m tools.provider_trials probe nebius`
+The probe is `uv run --locked python -m tools.provider_trials probe nebius --profile <nebius-profile>`
 (`tools/provider_trials/nebius.py`). It talks to Nebius's API through the pinned Python SDK
 (`nebius==0.6.54`, in `uv.lock`). It makes one token exchange, then at most twenty-four reads,
 each a `get`, `list` or `estimate` call that the SDK adapter allows. Each question is asked once,
