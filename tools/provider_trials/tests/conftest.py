@@ -15,6 +15,8 @@ import os
 import socket
 import subprocess
 import sys
+import types
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -22,7 +24,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from provider_trials import controller
+from provider_trials import plan as plans
 from provider_trials.__main__ import Host, main
+from provider_trials.controller import FakeClock, FakeCloud
+from provider_trials.journal import Journal, Trial
+from provider_trials.results import Provider
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -117,3 +124,75 @@ def machine(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Machine:
     )
     made = Machine(tmp_path, host, private, credential, capsys, {"git": (0, ""), "timedatectl": (0, "yes\n")})
     return made
+
+
+# A trial's bench: a private state folder, a fake clock, one fake provider per provider, and the
+# fixed table of trial modules answered by those fakes.
+
+START = datetime(2027, 1, 1, tzinfo=UTC)
+PLAN = {
+    "attempt": "attempt-0001",
+    "provider": "upcloud",
+    "scope": "trials-project",
+    "site": "site-1",
+    "shape": "gpu-1",
+    "image_digest": "sha256:" + "0" * 64,
+    "model_revision": "a" * 40,
+    "launch_credential_file": "/srv/trials/launch",
+    "cleanup_credential_file": "/srv/trials/cleanup",
+    "unit_price_usd_per_hour": 2.0,
+    "billing_increment_seconds": 3600,
+    "max_duration_minutes": 60,
+    "expires_at": START + timedelta(days=1),
+    "spend_ceiling_usd": 10.0,
+    "cleanup_allowance_usd": 1.0,
+    "approved_writes": ["arm-expiry", "create-server", "delete-server"],
+    "charges": {"storage": 0.5, "network": 0.5, "helper": 0.0, "other": 0.0},
+}
+
+
+@dataclasses.dataclass
+class Bench:
+    state: Path
+    plan = PLAN
+    clock: FakeClock
+    clouds: dict[str, FakeCloud]
+    journal: Journal
+
+    @property
+    def cloud(self) -> FakeCloud:
+        return self.clouds["upcloud"]
+
+    @property
+    def creates(self) -> int:
+        return sum(cloud.creates for cloud in self.clouds.values())
+
+    def approve(self, digest: str | None = None, **changes: Any) -> Trial:
+        """Record a pending approval of the good plan with `changes`, as `approve` freezes it."""
+        made, found = plans.parse_table({**PLAN, **changes})
+        assert made is not None, found
+        canonical = json.dumps(made.canonical(), sort_keys=True)
+        return self.journal.approve(made.provider, made.attempt, canonical, digest or made.digest, self.clock.now())
+
+    def importer(self, name: str) -> ModuleType:
+        provider = next((p for p, module in controller.TRIALS.items() if name.endswith("." + module)), None)
+        if provider is None:
+            raise ImportError(name)
+        return types.SimpleNamespace(hooks=self.clouds[provider.value].hooks)  # ty: ignore[invalid-explicit-return] - a module's stand-in
+
+    def run(self, provider: str = "upcloud", journal: Journal | None = None) -> controller.Report:
+        return controller.run(
+            Provider(provider), journal=journal or Journal(self.state), state=self.state, importer=self.importer, clock=self.clock
+        )
+
+    def reconcile(self, ref: str) -> Trial:
+        return controller.reconcile(ref, journal=Journal(self.state), importer=self.importer, clock=self.clock)
+
+
+@pytest.fixture
+def bench(tmp_path: Path) -> Bench:
+    state = tmp_path / "state"  # the same folder as `machine`'s, when a test uses both
+    state.mkdir(mode=0o700, exist_ok=True)
+    state.chmod(0o700)
+    clock = FakeClock(START)
+    return Bench(state, clock, {p.value: FakeCloud(clock) for p in Provider}, Journal(state))
