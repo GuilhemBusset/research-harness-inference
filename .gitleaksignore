@@ -29,3 +29,9 @@ e34a4479cdcb221f592dfb00cd885197cba992ea:tools/provider_trials/tests/test_config
 # The tests generate their keys in memory at each run and no key is written anywhere. Later
 # commits name the parameter signer.
 6a27ad4ac04a90408018bccd91b99e74d3f1a252:tools/provider_trials/tests/test_expiry.py:generic-api-key:26
+#
+# A type annotation in the signature of the provider trials worker (the loop's #1303 branch): its
+# parameter for the worker's signing key is named `key`, and the generic-api-key rule reads the
+# name of the type beside it, "Ed25519Priv…", as a credential. The worker generates its key in
+# memory and never writes it.
+686da134f3fa49bee18b93a60bc2e15fccb8ed9d:tools/provider_trials/worker.py:generic-api-key:991
