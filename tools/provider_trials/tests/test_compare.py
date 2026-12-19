@@ -12,9 +12,10 @@ from typing import Any
 
 import pytest
 
-from provider_trials import compare, rehearsal
+from provider_trials import compare, rehearsal, upcloud
 from provider_trials.controller import FakeClock
 from provider_trials.results import Outcome, PrivateEvidence, Provider, Stage, StageRecord, write_evidence
+from provider_trials.tests.test_upcloud import FakeApi, _probe, _supply
 
 START = datetime(2027, 1, 1, tzinfo=UTC)
 SHAPES = {Provider.UPCLOUD: "GPU-16xCPU-80GB-1xRTXPRO6000", Provider.NEBIUS: "1gpu-24vcpu-218gb"}
@@ -104,6 +105,41 @@ def test_a_missing_or_blocked_site_leaves_the_comparison_incomplete(
         assert "stage nebius engine unmeasured" in lines  # a stage that never ran is unmeasured, never failed
 
 
+def test_a_real_probes_shortage_is_kept_and_not_synthetic(capsys: pytest.CaptureFixture[str], machine: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A site blocked before its GPU run has only its read-only probe's evidence: its shortage is
+    shown as observed at the provider, and its untried stages as unmeasured."""
+    api = FakeApi()
+    api.responses["/device/availability"] = _supply(0)
+    monkeypatch.setattr(upcloud, "_send", api)
+    _probe(machine, image_digest="sha256:" + "1" * 64)
+    (path,) = (machine.host.state / "runs").iterdir()
+    capsys.readouterr()
+    code, lines = run(capsys, "--upcloud", path)
+    shown = [line for line in lines if line.startswith("stage upcloud ")]
+    assert code == 1 and "evidence upcloud read-only-probe" in lines
+    assert shown == ["stage upcloud preflight observed", "stage upcloud quota no-supply"] + [f"stage upcloud {s} unmeasured" for s in compare.TRIAL_STAGES[1:]]
+    assert {"cleanup upcloud nothing-created", "charges upcloud nothing-created"} <= set(lines)
+    assert findings(lines) == {"upcloud incomplete-evidence", "upcloud settings-unrecorded", "nebius report-missing"}
+
+
+@pytest.mark.parametrize(
+    ("stage", "outcome", "line"),
+    [
+        (Stage.RELEASE, Outcome.FAILED, "stage upcloud release failed"),  # a stage a trial does not usually record
+        (Stage.ENGINE, Outcome.FAILED, "stage upcloud engine failed"),  # a second record of a stage that passed
+        (Stage.CLEANUP, Outcome.CLEANUP_PENDING, "cleanup upcloud unresolved"),  # pending, whatever the phase says
+    ],
+)
+def test_no_recorded_failure_or_pending_cleanup_is_hidden(
+    capsys: pytest.CaptureFixture[str], state: Path, stage: Stage, outcome: Outcome, line: str
+) -> None:
+    clean = evidence(Provider.UPCLOUD)
+    extra = StageRecord(stage, outcome, START, START, 1)
+    code, lines = both(capsys, state, dataclasses.replace(clean, stages=(*clean.stages, extra)), evidence(Provider.NEBIUS))
+    assert code == 1 and line in lines and "upcloud incomplete-evidence" in findings(lines)
+    assert "cleanup upcloud settled" not in lines or stage != Stage.CLEANUP
+
+
 def test_the_rehearsals_own_evidence_is_synthetic_whatever_its_origin(capsys: pytest.CaptureFixture[str], machine: Any) -> None:
     """The offline rehearsal runs the real controller, so its evidence says `provider-api`: it is
     still told apart, and its simulated stages qualify nothing."""
@@ -165,9 +201,16 @@ def test_an_unresolved_create_is_never_shown_as_resolved(capsys: pytest.CaptureF
 def test_a_damaged_or_another_providers_file_is_unreadable(capsys: pytest.CaptureFixture[str], state: Path) -> None:
     damaged = state / "damaged.json"
     damaged.write_text('{"scope": "scope-canary"')
-    for path in (damaged, write_evidence(evidence(Provider.UPCLOUD), state), state / "absent.json"):
+    clean = evidence(Provider.NEBIUS)
+    malformed = dataclasses.replace(clean, stages=(dataclasses.replace(clean.stages[0], stage=[]),))  # a damaged file
+    others = (write_evidence(evidence(Provider.UPCLOUD), state), write_evidence(malformed, state))
+    for path in (damaged, *others, state / "absent.json"):
         code, lines = run(capsys, "--nebius", path, "--upcloud", write_evidence(evidence(Provider.UPCLOUD), state))
         assert code == 1 and "site nebius unreadable" in lines and findings(lines) == {"nebius report-unreadable"}
+    # Values of another shape elsewhere are only findings, in fixed words.
+    odd = evidence(Provider.NEBIUS, origin=["provider-api"], created="1")  # a damaged file
+    code, lines = run(capsys, "--nebius", write_evidence(odd, state))
+    assert code == 1 and {"nebius synthetic-evidence", "nebius cleanup-unresolved"} <= findings(lines)
 
 
 @pytest.mark.parametrize(

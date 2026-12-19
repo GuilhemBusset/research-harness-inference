@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     from .config import Profile
 
 API = "https://api.upcloud.com/1.3"
+ORIGIN = f"UpCloud API 1.3, read-only GET requests to {API}"  # the probe's evidence (`compare`)
 # Ubuntu Server 24.04 LTS (with NVIDIA drivers & CUDA), the GPU guide's public template.
 GPU_TEMPLATE = "01000000-0000-4000-8000-000030700200"
 # The only paths the probe may read. Nothing else is ever requested, and only with GET.
@@ -610,7 +611,7 @@ def run(profile: Profile, host: Host) -> Summary:
         settings=probe.settings,
         costs=probe.costs,
         cleanup={"created": 0, "nothing_to_clean": True},
-        origin=f"UpCloud API 1.3, read-only GET requests to {API}",
+        origin=ORIGIN,
         stages=tuple(records),
         created=0,
         deleted=0,

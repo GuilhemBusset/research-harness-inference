@@ -76,6 +76,8 @@ if TYPE_CHECKING:
 # region; Nebius's VM types). The quota of its GPUs on regular VMs, and the image family Nebius
 # recommends for both platforms (boot disk images, "Images for GPU VMs").
 PLATFORMS = frozenset({"gpu-rtx6000", "gpu-rtx6000-a"})
+# The probe's evidence says where it came from (`compare` tells it from a trial's and a fixture's).
+ORIGIN = "Nebius AI Cloud API through the pinned Python SDK: a token exchange, then read-only calls"
 GPU_MEMORY_GB = 96
 GPU_QUOTA = "compute.instance.gpu.rtx6000"
 IMAGE_FAMILY = "ubuntu24.04-cuda13.0"
@@ -965,7 +967,7 @@ def run(profile: Profile, host: Host) -> Summary:
         settings=probe.settings,
         costs=probe.costs,
         cleanup={"created": 0, "nothing_to_clean": True},
-        origin="Nebius AI Cloud API through the pinned Python SDK: a token exchange, then read-only calls",
+        origin=ORIGIN,
         stages=tuple(records),
         created=0,
         deleted=0,

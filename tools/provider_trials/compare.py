@@ -3,33 +3,37 @@ record the decision"), run from the checkout's root in the operator's shell:
 
     uv run --locked --offline python -m tools.provider_trials.compare --upcloud FILE --nebius FILE
 
-Each FILE is one private evidence file that a trial wrote (`results.write_evidence`, shown by
-`status <ref>` as `evidence runs/<file>`). Either may be left out: that site has no report. The
-comparison is offline. It opens no connection, reads no credential, and prints only the fixed
-words of `VOCABULARY`, never a value of the evidence: no scope, site, shape, price, reference,
-identifier, provider message or child output.
+Each FILE is one private evidence file of that provider: a trial's (`results.write_evidence`, shown
+by `status <ref>` as `evidence runs/<file>`), or, for a site blocked before its GPU run, the file
+its read-only probe wrote. Either may be left out: that site has no report. The comparison is
+offline. It opens no connection, reads no credential, and prints only the fixed words of
+`VOCABULARY`, never a value of the evidence: no scope, site, shape, price, reference, identifier,
+provider message or child output.
 
 It prints, for each provider:
 
-- `site <provider> {present | missing | unreadable}`;
-- `stage <provider> <stage> <category>` for each stage a trial records (`TRIAL_STAGES`), in order.
-  The category is `observed` (it passed), `denied`, `unsupported`, `no-supply`, `failed`, or
-  `unmeasured` (unknown, cancelled, cleanup pending, not recorded, or no report). A trial's
-  preflight also reads the quota, and its engine check also checks the release on the device, so
-  neither has a stage of its own. Teardown is `observed` only once cleanup is settled, whatever
+- `site <provider> {present | missing | unreadable}`, and `evidence <provider> {trial |
+  read-only-probe | synthetic | none}`: the controller's, a probe's, or the rehearsal's or a
+  fixture's, which illustrates the format and qualifies nothing;
+- `stage <provider> <stage> <category>`, in order, for each stage its kind of evidence records
+  when nothing stops it (`EXPECTED`) and any other stage it records. The category is `observed`
+  (it passed), `denied`, `unsupported`, `no-supply`, `failed`, or `unmeasured` (unknown,
+  cancelled, cleanup pending, not recorded, or no report). A stage recorded twice counts as its
+  first record that did not pass. Teardown is `observed` only once cleanup is settled, whatever
   the stage says;
 - `hardware <provider> <gpu> <count>` or `hardware <provider> unmeasured`: the GPU the shape
-  names, read by the provider's own fixed rule (`hardware`), and only once the trial module's
-  preflight, which checks that shape at the site, was observed. A site's and a shape's names are
-  the provider's own and are never compared or shown;
-- `cleanup <provider> {settled | unresolved | unmeasured}` and
-  `charges <provider> {bounded-estimate | unknown}`. The evidence holds the plan's worst case,
-  never a charge: `bounded-estimate` means a numeric estimate within the ceiling with nothing left
-  to bill. Only the provider's invoice, reconciled privately, says what was charged.
+  names, read by the provider's own fixed rule (`hardware`), and only once the preflight, which
+  checks that shape at the site, was observed. A site's and a shape's names are the provider's
+  own and are never compared or shown;
+- `cleanup <provider> {settled | unresolved | unmeasured | nothing-created}` and
+  `charges <provider> {bounded-estimate | unknown | nothing-created}`. The evidence holds the
+  plan's worst case, never a charge: `bounded-estimate` means a numeric estimate within the
+  ceiling with nothing left to bill. Only the provider's invoice, reconciled privately, says what
+  was charged.
 
 Then each finding (`finding <provider or both> <finding>`), and a verdict. Nothing is ranked:
-`comparable` (exit 0) only says that both sites have complete, real evidence of one release, one
-setting and one GPU, with cleanup settled and charges bounded. Any finding makes it
+`comparable` (exit 0) only says that both sites have complete, real trial evidence of one release,
+one setting and one GPU, with cleanup settled and charges bounded. Any finding makes it
 `not-comparable` (exit 1). The `unproven` lines name what no trial proves (design, sections 6 and 7).
 A refused command line prints `error usage-refused`, `url-argument-refused` or
 `credential-argument-refused`, and exits 2.
@@ -46,8 +50,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from . import nebius, upcloud
 from . import rehearsal as rehearsals
-from . import upcloud
 from .__main__ import CREDENTIAL_WORD, URL_WORD
 from .journal import CLEAN
 from .results import Code, Diagnostic, Outcome, PrivateEvidence, Provider, Stage
@@ -58,6 +62,7 @@ if TYPE_CHECKING:
 USAGE = "usage: python -m tools.provider_trials.compare [--upcloud FILE] [--nebius FILE]"
 TRIAL_STAGES = (Stage.PREFLIGHT, Stage.CREATE, Stage.BOOT, Stage.ENGINE, Stage.CLEANUP)
 ORIGIN = "provider-api"  # what the controller writes for a trial's evidence
+PROBE_ORIGINS = {Provider.UPCLOUD: upcloud.ORIGIN, Provider.NEBIUS: nebius.ORIGIN}  # a read-only probe's
 SETTINGS = ("max_duration_minutes",)  # the settings both trials share; the others are per attempt
 RELEASE = ("image_digest", "model_revision")
 EVIDENCE_FIELDS = frozenset(f.name for f in dataclasses.fields(PrivateEvidence))
@@ -86,6 +91,26 @@ CATEGORY = {
 }
 
 
+class Kind(StrEnum):
+    TRIAL = "trial"  # the controller's, from one approved GPU attempt
+    PROBE = "read-only-probe"  # a provider's read-only probe: what a site blocked before its run shows
+    SYNTHETIC = "synthetic"  # the rehearsal's or a fixture's
+    NONE = "none"
+
+
+# The stages each kind of evidence records when nothing stops it, and so the stages it is judged on.
+# A probe never reaches a GPU, so its stages after the quota stay unmeasured.
+EXPECTED = {
+    Kind.TRIAL: TRIAL_STAGES,
+    Kind.PROBE: (Stage.PREFLIGHT, Stage.QUOTA, *TRIAL_STAGES[1:]),
+    Kind.SYNTHETIC: TRIAL_STAGES,
+    Kind.NONE: TRIAL_STAGES,
+}
+# Where the shape is: a trial's evidence holds its plan's `shape`; each probe its provider's own name.
+SHAPE_KEY = {(Kind.PROBE, Provider.UPCLOUD): "plan", (Kind.PROBE, Provider.NEBIUS): "preset"}
+NOTHING = "nothing-created"
+
+
 class Report(StrEnum):
     PRESENT = "present"
     MISSING = "missing"
@@ -96,10 +121,12 @@ class Cleanup(StrEnum):
     SETTLED = "settled"
     UNRESOLVED = "unresolved"
     UNMEASURED = "unmeasured"
+    NOTHING = NOTHING  # a read-only probe's: it made nothing
 
 
 class Charges(StrEnum):
     BOUNDED = "bounded-estimate"
+    NOTHING = NOTHING
     UNKNOWN = "unknown"
 
 
@@ -129,8 +156,8 @@ COUNTS = tuple(str(n) for n in range(1, 9))
 VOCABULARY = frozenset(
     {
         "site", "stage", "hardware", "cleanup", "charges", "finding", "verdict", "ranking", "none", "unproven",
-        "comparable", "not-comparable", "unmeasured", BOTH,
-        *Provider, *TRIAL_STAGES, *Category, *Report, *Cleanup, *Charges, *Gpu, *Finding, *UNPROVEN, *COUNTS,
+        "comparable", "not-comparable", "unmeasured", "evidence", BOTH,
+        *Provider, *Stage, *Kind, *Category, *Report, *Cleanup, *Charges, *Gpu, *Finding, *UNPROVEN, *COUNTS,
     }
 )  # fmt: skip
 
@@ -161,24 +188,24 @@ class Site:
 
     provider: Provider
     report: Report = Report.MISSING
+    kind: Kind = Kind.NONE
     stages: tuple[tuple[Stage, Category], ...] = tuple((stage, Category.UNMEASURED) for stage in TRIAL_STAGES)
     gpu: tuple[Gpu, int] | None = None
     cleanup: Cleanup = Cleanup.UNMEASURED
     charges: Charges = Charges.UNKNOWN
-    synthetic: bool = False
     release: tuple[str, ...] | None = None
     settings: tuple[Any, ...] | None = None
 
     def findings(self) -> list[Finding]:
         if self.report != Report.PRESENT:
             return [Finding.REPORT_MISSING if self.report == Report.MISSING else Finding.REPORT_UNREADABLE]
-        found = [Finding.SYNTHETIC] if self.synthetic else []
+        found = [Finding.SYNTHETIC] if self.kind == Kind.SYNTHETIC else []
         found += [Finding.INCOMPLETE] if any(category != Category.OBSERVED for _, category in self.stages) else []
         found += [Finding.RELEASE_UNRECORDED] if self.release is None else []
         found += [Finding.SETTINGS_UNRECORDED] if self.settings is None else []
         found += [Finding.HARDWARE_UNMEASURED] if self.gpu is None else []
-        found += [Finding.CHARGES_UNKNOWN] if self.charges != Charges.BOUNDED else []
-        found += [Finding.CLEANUP_UNRESOLVED] if self.cleanup != Cleanup.SETTLED else []
+        found += [Finding.CHARGES_UNKNOWN] if self.charges not in (Charges.BOUNDED, Charges.NOTHING) else []
+        found += [Finding.CLEANUP_UNRESOLVED] if self.cleanup not in (Cleanup.SETTLED, Cleanup.NOTHING) else []
         return found
 
 
@@ -193,46 +220,79 @@ def _number(value: object) -> float | None:
     return float(value) if ok else None
 
 
-def _cleanup(data: Mapping[str, Any]) -> Cleanup:
-    """Settled only when the journal's phase is a clean end and every resource made was deleted. A
-    pending, unresolved or operator-resolved phase, a stopped resource still there (created and not
-    deleted), or counts that do not add up are unresolved."""
-    created, deleted, table = data["created"], data["deleted"], data["cleanup"]
-    phase = table.get("phase") if isinstance(table, dict) else None
-    if type(created) is not int or type(deleted) is not int or not isinstance(phase, str):
-        return Cleanup.UNMEASURED
-    clean = phase in {p.value for p in CLEAN} and 0 <= created == deleted
-    return Cleanup.SETTLED if clean else Cleanup.UNRESOLVED
-
-
-def _stages(records: object, cleanup: Cleanup) -> tuple[tuple[Stage, Category], ...] | None:
+def _records(records: object) -> list[tuple[Stage, Outcome]] | None:
+    """Every stage record's stage and outcome, or None when one is not a record of known words."""
     if not isinstance(records, list):
         return None
-    found: dict[Stage, Category] = {}
+    found = []
     for record in records:
         if not isinstance(record, dict) or not RECORD_FIELDS <= set(record):
             return None
         stage, outcome = record["stage"], record["outcome"]
+        if not isinstance(stage, str) or not isinstance(outcome, str):
+            return None
         if stage not in {s.value for s in Stage} or outcome not in {o.value for o in Outcome}:
             return None
-        found.setdefault(Stage(stage), CATEGORY[Outcome(outcome)])  # a stage's first record counts
-    if found.get(Stage.CLEANUP) == Category.OBSERVED and cleanup != Cleanup.SETTLED:
-        found[Stage.CLEANUP] = Category.UNMEASURED  # never shown as torn down while anything may remain
-    return tuple((stage, found.get(stage, Category.UNMEASURED)) for stage in TRIAL_STAGES)
+        found.append((Stage(stage), Outcome(outcome)))
+    return found
 
 
-def _synthetic(data: Mapping[str, Any], path: Path) -> bool:
-    """A rehearsal's or a fixture's evidence. The rehearsal uses the same controller, so its origin
-    is a trial's: its attempt, its scope, its placeholder release and its folder tell it apart."""
-    settings, release = data["settings"], data["release"]
+def _kind(provider: Provider, data: Mapping[str, Any], path: Path) -> Kind:
+    """A trial's, a read-only probe's, or else synthetic. The rehearsal uses the same controller, so
+    its origin is a trial's: its attempt, its scope, its placeholder release and its folder tell it
+    apart."""
+    settings, release, origin = data["settings"], data["release"], data["origin"]
     attempt = settings.get("attempt") if isinstance(settings, dict) else None
-    return (
-        data["origin"] != ORIGIN
-        or (isinstance(attempt, str) and attempt.startswith(rehearsals.ATTEMPT_PREFIX))
+    rehearsed = (
+        (isinstance(attempt, str) and attempt.startswith(rehearsals.ATTEMPT_PREFIX))
         or data["scope"] == rehearsals.SCOPE
         or (isinstance(release, dict) and any(release.get(key) == value for key, value in rehearsals.RELEASE.items()))
         or rehearsals.FOLDER in path.resolve().parts
     )
+    if rehearsed or not isinstance(origin, str):
+        return Kind.SYNTHETIC
+    if origin == ORIGIN:
+        return Kind.TRIAL
+    return Kind.PROBE if origin == PROBE_ORIGINS[provider] else Kind.SYNTHETIC
+
+
+def _cleanup(data: Mapping[str, Any], kind: Kind, records: Sequence[tuple[Stage, Outcome]]) -> Cleanup:
+    """A trial's is settled only when the journal's phase is a clean end, every resource made was
+    deleted, and its teardown stage passed. A probe's is `nothing-created` only when it says it made
+    nothing. Anything else is unresolved: a pending, unresolved or operator-resolved phase, a
+    stopped resource still there (created and not deleted), counts that do not add up, a stage left
+    `cleanup_pending`, or a teardown that did not pass."""
+    created, deleted, table = data["created"], data["deleted"], data["cleanup"]
+    if type(created) is not int or type(deleted) is not int or not isinstance(table, dict):
+        return Cleanup.UNMEASURED
+    pending = any(outcome == Outcome.CLEANUP_PENDING for _, outcome in records)
+    if kind == Kind.PROBE:
+        nothing = created == deleted == 0 and table.get("nothing_to_clean") is True and not pending
+        return Cleanup.NOTHING if nothing else Cleanup.UNRESOLVED
+    phase = table.get("phase")
+    if not isinstance(phase, str):
+        return Cleanup.UNMEASURED
+    teardown = [outcome for stage, outcome in records if stage == Stage.CLEANUP]
+    clean = phase in {p.value for p in CLEAN} and 0 <= created == deleted and not pending
+    return Cleanup.SETTLED if clean and teardown and set(teardown) == {Outcome.PASSED} else Cleanup.UNRESOLVED
+
+
+def _stages(records: Sequence[tuple[Stage, Outcome]], kind: Kind, cleanup: Cleanup) -> tuple[tuple[Stage, Category], ...]:
+    """Each stage the evidence's kind expects, and any other it records, in order. A stage recorded
+    more than once is its first record that did not pass, so no later pass hides a failure."""
+    outcomes: dict[Stage, list[Outcome]] = {}
+    for stage, outcome in records:
+        outcomes.setdefault(stage, []).append(outcome)
+    shown = []
+    for stage in Stage:
+        if stage not in outcomes and stage not in EXPECTED[kind]:
+            continue
+        found = outcomes.get(stage, [])
+        category = CATEGORY[next((o for o in found if o != Outcome.PASSED), Outcome.PASSED)] if found else Category.UNMEASURED
+        if stage == Stage.CLEANUP and category == Category.OBSERVED and cleanup != Cleanup.SETTLED:
+            category = Category.UNMEASURED  # never shown as torn down while anything may remain
+        shown.append((stage, category))
+    return tuple(shown)
 
 
 def read(provider: Provider, path: Path | None) -> Site:
@@ -249,24 +309,38 @@ def read(provider: Provider, path: Path | None) -> Site:
         return unreadable
     if not isinstance(data, dict) or set(data) != EVIDENCE_FIELDS or data["provider"] != provider.value:
         return unreadable
-    cleanup = _cleanup(data)
-    stages = _stages(data["stages"], cleanup)
-    if stages is None:
+    records = _records(data["stages"])
+    if records is None:
         return unreadable
-    observed = dict(stages)
+    try:
+        return _site(provider, data, path, records)
+    except (TypeError, ValueError, AttributeError, KeyError):  # a value of another shape is unreadable, never a traceback
+        return unreadable
+
+
+def _site(provider: Provider, data: Mapping[str, Any], path: Path, records: Sequence[tuple[Stage, Outcome]]) -> Site:
+    kind = _kind(provider, data, path)
+    cleanup = _cleanup(data, kind, records)
+    stages = _stages(records, kind, cleanup)
     costs, table = data["costs"], data["hardware"]
     estimate, ceiling = (_number(costs.get(key)) if isinstance(costs, dict) else None for key in ("estimate_usd", "ceiling_usd"))
-    bounded = estimate is not None and ceiling is not None and estimate <= ceiling and cleanup == Cleanup.SETTLED
+    if cleanup == Cleanup.NOTHING:
+        charges = Charges.NOTHING
+    else:
+        bounded = estimate is not None and ceiling is not None and estimate <= ceiling and cleanup == Cleanup.SETTLED
+        charges = Charges.BOUNDED if bounded else Charges.UNKNOWN
     settings = data["settings"]
     shared = tuple(settings.get(key) for key in SETTINGS) if isinstance(settings, dict) else ()
+    preflight = dict(stages).get(Stage.PREFLIGHT) == Category.OBSERVED
+    shape = table.get(SHAPE_KEY.get((kind, provider), "shape")) if isinstance(table, dict) else None
     return Site(
         provider,
         Report.PRESENT,
+        kind,
         stages,
-        gpu=hardware(provider, table.get("shape")) if isinstance(table, dict) and observed[Stage.PREFLIGHT] == Category.OBSERVED else None,
+        gpu=hardware(provider, shape) if preflight else None,
         cleanup=cleanup,
-        charges=Charges.BOUNDED if bounded else Charges.UNKNOWN,
-        synthetic=_synthetic(data, path),
+        charges=charges,
         release=_texts(data["release"], RELEASE),
         settings=shared if shared and all(_number(value) is not None for value in shared) else None,
     )
@@ -279,7 +353,7 @@ def compare(upcloud_site: Site, nebius_site: Site) -> tuple[list[str], bool]:
     findings: list[str] = []
     for site in sites:
         p = site.provider
-        lines.append(f"site {p} {site.report}")
+        lines += [f"site {p} {site.report}", f"evidence {p} {site.kind}"]
         lines += [f"stage {p} {stage} {category}" for stage, category in site.stages]
         lines.append(f"hardware {p} {site.gpu[0]} {site.gpu[1]}" if site.gpu else f"hardware {p} unmeasured")
         lines += [f"cleanup {p} {site.cleanup}", f"charges {p} {site.charges}"]
