@@ -149,7 +149,8 @@ USER_AGENT = "rhi-provider-trials"
 
 REQUEST_TIMEOUT_S = 10.0
 DEADLINE_S = 60.0
-MAX_CALLS = 13  # the exchange and twelve reads: each question once
+IMAGE_PAGES = 5  # the region's public images: Nebius may answer fewer than PAGE at a time
+MAX_CALLS = 12 + IMAGE_PAGES  # the exchange, eleven reads asked once, and the image list's pages
 PAGE = 1000
 ADVICE_FRESH_S = 1800  # advice older than this, by its own timestamp, is stale
 CLOCK_SKEW_S = 120
@@ -586,8 +587,7 @@ class Probe:
             raise Stop(Outcome.UNSUPPORTED, Diagnostic(Code.OPTION_UNSUPPORTED, Field.SCOPE))
 
         self._platform(read("compute.v1.PlatformService.List", {"parent_id": profile.scope, "page_size": PAGE}, Field.PLATFORM))
-        images = read("compute.v1.ImageService.ListPublic", {"region": profile.site, "page_size": PAGE}, Field.IMAGE, in_project=False)
-        self._image(images)
+        self._image(self._public_images())
         networks = read("vpc.v1.NetworkService.List", {"parent_id": profile.scope, "page_size": PAGE}, Field.NETWORK)
         subnets = read("vpc.v1.SubnetService.List", {"parent_id": profile.scope, "page_size": PAGE}, Field.NETWORK)
         self._network(networks, subnets)
@@ -644,6 +644,22 @@ class Probe:
                 isinstance(p, dict) and p.get("platform") == self.platform and p.get("preset") == self.profile.shape for p in presets
             )
         )
+
+    def _public_images(self) -> dict[str, Any]:
+        """The region's public images, page by page, up to `IMAGE_PAGES`: the CUDA family can be on
+        any page. A token left after the last page keeps the list incomplete."""
+        items: list[dict[str, Any]] = []
+        token = ""
+        for _ in range(IMAGE_PAGES):
+            request: dict[str, Any] = {"region": self.profile.site, "page_size": PAGE}
+            if token:
+                request["page_token"] = token
+            page = self.session.read("compute.v1.ImageService.ListPublic", request, Field.IMAGE, in_project=False)
+            items.extend(_items(page))
+            token = str(page.get("next_page_token") or "")
+            if not token:
+                break
+        return {"items": items, "next_page_token": token}
 
     def _image(self, data: dict[str, Any]) -> None:
         images = sorted((i for i in _items(data) if self._compatible(i)), key=lambda i: str(_get(i, "metadata", "created_at")))
