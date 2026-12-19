@@ -25,8 +25,13 @@ server's alone. `constrained_interface = true` says the site relies on it, and i
 live, never taken on trust: `cleaner --plan` on each host before the rehearsal, and again in every
 preflight (`demonstrate`). With the cleanup token, the cleaner must see each helper server (the
 identity is the workspace's) and refuse it, at the point of deletion, with nothing written; must
-not see any protected server; and must find nothing under the attempt's label. A site file with a
-broad identity and `constrained_interface = false` stays unsupported (`cleaner-unproven guard`).
+not see any protected server; and must find nothing under the attempt's label. A site file with
+any other declaration (`constrained_interface = false`, or an `owned-only` identity that UpCloud
+cannot give) is refused (`cleaner-unproven guard`): no declaration stands in for the
+demonstration. The helper's reconciler sends, with its `armed`, the digest of what its cleaner
+applies to the attempt (`coverage`: the network, the members, the protected and helper servers,
+the path, the fixture's attempt, the boot disk's size). The guard on WSL returns no proof unless
+it is WSL's own, and nothing is created on a helper that would refuse, or misjudge, the delete.
 
 **Before the one create** (`SiteCheck.probe`, a read; any failure is a `Refused` with a fixed
 code, and nothing is armed):
@@ -46,8 +51,8 @@ code, and nothing is armed):
   price`), whatever the plan's conversion to dollars says;
 - the configured scope: the private network exists in the zone, the cleanup token is a separate
   member, neither token can see a protected resource (a read that must answer 403 or 404, never a
-  write to it), and everything the scope holds besides the helper counts as foreign. The cleanup
-  token's inventory of servers and storages, as it stands now, before anything is created, is the
+  write to it), and every server either token sees besides the helpers counts as foreign. The
+  cleanup token's inventory of servers and storages, as it stands now, before anything is created, is the
   attempt's baseline (below);
 - the cleanup path is supported, and the constrained cleaner demonstrated (above);
 - for a GPU attempt, the independent expiry rehearsal is proven from the mailbox (`rehearsal`),
@@ -64,8 +69,9 @@ sequence on a CPU plan (the fixture), with no GPU checks, no worker and no rehea
 **The create** (`Launcher.create`) writes this module's private operation record of the attempt
 (with its baseline), exclusively and durably, before sending: a second create of the attempt is
 refused whatever process asks. Only then, as the last acts before the send, it reads the clock
-and the owner's approval again: an approval that lapsed, or a create's deadline reached, while
-the record was written sends nothing (`Unsent`: the marker is withdrawn, and the record says
+and the owner's approval again: an approval that lapsed, a create's deadline reached, or a guard
+proof older than the controller's `PROOF_MAX_AGE` (`controller.proof_checks`), while the record
+was written, sends nothing (`Unsent`: the marker is withdrawn, and the record says
 `unsent`). It sends exactly one `POST /server` (no retry, no redirect, bounded by the create's
 deadline), with the launch token the preflight checked: a private server on the selected plan,
 titled and named after the attempt, labelled `rhi-trial-attempt=<attempt>`, with a boot disk
@@ -96,7 +102,9 @@ identifier again, so what is not in the baseline was made after it. A server is 
 under the identifier the create's reply returned, or, when the reply was lost or on the helper
 (which never reads WSL's files), as the only labelled server in the plan's zone and plan, titled
 and named after the attempt, not in the baseline, not a protected or helper resource, with
-exactly one disk, not in the baseline either, titled after the attempt and attached to it alone.
+exactly one disk, not in the baseline either, titled after the attempt, of the size the create
+asked for, attached to it alone, and the only disk made since the baseline under that title (a
+second one, attached or not, leaves which the create made unknown).
 The first identity established (server and disk) is kept in the record, and never replaced: a
 later look-alike is not the attempt's, and blocks cleanup as an incident. `delete` re-reads the
 server at the point of deletion, stops it hard and waits for `stopped`, re-reads it, then checks,
@@ -333,6 +341,24 @@ def load_site(path: Path) -> Site:
     if len(addresses) != 2 or site.protected & site.helpers:
         raise _refuse(Code.SITE_INVALID, Field.SITE)
     return site
+
+
+def coverage(site: Site) -> str:
+    """What a host's cleaner applies to an attempt, as a digest: the private network, the cleanup
+    member, the protected and helper servers, the cleanup path, the fixture's attempt and the boot
+    disk's size. The helper's reconciler sends it with `armed`; WSL creates nothing unless it is
+    its own."""
+    covered = {
+        "network": site.network,
+        "worker_address": site.worker_address,
+        "cleanup_account": site.cleanup_account,
+        "protected": sorted(site.protected),
+        "helpers": sorted(site.helpers),
+        "path": [site.path.mechanism.value, site.path.identity.value, site.path.constrained_interface],
+        "rehearsal_attempt": site.rehearsal_attempt,
+        "boot_disk_gib": site.boot_disk_gib,
+    }
+    return "sha256:" + hashlib.sha256(json.dumps(covered, sort_keys=True).encode()).hexdigest()
 
 
 def _moment(value: object) -> datetime:
@@ -626,9 +652,7 @@ def create_body(
     plan: plans.Plan, site: Site, *, fixture: bool, cloud_init: bool = False, login_key: str | None = None
 ) -> dict[str, Any]:
     title, disk = names(plan.attempt)
-    template, size = (
-        (site.fixture_template, upcloud.BOOT_MIN_GIB) if fixture else (upcloud.GPU_TEMPLATE, site.boot_disk_gib)
-    )
+    template, size = (site.fixture_template, upcloud.BOOT_MIN_GIB) if fixture else (upcloud.GPU_TEMPLATE, site.boot_disk_gib)
     server: dict[str, Any] = {
         "zone": plan.site,
         "title": title,
@@ -785,6 +809,12 @@ class Trial:
         self.launch: Api | None = None  # the launch token the preflight verified
         self.baseline: dict[str, list[str]] | None = None
         self.cloud_init: bool | None = None
+        self.proof: controller.ExpiryProof | None = None  # the guard's, once the helper's coverage matched
+
+    @property
+    def disk_gib(self) -> int:
+        """The boot disk's size the create asks for."""
+        return upcloud.BOOT_MIN_GIB if self.fixture else self.site.boot_disk_gib
 
     @property
     def site(self) -> Site:
@@ -893,7 +923,11 @@ class SiteCheck:
         site = t.site
         if site.role != "controller" or plan.launch_credential_file == plan.cleanup_credential_file:
             raise _refuse(Code.TRIAL_UNAVAILABLE, Field.SITE)
-        if not site.path.supported:
+        # UpCloud's members reach the whole workspace: the cleanup path is the constrained cleaner in
+        # front of a broad identity, demonstrated live below. No declaration stands in for it.
+        if (site.path.identity, site.path.constrained_interface) != (expiry.IdentityScope.BROAD, True) or (
+            not site.path.supported
+        ):
             raise _refuse(Code.CLEANER_UNPROVEN, Field.GUARD)
         now = CLOCK.now()
         refused = t.approved(now, now)
@@ -909,12 +943,13 @@ class SiteCheck:
             self._preflight(launch)
         try:
             t.cloud_init = self._template(launch, site.fixture_template if t.fixture else upcloud.GPU_TEMPLATE)
-            foreign = self._scope(launch, cleanup)
+            seen = self._scope(launch, cleanup)
             t.baseline = baseline(cleanup)
         except Unanswered:
             raise _refuse(Code.API_UNAVAILABLE, Field.SCOPE) from None
-        if site.path.identity == expiry.IdentityScope.BROAD:
-            demonstrate(t, cleanup)
+        # Whatever either member sees besides the helpers is foreign: the scope is the union.
+        foreign = len((seen | set(t.baseline["servers"])) - site.helpers)
+        demonstrate(t, cleanup)
         if not t.fixture:
             prove_rehearsal(plan, site, now, cleanup, t.channel_config().peers.get(channels.CLEANUP))
         t.launch = launch
@@ -1008,10 +1043,10 @@ class SiteCheck:
             raise _refuse(Code.OPTION_UNSUPPORTED, Field.IMAGE)
         return storage["template_type"] == "cloud-init"
 
-    def _scope(self, launch: Api, cleanup: Api) -> int:
+    def _scope(self, launch: Api, cleanup: Api) -> set[str]:
         """The configured scope, read only: the private network, a separate cleanup member, no
         protected resource visible to either token, and nothing of the attempt already there.
-        What the scope holds besides the helper is foreign."""
+        The servers the launch member sees."""
         plan, site = self.t.plan, self.t.site
         title, _ = names(plan.attempt)
         status, data = launch.call("GET", f"/network/{site.network}")
@@ -1039,7 +1074,7 @@ class SiteCheck:
             (LABEL_KEY, plan.attempt) in _labels(s) or title in (s.get("hostname"), s.get("title")) for s in servers
         ):
             raise _refuse(Code.ATTEMPT_REUSED, Field.TRIAL)
-        return sum(s.get("uuid") not in site.helpers for s in servers)
+        return {str(s.get("uuid")) for s in servers}
 
 
 class Launcher:
@@ -1094,6 +1129,10 @@ class Launcher:
             refused = refusal.diagnostic
         if refused is None and now >= request.deadline:
             refused = Diagnostic(Code.DEADLINE_REACHED, Field.PLAN)
+        if refused is None:  # the guard's evidence, as fresh as the controller requires at dispatch
+            stale = controller.proof_checks(plan, t.proof, now, request.deadline) if t.proof else None
+            if stale is None or stale:
+                refused = stale[0] if stale else Diagnostic(Code.GUARD_STALE, Field.GUARD)
         if refused is not None:
             t.records.update(plan.attempt, status="unsent")
             raise Unsent([refused])
@@ -1142,6 +1181,10 @@ class Cleaner:
 
     def authorize(self, issued_at: datetime) -> None:
         self.anchor = issued_at
+
+    def coverage(self) -> str:
+        """What this cleaner applies to the attempt (`coverage`), for the reconciler's `armed`."""
+        return coverage(self.t.site)
 
     # The attempt's record: the baseline and the identity established, on this host.
 
@@ -1226,7 +1269,23 @@ class Cleaner:
             if not UUID.fullmatch(disk) or disk in base["storages"]:
                 return None
             storage = self._storage(disk)
-            if storage is None or storage.get("title") != disk_title or _strict(storage, "servers", "server") != [uuid]:
+            if (
+                storage is None
+                or (storage.get("title"), storage.get("size")) != (disk_title, self.t.disk_gib)
+                or _strict(storage, "servers", "server") != [uuid]
+            ):
+                return None
+            # The create made one disk: another made since the baseline under its title, attached
+            # or not, leaves which one it made unknown, and so the attached one unproven.
+            status, data = self._get("/storage/private")
+            if status != 200:
+                return None
+            titled = {
+                str(s.get("uuid"))
+                for s in _list(data, "storages", "storage")
+                if s.get("title") == disk_title and s.get("uuid") not in base["storages"]
+            }
+            if titled != {disk}:
                 return None
         except Unanswered:
             return None
@@ -1413,7 +1472,20 @@ class Guard:
         return self._guard
 
     def arm(self, attempt: str, generation: int, expires_at: datetime) -> controller.ExpiryProof:
-        return self._remote().arm(attempt, generation, expires_at)
+        """The proof, once the cleanup path said `armed` for this authorization with the coverage
+        of this host's site file: a helper whose cleaner would apply another network, member,
+        protected set or path to the attempt is no guard of it (`expiry.Refusal`)."""
+        self.t.proof = None
+        proof = self._remote().arm(attempt, generation, expires_at)
+        wsl = self.t.channel()
+        nonce = wsl.sent("arm")[0].body.get("nonce")
+        covered = {
+            e.body.get("coverage") for e in wsl.receive(channels.CLEANUP) if e.kind == "armed" and e.body.get("nonce") == nonce
+        }
+        if covered != {coverage(self.t.site)}:
+            raise expiry.Refusal(expiry.Code.UNSUPPORTED)
+        self.t.proof = proof
+        return proof
 
     def disarm(self, attempt: str) -> None:
         self._remote().disarm(attempt)

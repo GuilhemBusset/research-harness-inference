@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import dataclasses
 import email.utils
+import hashlib
 import importlib
 import itertools
 import json
 import os
+import re
 import subprocess
 import sys
 import tomllib
@@ -82,6 +84,7 @@ class FakeUpCloud:
         self.after_create: Any = None
         self.protected_visible = False  # a protected server the trial's tokens can read: the scope is not isolated
         self.maxiops_used = 50  # GiB of the MaxIOPS allowance (10240) in use
+        self.hidden_from_launch: set[str] = set()  # servers only the cleanup member's listing shows
 
     @staticmethod
     def _summary(uuid: str, name: str, plan: str, labels: list[dict[str, str]]) -> dict[str, Any]:
@@ -97,6 +100,7 @@ class FakeUpCloud:
         self.storages[disk] = {
             "uuid": disk,
             "title": device["title"],
+            "size": device["size"],
             "type": "normal",
             "created": _iso(self.clock.now()),
             "servers": {"server": [uuid]},
@@ -199,6 +203,7 @@ class FakeUpCloud:
         if path == "/server":
             label = query.get("label", [""])[0]
             listed = [s for s in self.servers.values() if not label or tuple(label.split("=", 1)) in {(i["key"], i["value"]) for i in s["labels"]["label"]}]
+            listed = [s for s in listed if user != SCOPE or s["uuid"] not in self.hidden_from_launch]
             return self._answer(200, {"servers": {"server": [{k: s[k] for k in ("uuid", "hostname", "title", "zone", "plan", "state", "labels")} for s in listed]}})
         if segments[0] == "server":
             if segments[1] == PROTECTED:
@@ -283,6 +288,7 @@ class Env:
     parties: list[Any] = dataclasses.field(default_factory=list)
     fixture_vm: str = ""
     outputs: list[str] = dataclasses.field(default_factory=list)
+    helper_site: dict[str, Any] = dataclasses.field(default_factory=dict)  # where the helper's site file differs
 
     @property
     def state(self) -> Path:
@@ -325,6 +331,7 @@ class Env:
             "constrained_interface": True,
             "rehearsal_attempt": FIXTURE,
             "fixture_template": FIXTURE_TEMPLATE,
+            **(self.helper_site if role == "helper" else {}),
             **changes,
         }
         lines = ["[site]", *(f"{k} = {json.dumps(v)}" for k, v in values.items())]
@@ -516,6 +523,38 @@ def test_a_rehearsed_attempt_creates_one_private_vm_and_leaves_nothing(env: Env)
 # Refusals before anything is created.
 
 
+def _rekeyed_after_proof(env: Env) -> None:
+    """The rehearsal proven, then the cleanup key replaced everywhere and approved: what the
+    channel accepted under the old key proves nothing under the new one."""
+    assert env.module("rehearsal", "--plan", env.plan_file(GPU))[0] == 0
+    env.keys[CLEANUP] = Ed25519PrivateKey.generate()
+    env.channel_config(FIXTURE)
+    env.approve_scope()
+
+
+def _helper_site(**changes: Any) -> Any:
+    """The helper's site file, from the GPU attempt on, with `changes` WSL's does not have."""
+
+    def gate(env: Env) -> None:
+        env.helper_site.update(changes)
+
+    return gate
+
+
+def _declared_owned_only(env: Env) -> None:
+    """A site file that declares the identity owned-only, so nothing would need demonstrating,
+    while the helper the cleaner must see is gone."""
+    env.write_site(identity="owned-only", constrained_interface=False)
+    env.approve_scope()
+    env.cloud.servers.pop(HELPER)
+
+
+def _foreign_to_launch(env: Env) -> None:
+    other = "0f000000-0000-4000-8000-0000000000dd"
+    env.cloud.servers[other] = env.cloud._summary(other, "someone-elses", FIXTURE_SHAPE, [])
+    env.cloud.hidden_from_launch.add(other)
+
+
 @pytest.mark.parametrize(
     ("change", "line"),
     [
@@ -551,6 +590,11 @@ def test_no_stock_no_quota_or_denied_access_refuses_before_the_guard_or_the_crea
         ("offline", lambda env: env.cloud.servers.update({env.fixture_vm: {**env.cloud.servers[HELPER], "uuid": env.fixture_vm}}), "error rehearsal-unproven rehearsal"),
         ("vanished", lambda env: None, "error rehearsal-unproven rehearsal"),
         ("offline", lambda env: (env.keys.update({CLEANUP: Ed25519PrivateKey.generate()}), env.approve_scope()), "error rehearsal-unproven rehearsal"),
+        ("offline", _rekeyed_after_proof, "error rehearsal-unproven rehearsal"),
+        ("offline", _helper_site(network="0f000000-0000-4000-8000-0000000000ee"), "error guard-evidence-stale guard"),
+        ("offline", _helper_site(protected=[]), "error guard-evidence-stale guard"),
+        ("offline", _declared_owned_only, "error cleaner-unproven guard"),
+        ("offline", _foreign_to_launch, "error scope-unsafe scope"),
         ("offline", lambda env: (env.write_site(price_list_rate=RATE - 1), env.approve_scope()), "error plan-changed price"),
         ("offline", lambda env: setattr(env.cloud, "maxiops_used", 10200), "error quota-exhausted storage"),
         (None, lambda env: env.write_site(constrained_interface=False), "error cleaner-unproven guard"),
@@ -571,6 +615,11 @@ def test_no_stock_no_quota_or_denied_access_refuses_before_the_guard_or_the_crea
         "fixture-still-there",
         "fixture-vanished",
         "other-cleanup-signer",
+        "signer-replaced-after-proof",
+        "helper-on-other-network",
+        "helper-protects-less",
+        "owned-only-declared",
+        "server-only-the-cleaner-sees",
         "price-changed",
         "no-room-for-the-disk",
         "broad-cleaner-undemonstrated",
@@ -826,6 +875,74 @@ def test_the_inventory_is_certified_only_for_the_configured_cleanup_member(env: 
     )
 
 
+RUNBOOK = Path(__file__).resolve().parents[3] / "docs" / "runbooks" / "provider-trials-upcloud.md"
+
+
+def _recipe(marker: str) -> str:
+    """The runbook's one shell block that holds `marker`, as the owner runs it."""
+    blocks = re.findall(r" +```sh\n(.*?)\n +```", RUNBOOK.read_text(encoding="utf-8"), re.DOTALL)
+    (block,) = [b for b in blocks if marker in b]
+    return block
+
+
+def _bash(script: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["bash", "-c", script], cwd=cwd, capture_output=True, text=True, check=False)
+
+
+def test_the_documented_bundle_copy_keeps_the_bootstrap_secret_private_from_the_start(tmp_path: Path) -> None:
+    recipe = _recipe("bootstrap.key").replace("/srv/rhi-trial-bundle/<attempt>", "served").replace("/etc/rhi-trial-relay/", "relay/")
+    stubs = f"""umask 022
+mkdir relay
+sudo() {{ :; }}
+chown() {{ :; }}
+python3() {{ "{sys.executable}" "$@"; }}
+install() {{ local a=(); while (($#)); do case $1 in -o|-g) shift 2 ;; *) a+=("$1"); shift ;; esac; done; command install "${{a[@]}}"; }}
+set -e
+"""
+    done = _bash(stubs + recipe, tmp_path)
+    assert done.returncode == 0, done.stderr
+    served, relay = tmp_path / "served" / "bootstrap.key", tmp_path / "relay" / "bootstrap.key"
+    assert served.stat().st_mode & 0o077 == 0 and relay.stat().st_mode & 0o777 == 0o600
+    assert served.read_text() == relay.read_text() and len(served.read_text().strip()) == 64
+
+
+def _served_bundle(root: Path, *, digest: str | None = None, tamper: bool = False) -> str:
+    """A bundle as the bundle server serves it, and the index digest the read-back is given."""
+    files = {"runtime.tar": b"runtime", "model/weights.bin": b"weights"}
+    for name, data in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_bytes(data)
+    index = "".join(f"{hashlib.sha256(d).hexdigest()}  {n}\n" for n, d in files.items())
+    (root / "bundle.sha256").write_text(index)
+    real = hashlib.sha256(index.encode()).hexdigest()
+    (root / "worker.toml").write_text(f'bundle_sha256 = "{real}"\n')
+    if tamper:
+        (root / "model" / "weights.bin").write_bytes(b"other")
+    return digest or real
+
+
+@pytest.mark.parametrize(
+    ("case", "markers"),
+    [("as-built", ["served-bundle-ok", "served-config-ok"]), ("other-index", []), ("tampered-file", [])],
+)
+def test_the_documented_read_back_reports_success_only_when_every_check_passed(tmp_path: Path, case: str, markers: list[str]) -> None:
+    source, work = tmp_path / "source", tmp_path / "work"
+    source.mkdir()
+    work.mkdir()
+    digest = _served_bundle(source, digest="0" * 64 if case == "other-index" else None, tamper=case == "tampered-file")
+    recipe = _recipe("served-bundle-ok").replace("<bundle_sha256>", digest).replace("/var/tmp/", f"{work}/")
+    stubs = f"""curl() {{
+  local out="" url=""
+  while (($#)); do case $1 in -o) out=$2; shift 2 ;; -*) shift ;; *) url=$1; shift ;; esac; done
+  local file="{source}/${{url#*/<attempt>/}}"
+  [ -f "$file" ] || return 22
+  if [ -n "$out" ]; then cat "$file" > "$out"; else cat "$file"; fi
+}}
+"""
+    done = _bash(stubs + recipe, tmp_path)
+    assert [line for line in done.stdout.splitlines() if line.startswith("served-")] == markers
+
+
 # The create: the checked authority, after its record, in the template's own login.
 
 
@@ -843,15 +960,20 @@ def test_a_cloud_init_template_gets_a_discarded_key_and_nothing_else_to_log_in_w
     assert not list(env.root.rglob("*.pem"))[1:]  # only the controller's channel key: no login key kept
 
 
+@pytest.mark.parametrize(
+    "slept",
+    [timedelta(days=4), controller.PROOF_MAX_AGE + timedelta(seconds=1)],
+    ids=["approval-lapsed", "guard-proof-stale"],
+)
 def test_a_create_whose_record_write_outlived_its_authorization_sends_nothing(
-    env: Env, monkeypatch: pytest.MonkeyPatch
+    env: Env, monkeypatch: pytest.MonkeyPatch, slept: timedelta
 ) -> None:
     env.rehearse()
     begin = upcloud_trial.Records.begin
 
     def suspended(records: upcloud_trial.Records, *args: Any) -> bool:
         written = begin(records, *args)
-        env.clock.moment += timedelta(days=4)  # the host slept while the record was written
+        env.clock.moment += slept  # the host slept while the record was written
         return written
 
     monkeypatch.setattr(upcloud_trial.Records, "begin", suspended)
@@ -932,6 +1054,24 @@ def test_a_look_alike_of_the_bound_fixture_is_an_incident_and_is_never_deleted(e
     env.wait(35)
     assert second in env.cloud.servers and cleanup.Flag.OWNERSHIP_UNCERTAIN in helper.flags
     assert not [r for r in env.cloud.requests if second in r[1] and r[0] != "GET"]
+
+
+def test_a_disk_swapped_in_before_the_helper_looked_is_never_deleted(env: Env) -> None:
+    env.approve(FIXTURE)
+    helper = env.start_helper(FIXTURE)
+    lose_wsl(env)
+    vm = env.cloud.attempt_server(FIXTURE) or ""
+    env.cloud.servers[vm]["state"] = "stopped"
+    device = env.cloud.servers[vm]["storage_devices"]["storage_device"][0]
+    boot = env.cloud.storages[device["storage"]]
+    swapped = next(env.cloud.ids)  # made later, titled as the boot disk, attached to the VM alone
+    env.cloud.storages[swapped] = {**boot, "uuid": swapped, "size": 10}
+    boot["servers"] = {"server": []}
+    device["storage"] = swapped
+    env.wait(37)
+    assert swapped in env.cloud.storages and vm in env.cloud.servers
+    assert not [r for r in env.cloud.requests if r[0] == "DELETE"]
+    assert helper.result == cleanup.Result.ATTENTION
 
 
 def test_a_restarted_helper_still_finds_the_backup_of_the_disk_it_deleted(env: Env) -> None:

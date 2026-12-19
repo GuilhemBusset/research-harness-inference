@@ -494,32 +494,41 @@ server over the private network.
    `bundle-read` keys, in the trial workspace's object storage. Upload `worker.toml` (step 4's)
    beside the index. Delete `bundle-upload` at once afterwards. The `bundle-read` key goes to the
    helper only, in `rhi-trial-bundle`'s 0600 `rclone.conf`, never to WSL's channel files or the VM.
-2. **Copy it to the bundle server**, as root on the management host:
+2. **Copy it to the bundle server**, as root on the management host. The attempt's folder is
+   `rhi-trial-bundle`'s alone (0750), and the bootstrap secret is written under `umask 077`, so it
+   is 0600 from its first byte. Only the bundle server (which serves it to `worker_address` alone,
+   step 4) and the relay (its own 0600 copy) can read it:
 
    ```sh
-   install -d -m 0755 -o rhi-trial-bundle -g rhi-trial-bundle /srv/rhi-trial-bundle/<attempt>
+   install -d -m 0750 -o rhi-trial-bundle -g rhi-trial-bundle /srv/rhi-trial-bundle/<attempt>
    sudo -u rhi-trial-bundle rclone --config /var/lib/rhi-trial-bundle/rclone.conf copy "bundle-read:<bucket>/<attempt>/" /srv/rhi-trial-bundle/<attempt>
-   python3 -c 'import secrets; print(secrets.token_hex(32))' > /srv/rhi-trial-bundle/<attempt>/bootstrap.key
+   (umask 077 && python3 -c 'import secrets; print(secrets.token_hex(32))' > /srv/rhi-trial-bundle/<attempt>/bootstrap.key)
    install -m 0600 -o rhi-trial-relay -g rhi-trial-relay /srv/rhi-trial-bundle/<attempt>/bootstrap.key /etc/rhi-trial-relay/bootstrap.key
    chown -R rhi-trial-bundle:rhi-trial-bundle /srv/rhi-trial-bundle/<attempt>
+   chmod 0600 /srv/rhi-trial-bundle/<attempt>/bootstrap.key
    ```
 
 3. **Read it back as the VM will, over HTTP**, as root on the management host. This is the
    verification that counts, before any GPU is paid for: it fetches what the startup script
-   fetches, from the same address, and checks it with the same index:
+   fetches, from the same address, and checks it with the same index. The checks run in a
+   subshell that stops at the first one that fails, so neither marker is printed after it:
 
    ```sh
-   served=$(mktemp -d /var/tmp/rhi-served.XXXXXX) && cd "$served"
-   curl -fsS --max-time 60 -o bundle.sha256 "http://<helper_address>:<bundle_port>/<attempt>/bundle.sha256"
-   echo "<bundle_sha256>  bundle.sha256" | sha256sum --check --strict
-   cut -c67- bundle.sha256 | while read -r name; do mkdir -p "$(dirname "$name")"; curl -fsS --max-time 900 -o "$name" "http://<helper_address>:<bundle_port>/<attempt>/$name"; done
-   sha256sum --check --strict --quiet bundle.sha256 && echo served-bundle-ok
-   curl -fsS --max-time 60 "http://<helper_address>:<bundle_port>/<attempt>/worker.toml" | grep -qx 'bundle_sha256 = "<bundle_sha256>"' && echo served-config-ok
-   cd / && rm -rf "$served"
+   served=$(mktemp -d /var/tmp/rhi-served.XXXXXX) && cd "$served" && (
+     set -eu
+     base="http://<helper_address>:<bundle_port>/<attempt>"
+     curl -fsS --max-time 60 -o bundle.sha256 "$base/bundle.sha256"
+     echo "<bundle_sha256>  bundle.sha256" | sha256sum --check --strict
+     cut -c67- bundle.sha256 | while read -r name; do mkdir -p "$(dirname "$name")"; curl -fsS --max-time 900 -o "$name" "$base/$name"; done
+     sha256sum --check --strict --quiet bundle.sha256
+     echo served-bundle-ok
+     curl -fsS --max-time 60 "$base/worker.toml" | grep -qx 'bundle_sha256 = "<bundle_sha256>"'
+     echo served-config-ok
+   ); cd / && rm -rf "$served"
    ```
 
-   Only `served-bundle-ok` and `served-config-ok` let the trial go on. Anything else, and nothing
-   has been launched: copy it again (item 2).
+   Only `served-bundle-ok` and `served-config-ok`, both of them, let the trial go on. Anything
+   else, `bundle.sha256: FAILED` included, and nothing has been launched: copy it again (item 2).
 
 `<bundle_sha256>` is the index's digest, the worker guide's step 4 `$digest`. It becomes the site
 file's `bundle_sha256`. The startup script refuses another index, and a `worker.toml` with
@@ -535,7 +544,11 @@ example's cleanup path (`mechanism = "management-host"`, `identity = "broad"`,
 `protected` lists the UUIDs of servers outside the trial workspace that must stay untouched. The
 run checks, with a read and never a write, that neither token can see them (`scope-unsafe
 scope`). On the helper, each of `rhi-trial-cleanup` and `rhi-trial-relay` has the same file in its
-own `~/.local/state/rhi-provider-trials/`, with the same cleanup path and `role = "helper"`. The
+own `~/.local/state/rhi-provider-trials/`, with `role = "helper"` and the same values as WSL's for
+everything its cleaner applies to an attempt: `network`, `worker_address`, `cleanup_account`,
+`protected`, `helpers`, the cleanup path, `rehearsal_attempt` and `boot_disk_gib`. The helper's
+`armed` carries a digest of them, and WSL sends no create unless it matches its own (`guard-evidence-stale
+guard`, and the authorization is cancelled at once). The
 relay's file also has the `[helper]` table (`relay_state`, `bootstrap_key`). Print the WSL file's
 digest for the approval (step 9):
 
@@ -599,8 +612,9 @@ setup's `ceiling_usd`, and the same credential files. Its `approved_writes` hold
    no other, goes into the approval's `cleanup_key`. A fixture the controller deleted (WSL stayed
    on), one cancelled early, one whose delete UpCloud refused, or one that vanished some other
    way prints `error rehearsal-unproven rehearsal`. Repeat the rehearsal with a new attempt in
-   those cases. A new cleanup key needs its own rehearsal. The GPU run checks the same proof
-   again.
+   those cases. A new cleanup key needs its own rehearsal: every message is checked again under
+   the key the channel configuration names now, so messages signed by the old key prove nothing,
+   even when an earlier check read them. The GPU run checks the same proof again.
 6. **Record privately, for A3**, as **met** or **blocked**:
    - the independent expiry: the reconciler's `clean`, while WSL was off, and `rehearsal proven`;
    - least privilege: each member's **Workspace access** and **Custom access**, each token's

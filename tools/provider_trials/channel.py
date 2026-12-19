@@ -450,8 +450,19 @@ class Channel:
         return accepted
 
     def _read(self, sender: str) -> tuple[Envelope, ...]:
-        """As `receive`, in memory only."""
+        """As `receive`, in memory only. What was accepted before counts only while it still
+        authenticates under the key this end holds for `sender` now: a key replaced since drops
+        every message it does not sign, and the mailbox is read again from there."""
         accepted: list[dict[str, Any]] = self.state["accepted"].setdefault(sender, [])
+        kept = 0
+        for raw in accepted:
+            try:
+                if not self._accept(Envelope(**raw), sender, kept + 1):
+                    break
+            except (TypeError, ValueError):
+                break
+            kept += 1
+        del accepted[kept:]
         listed: set[int] = set()
         unread = False
         try:

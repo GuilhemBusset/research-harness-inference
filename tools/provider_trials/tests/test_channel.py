@@ -458,3 +458,12 @@ def test_both_sites_exchange_through_the_object_store_each_with_its_own_scoped_k
     with pytest.raises(Exists):
         box(("controller-key", "controller-secret")).put(f"{ATTEMPT}/g1/controller/00000001.json", envelope)
     assert box(("relay-key", "relay-secret")).get(f"{ATTEMPT}/g1/relay/00000009.json") is None
+
+
+def test_what_was_accepted_counts_only_under_the_key_held_now(sites: Sites) -> None:
+    sites.scope.create(VM)
+    exchange(ends(sites))
+    assert certify(sites.channel(CONTROLLER)) is not None  # accepted, and kept in WSL's state
+    sites.keys[CLEANUP] = Ed25519PrivateKey.generate()  # the configuration now names another cleanup key
+    wsl = sites.channel(CONTROLLER)
+    assert wsl.receive(CLEANUP) == () and wsl.gap(CLEANUP) and certify(wsl) is None

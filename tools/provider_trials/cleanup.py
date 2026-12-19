@@ -16,7 +16,8 @@ launch, and the deadline it holds never changes.
 message is kept before it is written, so nothing here waits on the mailbox, and an observation
 it did not take is delivered, in order, once it answers. It then reads the controller's messages:
 an `arm` it verifies is held for good, and answered with `armed` only after an enumeration of the
-scope succeeds and shows nothing that is not the attempt's (its health). It then reads the
+scope succeeds and shows nothing that is not the attempt's (its health); a cleaner that says what
+it applies to the attempt (`coverage`, a digest) has it sent in `armed`. It then reads the
 create's record and publishes the operation as it becomes known (`bind-operation`), and the VM
 (`bind-vm`) once the provider has shown it, under the identity the record names, as this attempt's
 in the plan's scope: a VM the record names and the provider shows as something else's is never
@@ -307,6 +308,10 @@ class Reconciler:
             self.s["refusals"].append(Flag.OWNERSHIP_UNCERTAIN.value)
             self._uncertain()
             return
+        answered, covered = self._ask(self._coverage)
+        if not answered or not isinstance(covered, dict):
+            self.s["refusals"].append(Flag.ENUMERATION_FAILED.value)
+            return
         when = self.clock.now()
         self.s["last_enumeration"] = when.isoformat()
         self.channel.send(
@@ -317,8 +322,20 @@ class Reconciler:
                 "mechanism": self.path.mechanism.value,
                 "enumeration": "ok",
                 "enumerated_at": when.isoformat(),
+                **covered,
             },
         )
+
+    def _coverage(self) -> dict[str, str]:
+        """What the cleaner says it applies to the attempt (`coverage`), for a cleaner that says
+        it (a provider whose controller checks it before the create, `upcloud_trial`)."""
+        said = getattr(self.cleaner, "coverage", None)
+        if not callable(said):
+            return {}
+        value = said()
+        if not isinstance(value, str):
+            raise TypeError("a coverage is a digest")
+        return {"coverage": value}
 
     def _observe_operation(self, auth: expiry.Authorization) -> None:
         """The create's record, kept as it says something: an unknown erases nothing. When it
