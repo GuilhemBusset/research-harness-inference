@@ -23,11 +23,11 @@ REMOTE = CleanupPath(Mechanism.MANAGEMENT_HOST, IdentityScope.OWNED_ONLY)
 NONCE = "ab" * 16
 
 
-def envelope(sites: Sites, key: Ed25519PrivateKey | None = None, sequence: int = 1, **changes: Any) -> Envelope:
+def envelope(sites: Sites, signer: Ed25519PrivateKey | None = None, sequence: int = 1, **changes: Any) -> Envelope:
     b = sites.binding
     auth = Authorization(b.attempt, b.generation, b.plan_digest, b.scope, NONCE, START, DEADLINE)
     body = dataclasses.replace(auth, **changes).body()
-    return seal(Envelope(b.attempt, b.generation, CONTROLLER, sequence, "arm", body), key or sites.keys[CONTROLLER])
+    return seal(Envelope(b.attempt, b.generation, CONTROLLER, sequence, "arm", body), signer or sites.keys[CONTROLLER])
 
 
 def check(sites: Sites, sent: Envelope, accepted: Authorization | None = None, now: Any = START) -> Authorization:
@@ -44,7 +44,7 @@ def test_the_controllers_authorization_for_this_attempt_verifies(sites: Sites) -
 @pytest.mark.parametrize(
     ("change", "code"),
     [
-        ({"key": Ed25519PrivateKey.generate()}, Code.FORGED),
+        ({"signer": Ed25519PrivateKey.generate()}, Code.FORGED),
         ({"issued_at": START - timedelta(minutes=10)}, Code.STALE),
         ({"issued_at": START + timedelta(minutes=5)}, Code.STALE),
         ({"scope": "another-project"}, Code.WRONG_SCOPE),
