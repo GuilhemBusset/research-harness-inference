@@ -636,10 +636,14 @@ class Probe:
         spec: dict[str, Any] = found if isinstance(found, dict) else {}
         unsupported = spec.get("unsupported_platforms") or {}
         presets = spec.get("unsupported_presets") or []
+        # Nebius leaves a region's public image with no recommended platform at all (seen in a real
+        # region): the family itself is the recommendation for every GPU platform (Nebius's boot disk
+        # images). A list that names platforms but not this one still refuses it.
+        recommended = spec.get("recommended_platforms") or []
         return (
             spec.get("image_family") == IMAGE_FAMILY
             and _get(image, "status", "state") == "READY"
-            and self.platform in (spec.get("recommended_platforms") or [])
+            and (not recommended or self.platform in recommended)
             and not (isinstance(unsupported, dict) and self.platform in unsupported)
             and not any(
                 isinstance(p, dict) and p.get("platform") == self.platform and p.get("preset") == self.profile.shape for p in presets
