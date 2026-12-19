@@ -9,7 +9,7 @@ It rehearses the independent cleanup on a non-GPU fixture, runs one authorized s
 attempt from this host, and removes every setup resource afterwards. The trial module is
 `tools/provider_trials/upcloud_trial.py`.
 
-The probe is `uv run --locked python -m tools.provider_trials probe upcloud`
+The probe is `uv run --locked python -m tools.provider_trials probe upcloud --profile <upcloud-profile>`
 (`tools/provider_trials/upcloud.py`). It sends only HTTPS `GET` requests to
 `https://api.upcloud.com/1.3`, at most ten. Each exchange, the reply's body included, is cut off
 after 10 seconds, and the whole run after one minute. It never retries. It creates nothing, so a

@@ -46,6 +46,7 @@ RUNBOOKS = [
     "provider-trials-upcloud.md",
     "provider-trials-nebius.md",
     "provider-trials-expiry.md",
+    "provider-trials-worker.md",
 ]
 SECTIONS = ["when", "check", "act", "verify"]
 SHELLS = {"sh", "bash", "shell", "console"}  # a fence's info string, or none, that marks commands
@@ -104,6 +105,15 @@ def _is_repository_path(word: str) -> bool:
     return "/" in word and not word.startswith(("/", "~", "$", "-")) and "://" not in word
 
 
+NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _program(command: list[Word]) -> str | None:
+    """The word a command runs, as the shell finds it: the first that is not an assignment
+    (`NAME=value`, which the shell sets for the command, or in the shell when nothing follows)."""
+    return next((word.text for word in command if not word.assignment), None)
+
+
 CONTROL = {"|", "|&", "||", "&&", "&", ";", ";;", ";&", ";;&", "(", ")"}
 REDIRECTION = {"<", ">", ">>", ">|", "<>", "<<", "<<-", "<<<", ">&", "<&", "&>", "&>>"}
 OPERATORS = sorted(CONTROL | REDIRECTION, key=len, reverse=True)  # longest first: `>>` before `>`
@@ -118,6 +128,7 @@ class Word(NamedTuple):
     text: str
     operator: bool = False
     expanded: bool = False
+    assignment: bool = False  # it starts with an unquoted, unescaped `NAME=`, as the shell's assignments do
 
 
 def _substitution(line: str, index: int, bodies: list[str]) -> int:
@@ -176,24 +187,26 @@ def split(line: str, bodies: list[str] | None = None) -> list[Word]:
     word: str | None = None  # None between words; "" for a word of empty quotes so far
     digits = False  # whether the word so far is only unquoted, unescaped digits, which a redirection takes
     expanded = False
+    plain = True  # whether the word so far is only unquoted, unescaped text, which an assignment's name is
+    assignment = False
     index = 0
     while index < len(line):
         char = line[index]
         operator = next((op for op in OPERATORS if line.startswith(op, index)), "")
         if char == "\\":
-            word, index, digits = (word or "") + line[index + 1 : index + 2], index + 2, False
+            word, index, digits, plain = (word or "") + line[index + 1 : index + 2], index + 2, False, False
         elif char in "'\"":
             text, index, quoted_expansion = _quoted(line, index, bodies)
-            word, digits, expanded = (word or "") + text, False, expanded or quoted_expansion
+            word, digits, expanded, plain = (word or "") + text, False, expanded or quoted_expansion, False
         elif char == "#" and word is None:
             break
         elif line.startswith(SUBSTITUTIONS, index) or char == "`":
             end = _substitution(line, index + (char != "`"), bodies)
-            word, index, digits, expanded = (word or "") + line[index:end], end, False, True
+            word, index, digits, expanded, plain = (word or "") + line[index:end], end, False, True, False
         elif operator or char in " \t":
             if word is not None and not (digits and operator in NUMBERED):
-                found.append(Word(word, expanded=expanded))
-            word, digits, expanded = None, False, False
+                found.append(Word(word, expanded=expanded, assignment=assignment))
+            word, digits, expanded, plain, assignment = None, False, False, True, False
             if operator:
                 found.append(Word(operator, operator=True))
             index += len(operator) or 1
@@ -201,9 +214,10 @@ def split(line: str, bodies: list[str] | None = None) -> list[Word]:
             digits = char in "0123456789" and (word is None or digits)  # ASCII only, as the shell reads them
             lone = char == "$" and line[index + 1 : index + 2] in ("", " ", "\t")  # a `$` before a blank is a `$`
             expanded = expanded or (char in EXPANDING and not lone)
+            assignment = assignment or (char == "=" and plain and NAME.fullmatch(word or "") is not None)
             word, index = (word or "") + char, index + 1
     if word is not None:
-        found.append(Word(word, expanded=expanded))
+        found.append(Word(word, expanded=expanded, assignment=assignment))
     return found
 
 
@@ -257,7 +271,7 @@ def _shows_a_repository_command(line: str) -> bool:
             words = split(bodies.pop(0), bodies)
             if any(not word.operator and word.text in CLI_NAMES for word in words):
                 return True
-            if any(_is_repository_path(command[0].text) for command in commands(words)):
+            if any(_is_repository_path(_program(command) or "") for command in commands(words)):
                 return True
     except ValueError:
         pass  # what the shell cannot read shows a command only in its raw text, searched above
@@ -283,8 +297,8 @@ def problems(text: str, root: Path = ROOT) -> list[str]:
             found.append(f"a command of this repository the check cannot read: {shown}")
         elif first in clis and _refuses(clis[first][1](), rest):
             found.append(f"{clis[first][0]} refuses: {shown}")
-        elif _is_repository_path(first) and not (root / first.removeprefix("./")).exists():
-            found.append(f"no such path in the repository: {first}")
+        elif _is_repository_path(program := _program(words) or "") and not (root / program.removeprefix("./")).exists():
+            found.append(f"no such path in the repository: {program}")
     return found
 
 
@@ -302,6 +316,12 @@ def test_detects_an_unknown_command() -> None:
     assert problems(sections + "```sh\nrhi status\nscripts/check.sh fast\n```\n") == []
     assert problems(unknown_rhi) == ["the rhi CLI refuses: rhi frobnicate coursework"]
     assert problems(missing_script) == ["no such path in the repository: scripts/no-such-script.sh"]
+    # An assignment is not the program: the word after it is, and is checked.
+    assigned = "```sh\nbundle=/opt/x\nPYTHONPATH=src:a/b scripts/no-such-script.sh\nX=a/b scripts/check.sh fast\n```\n"
+    assert problems(sections + assigned) == ["no such path in the repository: scripts/no-such-script.sh"]
+    # A quoted or escaped word that only looks like one is the program, which the shell does not find.
+    looks = "```sh\n\"X=a/b\" scripts/check.sh fast\nX\\=a/b scripts/check.sh fast\n```\n"
+    assert problems(sections + looks) == ["no such path in the repository: X=a/b"] * 2
     # A tilde fence is a code block too, and a backtick line inside it (here two empty substitutions,
     # which the shell reads) does not close it.
     assert problems(sections + "~~~sh\n````\nrhi frobnicate\n~~~\n") == ["the rhi CLI refuses: rhi frobnicate"]
