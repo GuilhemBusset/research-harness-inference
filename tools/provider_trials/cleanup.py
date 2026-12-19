@@ -1,0 +1,458 @@
+"""The site-local reconciler of one disposable trial (docs/design/external-coursework-gpus.md,
+sections 3.3 and 5; docs/runbooks/provider-trials-expiry.md), run on the isolated CPU management
+host or as the provider-native job:
+
+    uv run --locked python -m tools.provider_trials.cleanup {watch | once | status} --config <helper.toml>
+
+**Independent of the controller.** It never reads the controller's journal. What it knows comes
+from the channel (`channel.py`: the one authorization and an authenticated cancellation, which
+`expiry.verify` checks) and from the provider's cleanup-only hooks (`controller.Cleaner`:
+the create's record, the attempt's labelled inventory, a lookup and a conditional delete), bound
+to the isolated scope and used with the cleanup credential alone. It holds no create hook and
+signs no authorization: no result of it, `attention` included, grants or extends permission to
+launch, and the deadline it holds never changes.
+
+**When.** Each `tick` first reads the controller's messages: an `arm` it verifies is held for
+good, and answered with `armed` only after an enumeration of the scope succeeds (its health). It
+then reads the create's record and publishes the operation and the VM (`bind-operation`,
+`bind-vm`) as they become known. From the deadline, or from an authenticated cancellation, each
+tick is a reconciliation pass.
+
+**A pass** lists the attempt's inventory, looks up by identity every resource ever known of the
+attempt and not confirmed gone, records the deletes before sending them, and sends each one. Only
+a resource proven owned is deleted: the provider shows it in the plan's scope and labelled with
+this attempt, under its immutable identifier, and the delete is conditional at the provider. A
+listing that also shows what is not the attempt's deletes nothing. It keeps passing, so a late
+create is still caught, until the result is verified: the create's record says it ended (rejected,
+or succeeded naming what it made, which the provider showed), every known resource is confirmed
+gone, and a listing taken after the deletes shows nothing.
+
+**The result** is kept in a private state folder (0700, files 0600, written whole after each
+observation and before each delete), so a restarted reconciler resumes from the same facts, and it
+is published to the mailbox as `reconciled`. It is `pending` until verified, `clean` once
+verified with no residual charge, and `attention` with fixed `Flag`s when the owner must act:
+at once for uncertain ownership or residual charges, and, past `ATTENTION_AFTER` from the time it
+fell due, for a failed enumeration, an unapplied deletion or an operation not yet settled. A
+charge reader that does not answer is no proof of none. `attention` is not final: passes go on,
+and only a verified clean result stops them.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import functools
+import importlib
+import json
+import sys
+from datetime import datetime
+from enum import StrEnum
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Protocol
+
+from . import channel as channels
+from . import controller, expiry
+from . import plan as plans
+from .controller import CLEANUP_MAX, NotOwned, Resource, ScopeChanged, SystemClock
+from .journal import OperationStatus, _write_whole
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    from .channel import Channel
+    from .controller import Cleaner, Clock
+
+ATTENTION_AFTER = CLEANUP_MAX
+CALL_SECONDS = 60
+TICK_SECONDS = 15
+STATE_FILE = "reconciler.json"
+_UNCERTAIN = (ScopeChanged, NotOwned)  # the identity no longer names what is the attempt's
+
+
+class Result(StrEnum):
+    PENDING = "pending"
+    CLEAN = "clean"
+    ATTENTION = "attention"
+
+
+class Flag(StrEnum):
+    ENUMERATION_FAILED = "enumeration-failed"
+    OWNERSHIP_UNCERTAIN = "ownership-uncertain"
+    DELETION_UNAPPLIED = "deletion-unapplied"
+    RESIDUAL_CHARGES = "residual-charges"
+    OPERATION_UNSETTLED = "operation-unsettled"
+
+
+STICKY = frozenset({Flag.OWNERSHIP_UNCERTAIN, Flag.RESIDUAL_CHARGES})  # only the owner clears these
+
+
+class ChargeReader(Protocol):
+    def residual(self, attempt: str) -> bool: ...  # whether the attempt still accrues charges
+
+
+def _empty(binding: expiry.Binding) -> dict[str, Any]:
+    return {
+        "binding": {**dataclasses.asdict(binding), "latest_deadline": binding.latest_deadline.isoformat()},
+        "authorization": None,
+        "refusals": [],
+        "processed": 0,
+        "due_at": None,
+        "observed": None,
+        **{name: [] for name in ("seen", "deleting", "gone", "absent", "made", "sticky", "flags", "bound_vms")},
+        "bound_operation": None,
+        "last_enumeration": None,
+        "result": Result.PENDING.value,
+        "published": None,
+    }
+
+
+class Reconciler:
+    def __init__(
+        self,
+        state: Path,
+        *,
+        binding: expiry.Binding,
+        path: expiry.CleanupPath,
+        channel: Channel,
+        controller_key: Ed25519PublicKey,
+        cleaner: Cleaner,
+        clock: Clock,
+        charges: ChargeReader | None = None,
+    ) -> None:
+        if channel.role != channels.CLEANUP:
+            raise ValueError("the reconciler signs as the cleanup path")
+        self.binding, self.path, self.channel, self.key, self.cleaner, self.clock, self.charges = (
+            binding,
+            path,
+            channel,
+            controller_key,
+            cleaner,
+            clock,
+            charges,
+        )
+        self.file = channels.ensure_private(state) / STATE_FILE
+        self.s = json.loads(self.file.read_text(encoding="utf-8")) if self.file.exists() else _empty(binding)
+        if self.s["binding"] != _empty(binding)["binding"]:
+            raise ValueError("this state is another attempt's")
+
+    # What is held.
+
+    @property
+    def authorization(self) -> expiry.Authorization | None:
+        raw = self.s["authorization"]
+        if raw is None:
+            return None
+        times = datetime.fromisoformat(raw["issued_at"]), datetime.fromisoformat(raw["deadline"])
+        return expiry.Authorization(
+            raw["attempt"], raw["generation"], raw["plan_digest"], raw["scope"], raw["nonce"], *times, raw["sequence"]
+        )
+
+    @property
+    def result(self) -> Result:
+        return Result(self.s["result"])
+
+    @property
+    def flags(self) -> tuple[Flag, ...]:
+        return tuple(Flag(f) for f in self.s["flags"])
+
+    def _save(self) -> None:
+        _write_whole(self.file, json.dumps(self.s, sort_keys=True))
+
+    def _add(self, name: str, *values: str) -> None:
+        self.s[name] = sorted({*self.s[name], *values})
+
+    def _ask(self, call: Callable[[], object]) -> tuple[bool, object]:
+        """One provider call, bounded: whether it answered, and its answer. What says the identity is
+        not the attempt's is raised; anything else it raises is no answer."""
+        try:
+            return controller.bounded(call, CALL_SECONDS)
+        except _UNCERTAIN:
+            raise
+        except Exception:  # noqa: BLE001 - an unreadable answer proves nothing
+            return False, None
+
+    def _owned(self, resource: object) -> bool:
+        mine = isinstance(resource, Resource) and (resource.scope, resource.attempt) == (
+            self.binding.scope,
+            self.binding.attempt,
+        )
+        return mine and isinstance(resource.ident, str)
+
+    # One tick.
+
+    def tick(self) -> Result:
+        now = self.clock.now()
+        self._read_controller(now)
+        auth = self.authorization
+        if auth is None or self.result == Result.CLEAN:
+            self._save()
+            return self.result
+        self._observe_operation(auth)
+        if self.s["due_at"] is None and now >= auth.deadline:
+            self.s["due_at"] = auth.deadline.isoformat()
+        if self.s["due_at"] is not None:
+            self._conclude(now, self._pass(now))
+        self._publish(auth)
+        self._save()
+        return self.result
+
+    def _read_controller(self, now: datetime) -> None:
+        messages = self.channel.receive(channels.CONTROLLER)
+        for envelope in messages[self.s["processed"] :]:
+            self.s["processed"] += 1
+            if envelope.kind == "arm":
+                self._take(envelope, now)
+            elif (
+                envelope.kind == "cancel" and (auth := self.authorization) and envelope.body.get("nonce") == auth.nonce
+            ):
+                self.s["due_at"] = self.s["due_at"] or min(now, auth.deadline).isoformat()
+
+    def _take(self, envelope: channels.Envelope, now: datetime) -> None:
+        """Hold the authorization if it verifies, then prove the path works before saying armed.
+        One that is genuine and only too late (stale or expired: this state was lost, or the
+        arm arrived after the controller stopped waiting) is held for reconciliation alone, under
+        its own deadline, and never answered with `armed`: nothing may be created on it."""
+        try:
+            auth = expiry.verify(envelope, key=self.key, binding=self.binding, now=now, accepted=self.authorization)
+            late = False
+        except expiry.Refusal as refusal:
+            self.s["refusals"].append(refusal.code.value)
+            if self.authorization is not None or refusal.code not in (expiry.Code.STALE, expiry.Code.EXPIRED):
+                return
+            try:  # as of its own issue time: everything but its timing checked again
+                auth = expiry.verify(envelope, key=self.key, binding=self.binding, now=expiry.issued_at(envelope))
+            except expiry.Refusal:
+                return
+            late = True
+        self.s["authorization"] = {**auth.body(), "sequence": auth.sequence}
+        self._save()  # held for good before anything else, whatever fails next
+        if late:
+            return
+        if not self.path.supported:
+            self.s["refusals"].append(expiry.Code.UNSUPPORTED.value)
+            return
+        try:
+            answered, listing = self._ask(lambda: self.cleaner.list_owned(auth.attempt))
+        except _UNCERTAIN:
+            answered, listing = False, None
+        if not answered or not isinstance(listing, tuple):
+            self.s["refusals"].append(Flag.ENUMERATION_FAILED.value)
+            return
+        when = self.clock.now()
+        self.s["last_enumeration"] = when.isoformat()
+        self.channel.send(
+            "armed",
+            {
+                "nonce": auth.nonce,
+                "deadline": auth.deadline.isoformat(),
+                "mechanism": self.path.mechanism.value,
+                "enumeration": "ok",
+                "enumerated_at": when.isoformat(),
+            },
+        )
+
+    def _observe_operation(self, auth: expiry.Authorization) -> None:
+        """The create's record, kept as it says something: an unknown erases nothing."""
+        try:
+            answered, record = self._ask(lambda: self.cleaner.operation(auth.attempt))
+        except _UNCERTAIN:
+            self._add("sticky", Flag.OWNERSHIP_UNCERTAIN.value)
+            return
+        if (
+            not answered
+            or not isinstance(record, controller.CreateRecord)
+            or not isinstance(record.status, OperationStatus)
+        ):
+            return
+        if record.status != OperationStatus.UNKNOWN:
+            self.s["observed"] = record.status.value
+        if isinstance(record.resource, str):
+            self._add("made", record.resource)
+        self._save()
+        if self.s["observed"] and self.s["observed"] != self.s["bound_operation"]:
+            self.s["bound_operation"] = self.s["observed"]
+            self.channel.send("bind-operation", {"nonce": auth.nonce, "status": self.s["observed"]})
+        for vm in sorted(set(self.s["made"]) - set(self.s["bound_vms"])):
+            self._add("bound_vms", vm)
+            self.channel.send("bind-vm", {"nonce": auth.nonce, "vm": vm})
+
+    @property
+    def _settled(self) -> bool:
+        made = set(self.s["made"])
+        if self.s["observed"] == OperationStatus.REJECTED:
+            return True
+        return self.s["observed"] == OperationStatus.SUCCEEDED and bool(made) and made <= set(self.s["seen"])
+
+    def _pass(self, now: datetime) -> bool:
+        """One reconciliation pass; whether it verified the inventory clean."""
+        transient: set[Flag] = set()
+        attempt = self.binding.attempt
+        answered, listing = self._ask_uncertain(lambda: self.cleaner.list_owned(attempt))
+        listed = answered and isinstance(listing, tuple) and all(isinstance(r, Resource) for r in listing)
+        mine = [r.ident for r in listing if self._owned(r)] if listed and isinstance(listing, tuple) else []
+        foreign = listed and isinstance(listing, tuple) and len(mine) != len(listing)
+        if listed:
+            self.s["last_enumeration"] = now.isoformat()
+            self._add("seen", *mine)
+        else:
+            transient.add(Flag.ENUMERATION_FAILED)
+        if foreign:
+            self._add("sticky", Flag.OWNERSHIP_UNCERTAIN.value)
+        self._save()  # what it showed of the attempt is kept before anything else is asked
+        present: dict[str, Resource] = {}
+        unread = not listed
+        known = {*self.s["seen"], *self.s["deleting"], *self.s["made"]}
+        for ident in sorted(known - set(self.s["gone"])):
+            answered, current = self._ask_uncertain(functools.partial(self.cleaner.lookup, ident))
+            if answered is None:
+                continue
+            if not answered:
+                unread = True
+                transient.add(Flag.ENUMERATION_FAILED)
+            elif current is None:
+                self._add("gone" if ident in self.s["seen"] else "absent", ident)
+            elif not self._owned(current) or not isinstance(current, Resource) or current.ident != ident:
+                self._add("sticky", Flag.OWNERSHIP_UNCERTAIN.value)  # never deleted
+            else:
+                self._add("seen", ident)
+                present[ident] = current
+        if set(present) & set(self.s["deleting"]):
+            transient.add(Flag.DELETION_UNAPPLIED)
+        verified = listed and not mine and not foreign and not unread and not present and self._settled
+        verified = verified and known <= set(self.s["gone"])
+        if foreign:
+            present = {}  # nothing is deleted on a listing that is not the attempt's alone
+        self._add("deleting", *present)
+        self.s["flags"] = sorted(transient)  # this pass's, until it concludes
+        self._save()  # the intent, before the deletes are sent
+        for resource in present.values():
+            self._ask_uncertain(functools.partial(self.cleaner.delete, resource))  # sent or not, the next lookup tells
+        return bool(verified)
+
+    def _ask_uncertain(self, call: Callable[[], object]) -> tuple[bool | None, object]:
+        """As `_ask`, with an uncertain ownership flagged and answered as `(None, None)`."""
+        try:
+            return self._ask(call)
+        except _UNCERTAIN:
+            self._add("sticky", Flag.OWNERSHIP_UNCERTAIN.value)
+            return None, None
+
+    def _conclude(self, now: datetime, verified: bool) -> None:
+        transient = {Flag(f) for f in self.s["flags"]}
+        if verified:
+            answered, residual = (
+                (False, None)
+                if self.charges is None
+                else self._ask_uncertain(functools.partial(self.charges.residual, self.binding.attempt))
+            )
+            if answered and residual is True:
+                self._add("sticky", Flag.RESIDUAL_CHARGES.value)
+            elif not answered or residual is not False:
+                transient.add(Flag.RESIDUAL_CHARGES)  # unknown: not clean, and the owner's past the window
+        sticky = {Flag(f) for f in self.s["sticky"]}
+        late = now >= datetime.fromisoformat(self.s["due_at"]) + ATTENTION_AFTER
+        if not self._settled:
+            transient.add(Flag.OPERATION_UNSETTLED)
+        if verified and not sticky and not transient:
+            result = Result.CLEAN
+        elif sticky or (late and transient) or (late and not verified):
+            result = Result.ATTENTION
+        else:
+            result = Result.PENDING
+        self.s["flags"] = sorted(sticky | transient)
+        self.s["result"] = result.value
+
+    def _publish(self, auth: expiry.Authorization) -> None:
+        current = [self.s["result"], self.s["flags"]]
+        if current != self.s["published"] and self.s["due_at"] is not None:
+            self.s["published"] = current
+            self._save()
+            self.channel.send("reconciled", {"nonce": auth.nonce, "result": self.s["result"], "flags": self.s["flags"]})
+
+    def status(self) -> dict[str, Any]:
+        auth = self.authorization
+        return {
+            "result": self.s["result"],
+            "flags": self.s["flags"],
+            "deadline": None if auth is None else auth.deadline.isoformat(),
+            "last_enumeration": self.s["last_enumeration"],
+        }
+
+
+# The helper's command.
+
+
+def build(config_file: Path, clock: Clock, importer: Callable[[str], Any] = importlib.import_module) -> Reconciler:
+    """The reconciler a helper configuration describes: the approved plan (its file, refused unless
+    it has the approved digest), the cleanup path, the channel as the cleanup role, and the
+    provider's cleaner from its trial module."""
+    config = channels.load_config(config_file)
+    if config.role != channels.CLEANUP:
+        raise ValueError("wrong-role")
+    section = config.section["cleanup"]
+    plan, _ = plans.load(Path(section["plan"]))
+    if plan is None or plan.attempt != config.attempt or plan.digest != section["plan_digest"]:
+        raise ValueError("plan-changed")
+    binding = expiry.Binding.from_plan(plan, config.generation)
+    path = expiry.CleanupPath(
+        expiry.Mechanism(section["mechanism"]),
+        expiry.IdentityScope(section["identity"]),
+        bool(section.get("constrained_interface", False)),
+    )
+    module = controller.load_module(plan.provider, importer)
+    cleaner = controller.make_hooks(module, plan).cleaner
+    return Reconciler(
+        config.state,
+        binding=binding,
+        path=path,
+        channel=config.open(),
+        controller_key=channels.load_public(config.peers[channels.CONTROLLER]),
+        cleaner=cleaner,
+        clock=clock,
+    )
+
+
+USAGE = "usage: python -m tools.provider_trials.cleanup {watch | once | status} --config FILE"
+
+
+def main(
+    argv: Sequence[str], clock: Clock | None = None, importer: Callable[[str], Any] = importlib.import_module
+) -> int:
+    clock = clock or SystemClock()
+    match list(argv):
+        case [("watch" | "once" | "status") as command, "--config", file]:
+            pass
+        case _:
+            print(USAGE, file=sys.stderr)
+            return 2
+    try:
+        reconciler = build(Path(file), clock, importer)
+    except controller.Refused as refusal:
+        print(f"error {refusal.diagnostic.code.value} trial", file=sys.stderr)
+        return 2
+    except (OSError, KeyError, ValueError) as error:
+        print(f"error helper-config-invalid {type(error).__name__}", file=sys.stderr)
+        return 2
+    if command == "status":
+        status = reconciler.status()
+        flags, enumerated = ",".join(status["flags"]) or "-", status["last_enumeration"] or "-"
+        print(
+            f"result {status['result']} flags {flags} deadline {status['deadline'] or '-'} last-enumeration {enumerated}"
+        )
+        return 0
+    last = None
+    while True:
+        result = reconciler.tick()
+        if (result, reconciler.flags) != last:
+            last = (result, reconciler.flags)
+            print(f"reconciled {result.value} {','.join(reconciler.flags) or '-'}", flush=True)
+        if command == "once":
+            return 0
+        clock.sleep(TICK_SECONDS)
+
+
+if __name__ == "__main__":
+    with contextlib.suppress(BrokenPipeError):
+        raise SystemExit(main(sys.argv[1:]))

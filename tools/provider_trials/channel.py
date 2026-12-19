@@ -1,0 +1,524 @@
+"""The one transport of a disposable trial's expiry, for both sites (docs/design/external-coursework-gpus.md,
+section 5, "Loss of AWS or a site"; docs/runbooks/provider-trials-expiry.md).
+
+**Who talks.** Three roles, each a separate identity with its own Ed25519 signing key, kept on its
+own host and nowhere else:
+
+- `controller`, on the operator's WSL host: writes `arm` (the one authorization, `expiry.py`)
+  and `cancel`;
+- `cleanup`, the site-local reconciler (`cleanup.py`) on the isolated CPU management host or in a
+  provider-native job, which holds the cleanup credential and no workload access: writes `armed`,
+  `bind-operation`, `bind-vm` and `reconciled`;
+- `relay`, the site-local process that reaches the worker on the test network, which holds no
+  provider credential: writes `result`.
+
+The worker has no key at all: nothing it says counts until the relay has signed it. A party holds
+its own private key and the other roles' public keys, so a key on WSL cannot sign for the remote
+cleanup path. `KINDS` is what each role may write; a message of another kind is refused on
+sending and on receipt.
+
+**Where.** A `Mailbox` is a private, access-controlled store that every party reaches by outbound
+authenticated requests: no inbound listener on WSL, no public control service, no AWS link. A
+message is a write-once object named `<attempt>/g<generation>/<sender>/<sequence>.json`.
+`ObjectStoreMailbox` is the real one: a bucket of the provider's S3-compatible object storage in
+the trial's isolated project, reached over HTTPS with requests signed by an access key of that
+role alone, whose bucket policy lets it read the attempt's messages and write under its own role's
+prefix only (the runbook sets this up). `DirectoryMailbox` is a private folder standing in for it
+in tests and offline rehearsals.
+
+**What counts.** A `Channel` signs each message over the attempt, generation, sender, sequence,
+kind and body, and numbers each sender's messages from 1. On receipt a message counts only if its
+signature is the sender's, it is bound to this attempt and generation, its kind is the sender's
+and its sequence is the next one expected. Accepted messages and the last sequence sent are kept
+in the receiver's private state folder (0700, files 0600, written whole), so a restarted reader
+never accepts a sequence twice and still has what it accepted. A party whose state is lost takes
+back from the mailbox what it sent itself, under its own signature, and goes on from there. A missing sequence before a later
+one is a gap: nothing after it counts until it arrives. The mailbox keeps every message, outside
+the worker, until the owner removes it (the runbook), so a result is still there after the
+worker is deleted and WSL restarted.
+
+`certify` accepts a run only with, on both helper roles, no gap; the cleanup path's `armed` for
+this authorization's nonce; exactly one VM bound by it; and the relay's `result` for the same
+nonce naming that VM. Anything else certifies nothing.
+"""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import dataclasses
+import hashlib
+import json
+import os
+import re
+import sys
+import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Protocol
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+
+from .journal import _write_whole
+from .results import private_folder
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping, Sequence
+
+CONTROLLER, CLEANUP, RELAY = "controller", "cleanup", "relay"
+KINDS: dict[str, frozenset[str]] = {
+    CONTROLLER: frozenset({"arm", "cancel"}),
+    CLEANUP: frozenset({"armed", "bind-operation", "bind-vm", "reconciled"}),
+    RELAY: frozenset({"result"}),
+}
+_NAME = re.compile(r"(\d{8})\.json")
+STATE_FILE = "channel-{role}.json"
+REQUEST_SECONDS = 10
+
+
+class MailboxError(Exception):
+    """The mailbox did not answer as expected: nothing is known from it."""
+
+
+class Exists(MailboxError):
+    """A write-once name is already taken: nothing was written."""
+
+
+class Mailbox(Protocol):
+    def put(self, name: str, data: bytes) -> None: ...  # write once: `Exists` if the name is taken
+    def get(self, name: str) -> bytes | None: ...  # None: no such message
+    def names(self, prefix: str) -> tuple[str, ...]: ...
+
+
+def ensure_private(folder: Path) -> Path:
+    """`folder`, created 0700 if missing, refused unless it is this user's private folder."""
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not private_folder(folder.lstat(), os.getuid()):
+        raise PermissionError("not a private folder")
+    return folder
+
+
+class DirectoryMailbox:
+    """A private folder in the mailbox's place, for tests and offline rehearsals."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = ensure_private(root)
+
+    def _path(self, name: str) -> Path:
+        if not name or name.startswith("/") or ".." in name.split("/"):
+            raise MailboxError("a name outside the mailbox")
+        return self.root / name
+
+    def put(self, name: str, data: bytes) -> None:
+        path = self._path(name)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            raise Exists(name) from None
+        with os.fdopen(fd, "wb") as file:
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+
+    def get(self, name: str) -> bytes | None:
+        path = self._path(name)
+        return path.read_bytes() if path.is_file() else None
+
+    def names(self, prefix: str) -> tuple[str, ...]:
+        folder = self._path(prefix.rstrip("/"))
+        if not folder.is_dir():
+            return ()
+        return tuple(sorted(str(p.relative_to(self.root)) for p in folder.iterdir() if p.is_file()))
+
+
+def _urlopen(request: urllib.request.Request, timeout: float) -> Any:
+    return urllib.request.urlopen(request, timeout=timeout)
+
+
+class ObjectStoreMailbox:
+    """A bucket of the provider's S3-compatible object storage, path-style, every request signed
+    with Signature Version 4 by one role's access key. Writes are conditional (`If-None-Match: *`)
+    so that a name is written once. `opener` sends a request; tests pass their own."""
+
+    def __init__(
+        self,
+        endpoint: str,
+        region: str,
+        bucket: str,
+        access_key: tuple[str, str],
+        opener: Callable[[urllib.request.Request, float], Any] = _urlopen,
+    ) -> None:
+        if urllib.parse.urlsplit(endpoint).scheme != "https" or not bucket or "/" in bucket:
+            raise ValueError("the mailbox needs an https endpoint and a bucket")
+        self.endpoint, self.region, self.bucket, self.access_key, self.opener = (
+            endpoint.rstrip("/"),
+            region,
+            bucket,
+            access_key,
+            opener,
+        )
+
+    def _call(
+        self,
+        method: str,
+        key: str = "",
+        query: dict[str, str] | None = None,
+        body: bytes = b"",
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, bytes]:
+        from botocore.auth import S3SigV4Auth
+        from botocore.awsrequest import AWSRequest
+        from botocore.credentials import Credentials
+
+        url = f"{self.endpoint}/{self.bucket}/{urllib.parse.quote(key)}"
+        if query:
+            url += "?" + urllib.parse.urlencode(sorted(query.items()), quote_via=urllib.parse.quote)
+        signed = AWSRequest(
+            method=method,
+            url=url,
+            data=body,
+            headers={**(headers or {}), "x-amz-content-sha256": hashlib.sha256(body).hexdigest()},
+        )
+        S3SigV4Auth(Credentials(*self.access_key), "s3", self.region).add_auth(signed)
+        request = urllib.request.Request(
+            url, data=body if method == "PUT" else None, headers=dict(signed.headers.items()), method=method
+        )
+        try:
+            with self.opener(request, REQUEST_SECONDS) as response:
+                return response.status, response.read()
+        except urllib.error.HTTPError as error:
+            return error.code, b""
+        except (OSError, ValueError) as error:
+            raise MailboxError("no answer") from error
+
+    def put(self, name: str, data: bytes) -> None:
+        status, _ = self._call("PUT", name, body=data, headers={"If-None-Match": "*"})
+        if status in (409, 412):
+            raise Exists(name)
+        if status != 200:
+            raise MailboxError(f"put {status}")
+
+    def get(self, name: str) -> bytes | None:
+        status, data = self._call("GET", name)
+        if status == 404:
+            return None
+        if status != 200:
+            raise MailboxError(f"get {status}")
+        return data
+
+    def names(self, prefix: str) -> tuple[str, ...]:
+        found: list[str] = []
+        query = {"list-type": "2", "prefix": prefix}
+        while True:
+            status, data = self._call("GET", query=query)
+            if status != 200:
+                raise MailboxError(f"list {status}")
+            try:
+                root = ET.fromstring(data)
+            except ET.ParseError as error:
+                raise MailboxError("an unreadable listing") from error
+            space = root.tag.partition("}")[0] + "}" if root.tag.startswith("{") else ""
+            found += [k.text or "" for k in root.iter(f"{space}Key")]
+            token = root.findtext(f"{space}NextContinuationToken")
+            if root.findtext(f"{space}IsTruncated") != "true" or not token:
+                return tuple(sorted(found))
+            query = {**query, "continuation-token": token}
+
+
+# Messages.
+
+
+@dataclasses.dataclass(frozen=True)
+class Envelope:
+    attempt: str
+    generation: int
+    sender: str
+    sequence: int
+    kind: str
+    body: dict[str, Any]
+    signature: str = ""
+
+    def signed_bytes(self) -> bytes:
+        fields = {k: v for k, v in dataclasses.asdict(self).items() if k != "signature"}
+        return json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()
+
+    def to_bytes(self) -> bytes:
+        return json.dumps(dataclasses.asdict(self), sort_keys=True).encode()
+
+    @classmethod
+    def from_bytes(cls, data: bytes) -> Envelope:
+        raw = json.loads(data)
+        envelope = cls(**raw)
+        types = (str, int, str, int, str, dict, str)
+        values = (
+            envelope.attempt,
+            envelope.generation,
+            envelope.sender,
+            envelope.sequence,
+            envelope.kind,
+            envelope.body,
+            envelope.signature,
+        )
+        if not all(type(v) is t for v, t in zip(values, types, strict=True)):
+            raise ValueError("a malformed message")
+        return envelope
+
+
+def seal(envelope: Envelope, key: Ed25519PrivateKey) -> Envelope:
+    signature = base64.b64encode(key.sign(envelope.signed_bytes())).decode()
+    return dataclasses.replace(envelope, signature=signature)
+
+
+def authentic(envelope: Envelope, key: Ed25519PublicKey) -> bool:
+    try:
+        key.verify(base64.b64decode(envelope.signature, validate=True), envelope.signed_bytes())
+    except (InvalidSignature, ValueError):
+        return False
+    return envelope.kind in KINDS.get(envelope.sender, frozenset())
+
+
+def public_text(key: Ed25519PublicKey) -> str:
+    return base64.b64encode(key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)).decode()
+
+
+def load_public(text: str) -> Ed25519PublicKey:
+    return Ed25519PublicKey.from_public_bytes(base64.b64decode(text, validate=True))
+
+
+def _private_file(path: Path) -> bytes:
+    info = path.stat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise PermissionError("a key file must be this user's, mode 0600")
+    return path.read_bytes()
+
+
+def load_signer(path: Path) -> Ed25519PrivateKey:
+    key = serialization.load_pem_private_key(_private_file(path), password=None)
+    if not isinstance(key, Ed25519PrivateKey):
+        raise TypeError("not an Ed25519 key")
+    return key
+
+
+def keygen(path: Path) -> str:
+    """A new signing key in a new 0600 file at `path`; its public key, which is not secret."""
+    key = Ed25519PrivateKey.generate()
+    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as file:
+        file.write(pem)
+    return public_text(key.public_key())
+
+
+class Channel:
+    """One party's end of one attempt's channel."""
+
+    def __init__(
+        self,
+        mailbox: Mailbox,
+        *,
+        attempt: str,
+        generation: int,
+        role: str,
+        signer: Ed25519PrivateKey,
+        peers: Mapping[str, Ed25519PublicKey],
+        state: Path,
+    ) -> None:
+        if role not in KINDS:
+            raise ValueError("an unknown role")
+        self.mailbox, self.attempt, self.generation, self.role, self.signer, self.peers = (
+            mailbox,
+            attempt,
+            generation,
+            role,
+            signer,
+            dict(peers),
+        )
+        self.path = ensure_private(state) / STATE_FILE.format(role=role)
+        self.state: dict[str, Any] = {"sent": [], "accepted": {}, "gap": {}}
+        if self.path.exists():
+            self.state = json.loads(self.path.read_text(encoding="utf-8"))
+            if self.state.get("attempt") != [attempt, generation]:
+                raise ValueError("this state is another attempt's")
+        self.state["attempt"] = [attempt, generation]
+        if not self.path.exists():  # a lost state: what this role sent is in the mailbox, under its own signature
+            self.peers[role] = signer.public_key()
+            self.state["sent"] = [json.loads(e.to_bytes()) for e in self.receive(role)]
+            self.state["accepted"].pop(role, None)
+            self.state["gap"].pop(role, None)
+            del self.peers[role]
+            self._save()
+
+    def prefix(self, sender: str) -> str:
+        return f"{self.attempt}/g{self.generation}/{sender}/"
+
+    def _save(self) -> None:
+        _write_whole(self.path, json.dumps(self.state, sort_keys=True))
+
+    def send(self, kind: str, body: dict[str, Any]) -> Envelope:
+        """Sign and write the next message. The sequence is saved before the write, so a crash
+        between them leaves a gap, never two messages under one sequence."""
+        if kind not in KINDS[self.role]:
+            raise PermissionError(f"{self.role} may not send {kind}")
+        sequence = len(self.state["sent"]) + 1
+        envelope = seal(Envelope(self.attempt, self.generation, self.role, sequence, kind, body), self.signer)
+        self.state["sent"].append(json.loads(envelope.to_bytes()))
+        self._save()
+        self.mailbox.put(f"{self.prefix(self.role)}{sequence:08d}.json", envelope.to_bytes())
+        return envelope
+
+    def sent(self, kind: str) -> tuple[Envelope, ...]:
+        return tuple(e for e in (Envelope(**raw) for raw in self.state["sent"]) if e.kind == kind)
+
+    def _accept(self, envelope: Envelope, sender: str, sequence: int) -> bool:
+        key = self.peers.get(sender)
+        bound = (envelope.attempt, envelope.generation, envelope.sender, envelope.sequence) == (
+            self.attempt,
+            self.generation,
+            sender,
+            sequence,
+        )
+        return key is not None and bound and authentic(envelope, key)
+
+    def receive(self, sender: str) -> tuple[Envelope, ...]:
+        """Every message of `sender` accepted so far, after reading what the mailbox holds beyond
+        them. A mailbox that does not answer leaves what was accepted before."""
+        accepted: list[dict[str, Any]] = self.state["accepted"].setdefault(sender, [])
+        try:
+            listed = {
+                int(m.group(1))
+                for n in self.mailbox.names(self.prefix(sender))
+                if (m := _NAME.fullmatch(n.rpartition("/")[2]))
+            }
+            while (expected := len(accepted) + 1) in listed:
+                data = self.mailbox.get(f"{self.prefix(sender)}{expected:08d}.json")
+                try:
+                    envelope = Envelope.from_bytes(data or b"")
+                except (ValueError, TypeError):
+                    break
+                if not self._accept(envelope, sender, expected):
+                    break  # neither this nor anything after it counts
+                accepted.append(json.loads(envelope.to_bytes()))
+            self.state["gap"][sender] = any(s > len(accepted) for s in listed)
+        except MailboxError:
+            pass
+        self._save()
+        return tuple(Envelope(**raw) for raw in accepted)
+
+    def gap(self, sender: str) -> bool:
+        """Whether something of `sender` beyond what was accepted is there but cannot count yet."""
+        return bool(self.state["gap"].get(sender, False))
+
+
+@dataclasses.dataclass(frozen=True)
+class Certificate:
+    vm: str
+    passed: bool
+    reconciled: str  # the cleanup path's last published result: pending, clean or attention
+
+
+def certify(channel: Channel) -> Certificate | None:
+    """The run's authenticated outcome, read by the controller's end from the mailbox alone, or None."""
+    arms = channel.sent("arm")
+    if len(arms) != 1:
+        return None
+    nonce = arms[0].body.get("nonce")
+    cleanup, relay = channel.receive(CLEANUP), channel.receive(RELAY)
+    if channel.gap(CLEANUP) or channel.gap(RELAY):
+        return None
+    if not any(e.kind == "armed" and e.body.get("nonce") == nonce for e in cleanup):
+        return None
+    vms = {e.body.get("vm") for e in cleanup if e.kind == "bind-vm" and e.body.get("nonce") == nonce}
+    results = [e.body for e in relay if e.kind == "result" and e.body.get("nonce") == nonce]
+    if len(vms) != 1 or len(results) != 1:
+        return None
+    (vm,), result = tuple(vms), results[0]
+    if not isinstance(vm, str) or result.get("vm") != vm or type(result.get("passed")) is not bool:
+        return None
+    reconciled = [e.body.get("result") for e in cleanup if e.kind == "reconciled" and e.body.get("nonce") == nonce]
+    return Certificate(vm, result["passed"], str(reconciled[-1]) if reconciled else "pending")
+
+
+# One site's configuration, the same format at both sites (the runbook).
+
+
+@dataclasses.dataclass(frozen=True)
+class SiteConfig:
+    role: str
+    attempt: str
+    generation: int
+    state: Path
+    signing_key: Path
+    peers: dict[str, str]  # role -> public key text
+    mailbox: dict[str, str]
+    section: dict[str, Any]  # the whole file, for what else a site reads (cleanup.py)
+
+    def open(self, opener: Callable[[urllib.request.Request, float], Any] = _urlopen) -> Channel:
+        box = self.mailbox
+        if "directory" in box:
+            mailbox: Mailbox = DirectoryMailbox(Path(box["directory"]))
+        else:
+            lines = _private_file(Path(box["access_key_file"])).decode().split()
+            if len(lines) != 2:
+                raise ValueError("an access key file holds its id and its secret")
+            mailbox = ObjectStoreMailbox(box["endpoint"], box["region"], box["bucket"], (lines[0], lines[1]), opener)
+        peers = {role: load_public(text) for role, text in self.peers.items()}
+        return Channel(
+            mailbox,
+            attempt=self.attempt,
+            generation=self.generation,
+            role=self.role,
+            signer=load_signer(self.signing_key),
+            peers=peers,
+            state=self.state,
+        )
+
+
+def load_config(path: Path) -> SiteConfig:
+    data = tomllib.loads(_private_file(path).decode())
+    site = data["channel"]
+    return SiteConfig(
+        site["role"],
+        site["attempt"],
+        int(site["generation"]),
+        Path(site["state"]),
+        Path(site["signing_key"]),
+        dict(site["peers"]),
+        dict(data["mailbox"]),
+        data,
+    )
+
+
+USAGE = "usage: python -m tools.provider_trials.channel {keygen KEYFILE | retrieve --config FILE}"
+
+
+def main(argv: Sequence[str]) -> int:
+    """`keygen KEYFILE` prints the new key's public half; `retrieve` prints the run's certified
+    outcome in a fixed vocabulary, or `uncertified`."""
+    match list(argv):
+        case ["keygen", keyfile]:
+            print(f"public {keygen(Path(keyfile))}")
+            return 0
+        case ["retrieve", "--config", file]:
+            config = load_config(Path(file))
+            if config.role != CONTROLLER:
+                print("error wrong-role config", file=sys.stderr)
+                return 2
+            certificate = certify(config.open())
+            if certificate is None:
+                print("uncertified")
+                return 1
+            print(f"certified check {'passed' if certificate.passed else 'failed'} cleanup {certificate.reconciled}")
+            return 0
+    print(USAGE, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    with contextlib.suppress(BrokenPipeError):
+        raise SystemExit(main(sys.argv[1:]))

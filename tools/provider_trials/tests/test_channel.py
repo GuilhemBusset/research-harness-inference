@@ -1,0 +1,261 @@
+"""Only the site's authenticated observations certify a run, over one mailbox both sites reach
+outbound, and they outlast the worker and a restart of WSL."""
+
+from __future__ import annotations
+
+import dataclasses
+import email.message
+import os
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import TYPE_CHECKING, Any, Self
+
+import pytest
+from botocore.auth import S3SigV4Auth
+from botocore.awsrequest import AWSRequest
+from botocore.credentials import Credentials
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from provider_trials import channel
+from provider_trials.channel import (
+    CLEANUP,
+    CONTROLLER,
+    RELAY,
+    Certificate,
+    Channel,
+    Envelope,
+    Exists,
+    MailboxError,
+    ObjectStoreMailbox,
+    certify,
+    seal,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+Sites = Any  # conftest.Sites: a fixture, not importable by name
+ATTEMPT, NONCE, VM = "attempt-0001", "ab" * 16, "server-1"
+
+
+def exchange(ends: dict[str, Channel], vm: str = VM, *, result: bool = True) -> None:
+    """A genuine run's messages: the arm, the cleanup path's armed and VM binding, the relay's
+    result, and the reconciled outcome."""
+    ends[CONTROLLER].send("arm", {"nonce": NONCE})
+    ends[CLEANUP].send("armed", {"nonce": NONCE})
+    ends[CLEANUP].send("bind-vm", {"nonce": NONCE, "vm": VM})
+    if result:
+        ends[RELAY].send("result", {"nonce": NONCE, "vm": vm, "passed": True})
+    ends[CLEANUP].send("reconciled", {"nonce": NONCE, "result": "clean", "flags": []})
+
+
+def ends(sites: Sites, **changes: Any) -> dict[str, Channel]:
+    return {role: sites.channel(role, **changes) for role in (CONTROLLER, CLEANUP, RELAY)}
+
+
+def test_a_genuine_result_is_certified_after_the_worker_is_gone_and_wsl_restarts(
+    sites: Sites, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sites.scope.create(VM)
+    exchange(ends(sites))
+    sites.scope.live.pop(VM)  # the worker is deleted: nothing of the result was kept on it
+    # WSL restarts: a new process, from its configuration, reads the result from the mailbox.
+    key = tmp_path / "controller.pem"
+    pem = sites.keys[CONTROLLER].private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    )
+    key.write_bytes(pem)
+    key.chmod(0o600)
+    peers = "\n".join(f'{role} = "{channel.public_text(sites.keys[role].public_key())}"' for role in (CLEANUP, RELAY))
+    config = tmp_path / "wsl.toml"
+    config.write_text(
+        f'[channel]\nrole = "controller"\nattempt = "{ATTEMPT}"\ngeneration = 1\nstate = "{sites.root / CONTROLLER}"\nsigning_key = "{key}"\n'
+        f'[channel.peers]\n{peers}\n[mailbox]\ndirectory = "{sites.mailbox.root}"\n'
+    )
+    config.chmod(0o600)
+    assert channel.main(["retrieve", "--config", str(config)]) == 0
+    assert capsys.readouterr().out == "certified check passed cleanup clean\n"
+    assert certify(sites.channel(CONTROLLER)) == Certificate(VM, True, "clean")
+    # Even with WSL's state folder lost, its own arm and the site's messages are in the mailbox.
+    assert certify(sites.channel(CONTROLLER, state=tmp_path / "lost")) == Certificate(VM, True, "clean")
+
+
+def test_a_new_signing_key_is_private_and_only_its_public_half_is_printed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert channel.main(["keygen", str(tmp_path / "relay.pem")]) == 0
+    assert (tmp_path / "relay.pem").stat().st_mode & 0o777 == 0o600
+    public = capsys.readouterr().out.removeprefix("public ").strip()
+    assert (
+        channel.load_public(public).public_bytes_raw()
+        == channel.load_signer(tmp_path / "relay.pem").public_key().public_bytes_raw()
+    )
+
+
+@pytest.mark.parametrize("source", [{"attempt": "attempt-0000"}, {"generation": 2}])
+def test_a_result_replayed_from_another_attempt_or_generation_certifies_nothing(
+    sites: Sites, source: dict[str, Any]
+) -> None:
+    exchange(ends(sites, state=sites.root / "earlier", **source))  # an earlier run's genuine messages
+    mine = ends(sites)
+    old = sites.channel(RELAY, state=sites.root / "earlier", **source).prefix(RELAY)
+    exchange(mine, result=False)
+    sites.mailbox.put(mine[RELAY].prefix(RELAY) + "00000001.json", sites.mailbox.get(old + "00000001.json"))
+    assert certify(mine[CONTROLLER]) is None
+
+
+def test_a_message_replayed_under_a_later_sequence_counts_once_even_after_a_restart(sites: Sites) -> None:
+    run = ends(sites)
+    exchange(run)
+    assert certify(run[CONTROLLER]) is not None
+    prefix = run[RELAY].prefix(RELAY)
+    sites.mailbox.put(prefix + "00000002.json", sites.mailbox.get(prefix + "00000001.json"))
+    restarted = sites.channel(CONTROLLER)
+    assert len(restarted.receive(RELAY)) == 1 and restarted.gap(RELAY)
+    assert certify(restarted) is None
+
+
+def test_a_result_for_another_vm_certifies_nothing(sites: Sites) -> None:
+    run = ends(sites)
+    exchange(run, vm="server-9")
+    assert certify(run[CONTROLLER]) is None
+
+
+def test_a_lost_message_certifies_nothing_until_it_arrives(sites: Sites) -> None:
+    run = ends(sites)
+    exchange(run)
+    binding = run[CLEANUP].prefix(CLEANUP) + "00000002.json"
+    held = sites.mailbox.get(binding)
+    os.unlink(sites.mailbox.root / binding)  # the bind-vm message is lost on the way
+    assert certify(run[CONTROLLER]) is None and run[CONTROLLER].gap(CLEANUP)
+    sites.mailbox.put(binding, held)
+    assert certify(run[CONTROLLER]) == Certificate(VM, True, "clean")
+
+
+def test_without_the_relays_result_nothing_is_certified(sites: Sites) -> None:
+    run = ends(sites)
+    exchange(run, result=False)
+    assert certify(run[CONTROLLER]) is None
+
+
+def test_the_worker_holds_no_key_and_each_role_writes_only_its_own_kinds(sites: Sites) -> None:
+    run = ends(sites)
+    exchange(run, result=False)
+    body = {"nonce": NONCE, "vm": VM, "passed": True}
+    forged = seal(Envelope(ATTEMPT, 1, RELAY, 1, "result", body), Ed25519PrivateKey.generate())
+    sites.mailbox.put(run[RELAY].prefix(RELAY) + "00000001.json", forged.to_bytes())
+    assert certify(run[CONTROLLER]) is None
+    for role, kind in ((RELAY, "bind-vm"), (CLEANUP, "result"), (CONTROLLER, "armed"), (CLEANUP, "arm")):
+        with pytest.raises(PermissionError):
+            run[role].send(kind, body)
+
+
+# The real transport: an S3-compatible bucket, here in memory, that checks each request's
+# signature against its access key's secret and lets each role's key write under its own prefix.
+
+
+@dataclasses.dataclass
+class Answer:
+    status: int
+    data: bytes
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+    def read(self) -> bytes:
+        return self.data
+
+
+@dataclasses.dataclass
+class ObjectStore:
+    keys: dict[str, tuple[str, str]]  # access key id -> (secret, the role it writes for)
+    page: int = 2
+    objects: dict[str, bytes] = dataclasses.field(default_factory=dict)
+
+    def refuse(self, request: urllib.request.Request, code: int) -> urllib.error.HTTPError:
+        return urllib.error.HTTPError(request.full_url, code, "refused", email.message.Message(), None)
+
+    def __call__(self, request: urllib.request.Request, timeout: float) -> Answer:
+        assert request.full_url.startswith("https://objects.example.com/rhi-trials/")
+        url = urllib.parse.urlsplit(request.full_url)
+        key = urllib.parse.unquote(url.path.removeprefix("/rhi-trials/"))
+        found = re.search(r"Credential=([^/]+)/", str(request.get_header("Authorization")))
+        if (
+            found is None
+            or found.group(1) not in self.keys
+            or not self.signed(request, found.group(1), self.keys[found.group(1)][0])
+        ):
+            raise self.refuse(request, 403)
+        role = self.keys[found.group(1)][1]
+        if request.get_method() == "PUT":
+            if key.split("/")[2:3] != [role]:
+                raise self.refuse(request, 403)
+            if key in self.objects:
+                raise self.refuse(request, 412)
+            self.objects[key] = bytes(request.data or b"")  # ty: ignore[invalid-argument-type] - always bytes here
+            return Answer(200, b"")
+        if key:
+            if key not in self.objects:
+                raise self.refuse(request, 404)
+            return Answer(200, self.objects[key])
+        query = dict(urllib.parse.parse_qsl(url.query))
+        names = sorted(k for k in self.objects if k.startswith(query["prefix"]))
+        start = int(query.get("continuation-token", "0"))
+        chunk, more = names[start : start + self.page], start + self.page < len(names)
+        keys = "".join(f"<Contents><Key>{k}</Key></Contents>" for k in chunk)
+        tail = (
+            f"<IsTruncated>true</IsTruncated><NextContinuationToken>{start + self.page}</NextContinuationToken>"
+            if more
+            else "<IsTruncated>false</IsTruncated>"
+        )
+        return Answer(
+            200,
+            f'<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">{keys}{tail}</ListBucketResult>'.encode(),
+        )
+
+    @staticmethod
+    def signed(request: urllib.request.Request, access: str, secret: str) -> bool:
+        headers = {k: v for k, v in request.header_items() if k.lower() != "authorization"}
+        again = AWSRequest(method=request.get_method(), url=request.full_url, data=request.data or b"", headers=headers)
+        again.context["timestamp"] = headers["X-amz-date"]
+        signer = S3SigV4Auth(Credentials(access, secret), "s3", "region-1")
+        return (
+            f"Signature={signer.signature(signer.string_to_sign(again, signer.canonical_request(again)), again)}"
+            in str(request.get_header("Authorization"))
+        )
+
+
+def test_both_sites_exchange_through_the_object_store_each_with_its_own_scoped_key(sites: Sites) -> None:
+    store = ObjectStore({f"{role}-key": (f"{role}-secret", role) for role in (CONTROLLER, CLEANUP, RELAY)})
+
+    def box(access: tuple[str, str]) -> ObjectStoreMailbox:
+        return ObjectStoreMailbox("https://objects.example.com", "region-1", "rhi-trials", access, store)
+
+    run = {
+        role: Channel(
+            box((f"{role}-key", f"{role}-secret")),
+            attempt=ATTEMPT,
+            generation=1,
+            role=role,
+            signer=sites.keys[role],
+            peers={r: k.public_key() for r, k in sites.keys.items() if r != role},
+            state=sites.root / f"store-{role}",
+        )
+        for role in (CONTROLLER, CLEANUP, RELAY)
+    }
+    exchange(run)
+    assert certify(run[CONTROLLER]) == Certificate(VM, True, "clean")  # four messages, listed over two pages
+    envelope = run[CONTROLLER].sent("arm")[0].to_bytes()
+    with pytest.raises(MailboxError):  # the cleanup path's key cannot write as the controller
+        box(("cleanup-key", "cleanup-secret")).put(f"{ATTEMPT}/g1/controller/00000002.json", envelope)
+    with pytest.raises(MailboxError):  # nor can a request signed with the wrong secret, or no key
+        box(("controller-key", "another-secret")).get(f"{ATTEMPT}/g1/controller/00000001.json")
+    with pytest.raises(Exists):
+        box(("controller-key", "controller-secret")).put(f"{ATTEMPT}/g1/controller/00000001.json", envelope)
+    assert box(("relay-key", "relay-secret")).get(f"{ATTEMPT}/g1/relay/00000009.json") is None

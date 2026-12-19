@@ -39,6 +39,8 @@ no agent runs a Windows program under it.
 The host controls a trial, and it may stop at any time. It is never what bounds a disposable
 GPU: each trial's deadline and the provider-side cleanup do that (design, section 5, "Loss of AWS
 or a site"). Stopping this host leaves cleanup to run, and removing state here never replaces it.
+[The expiry guide](provider-trials-expiry.md) sets up that cleanup, its private mailbox and its
+site-local helper, and retrieves a trial's result after this host restarts.
 
 **How the steps are written.** The block before each command says which account runs it: the
 owner's own Linux account, which has `sudo`, or the operator's shell, which you open from it with
