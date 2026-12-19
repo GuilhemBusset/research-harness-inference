@@ -58,7 +58,11 @@ for this attempt, generation, VM and challenge. No report key is sent to whoever
 provider module whose bootstrap channel is the VM's own user data gives the worker a one-time
 bootstrap key there (`bootstrap` in its configuration): `ready` then also carries that key's
 endorsement of the worker's key for the attempt and generation (`endorse`), which the provider
-module checks against the bootstrap key's public half it reads from the VM at the provider.
+module checks against the bootstrap key's public half it reads from the VM at the provider. Where
+the provider module binds the key through a bootstrap secret instead (`upcloud_trial`: the VM's
+metadata identity and a per-attempt secret only the VM and the relay hold), the configuration
+names the VM and the secret's file, `ready` adds the VM and an HMAC of the key (`attestation`),
+and a start for another VM is refused.
 """
 
 from __future__ import annotations
@@ -67,6 +71,7 @@ import ast
 import base64
 import dataclasses
 import hashlib
+import hmac
 import http.server
 import io
 import ipaddress
@@ -94,11 +99,6 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
-
-from rhi.pools import vllm_command
-from rhi_common.engine_metrics import ENGINES, MOCK, VLLM, Quantity, metric_names
-from rhi_common.launch_settings import UNAVAILABLE, fingerprint
-from rhi_common.pool_config import parse_pools
 
 from . import plan as plans
 from .channel import ensure_private, load_signer, public_text
@@ -151,8 +151,23 @@ PROBE = "rhi-trial-probe"
 CONTAINERS = (CONTAINER, PROBE)  # every container a check starts, each by its name
 CONTAINER_FILTER = "name=^rhi-trial-"
 LOOPBACK = "127.0.0.1"
-PORT = vllm_command.PORT
-ENGINE_URL = f"http://{LOOPBACK}:{PORT}"
+# The engine's and the pools' code (`rhi`, `rhi_common`) is imported only where the check on the VM
+# uses it: the relay's half of this module (`RemoteWorker`, `attestation`) loads on WSL and the
+# helper from a plain `uv run --locked python -m tools.provider_trials`, which does not put the
+# repository's source roots on the path (the VM's bootstrap does, `upcloud_trial.startup_script`).
+# `runtime_files` still finds these imports: it reads every depth of the code.
+
+
+def engine_port() -> int:
+    from rhi.pools import vllm_command
+
+    return vllm_command.PORT
+
+
+def engine_url() -> str:
+    return f"http://{LOOPBACK}:{engine_port()}"
+
+
 # The image's environment (services/engine/vllm/Dockerfile), and the bearer under both names.
 ENGINE_ENV = ("VLLM_NO_USAGE_STATS=1", "DO_NOT_TRACK=1", "HF_HUB_OFFLINE=1", "VLLM_HTTP_TIMEOUT_KEEP_ALIVE=1260")
 BEARER_NAMES = ("VLLM_API_KEY", "RHI_POOL_SECRET")
@@ -457,6 +472,11 @@ class WorkerConfig:
     bundle: Path = BUNDLE_ROOT
     port: int = 8080
     bootstrap: Path | None = None  # the one-time bootstrap key the provider delivered with the VM
+    # The VM's bootstrap binding by a shared secret, when its provider gives one (`upcloud_trial`):
+    # the created VM's identity, as its metadata service reports it, and the file of the attempt's
+    # bootstrap secret.
+    vm: str = ""
+    attestation_key: Path | None = None
 
 
 def config_from_plan(plan: plans.Plan, bundle_sha256: str, *, port: int = 8080) -> WorkerConfig:
@@ -496,9 +516,12 @@ def load_config(path: Path) -> WorkerConfig:
         Path(table.get("bundle", str(BUNDLE_ROOT))),
         int(table.get("port", 8080)),
         Path(table["bootstrap"]) if "bootstrap" in table else None,
+        str(table.get("vm", "")),
+        Path(table["attestation_key"]) if "attestation_key" in table else None,
     )
     if (
-        config.expires_at.tzinfo is None
+        (config.attestation_key is not None and not VM.fullmatch(config.vm))
+        or config.expires_at.tzinfo is None
         or not DIGEST.fullmatch(config.image_digest)
         or not HEX.fullmatch(config.bundle_sha256)
     ):
@@ -698,6 +721,10 @@ def check_image_archive(path: Path, digest: str, budget: Budget) -> Image:
 def expected_arguments(repo: Path, manifest: Manifest) -> tuple[str, ...]:
     """The coursework pool's vLLM arguments on the download loader, without the AWS-only fetch:
     the model folder by position, then the arguments every such pool has (design, section 5)."""
+    from rhi.pools import vllm_command
+    from rhi_common.engine_metrics import VLLM
+    from rhi_common.pool_config import parse_pools
+
     table = tomllib.loads((repo / POOL_CONFIG).read_text(encoding="utf-8"))
     pools = {pool.name: pool for pool in parse_pools(table["pools"])}
     pool = pools.get(POOL)
@@ -871,6 +898,8 @@ def verify_bundle(config: WorkerConfig, budget: Budget, repo: Path = REPO) -> In
     check_model(root / MODEL, manifest, budget)
     check_runtime(root / RUNTIME_ARCHIVE, repo, manifest, budget)
     image = check_image_archive(root / IMAGE_ARCHIVE, config.image_digest, budget)
+    from rhi_common.launch_settings import UNAVAILABLE, fingerprint
+
     arguments = expected_arguments(repo, manifest)
     expected = fingerprint(arguments)
     if expected == UNAVAILABLE:
@@ -940,10 +969,12 @@ def _json(text: str) -> Any:
 
 
 def engine_command(inputs: Inputs, gpu: Gpu) -> list[str]:
+    from rhi.pools import vllm_command
+
     mount = f"type=bind,source={inputs.model},target={vllm_command.MODEL_FOLDER},readonly"
     return [
         *("docker", "run", "--detach", "--name", CONTAINER, "--gpus", f"device={gpu.uuid}"),
-        *("--publish", f"{LOOPBACK}:{PORT}:{PORT}", "--mount", mount, "--shm-size", "16g", "--log-driver", "none"),
+        *("--publish", f"{LOOPBACK}:{engine_port()}:{engine_port()}", "--mount", mount, "--shm-size", "16g", "--log-driver", "none"),
         *(part for name in BEARER_NAMES for part in ("--env", name)),  # the value from the environment only
         *(part for value in ENGINE_ENV for part in ("--env", value)),
         *("--entrypoint", "vllm", inputs.image.config_digest, "serve", *inputs.arguments),
@@ -974,6 +1005,9 @@ def remove_containers(host: Host, seconds: float) -> bool:
 def check_running(host: Host, budget: Budget, inputs: Inputs, *, after_warm_up: bool) -> None:
     """The running container is the verified image, with the expected launch fingerprint, the
     model mounted read-only and its port published on loopback only; nothing else listens on it."""
+    from rhi.pools import vllm_command
+    from rhi_common.launch_settings import UNAVAILABLE, fingerprint
+
     code, out = host.run(["docker", "inspect", "--format", INSPECT, CONTAINER], budget.left(COMMAND_SECONDS))
     state = _json(out) if code == 0 else None
     if not isinstance(state, dict) or state.get("running") is not True:
@@ -997,16 +1031,16 @@ def check_running(host: Host, budget: Budget, inputs: Inputs, *, after_warm_up: 
         wanted
     ]:
         raise Failed(Step.MODEL_MOUNT)
-    published = {f"{PORT}/tcp": [{"HostIp": LOOPBACK, "HostPort": str(PORT)}]}
+    published = {f"{engine_port()}/tcp": [{"HostIp": LOOPBACK, "HostPort": str(engine_port())}]}
     if state.get("ports") != published or state.get("network") == "host":
         raise Failed(Step.ENGINE_EXPOSED)
-    if not all(is_loopback(address) for address in host.listeners(PORT)):
+    if not all(is_loopback(address) for address in host.listeners(engine_port())):
         raise Failed(Step.ENGINE_EXPOSED)
 
 
 def wait_healthy(host: Host, budget: Budget) -> None:
     while True:
-        status, _ = host.get(f"{ENGINE_URL}/health", budget.left(REQUEST_SECONDS))
+        status, _ = host.get(f"{engine_url()}/health", budget.left(REQUEST_SECONDS))
         if status == 200:
             return
         code, out = host.run(
@@ -1021,7 +1055,9 @@ def generated_tokens(host: Host, budget: Budget) -> float | None:
     """The engine's generated-token counter, read on loopback, or None."""
     from prometheus_client.parser import text_string_to_metric_families
 
-    status, body = host.get(f"{ENGINE_URL}/metrics", budget.left(REQUEST_SECONDS))
+    from rhi_common.engine_metrics import VLLM, Quantity, metric_names
+
+    status, body = host.get(f"{engine_url()}/metrics", budget.left(REQUEST_SECONDS))
     budget.left()  # a request cut off at the deadline is the check's timeout
     if status != 200:
         return None
@@ -1042,6 +1078,8 @@ def generated_tokens(host: Host, budget: Budget) -> float | None:
 
 def contract_target(url: str | None, name: str | None) -> tuple[str, str]:
     """The engine the contract runs against: a URL on loopback and a real engine's row, never the mock."""
+    from rhi_common.engine_metrics import ENGINES, MOCK
+
     parts = urllib.parse.urlsplit(url or "")
     try:
         port = parts.port
@@ -1131,6 +1169,8 @@ def run_check(
 ) -> dict[str, Any]:
     """One check, to its report (unsigned). Its children are stopped whatever happens, and it passes
     only if their containers are confirmed gone before the deadline."""
+    from rhi_common.engine_metrics import VLLM
+
     seconds = (min(start.deadline, config.expires_at) - host.now()).total_seconds()
     budget = Budget(host, seconds, cancel)
     timings: dict[str, int] = {}
@@ -1157,7 +1197,7 @@ def run_check(
         check_running(host, budget, inputs, after_warm_up=False)
         timings["engine"] = budget.elapsed()
         before = generated_tokens(host, budget)
-        tests = run_contract(host, budget, ENGINE_URL, VLLM, bearer, repo)
+        tests = run_contract(host, budget, engine_url(), VLLM, bearer, repo)
         timings["contract"] = budget.elapsed()
         if any(outcome != "passed" for outcome in tests.values()):
             raise Failed(Step.CONTRACT_FAILED)
@@ -1288,6 +1328,29 @@ def accept_report(
     return CheckResult(report["passed"], render_detail(report)) if bound else None
 
 
+# The bootstrap binding: the worker's key bound to the created VM.
+
+ATTESTED = b"rhi-trial-worker-attestation\n"
+
+
+def attestation(secret: bytes, *, attempt: str, generation: int, vm: str, key: str) -> str:
+    """The binding of the worker's public `key` to one VM of one attempt and generation, keyed
+    by the attempt's bootstrap secret, which only the VM and the relay hold."""
+    message = ATTESTED + json.dumps([attempt, generation, vm, key], separators=(",", ":")).encode()
+    return hmac.new(secret, message, hashlib.sha256).hexdigest()
+
+
+def read_secret(path: Path) -> bytes:
+    """A bootstrap secret file: 64 hexadecimal digits, in a file of this user's, mode 0600."""
+    info = path.stat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise PermissionError("a bootstrap secret must be this user's, mode 0600")
+    text = path.read_text(encoding="ascii").strip()
+    if not HEX.fullmatch(text):
+        raise ValueError("a bootstrap secret is 64 hexadecimal digits")
+    return bytes.fromhex(text)
+
+
 # The worker's service, on its private test-network address.
 
 
@@ -1308,16 +1371,26 @@ class Worker:
         self.cancel = threading.Event()  # set once the worker closes: no check runs any further
 
     def ready(self) -> dict[str, object]:
+        """Ready, with its key; where the provider delivered a bootstrap key, that key's
+        endorsement of it; and, where the VM is bound by a secret (`WorkerConfig.attestation_key`),
+        the VM and that key's attestation. The secret itself is never sent."""
         key = public_text(self.key.public_key())
         said: dict[str, object] = {"ready": True, "key": key}
         if self.bootstrap is not None:
             said["endorsement"] = endorse(self.bootstrap, self.config.attempt, self.config.generation, key)
+        if self.config.attestation_key is not None:
+            secret = read_secret(self.config.attestation_key)
+            c = self.config
+            proof = attestation(secret, attempt=c.attempt, generation=c.generation, vm=c.vm, key=key)
+            said.update(vm=c.vm, attestation=proof)
         return said
 
     def start(self, raw: object) -> int:
         start = Start.parse(raw)
         if start is None or (start.attempt, start.generation) != (self.config.attempt, self.config.generation):
             return 400
+        if self.config.attestation_key is not None and start.vm != self.config.vm:
+            return 400  # a start for another VM than the one this worker is bound to
         with self.lock:
             if self.cancel.is_set():
                 return 503

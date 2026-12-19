@@ -102,6 +102,7 @@ _NAME = re.compile(r"(\d{8})\.json")
 _STEP = re.compile(r"[a-z][a-z-]{0,39}")  # a step code of the worker's fixed vocabulary
 STATE_FILE = "channel-{role}.json"
 RELAY_FILE = "relay.json"
+DETAIL_FILE = "relay-detail.txt"  # what the worker said, in its own fixed words: the relay's private record
 REQUEST_SECONDS = 10
 WORKER_SECONDS = 60
 TICK_SECONDS = 15
@@ -455,8 +456,19 @@ class Channel:
         return accepted
 
     def _read(self, sender: str) -> tuple[Envelope, ...]:
-        """As `receive`, in memory only."""
+        """As `receive`, in memory only. What was accepted before counts only while it still
+        authenticates under the key this end holds for `sender` now: a key replaced since drops
+        every message it does not sign, and the mailbox is read again from there."""
         accepted: list[dict[str, Any]] = self.state["accepted"].setdefault(sender, [])
+        kept = 0
+        for raw in accepted:
+            try:
+                if not self._accept(Envelope(**raw), sender, kept + 1):
+                    break
+            except (TypeError, ValueError):
+                break
+            kept += 1
+        del accepted[kept:]
         listed: set[int] = set()
         unread = False
         try:
@@ -583,8 +595,10 @@ class Relay:
     its last act before asking, however late that thread runs. A start kept and not asked for is
     withdrawn. It holds no provider credential: the worker is reached
     through the provider's worker channel alone, and what the worker said beyond passed or failed
-    and its step code (`step <code>`, a fixed word of its report) is never sent. Once the worker
-    is ready, and before its start is kept, it says so (`ready`), once, for that VM."""
+    and its step code (`step <code>`, a fixed word of its report) is never sent: it is kept in
+    the relay's state folder (`DETAIL_FILE`, 0600), for the owner's record. Once the worker
+    is ready, and before its start is kept, it says so (`ready`), once, for that VM and nonce:
+    the controller's evidence that the bound worker, not only its VM, is there."""
 
     def __init__(
         self, channel: Channel, worker: WorkerChannel, *, scope: str, plan_digest: str, latest: datetime, clock: Clock
@@ -698,6 +712,7 @@ class Relay:
         answered, outcome = self._ask(lambda: self.worker.result(resource))
         if not answered or not isinstance(outcome, CheckResult) or type(outcome.passed) is not bool:
             return False
+        _write_whole(self.file.with_name(DETAIL_FILE), outcome.detail + "\n")
         body: dict[str, Any] = {"nonce": nonce, "vm": vm, "passed": outcome.passed}
         words = outcome.detail.split()
         if len(words) > 1 and words[0] == "step" and _STEP.fullmatch(words[1]):

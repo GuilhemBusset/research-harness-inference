@@ -17,7 +17,9 @@ message is kept before it is written, so nothing here waits on the mailbox, and 
 it did not take is delivered, in order, once it answers. It then reads the controller's messages:
 an `arm` it verifies is held for good, and answered with `armed` only after an enumeration of the
 scope succeeds and shows nothing that is not the attempt's (its health), and, for a cleaner that
-answers `identity()`, naming the account its own credential authenticates as (`account`). It then reads the
+answers `identity()`, naming the account its own credential authenticates as (`account`); a
+cleaner that says what it applies to the attempt (`coverage`, a digest) has it sent in `armed`
+too. It then reads the
 create's record and publishes the operation as it becomes known (`bind-operation`), and the VM
 (`bind-vm`, with what the cleaner's `describe(vm)` answers, such as the VM's private address and
 bootstrap key: a cleaner that has `describe` binds nothing it does not answer for) once the
@@ -47,10 +49,16 @@ longer gone, so a create that succeeds after its resource looked gone is deleted
 
 **The result** is kept in a private state folder (0700, files 0600, written whole after each
 observation and before each delete), so a restarted reconciler resumes from the same facts, and it
-is published to the mailbox as `reconciled`, with `retired`: what this reconciler's own delete
+is published to the mailbox as `reconciled`, with why the passes began (`cause`: the deadline, or
+a cancellation) and with `retired`: what this reconciler's own delete
 removed, a delete the provider took (and, for a cleaner that answers `retired(ident)`, saw end
 successfully) and then found gone, the proof that it, and not another party, removed it: a delete
-only intended, or refused, is none. It is
+only intended, not answered, or refused, is none, whatever later removes the resource. A cleaner's
+`delete` returns only once the provider accepted the delete it sent. It also names what the
+cleaner said it applied to the attempt as each accepted delete was sent (`coverage`, kept with the
+delete: only from a cleaner that says one, and only when it was the same for every delete, so a
+result names one cleaner's configuration or none). An independent expiry is shown by a `clean`
+result whose cause is the deadline and that names what it retired, never by an absence alone. It is
 `pending` until verified, `clean` once
 verified with no residual charge, and `attention` with fixed `Flag`s when the owner must act:
 at once for uncertain ownership (also before the deadline: an identity the create's record names
@@ -103,6 +111,13 @@ class Result(StrEnum):
     ATTENTION = "attention"
 
 
+class Cause(StrEnum):
+    """Why the passes began: the authorization's own deadline, or the controller's cancellation."""
+
+    DEADLINE = "deadline"
+    CANCEL = "cancel"
+
+
 class Flag(StrEnum):
     ENUMERATION_FAILED = "enumeration-failed"
     OWNERSHIP_UNCERTAIN = "ownership-uncertain"
@@ -126,8 +141,9 @@ def _empty(binding: expiry.Binding) -> dict[str, Any]:
         "refusals": [],
         "processed": 0,
         "due_at": None,
+        "cause": None,
         "observed": None,
-        **{name: [] for name in ("seen", "deleting", "deleted", "gone", "absent", "made", "sticky", "flags")},
+        **{name: [] for name in ("seen", "deleting", "deleted", "applied", "gone", "absent", "made", "sticky", "flags")},
         "last_enumeration": None,
         "result": Result.PENDING.value,
     }
@@ -162,6 +178,9 @@ class Reconciler:
         if self.s["binding"] != _empty(binding)["binding"]:
             raise ValueError("this state is another attempt's")
         self.s.setdefault("deleted", [])  # a state kept before deletes were recorded as answered
+        self.s.setdefault("applied", [])
+        if self.authorization is not None:
+            self._anchor(self.authorization)
 
     # What is held.
 
@@ -194,6 +213,13 @@ class Reconciler:
         self._add("seen", *idents)
         for name in ("gone", "absent"):
             self.s[name] = sorted(set(self.s[name]) - set(idents))
+
+    def _anchor(self, auth: expiry.Authorization) -> None:
+        """Tell a cleaner that needs it when the held authorization was issued: the create, if
+        any, came after it (a provider whose ownership proof needs a time, `upcloud_trial`)."""
+        authorize = getattr(self.cleaner, "authorize", None)
+        if callable(authorize):
+            authorize(auth.issued_at)
 
     def _uncertain(self) -> None:
         """Ownership is uncertain: the owner's from now on, kept at once."""
@@ -241,7 +267,7 @@ class Reconciler:
         self._announce(auth)  # a delete sent before a restart and not published yet
         self._observe_operation(auth)
         if self.s["due_at"] is None and now >= auth.deadline:
-            self.s["due_at"] = auth.deadline.isoformat()
+            self.s["due_at"], self.s["cause"] = auth.deadline.isoformat(), Cause.DEADLINE.value
         if self.s["due_at"] is not None:
             self._conclude(now, self._pass(now))
         elif self.s["sticky"]:  # seen before the deadline: the owner's at once, and published
@@ -257,9 +283,12 @@ class Reconciler:
             if envelope.kind == "arm":
                 self._take(envelope, now)
             elif (
-                envelope.kind == "cancel" and (auth := self.authorization) and envelope.body.get("nonce") == auth.nonce
+                envelope.kind == "cancel"
+                and (auth := self.authorization)
+                and envelope.body.get("nonce") == auth.nonce
+                and self.s["due_at"] is None
             ):
-                self.s["due_at"] = self.s["due_at"] or min(now, auth.deadline).isoformat()
+                self.s["due_at"], self.s["cause"] = min(now, auth.deadline).isoformat(), Cause.CANCEL.value
 
     def _take(self, envelope: channels.Envelope, now: datetime) -> None:
         """Hold the authorization if it verifies, then prove the path works before saying armed.
@@ -280,6 +309,7 @@ class Reconciler:
             late = True
         self.s["authorization"] = {**auth.body(), "sequence": auth.sequence}
         self._save()  # held for good before anything else, whatever fails next
+        self._anchor(auth)
         if late:
             return
         if not self.path.supported:
@@ -303,6 +333,10 @@ class Reconciler:
                 self.s["refusals"].append(Flag.CLEANUP_UNSUPPORTED.value)
                 return
             account = {"account": said}
+        answered, covered = self._ask(self._coverage)
+        if not answered or not isinstance(covered, dict):
+            self.s["refusals"].append(Flag.ENUMERATION_FAILED.value)
+            return
         when = self.clock.now()
         self.s["last_enumeration"] = when.isoformat()
         self.channel.send(
@@ -314,8 +348,28 @@ class Reconciler:
                 "enumeration": "ok",
                 "enumerated_at": when.isoformat(),
                 **account,
+                **covered,
             },
         )
+
+    def _coverage(self) -> dict[str, str]:
+        """What the cleaner says it applies to the attempt (`coverage`), for a cleaner that says
+        it (a provider whose controller checks it before the create, `upcloud_trial`)."""
+        said = getattr(self.cleaner, "coverage", None)
+        if not callable(said):
+            return {}
+        value = said()
+        if not isinstance(value, str):
+            raise TypeError("a coverage is a digest")
+        return {"coverage": value}
+
+    def _applied(self) -> tuple[str, ...]:
+        """The cleaner's coverage as it stands now, to keep with a delete: nothing from a cleaner
+        that says none, and an empty one from a cleaner that does not answer for what it applies."""
+        if not callable(getattr(self.cleaner, "coverage", None)):
+            return ()
+        answered, covered = self._ask_uncertain(self._coverage)
+        return (str(covered.get("coverage", "")) if answered and isinstance(covered, dict) else "",)
 
     def _observe_operation(self, auth: expiry.Authorization) -> None:
         """The create's record, kept as it says something: an unknown erases nothing. When it
@@ -425,9 +479,11 @@ class Reconciler:
         self._save()  # the intent, before the deletes are sent
         auth = self.authorization
         for resource in present.values():
+            applied = self._applied()  # what the cleaner applies as this delete is sent
             answered, _ = self._ask_uncertain(functools.partial(self.cleaner.delete, resource))  # the next lookup tells
             if answered is True:  # the provider took this reconciler's own delete
                 self._add("deleted", resource.ident)
+                self._add("applied", *applied)
                 self._save()
             if auth is not None:
                 self._announce(auth)  # answered or not: what the cleaner's record says was sent
@@ -485,10 +541,17 @@ class Reconciler:
 
     def _publish(self, auth: expiry.Authorization, *, due: bool = False) -> None:
         published = self.channel.sent("reconciled")
-        current: dict[str, Any] = {"nonce": auth.nonce, "result": self.s["result"], "flags": self.s["flags"]}
+        current: dict[str, Any] = {
+            "nonce": auth.nonce,
+            "result": self.s["result"],
+            "flags": self.s["flags"],
+            "cause": self.s.get("cause"),
+        }
         retired = self._retired()
         if retired:
             current["retired"] = retired
+        if len(self.s["applied"]) == 1 and self.s["applied"][0]:
+            current["coverage"] = self.s["applied"][0]
         if (due or self.s["due_at"] is not None) and (not published or published[-1].body != current):
             self._save()
             self.channel.send("reconciled", current)

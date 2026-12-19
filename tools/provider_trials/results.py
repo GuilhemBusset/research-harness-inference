@@ -144,12 +144,16 @@ class Code(StrEnum):
     OBSERVATION_MISSING = "observation-missing"
     BUDGET_EXCEEDED = "budget-exceeded"
     STOPPED_INVENTORY = "stopped-inventory"
-    # A trial module's gate before the one create (nebius_trial.py).
+    # A trial module's gate before its one create (nebius_trial.py, upcloud_trial.py).
     SITE_CONFIG_INVALID = "site-config-invalid"
     SCOPE_UNAPPROVED = "scope-unapproved"
     REHEARSAL_UNPROVEN = "rehearsal-unproven"
     CLEANUP_BROAD = "cleanup-identity-broad"
     NETWORK_UNSAFE = "network-unsafe"
+    SETUP_UNAUTHORIZED = "setup-unauthorized"
+    ATTEMPT_REUSED = "attempt-reused"
+    PUBLIC_EXPOSURE = "public-exposure-refused"
+    CLEANER_UNPROVEN = "cleaner-unproven"
 
 
 NOTICES = frozenset({Code.PLACEHOLDER, Code.PRIVATE_NETWORK_MISSING, Code.PRICE_UNREPORTED, Code.STOPPED_INVENTORY})
@@ -194,6 +198,9 @@ class Field(StrEnum):
     TENANT = "tenant"
     INSTANCES = "instances"
     INVENTORY = "inventory"
+    APPROVAL = "approval"
+    REHEARSAL = "rehearsal"
+    WORKER = "worker"
 
 
 @dataclasses.dataclass(frozen=True, order=True)

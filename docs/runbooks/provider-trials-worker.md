@@ -368,10 +368,11 @@ Once the attempt is reconciled (expiry guide, step 8), or once both trials of a 
   why. The trial fails at readiness, and its deadline and the provider-side cleanup delete the
   VM. Rehearse the user data on a CPU VM first (expiry guide, step 7), where only the device
   steps can fail.
-- **A result fails**: the attempt's `result` says only `passed` or `failed`. The relay reads the
-  worker's step code and timings (`CheckResult.detail`) but does not save or print them, so no
-  record holds the cause. Look for it offline first: run `bundle verify` again on the operator
-  host, and compare the site's GPU, driver and image with what step 8 requires. Then fix the
+- **A result fails**: the attempt's `result` says only `passed` or `failed`. The relay keeps the
+  worker's step code, test outcomes and timings (`CheckResult.detail`) in its own state folder,
+  `relay-detail.txt` (0600), and never sends them. Read the step there, then look for the cause
+  offline: run `bundle verify` again on the operator host, and compare the site's GPU, driver and
+  image with what step 8 requires. Then fix the
   cause, approve a new plan and run a new attempt. A failed check is never repeated on the same
   VM.
 

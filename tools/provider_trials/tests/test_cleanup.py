@@ -216,7 +216,8 @@ def test_after_expiry_reconciliation_neither_restores_launch_nor_moves_the_deadl
         helper.channel.send("arm", renewal.body())
     published = [e.body for e in wsl.receive(CLEANUP) if e.kind == "reconciled"]
     assert published and all(
-        {"nonce", "result", "flags"} <= set(body) <= {"nonce", "result", "flags", "retired"} for body in published
+        {"nonce", "result", "flags", "cause"} <= set(body) <= {"nonce", "result", "flags", "cause", "retired"}
+        for body in published
     )
 
 
@@ -230,6 +231,8 @@ def test_only_a_cancellation_of_this_authorization_reconciles_before_the_deadlin
     wsl.send("cancel", {"nonce": auth.nonce})
     assert advance(sites, START + timedelta(minutes=6))[-1] == Result.CLEAN
     assert sites.helper.status()["deadline"] == DEADLINE.isoformat() and set(sites.scope.live) == {"other-1"}
+    published = [e.body for e in wsl.receive(CLEANUP) if e.kind == "reconciled"]
+    assert published[-1]["cause"] == "cancel"  # never mistaken for an expiry
 
 
 def test_an_armed_helper_deletes_at_the_deadline_while_the_mailbox_is_down_and_delivers_later(
@@ -255,6 +258,8 @@ def test_an_armed_helper_deletes_at_the_deadline_while_the_mailbox_is_down_and_d
     reports = sites.channel(CONTROLLER).receive(CLEANUP)
     assert [e.kind for e in reports] == ["armed", "bind-operation", "bind-vm", "reconciled", "reconciled"]
     assert [e.body["result"] for e in reports if e.kind == "reconciled"] == ["pending", "clean"]
+    # Its own deletion, due by the deadline alone: what an independent expiry rehearsal must show.
+    assert (reports[-1].body["cause"], reports[-1].body["retired"]) == ("deadline", ["server-1"])
     assert set(sites.scope.live) == {"other-1"}
 
 

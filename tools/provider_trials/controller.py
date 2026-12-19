@@ -1,13 +1,13 @@
 """One trial, driven to completion without a person (docs/design/external-coursework-gpus.md,
 sections 3.1-3.3 and 5; docs/runbooks/provider-trials.md, "Run one trial").
 
-**The provider interface.** A provider's trial module (`trial_upcloud`, `nebius_trial`) exposes
+**The provider interface.** A provider's trial module (`upcloud_trial`, `nebius_trial`) exposes
 `hooks(plan) -> Hooks`: typed hooks bound to the plan's scope and credentials. On a helper (the
 reconciler, the relay) the module is also given that site's configuration: `hooks(plan, site=...)`.
 
 - `SiteProbe.probe`: reads the scope's identity and isolation, what it already holds, the
-  shape, its price and billing increment, and the charge categories it bills. A read. A probe that
-  refuses with a `Refused` names its own diagnostic.
+  shape, its price and billing increment, and the charge categories it bills. A read. A probe
+  that raises `Refused` refuses the run with that diagnostic, before the guard is armed.
 - `ExpiryGuard.arm` and `disarm`: the provider-side cleanup that deletes the attempt's resources
   at its expiry, without this host. `arm` returns an `ExpiryProof` bound to the attempt and its
   generation. Each call of the probe or the guard is awaited for `GUARD_MAX` at most: a site that
@@ -16,6 +16,8 @@ reconciler, the relay) the module is also given that site's configuration: `hook
 - `Launcher.create`: the one create. The module declares `create_retries = 0`: no implicit retry,
   in an SDK or elsewhere. A `Rejected` is the provider's conclusive refusal. Any other exception,
   or no reply by the create's deadline, is a lost reply: the call is abandoned, never repeated.
+  `Unsent`, raised by the module before it sends anything (a gate of its own that no longer holds
+  at the moment of sending), withdraws the marker: the attempt is cancelled before dispatch.
 - `WorkerChannel.ready`, `check` and `result`: readiness; starting the one synthetic check, which
   returns at once; and its result, `None` while it runs. The controller polls them on its own
   clock, and each call is bounded by the stage's deadline: a call that has not returned by then is
@@ -129,7 +131,7 @@ if TYPE_CHECKING:
     from pathlib import Path
     from types import ModuleType
 
-TRIALS = {Provider.UPCLOUD: "trial_upcloud", Provider.NEBIUS: "nebius_trial"}
+TRIALS = {Provider.UPCLOUD: "upcloud_trial", Provider.NEBIUS: "nebius_trial"}
 GENERATION = 1
 POLL_SECONDS = 15
 READINESS_MAX = timedelta(minutes=20)

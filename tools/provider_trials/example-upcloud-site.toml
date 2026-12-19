@@ -1,0 +1,37 @@
+# The shape of UpCloud's trial site file (tools/provider_trials/upcloud_trial.py), placeholders only.
+#
+# One per host, a 0600 file of the user that runs the trial's commands, at
+# ~/.local/state/rhi-provider-trials/upcloud-site.toml under that user's home (the operator's on WSL,
+# each helper user's on the management host), never in this checkout or on a Windows mount
+# (docs/runbooks/provider-trials-upcloud.md, "Run one trial"). Every key below is required; a file
+# with another key is refused (`site-config-invalid site`), and so is an address that is not private
+# (`public-exposure-refused site`).
+
+[site]
+role = "controller"                                    # controller on WSL, helper on the management host
+network = "<private-network-uuid>"                     # the trial's private SDN network, in the plan's zone
+worker_address = "10.255.0.20"                         # the VM's static address on that network
+helper_address = "10.255.0.10"                         # the helper's: it serves the bundle and runs the relay
+worker_port = 8080                                     # the worker's port (worker.toml's)
+bundle_port = 8081                                     # where the helper serves the attempt's bundle
+bundle_sha256 = "<bundle-index-sha256>"                # 64 hex digits: what `worker bundle index` printed
+boot_disk_gib = 100                                    # the GPU VM's boot disk, at least the template's size
+price_list_rate = 0.0                                  # the plan's hourly rate as the price list reported it to you
+cleanup_account = "<cleanup-member-username>"          # the cleanup token's member: never the launch member
+protected = ["<protected-server-uuid>"]                # servers outside the trial scope: each must answer 403 or 404
+helpers = ["<helper-server-uuid>"]                     # what the trial scope holds that is not a trial's
+mechanism = "management-host"
+identity = "broad"                                     # UpCloud's members reach every server of the workspace
+constrained_interface = true                           # the module's cleaner, demonstrated live: `upcloud_trial cleaner --plan`
+                                                       # before the rehearsal, and in every preflight; false keeps the site unsupported
+rehearsal_attempt = "rehearsal-0001"                   # the attempt of the non-GPU fixture rehearsal
+fixture_template = "<cpu-template-uuid>"               # the fixture's public template
+
+[controller]                                           # WSL only
+channels = "<state-folder>/expiry"                     # holds <attempt>.toml, one channel configuration per attempt
+approval = "<config-folder>/upcloud-approval.toml"     # the owner's approval file
+
+# On the helper, `role = "helper"` and, for the relay user only:
+# [helper]
+# relay_state = "/var/lib/rhi-trial-relay/worker"
+# bootstrap_key = "/etc/rhi-trial-relay/bootstrap.key"

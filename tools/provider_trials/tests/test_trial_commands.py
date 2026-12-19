@@ -5,7 +5,6 @@ provider and clock (`bench`), which share one state folder."""
 
 from __future__ import annotations
 
-import importlib
 import json
 import os
 import pwd
@@ -139,9 +138,13 @@ def test_plan_refuses_a_charge_without_a_bound(cli: Cli, machine: Any, bench: An
     assert code == 1 and "error cost-uncertain plan" in out.splitlines()
 
 
+def _missing(name: str) -> Any:
+    raise ImportError(name)
+
+
 def test_run_dispatches_to_its_providers_module_and_fails_closed_without_one(cli: Cli, bench: Any) -> None:
     ref = bench.approve().ref
-    assert cli("run", "upcloud", importer=importlib.import_module) == (1, "error trial-unavailable trial\n")
+    assert cli("run", "upcloud", importer=_missing) == (1, "error trial-unavailable trial\n")
     assert bench.journal.get(ref).phase == Phase.PENDING and bench.creates == 0
     code, out = cli("run", "upcloud")
     assert code == 0 and out.startswith(f"trial {ref} upcloud deleted\n") and '"outcome": "passed"' in out

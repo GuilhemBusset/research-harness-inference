@@ -15,9 +15,10 @@ A probe whose module is missing fails closed with `error probe-unavailable probe
 
 It then runs **one trial** from an owner-approved plan, under a supervisor that outlives the
 terminal (Act, "Run one trial"), and rehearses a disconnect and a restart offline first. A trial
-is dispatched to its provider's module, `trial_upcloud` or `nebius_trial`. Nebius's is in the
-[Nebius guide](provider-trials-nebius.md), "Run one trial". Until UpCloud's is added, `run upcloud`
-fails closed with `error trial-unavailable trial` and consumes nothing.
+is dispatched to its provider's module, `upcloud_trial` ([UpCloud's guide](provider-trials-upcloud.md),
+"Run one private GPU trial") or `nebius_trial` ([Nebius's guide](provider-trials-nebius.md),
+"Run one trial"). A module that is missing fails closed with `error trial-unavailable trial` and
+consumes nothing.
 
 **The boundary.** The trials run as one dedicated Linux user, the *operator* (here `rhi-trials`).
 That user owns:
