@@ -1197,8 +1197,8 @@ def _canonical(report: Mapping[str, Any]) -> bytes:
     return SIGNED + json.dumps(report, sort_keys=True, separators=(",", ":")).encode()
 
 
-def sign_report(report: Mapping[str, Any], key: Ed25519PrivateKey) -> bytes:
-    signature = base64.b64encode(key.sign(_canonical(report))).decode()
+def sign_report(report: Mapping[str, Any], signer: Ed25519PrivateKey) -> bytes:
+    signature = base64.b64encode(signer.sign(_canonical(report))).decode()
     return json.dumps({"report": report, "signature": signature}, sort_keys=True).encode()
 
 
@@ -1267,10 +1267,10 @@ class Worker:
     keeps its signed report for that start's challenge."""
 
     def __init__(
-        self, config: WorkerConfig, host: Host, key: Ed25519PrivateKey | None = None, repo: Path = REPO
+        self, config: WorkerConfig, host: Host, signer: Ed25519PrivateKey | None = None, repo: Path = REPO
     ) -> None:
         self.config, self.host, self.repo = config, host, repo
-        self.key = key or Ed25519PrivateKey.generate()  # never written anywhere
+        self.key = signer or Ed25519PrivateKey.generate()  # never written anywhere
         self.start_request: Start | None = None
         self.report: bytes | None = None
         self.lock = threading.Lock()
