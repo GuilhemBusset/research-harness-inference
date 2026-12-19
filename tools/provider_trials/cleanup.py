@@ -18,8 +18,8 @@ it did not take is delivered, in order, once it answers. It then reads the contr
 an `arm` it verifies is held for good, and answered with `armed` only after an enumeration of the
 scope succeeds and shows nothing that is not the attempt's (its health). It then reads the
 create's record and publishes the operation as it becomes known (`bind-operation`), and the VM
-(`bind-vm`) once the provider has shown it, under the identity the record names, as this attempt's
-in the plan's scope: a VM the record names and the provider shows as something else's is never
+(`bind-vm`, with its private address when the cleaner answers `address(vm)`) once the provider has
+shown it, under the identity the record names, as this attempt's in the plan's scope: a VM the record names and the provider shows as something else's is never
 bound, so nothing checked on it counts for the attempt. From the deadline, or from an
 authenticated cancellation, each tick is a reconciliation pass. A cleanup path that is not supported (`expiry.CleanupPath.supported`: a
 local one, or a broad identity without a demonstrated constrained interface) makes no provider
@@ -320,9 +320,18 @@ class Reconciler:
             self.channel.send("bind-operation", {"nonce": auth.nonce, "status": self.s["observed"]})
         # Only a VM proven owned is the attempt's workload: one the record names and the provider
         # shows as something else's, or never showed, is not bound, and the relay starts nothing on it.
+        # A cleaner that answers `address(vm)` names the VM's private address with it, read with the
+        # cleanup credential: the VM is bound once the provider shows that address.
         vms = {e.body.get("vm") for e in self.channel.sent("bind-vm")}
+        locate = getattr(self.cleaner, "address", None)
         for vm in sorted(set(self.s["made"]) & set(self.s["seen"]) - vms):
-            self.channel.send("bind-vm", {"nonce": auth.nonce, "vm": vm})
+            body = {"nonce": auth.nonce, "vm": vm}
+            if callable(locate):
+                answered, address = self._ask_uncertain(functools.partial(locate, vm))
+                if not answered or not isinstance(address, str):
+                    continue
+                body["address"] = address
+            self.channel.send("bind-vm", body)
 
     def _witness(self) -> None:
         """Look up, while it may still be there, each resource the create's record names and this
@@ -465,7 +474,7 @@ def build(config_file: Path, clock: Clock, importer: Callable[[str], Any] = impo
         expiry.Mechanism(section["mechanism"]), expiry.IdentityScope(section["identity"]), constrained
     )
     module = controller.load_module(plan.provider, importer)
-    cleaner = controller.make_hooks(module, plan).cleaner
+    cleaner = controller.make_hooks(module, plan, site=config.section).cleaner
     residual = getattr(cleaner, "residual", None)
     return Reconciler(
         config.state,

@@ -319,6 +319,7 @@ UMask = 0077
 StateDirectory = rhi-trial-relay
 StateDirectoryMode = 0700
 Environment = UV_PROJECT_ENVIRONMENT=/var/lib/rhi-trial-relay/venv
+Environment = PYTHONPATH=src:services/common
 WorkingDirectory = /opt/rhi-trial-helper/research-harness-inference
 ExecStart = /opt/rhi-trial-helper/bin/uv run --locked --offline python -m tools.provider_trials.channel relay watch --config /etc/rhi-trial-relay/relay.toml
 Restart = on-failure

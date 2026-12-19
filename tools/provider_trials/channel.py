@@ -48,7 +48,9 @@ provider has shown it as this attempt's own (`cleanup.py`): one the create's rec
 the provider shows as something else's is never bound, so no check on it certifies the attempt.
 
 `Relay` is the relay role's loop: it reaches the bound worker through the provider's worker
-channel (`controller.WorkerChannel`), starts its one synthetic check and signs its outcome.
+channel (`controller.WorkerChannel`), starts its one synthetic check and signs its outcome. A
+worker channel that has `bind(resource, body)` is first given the cleanup path's `bind-vm` for
+that VM, which may name its private address.
 """
 
 from __future__ import annotations
@@ -667,6 +669,9 @@ class Relay:
         if not armed or len(vms) != 1 or not isinstance(vm := next(iter(vms)), str):
             return False
         resource = Resource(vm, self.scope, self.channel.attempt)
+        bind = getattr(self.worker, "bind", None)
+        if callable(bind):  # what the cleanup path bound with the VM (its private address), for the worker channel
+            bind(resource, [e.body for e in site if e.kind == "bind-vm" and e.body.get("vm") == vm][-1])
         if self.started != vm:
             if not self._may_start(nonce):
                 return False
@@ -698,7 +703,7 @@ def build_relay(config_file: Path, clock: Clock, importer: Callable[[str], Any])
     plan, _ = plans.load(Path(section["plan"]))
     if plan is None or plan.attempt != config.attempt or plan.digest != section["plan_digest"]:
         raise ValueError("plan-changed")
-    worker = make_hooks(load_module(plan.provider, importer), plan).channel
+    worker = make_hooks(load_module(plan.provider, importer), plan, site=config.section).channel
     return Relay(
         config.open(), worker, scope=plan.scope, plan_digest=plan.digest, latest=plan.expires_at, clock=clock
     )
