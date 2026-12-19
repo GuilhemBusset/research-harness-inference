@@ -164,7 +164,10 @@ through each step. This section lists what that host installs, and where.
 **Prerequisites, locked.** WSL 2 with a distribution of Ubuntu, systemd on (`[boot] systemd = true`
 in `/etc/wsl.conf`), the clock synchronised, `git`, `ca-certificates`, `curl`, and uv at the
 version CI pins (0.11.28). The project's Python and packages come from `uv sync --locked`, at the
-versions and hashes in `uv.lock`. The doctor uses only the standard library. No provider's CLI is
+versions and hashes in `uv.lock`. The doctor uses only the standard library. The Nebius probe
+uses Nebius's Python SDK, `nebius` 0.6.54 in the dev group, with what it brings (gRPC,
+`cryptography`, `aiohttp`, `portalocker` and others, all in the lock), installed by the same
+`uv sync --locked` into the checkout's `.venv/`: Nebius's API is gRPC only. No provider's CLI is
 installed, globally or otherwise, and no step needs a general administrator login. The owner's
 `sudo` creates the operator, once. The checkout's tools need no container runtime and no GPU.
 
