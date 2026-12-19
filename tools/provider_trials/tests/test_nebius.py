@@ -421,6 +421,13 @@ CASES: dict[str, tuple[Any, dict[str, Any], set[str], str, str]] = {
         "blocked",
         "unsupported",
     ),
+    "a CUDA image that marks the platform unsupported": (
+        lambda fake: fake.responses[IMAGES, ""]["items"][0]["spec"].update(recommended_platforms=[], unsupported_platforms={PLATFORM: "no"}),
+        {},
+        {"error option-unsupported image"},
+        "blocked",
+        "unsupported",
+    ),
     "image without a minimum disk size": (_image_without_minimum, {}, {"error response-unusable image"}, "inconclusive", "unknown"),
     "no private subnet": (_set((SUBNETS, ""), {"items": []}), {}, {"error option-unsupported network"}, "blocked", "unsupported"),
     "zero quota": (
@@ -561,3 +568,11 @@ def test_an_image_list_longer_than_the_page_bound_stays_incomplete(machine: Any,
     assert (code, lines[-2], summary["outcome"]) == (1, "decision inconclusive", "unknown"), lines
     assert "error response-unusable image" in lines
     assert len([1 for operation, _ in fake.calls if operation == IMAGES]) == nebius.IMAGE_PAGES
+
+
+def test_a_cuda_image_that_recommends_no_platform_is_accepted(machine: Any, fake: FakeNebius) -> None:
+    """A region can list the family with an empty `recommended_platforms`: the family is Nebius's
+    recommendation for every GPU platform, so the probe goes on."""
+    fake.responses[IMAGES, ""]["items"][0]["spec"]["recommended_platforms"] = []
+    code, lines, summary, _ = _probe(machine)
+    assert (code, lines[-2], summary["outcome"]) == (0, "decision proceed", "passed"), lines
