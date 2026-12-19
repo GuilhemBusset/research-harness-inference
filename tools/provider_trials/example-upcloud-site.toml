@@ -4,7 +4,7 @@
 # ~/.local/state/rhi-provider-trials/upcloud-site.toml under that user's home (the operator's on WSL,
 # each helper user's on the management host), never in this checkout or on a Windows mount
 # (docs/runbooks/provider-trials-upcloud.md, "Run one trial"). Every key below is required; a file
-# with another key is refused (`site-file-invalid site`), and so is an address that is not private
+# with another key is refused (`site-config-invalid site`), and so is an address that is not private
 # (`public-exposure-refused site`).
 
 [site]

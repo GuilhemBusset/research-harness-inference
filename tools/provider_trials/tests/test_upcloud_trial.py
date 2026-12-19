@@ -601,10 +601,10 @@ def test_no_stock_no_quota_or_denied_access_refuses_before_the_guard_or_the_crea
     ("rehearsal", "gate", "line"),
     [
         ("offline", lambda env: (env.root / "config" / "approval.toml").unlink(), "error setup-unauthorized approval"),
-        ("offline", lambda env: env.approve_scope(expires=START + timedelta(minutes=10)), "error scope-approval-missing approval"),
-        ("offline", lambda env: env.approve_scope(scope="another-workspace"), "error scope-approval-missing approval"),
-        ("offline", lambda env: env.approve_scope(digest="sha256:" + "f" * 64), "error scope-approval-missing approval"),
-        ("offline", lambda env: env.write_site(boot_disk_gib=200), "error scope-approval-missing approval"),
+        ("offline", lambda env: env.approve_scope(expires=START + timedelta(minutes=10)), "error scope-unapproved approval"),
+        ("offline", lambda env: env.approve_scope(scope="another-workspace"), "error scope-unapproved approval"),
+        ("offline", lambda env: env.approve_scope(digest="sha256:" + "f" * 64), "error scope-unapproved approval"),
+        ("offline", lambda env: env.write_site(boot_disk_gib=200), "error scope-unapproved approval"),
         ("offline", lambda env: env.write_site(worker_address="100.64.0.20"), "error public-exposure-refused site"),
         ("offline", lambda env: env.write_site(helper_address="0.0.0.0"), "error public-exposure-refused site"),
         ("offline", lambda env: setattr(env.cloud, "protected_visible", True), "error scope-unsafe scope"),
@@ -677,7 +677,7 @@ def test_an_approval_that_lapses_while_the_guard_arms_sends_no_create(env: Env, 
 
     monkeypatch.setattr(expiry.RemoteGuard, "arm", slow)
     ref, code, out = _gpu_run(env)
-    assert code == 1 and "error scope-approval-missing approval" in out and f"trial {ref} upcloud cancelled-before-dispatch" in out
+    assert code == 1 and "error scope-unapproved approval" in out and f"trial {ref} upcloud cancelled-before-dispatch" in out
     assert env.cloud.posts() == 1 and not (env.state / upcloud_trial.RECORDS / f"{GPU}.json").exists()
 
 
@@ -737,7 +737,7 @@ def test_after_wsl_is_lost_the_helper_keeps_the_result_and_deletes_the_vm_at_its
     assert reconciler.result == cleanup.Result.CLEAN and env.cloud.attempt_server(GPU) is None
     env.capsys.readouterr()
     assert channels.main(["retrieve", "--config", str(env.state / "expiry" / f"{GPU}.toml")]) == 0
-    assert env.capsys.readouterr().out == "certified check passed cleanup clean\n"
+    assert env.capsys.readouterr().out == "certified check passed step passed cleanup clean\n"
     code, out = env.cli("reconcile", ref, answer=ref)
     assert code == 0 and f"trial {ref} upcloud resolved-by-operator" in out
     assert env.cloud.posts() == 2

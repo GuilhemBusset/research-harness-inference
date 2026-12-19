@@ -54,11 +54,15 @@ nothing else: no text any program printed. The worker signs it with an Ed25519 k
 starts and never writes. Its public half is printed once, for the provider's bootstrap channel to
 bind to the created VM and generation (design, section 5, "Private path"); the relay is given that
 key by the provider module (`Binding`), so a report counts only if the bound VM's key signed it,
-for this attempt, generation, VM and challenge. No report key is sent to whoever answers. Where
-the provider module binds the key through a bootstrap secret (`upcloud_trial`: the VM's metadata
-identity and a per-attempt secret only the VM and the relay hold), the configuration names the
-VM and the secret's file, `ready` adds the VM and an HMAC of the key (`attestation`), and a start
-for another VM is refused.
+for this attempt, generation, VM and challenge. No report key is sent to whoever answers. A
+provider module whose bootstrap channel is the VM's own user data gives the worker a one-time
+bootstrap key there (`bootstrap` in its configuration): `ready` then also carries that key's
+endorsement of the worker's key for the attempt and generation (`endorse`), which the provider
+module checks against the bootstrap key's public half it reads from the VM at the provider. Where
+the provider module binds the key through a bootstrap secret instead (`upcloud_trial`: the VM's
+metadata identity and a per-attempt secret only the VM and the relay hold), the configuration
+names the VM and the secret's file, `ready` adds the VM and an HMAC of the key (`attestation`),
+and a start for another VM is refused.
 """
 
 from __future__ import annotations
@@ -97,7 +101,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 from . import plan as plans
-from .channel import ensure_private, public_text
+from .channel import ensure_private, load_signer, public_text
 from .controller import GENERATION, CheckResult, Resource
 from .journal import _write_whole
 
@@ -467,8 +471,10 @@ class WorkerConfig:
     bundle_sha256: str
     bundle: Path = BUNDLE_ROOT
     port: int = 8080
-    # The VM's bootstrap binding, when its provider gives one (`upcloud_trial`): the created VM's
-    # identity, as its metadata service reports it, and the file of the attempt's bootstrap secret.
+    bootstrap: Path | None = None  # the one-time bootstrap key the provider delivered with the VM
+    # The VM's bootstrap binding by a shared secret, when its provider gives one (`upcloud_trial`):
+    # the created VM's identity, as its metadata service reports it, and the file of the attempt's
+    # bootstrap secret.
     vm: str = ""
     attestation_key: Path | None = None
 
@@ -491,6 +497,8 @@ def render_config(config: WorkerConfig) -> str:
         "bundle": str(config.bundle),
         "port": config.port,
     }
+    if config.bootstrap is not None:
+        values["bootstrap"] = str(config.bootstrap)
     lines = [f"{key} = {json.dumps(value)}" for key, value in values.items()]
     return "[worker]\n" + "\n".join(lines) + f"\nexpires_at = {config.expires_at.isoformat()}\n"
 
@@ -507,6 +515,7 @@ def load_config(path: Path) -> WorkerConfig:
         str(table["bundle_sha256"]),
         Path(table.get("bundle", str(BUNDLE_ROOT))),
         int(table.get("port", 8080)),
+        Path(table["bootstrap"]) if "bootstrap" in table else None,
         str(table.get("vm", "")),
         Path(table["attestation_key"]) if "attestation_key" in table else None,
     )
@@ -1241,6 +1250,27 @@ def sign_report(report: Mapping[str, Any], signer: Ed25519PrivateKey) -> bytes:
     return json.dumps({"report": report, "signature": signature}, sort_keys=True).encode()
 
 
+ENDORSED = b"rhi-trial-worker-key\n"
+
+
+def _endorsed_bytes(attempt: str, generation: int, key: str) -> bytes:
+    return ENDORSED + json.dumps({"attempt": attempt, "generation": generation, "key": key}, sort_keys=True).encode()
+
+
+def endorse(signer: Ed25519PrivateKey, attempt: str, generation: int, key: str) -> str:
+    """The bootstrap key's signature over the worker's public key, for this attempt and generation."""
+    return base64.b64encode(signer.sign(_endorsed_bytes(attempt, generation, key))).decode()
+
+
+def endorsed(public: Ed25519PublicKey, attempt: str, generation: int, key: str, endorsement: object) -> bool:
+    """Whether `endorsement` is the bootstrap key's for that worker key, attempt and generation."""
+    try:
+        public.verify(base64.b64decode(str(endorsement), validate=True), _endorsed_bytes(attempt, generation, key))
+    except (InvalidSignature, ValueError):
+        return False
+    return True
+
+
 def _well_formed(report: object) -> bool:
     if not isinstance(report, dict) or set(report) != {
         "attempt",
@@ -1333,6 +1363,7 @@ class Worker:
     ) -> None:
         self.config, self.host, self.repo = config, host, repo
         self.key = signer or Ed25519PrivateKey.generate()  # never written anywhere
+        self.bootstrap = load_signer(config.bootstrap) if config.bootstrap is not None else None
         self.start_request: Start | None = None
         self.report: bytes | None = None
         self.lock = threading.Lock()
@@ -1340,10 +1371,13 @@ class Worker:
         self.cancel = threading.Event()  # set once the worker closes: no check runs any further
 
     def ready(self) -> dict[str, object]:
-        """Ready, with its key; and, where the VM is bound (`WorkerConfig.attestation_key`), the
-        VM and that key's attestation. The secret itself is never sent."""
+        """Ready, with its key; where the provider delivered a bootstrap key, that key's
+        endorsement of it; and, where the VM is bound by a secret (`WorkerConfig.attestation_key`),
+        the VM and that key's attestation. The secret itself is never sent."""
         key = public_text(self.key.public_key())
         said: dict[str, object] = {"ready": True, "key": key}
+        if self.bootstrap is not None:
+            said["endorsement"] = endorse(self.bootstrap, self.config.attempt, self.config.generation, key)
         if self.config.attestation_key is not None:
             secret = read_secret(self.config.attestation_key)
             c = self.config

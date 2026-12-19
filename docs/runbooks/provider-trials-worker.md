@@ -54,6 +54,11 @@ request, a chat or CI. The examples use `example.com` and placeholders in angle 
    console. The module's approved bootstrap channel reads it for the created VM and generation
    alone, and gives the relay a `worker.Binding`: the worker's private URL and that key. Until a
    module does so, the relay accepts no report (`RemoteWorker`), and the trial can only fail.
+   Nebius's module (`nebius_trial.py`) has no console to read: its bootstrap channel is the VM's
+   own user data, which carries a one-time bootstrap key (`bootstrap` in the worker's
+   configuration). The worker's `ready` then carries that key's endorsement of its own key, and
+   the relay pins the worker's key only if it verifies under the bootstrap key's public half,
+   which the helper read from the VM's label at Nebius with the VM it bound.
 
 ## Act
 

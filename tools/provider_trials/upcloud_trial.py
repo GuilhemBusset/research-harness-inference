@@ -48,7 +48,7 @@ code, and nothing is armed):
 - the owner's setup authorization is current and covers the plan (the helper, storage, network,
   mailbox and fixture: their cost and lifetime), and, for a GPU attempt, the owner's approval of
   the scope is current, names the plan's scope and zone, and is bound to this site file's digest
-  and to the helper's two public keys (`scope-approval-missing`);
+  and to the helper's two public keys (`scope-unapproved`);
 - the attempt is single-use: this module has no record of it, and UpCloud holds nothing labelled
   with it or named after it (`attempt-reused`);
 - a fresh read-only preflight and quota (`upcloud.Probe`, the probe's own checks), with the launch
@@ -71,7 +71,7 @@ code, and nothing is armed):
   member, network, protected and helper servers and path: another member since has rehearsed
   nothing), a create it saw succeed, exactly one fixture it bound, and its `clean`
   result due by the deadline (not by a cancellation) that names the fixture among the deletes
-  UpCloud accepted from it, and that carries that same coverage: the member that deleted is the
+  UpCloud accepted from it (`retired`), and that carries that same coverage: the member that deleted is the
   member that armed, and the one configured now; and UpCloud answers 404 for that fixture now. A
   fixture that vanished some other way, or whose delete UpCloud refused, proves nothing.
 
@@ -297,7 +297,7 @@ def _port(value: object) -> int:
 
 
 def load_site(path: Path) -> Site:
-    """The site file, refused (`site-file-invalid`, or `public-exposure-refused` for an address
+    """The site file, refused (`site-config-invalid`, or `public-exposure-refused` for an address
     that is not private) unless it is this user's 0600 file of exactly the known keys."""
     try:
         data = channels._private_file(path)
@@ -352,13 +352,13 @@ def load_site(path: Path) -> Site:
             bootstrap_key=Path(extra["bootstrap_key"]) if "bootstrap_key" in extra else None,
         )
     except (OSError, KeyError, ValueError, TypeError, AttributeError, tomllib.TOMLDecodeError):
-        raise _refuse(Code.SITE_INVALID, Field.SITE) from None
+        raise _refuse(Code.SITE_CONFIG_INVALID, Field.SITE) from None
     try:
         addresses = {workers.listen_address(site.worker_address), workers.listen_address(site.helper_address)}
     except ValueError:
         raise _refuse(Code.PUBLIC_EXPOSURE, Field.SITE) from None
     if len(addresses) != 2 or site.protected & site.helpers:
-        raise _refuse(Code.SITE_INVALID, Field.SITE)
+        raise _refuse(Code.SITE_CONFIG_INVALID, Field.SITE)
     return site
 
 
@@ -810,7 +810,7 @@ def prove_rehearsal(plan: plans.Plan, site: Site, now: datetime, api: Api, clean
         # The result carries what the cleaner applied as it sent the deletes (the member among
         # it): an `armed` under one member and a deletion under another is no rehearsal of either.
         expired = (last.get("result"), last.get("cause"), last.get("coverage")) == ("clean", "deadline", coverage(site))
-        if not isinstance(vm, str) or not UUID.fullmatch(vm) or not expired or vm not in (last.get("deleted") or []):
+        if not isinstance(vm, str) or not UUID.fullmatch(vm) or not expired or vm not in (last.get("retired") or []):
             raise _fail()
         status, _ = api.call("GET", f"/server/{vm}")
         if status != 404:
@@ -872,7 +872,7 @@ class Trial:
             raise _refuse(Code.TRIAL_UNAVAILABLE, Field.SITE)
         config = channels.load_config(site.channels / f"{self.plan.attempt}.toml")
         if (config.role, config.attempt, config.generation) != (channels.CONTROLLER, self.plan.attempt, GENERATION):
-            raise _refuse(Code.SITE_INVALID, Field.SITE)
+            raise _refuse(Code.SITE_CONFIG_INVALID, Field.SITE)
         return config
 
     def channel(self) -> channels.Channel:
@@ -894,7 +894,7 @@ class Trial:
         if not self.fixture and not approval.scope_covers(
             self.plan, self.site, self.channel_config().peers, now, until
         ):
-            return Diagnostic(Code.SCOPE_APPROVAL_MISSING, Field.APPROVAL)
+            return Diagnostic(Code.SCOPE_UNAPPROVED, Field.APPROVAL)
         return None
 
 
@@ -1595,7 +1595,7 @@ class Worker:
     def _helper(self) -> workers.RemoteWorker:
         site = self.t.site
         if site.relay_state is None or site.bootstrap_key is None:
-            raise _refuse(Code.SITE_INVALID, Field.SITE)
+            raise _refuse(Code.SITE_CONFIG_INVALID, Field.SITE)
         if self._remote is None:
             state = site.relay_state / self.t.plan.attempt
             self._remote = workers.RemoteWorker(
@@ -1653,11 +1653,15 @@ class Worker:
         if certificate is None or certificate.vm != resource.ident:
             return None
         said = "passed" if certificate.passed else "failed"
-        return CheckResult(certificate.passed, f"certified check {said} cleanup {certificate.reconciled}")
+        step = f" step {certificate.step}" if certificate.step else ""  # the worker's fixed step code
+        return CheckResult(certificate.passed, f"certified check {said}{step} cleanup {certificate.reconciled}")
 
 
-def hooks(plan: plans.Plan) -> Hooks:
-    """The plan's hooks. Nothing is read yet: each reads the site file when first used."""
+def hooks(plan: plans.Plan, site: object = None) -> Hooks:
+    """The plan's hooks. Nothing is read yet: each reads the site file when first used. A helper
+    (the reconciler, the relay) also passes its channel configuration (`site`), which this module
+    does not need: the host's own site file says which role it has."""
+    del site
     trial = Trial(plan)
     return Hooks(SiteCheck(trial), Guard(trial), Launcher(trial), Worker(trial), Cleaner(trial), WRITES, 0)
 

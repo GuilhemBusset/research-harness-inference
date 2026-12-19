@@ -35,3 +35,10 @@ e34a4479cdcb221f592dfb00cd885197cba992ea:tools/provider_trials/tests/test_config
 # was named `key`, after what it holds. The worker generates that key in memory at each start and
 # never writes it. Later commits name the parameter signer.
 686da134f3fa49bee18b93a60bc2e15fccb8ed9d:tools/provider_trials/worker.py:generic-api-key:991
+#
+# The same reading of the same type's name, "Ed25519Priv…", as the annotation of a field of the
+# provider trials Nebius trial tests' scenario (the loop's #1305 branch): the field for the key
+# that signs the scripted worker's report was named after what it holds. The tests generate that
+# key in memory at each run and no key is written anywhere. Later commits name the field
+# worker_signer.
+aeb36b4878c41df6c7c6b84e215036a97646f867:tools/provider_trials/tests/test_nebius_trial.py:generic-api-key:288

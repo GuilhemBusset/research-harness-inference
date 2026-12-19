@@ -676,7 +676,7 @@ expires_at = 2027-01-03T09:00:00Z
 ```
 
 It covers this site file, these helper keys, and that window only. A changed site file, another
-key or scope, or a lapsed window prints `scope-approval-missing approval`. The approval is read
+key or scope, or a lapsed window prints `scope-unapproved approval`. The approval is read
 again once the module's record of the create is written, as the last act before the create. One
 that has lapsed by then, or lapses before the create's deadline, sends nothing, and the attempt
 is `cancelled-before-dispatch`. Then write the GPU plan with the `shape`
@@ -692,8 +692,8 @@ create it refuses, with nothing armed and nothing created, on any of these:
 
 | Line | Meaning |
 | --- | --- |
-| `error setup-unauthorized approval`, `error scope-approval-missing approval` | Step 1 or 9 |
-| `error site-file-invalid site`, `error public-exposure-refused site` | The site file (step 7) |
+| `error setup-unauthorized approval`, `error scope-unapproved approval` | Step 1 or 9 |
+| `error site-config-invalid site`, `error public-exposure-refused site` | The site file (step 7) |
 | `error cleaner-unproven guard` | The constrained cleaner's demonstration (step 7) failed, or the site file has `constrained_interface = false` |
 | `error attempt-reused trial` | This attempt was already sent once, or something is already labelled or named after it |
 | `error no-stock availability`, `error quota-exhausted <field>`, `error access-denied account`, `error wrong-scope scope` | The fresh preflight and quota, for the boot disk requested (`boot_disk_gib`) (Act, "Quota and inventory", and Recover) |
@@ -726,7 +726,8 @@ test_health <outcome> test_metrics <outcome> test_bearer_secret <outcome> second
   `unknown`, which is a lost reply) and its `boot` stage;
 - the actual device: `step passed` (the worker's device check found the full card, its driver
   and the container's view of it as the worker guide's step 8 requires), or the device step that
-  failed (`device-mismatch`, `driver-incompatible`, `container-gpu`);
+  failed (`device-mismatch`, `driver-incompatible`, `container-gpu`); `retrieve` prints the same
+  step code from the mailbox, should the helper be gone;
 - the contract: the four tests' outcomes from the same line, and `retrieve`'s `certified check
   passed` or `failed`;
 - each stage that did not run, named as **unmeasured** (no `relay-detail.txt` means the check was
@@ -751,8 +752,8 @@ uv run --locked --offline python -m tools.provider_trials.channel retrieve --con
 trial inventory --plan <GPU plan>
 ```
 
-`retrieve` prints `certified check <passed|failed> cleanup <pending|clean|attention>`, from the
-mailbox alone. `inventory` first checks that the cleanup token is the site file's
+`retrieve` prints `certified check <passed|failed> step <code> cleanup <pending|clean|attention>`
+(the worker's step code, as the relay signed it), from the mailbox alone. `inventory` first checks that the cleanup token is the site file's
 `cleanup_account` and sees the helper servers, and prints `error scope-unsafe <account,
 inventory>` otherwise: an empty count under another member proves nothing. Then it prints
 `inventory servers <n> disks <n> backups <n>`. It counts every trial's labelled servers, every

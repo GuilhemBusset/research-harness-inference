@@ -14,7 +14,7 @@ rehearsal, and manual recovery when the provider's API fails. It complements
 | Piece | Where | Holds | May |
 | --- | --- | --- | --- |
 | controller | the operator's WSL host | the `controller` signing key, a mailbox key that writes `controller/` | sign the one authorization (`arm`) and a `cancel` |
-| reconciler | the *helper*: an isolated CPU management VM in the trial's project, or a provider-native scheduled job | the `cleanup` signing key, a mailbox key that writes `cleanup/`, the plan's cleanup credential | list, look up and delete the attempt's own resources; sign `armed`, `bind-operation`, `bind-vm`, `reconciled` |
+| reconciler | the *helper*: an isolated CPU management VM in the trial's project, or a provider-native scheduled job | the `cleanup` signing key, a mailbox key that writes `cleanup/`, the plan's cleanup credential | list, look up and delete the attempt's own resources; sign `armed`, `bind-operation`, `bind-vm`, `deleting`, `reconciled` |
 | relay | the helper, as a separate Linux user | the `relay` signing key, a mailbox key that writes `relay/`, a route to the worker on the test network, no provider credential | run the bound worker's one synthetic check and sign its `result` |
 | worker | the trial's GPU VM | nothing of the above | nothing that counts |
 | mailbox | a private bucket of the provider's S3-compatible object storage, in the trial's project | the messages | be read and written only through outbound authenticated requests |
@@ -160,10 +160,11 @@ guide's Act, step 4: the reviewed commit the operator host runs.
 
    Every helper command below runs this way, as one of the two users, from the checkout. In this
    guide, `helper <user> <module> <arguments>` stands for that, so define it once in root's
-   bash shell:
+   bash shell. It sets the same import path as the relay's unit (step 6), relative to the
+   checkout: a provider's relay worker channel (Nebius's) imports the worker's code from there.
 
    ```sh
-   function helper { user=$1; shift; sudo -u "$user" -H env UV_PROJECT_ENVIRONMENT="/var/lib/$user/venv" /opt/rhi-trial-helper/bin/uv --directory /opt/rhi-trial-helper/research-harness-inference run --locked --offline python -m "$@"; }
+   function helper { user=$1; shift; sudo -u "$user" -H env UV_PROJECT_ENVIRONMENT="/var/lib/$user/venv" PYTHONPATH=src:services/common /opt/rhi-trial-helper/bin/uv --directory /opt/rhi-trial-helper/research-harness-inference run --locked --offline python -m "$@"; }
    ```
 
    To move to another reviewed commit, `git fetch` and `git checkout --detach` the new hash as
@@ -275,7 +276,7 @@ Each plan copy must have the approved digest: the helper refuses another one
 prints `result pending flags - deadline - last-enumeration -`, and
 `helper rhi-trial-relay tools.provider_trials.channel relay once --config /etc/rhi-trial-relay/relay.toml`
 prints `relayed nothing`. `error trial-unavailable trial` means the provider's trial module is
-missing (Check, step 2).
+missing (Check, step 2), or the command ran without the helper function's `PYTHONPATH`.
 
 ### 6. Supervise the reconciler and the relay, and check their health
 
@@ -319,6 +320,7 @@ UMask = 0077
 StateDirectory = rhi-trial-relay
 StateDirectoryMode = 0700
 Environment = UV_PROJECT_ENVIRONMENT=/var/lib/rhi-trial-relay/venv
+Environment = PYTHONPATH=src:services/common
 WorkingDirectory = /opt/rhi-trial-helper/research-harness-inference
 ExecStart = /opt/rhi-trial-helper/bin/uv run --locked --offline python -m tools.provider_trials.channel relay watch --config /etc/rhi-trial-relay/relay.toml
 Restart = on-failure
@@ -426,7 +428,8 @@ During a trial, the messages go one way at a time and stay in the mailbox:
 3. The relay reaches the bound worker on the test network and writes the worker's `result`,
    signed with its own key, for the bound VM and the authorization's nonce.
 4. From the deadline or a `cancel`, the reconciler writes `reconciled` each time its result
-   changes.
+   changes, and `deleting` for each delete the provider took from it, where the trial module
+   records them (Nebius: the resource, the operation and the account that sent it).
 
 In a normal run, WSL stays on: the controller deletes the VM itself, confirms it gone, and its
 guard sends `cancel`. The reconciler looked the VM up while it was there, as soon as the create's

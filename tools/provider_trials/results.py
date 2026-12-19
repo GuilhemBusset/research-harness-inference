@@ -144,11 +144,13 @@ class Code(StrEnum):
     OBSERVATION_MISSING = "observation-missing"
     BUDGET_EXCEEDED = "budget-exceeded"
     STOPPED_INVENTORY = "stopped-inventory"
-    # What UpCloud's trial module may refuse a run for (upcloud_trial.py), before its one create.
-    SITE_INVALID = "site-file-invalid"
-    SETUP_UNAUTHORIZED = "setup-unauthorized"
-    SCOPE_APPROVAL_MISSING = "scope-approval-missing"
+    # A trial module's gate before its one create (nebius_trial.py, upcloud_trial.py).
+    SITE_CONFIG_INVALID = "site-config-invalid"
+    SCOPE_UNAPPROVED = "scope-unapproved"
     REHEARSAL_UNPROVEN = "rehearsal-unproven"
+    CLEANUP_BROAD = "cleanup-identity-broad"
+    NETWORK_UNSAFE = "network-unsafe"
+    SETUP_UNAUTHORIZED = "setup-unauthorized"
     ATTEMPT_REUSED = "attempt-reused"
     PUBLIC_EXPOSURE = "public-exposure-refused"
     CLEANER_UNPROVEN = "cleaner-unproven"

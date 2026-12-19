@@ -39,7 +39,7 @@ no `run`, fails closed.
   folder is the operator's, and at a terminal the operator retypes the digest. It records one
   pending approval with a frozen copy of the plan, and prints its private reference.
 - `run` takes a provider and nothing else: no path, endpoint, image or command. Its trial module,
-  `upcloud_trial` or `trial_nebius`, is imported first and only then. A module that is not there
+  `upcloud_trial` or `nebius_trial`, is imported first and only then. A module that is not there
   fails closed before any approval is consumed; one that lacks a hook, the guard included, or
   cannot build them for the plan (UpCloud's without its site file) fails closed once the approval
   is consumed, and releases it undispatched. Then the trial runs (`controller.run`).
