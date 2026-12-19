@@ -964,7 +964,7 @@ def test_the_documented_read_back_reports_success_only_when_every_check_passed(t
     source.mkdir()
     work.mkdir()
     digest = _served_bundle(source, digest="0" * 64 if case == "other-index" else None, tamper=case == "tampered-file")
-    recipe = _recipe("served-bundle-ok").replace("<bundle_sha256>", digest).replace("/var/tmp/", f"{work}/")
+    recipe = _recipe("served-bundle-ok").replace("<bundle_sha256>", digest).replace("/var/tmp", str(work))
     stubs = f"""curl() {{
   local out="" url=""
   while (($#)); do case $1 in -o) out=$2; shift 2 ;; -*) shift ;; *) url=$1; shift ;; esac; done
@@ -1114,6 +1114,11 @@ def test_a_disk_swapped_in_before_the_helper_looked_is_never_deleted(
     assert swapped in env.cloud.storages and vm in env.cloud.servers
     assert not [r for r in env.cloud.requests if r[0] == "DELETE"]
     assert helper.result == cleanup.Result.ATTENTION and cleanup.Flag.OWNERSHIP_UNCERTAIN in helper.flags
+    del env.cloud.storages[boot["uuid"]]  # the original goes: what took its place is no better explained
+    env.start_helper(FIXTURE)  # nor after a restart: what the helper saw is kept
+    env.wait(2)
+    assert swapped in env.cloud.storages and vm in env.cloud.servers
+    assert not [r for r in env.cloud.requests if r[0] == "DELETE"]
 
 
 def test_a_backup_of_another_disk_made_since_the_baseline_leaves_the_fixture_unproven(env: Env) -> None:
@@ -1138,3 +1143,71 @@ def test_a_restarted_helper_still_finds_the_backup_of_the_disk_it_deleted(env: E
     restarted = env.start_helper(FIXTURE)
     env.wait(20)
     assert restarted.result == cleanup.Result.ATTENTION and cleanup.Flag.DELETION_UNAPPLIED in restarted.flags
+
+
+def _second_member(env: Env, *, site: bool) -> None:
+    """The helper's cleanup token replaced by another member's, with or without its site file."""
+    token = CLEANUP_TOKEN + "-second"
+    env.cloud.members[f"Bearer {token}"] = "trials-cleanup-2"
+    if site:
+        env.helper_site.update(cleanup_account="trials-cleanup-2")
+    _private(env.root / "config" / "cleanup", token)
+
+
+def _first_member_again(env: Env) -> tuple[int, str]:
+    """The first member restored everywhere, and what `rehearsal` then says."""
+    _private(env.root / "config" / "cleanup", CLEANUP_TOKEN)
+    env.helper_site.clear()
+    return env.module("rehearsal", "--plan", env.plan_file(GPU))
+
+
+@pytest.mark.parametrize("site", [True, False], ids=["with-its-site-file", "token-alone"])
+def test_a_helper_restarted_as_another_cleanup_member_deletes_nothing_of_the_attempt(env: Env, site: bool) -> None:
+    _offline_fixture(env)  # armed, and the fixture bound, by the first member
+    _second_member(env, site=site)
+    restarted = env.start_helper(FIXTURE)
+    env.wait(35)
+    assert env.cloud.attempt_server(FIXTURE) is not None
+    assert not [r for r in env.cloud.requests if r[0] == "DELETE" or r[1].endswith("/stop")]
+    assert restarted.result == cleanup.Result.ATTENTION and cleanup.Flag.OWNERSHIP_UNCERTAIN in restarted.flags
+    assert _first_member_again(env) == (1, "error rehearsal-unproven rehearsal\nrehearsal: failed\n")
+
+
+def test_an_expiry_another_member_performed_is_no_rehearsal_of_the_one_that_armed(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    arm = expiry.RemoteGuard.arm
+
+    def replaced(guard: expiry.RemoteGuard, *args: Any) -> controller.ExpiryProof:
+        proof = arm(guard, *args)  # the first member said `armed`; then the helper starts over as the second,
+        _second_member(env, site=True)  # without the record it kept, before the create is sent
+        (env.root / "helper" / upcloud_trial.RECORDS / f"{FIXTURE}.json").unlink()
+        env.start_helper(FIXTURE).tick()
+        return proof
+
+    monkeypatch.setattr(expiry.RemoteGuard, "arm", replaced)
+    env.approve(FIXTURE)
+    env.start_helper(FIXTURE)
+    lose_wsl(env)
+    env.wait(37)
+    helper = env.parties[0]
+    assert env.cloud.attempt_server(FIXTURE) is None and helper.result == cleanup.Result.CLEAN  # the second member's
+    assert _first_member_again(env) == (1, "error rehearsal-unproven rehearsal\nrehearsal: failed\n")
+    (env.root / "helper" / upcloud_trial.RECORDS / f"{FIXTURE}.json").unlink()
+    env.start_helper(FIXTURE)  # the first member's helper again, with the result the second left it
+    env.wait(1)
+    assert _first_member_again(env) == (1, "error rehearsal-unproven rehearsal\nrehearsal: failed\n")
+
+
+def test_the_inventory_counts_what_the_records_name_whatever_it_is_called_now(env: Env) -> None:
+    env.rehearse()
+    env.cloud.leaves = "storage"
+    _gpu_run(env)
+    (disk,) = env.cloud.storages.values()  # the GPU attempt's boot disk, left detached
+    backup = next(env.cloud.ids)
+    env.cloud.storages[backup] = {"uuid": backup, "type": "backup", "origin": disk["uuid"]}
+    disk["title"] = "detached-original"
+    assert env.module("inventory", "--plan", env.plan_file(GPU)) == (1, "inventory servers 0 disks 1 backups 1\n")
+    (env.state / upcloud_trial.RECORDS / f"{GPU}.json").write_text("{")  # a record it cannot read: unknown, not empty
+    env.cloud.storages.clear()
+    assert env.module("inventory", "--plan", env.plan_file(GPU)) == (1, "error api-unavailable inventory\n")

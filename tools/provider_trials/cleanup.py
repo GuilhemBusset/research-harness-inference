@@ -39,7 +39,10 @@ create's last known state: when its record changes (a pending create ends), ever
 before is dropped and each known resource is looked up again, and a resource shown again is no
 longer gone, so a create that succeeds after its resource looked gone is deleted, not certified.
 
-**The result** is published with why the passes began (`cause`: the deadline, or a cancellation)
+**The result** is published with why the passes began (`cause`: the deadline, or a cancellation),
+what the cleaner said it applied to the attempt as each accepted delete was sent (`coverage`, kept
+with the delete: only from a cleaner that says one, and only when it was the same for every
+delete, so a result names one cleaner's configuration or none),
 and the resources whose delete the provider accepted from this reconciler and that it then
 confirmed gone (`deleted`): a delete the cleaner did not answer, or refused, is an intent, not a
 deletion, whatever later removes the resource. A cleaner's `delete` returns only once the
@@ -130,7 +133,8 @@ def _empty(binding: expiry.Binding) -> dict[str, Any]:
         "due_at": None,
         "cause": None,
         "observed": None,
-        **{name: [] for name in ("seen", "deleting", "accepted", "gone", "absent", "made", "sticky", "flags")},
+        **{name: [] for name in ("seen", "deleting", "accepted", "applied", "gone", "absent", "made", "sticky")},
+        "flags": [],
         "last_enumeration": None,
         "result": Result.PENDING.value,
     }
@@ -165,6 +169,7 @@ class Reconciler:
         if self.s["binding"] != _empty(binding)["binding"]:
             raise ValueError("this state is another attempt's")
         self.s.setdefault("accepted", [])  # a state kept before deletes were told apart from intents
+        self.s.setdefault("applied", [])
         if self.authorization is not None:
             self._anchor(self.authorization)
 
@@ -337,6 +342,14 @@ class Reconciler:
             raise TypeError("a coverage is a digest")
         return {"coverage": value}
 
+    def _applied(self) -> tuple[str, ...]:
+        """The cleaner's coverage as it stands now, to keep with a delete: nothing from a cleaner
+        that says none, and an empty one from a cleaner that does not answer for what it applies."""
+        if not callable(getattr(self.cleaner, "coverage", None)):
+            return ()
+        answered, covered = self._ask_uncertain(self._coverage)
+        return (str(covered.get("coverage", "")) if answered and isinstance(covered, dict) else "",)
+
     def _observe_operation(self, auth: expiry.Authorization) -> None:
         """The create's record, kept as it says something: an unknown erases nothing. When it
         changes (a pending create ends), what was found gone or absent before is dropped, in the
@@ -434,9 +447,11 @@ class Reconciler:
         self.s["flags"] = sorted(transient)  # this pass's, until it concludes
         self._save()  # the intent, before the deletes are sent
         for resource in present.values():
+            applied = self._applied()  # what the cleaner applies as this delete is sent
             answered, _ = self._ask_uncertain(functools.partial(self.cleaner.delete, resource))
             if answered:  # the provider accepted it; sent or not, the next lookup tells whether it is gone
                 self._add("accepted", resource.ident)
+                self._add("applied", *applied)
                 self._save()
         return bool(verified)
 
@@ -481,6 +496,7 @@ class Reconciler:
             "flags": self.s["flags"],
             "cause": self.s.get("cause"),
             "deleted": sorted(set(self.s["accepted"]) & set(self.s["gone"])),
+            **({"coverage": self.s["applied"][0]} if len(self.s["applied"]) == 1 and self.s["applied"][0] else {}),
         }
         if (due or self.s["due_at"] is not None) and (not published or published[-1].body != current):
             self._save()

@@ -365,7 +365,9 @@ private GPU trial", step 13).
    storage or backup that is not in the baseline, whatever it is called now and attached or not,
    leaves which disk the create made unknown: nothing is deleted, the helper's result is
    `attention` with `ownership-uncertain`, and the owner decides ("Emergency: WSL cannot
-   reconnect", item 2). The trial
+   reconnect", item 2). Each host keeps what it saw: a storage seen once since the baseline
+   counts for good, so if the other disk later disappears, the one left attached is still not
+   deleted, and the decision stays the owner's. The trial
    workspace must therefore stay quiet from the preflight to the end of the attempt: create
    nothing else in it. The first server and disk established are kept, in the
    module's private record beside the site file, across restarts. A later look-alike is not the
@@ -523,7 +525,7 @@ server over the private network.
    script: a transfer that ends early stops the subshell whatever it had already delivered.
 
    ```sh
-   served=$(mktemp -d /var/tmp/rhi-served.XXXXXX) && cd "$served" && (
+   cd /var/tmp && served=$(mktemp -d rhi-served.XXXXXX) && cd "$served" && (
      set -eu
      base="http://<helper_address>:<bundle_port>/<attempt>"
      curl -fsS --max-time 60 -o bundle.sha256 "$base/bundle.sha256"
@@ -534,7 +536,7 @@ server over the private network.
      curl -fsS --max-time 60 -o worker.toml "$base/worker.toml"
      grep -qx 'bundle_sha256 = "<bundle_sha256>"' worker.toml
      echo served-config-ok
-   ); cd / && rm -rf "$served"
+   ); cd /var/tmp && rm -rf "$served"
    ```
 
    Only `served-bundle-ok` and `served-config-ok`, both of them, let the trial go on. Anything
@@ -563,7 +565,13 @@ guard`, and the authorization is cancelled at once). The role matters as much as
 under `role = "helper"` does the cleaner record its own baseline (Before any write, item 4) when
 it first holds the authorization, and it says `armed` only once that baseline is kept. A copy of
 WSL's file on the helper (`role = "controller"`) never says `armed`, so the run ends with the
-same `guard-evidence-stale guard` and nothing is created. The
+same `guard-evidence-stale guard` and nothing is created. The helper keeps that digest with its
+baseline, and from then on serves the attempt under no other: do not change these values, or the
+cleanup token, on the helper while an attempt is open. A helper restarted with another cleanup
+member, or with other values, deletes nothing of the attempt: its result is `attention` with
+`ownership-uncertain`, and the attempt is settled from WSL (`trials reconcile <ref>`) or by the
+emergency steps. Before each listing, and before a delete's first write, the cleaner also reads
+from UpCloud that its token is `cleanup_account`'s. The
 relay's file also has the `[helper]` table (`relay_state`, `bootstrap_key`). Print the WSL file's
 digest for the approval (step 9):
 
@@ -626,7 +634,9 @@ setup's `ceiling_usd`, and the same credential files. Its `approved_writes` hold
    Its `armed` carries the digest of what the helper's cleaner applied during the rehearsal, and
    that must be what WSL's site file says now: the same `cleanup_account`, `network`,
    `worker_address`, `protected`, `helpers`, cleanup path, `rehearsal_attempt` and
-   `boot_disk_gib`.
+   `boot_disk_gib`. The reconciler's `clean` result carries the same digest, kept with each
+   delete as its cleaner sent it: an `armed` from one cleanup member and a deletion by another
+   proves nothing.
    Before that approval exists the line is `rehearsal proven cleanup_key <key>`: that key, and
    no other, goes into the approval's `cleanup_key`. A fixture the controller deleted (WSL stayed
    on), one cancelled early, one whose delete UpCloud refused, or one that vanished some other
@@ -745,12 +755,19 @@ mailbox alone. `inventory` first checks that the cleanup token is the site file'
 `cleanup_account` and sees the helper servers, and prints `error scope-unsafe <account,
 inventory>` otherwise: an empty count under another member proves nothing. Then it prints
 `inventory servers <n> disks <n> backups <n>`. It counts every trial's labelled servers, every
-disk titled as a trial's, and every backup of one, or of a disk that is gone. It exits 0 only when
+disk titled as a trial's, and every backup of one, or of a disk that is gone. A new title hides
+nothing: it also counts what this host's private records name (each attempt's server and disk,
+and every storage seen since its baseline), and whatever was made since the baseline of any
+recorded attempt, besides the helpers, the disks attached to them and the fixture's template. So
+run it on WSL, where the records of the attempts are, and keep them
+(`~/.local/state/rhi-provider-trials/upcloud-trial/`) until this step is done: a record it cannot
+read prints `error api-unavailable inventory`, never an empty count. It exits 0 only when
 all three are 0. A disk or a backup left behind keeps the attempt `unresolved`
 (`cleanup-unresolved`) and the helper's result from `clean`. Remove it as the owner, after
-checking it is the trial's (title `rhi-trial-<attempt>-boot`, or a backup whose `origin` is that
-disk): in the Control Panel, **Storage**, the disk or the backup, **Delete**; or with the cleanup
-token, as in the emergency steps below. Then `trials reconcile <ref>` and `inventory` again.
+checking it is the trial's (title `rhi-trial-<attempt>-boot`, or the `disk` identifier in the
+attempt's record, or a backup whose `origin` is that disk): in the Control Panel, **Storage**,
+the disk or the backup, **Delete**; or with the cleanup token, as in the emergency steps below.
+Then `trials reconcile <ref>` and `inventory` again.
 
 **The private charge check**, as the owner: in the trial workspace's settings, **Billing**, read
 the usage and invoices for the window. The GPU plan's started hours, the disk, the helper and the
@@ -796,22 +813,24 @@ if the reconciler itself is down:
    touching it:
 
    ```sh
-   auth() { printf 'Authorization: Bearer %s\n' "$(cat /etc/rhi-trial-cleanup/upcloud.token)"; }
+   auth=$(mktemp)   # the header, in a file of root's alone (0600): never on a command line
+   printf 'Authorization: Bearer %s\n' "$(cat /etc/rhi-trial-cleanup/upcloud.token)" > "$auth"
    api=https://api.upcloud.com/1.3
-   curl -sS --max-time 10 -H @<(auth) "$api/server?label=rhi-trial-attempt%3D<attempt>"
-   curl -sS --max-time 10 -H @<(auth) "$api/server/<uuid>"
-   curl -sS --max-time 10 -H @<(auth) "$api/storage/<disk-uuid>"   # its one disk: title, "servers" (this server alone), "backups"
-   curl -sS --max-time 10 -H @<(auth) "$api/storage/<backup-uuid>" # each backup it names: "origin" must be the disk
-   curl -sS --max-time 10 -H @<(auth) -H 'Content-Type: application/json' -X POST \
+   curl -sS --max-time 10 -H @"$auth" "$api/server?label=rhi-trial-attempt%3D<attempt>"
+   curl -sS --max-time 10 -H @"$auth" "$api/server/<uuid>"
+   curl -sS --max-time 10 -H @"$auth" "$api/storage/<disk-uuid>"   # its one disk: title, "servers" (this server alone), "backups"
+   curl -sS --max-time 10 -H @"$auth" "$api/storage/<backup-uuid>" # each backup it names: "origin" must be the disk
+   curl -sS --max-time 10 -H @"$auth" -H 'Content-Type: application/json' -X POST \
      -d '{"stop_server": {"stop_type": "hard", "timeout": "60"}}' "$api/server/<uuid>/stop"
    # once GET /server/<uuid> shows "state": "stopped", and its only disk is the attempt's, attached to it alone:
-   curl -sS --max-time 10 -H @<(auth) -X DELETE "$api/server/<uuid>?storages=1&backups=delete"
+   curl -sS --max-time 10 -H @"$auth" -X DELETE "$api/server/<uuid>?storages=1&backups=delete"
    # what may remain billed: the attempt's disk, and every backup whose origin is it
-   curl -sS --max-time 10 -H @<(auth) "$api/storage/private"   # look for title rhi-trial-<attempt>-boot
-   curl -sS --max-time 10 -H @<(auth) "$api/storage/backup"    # look for "origin": "<disk-uuid>"
+   curl -sS --max-time 10 -H @"$auth" "$api/storage/private"   # look for title rhi-trial-<attempt>-boot
+   curl -sS --max-time 10 -H @"$auth" "$api/storage/backup"    # look for "origin": "<disk-uuid>"
    # only for a detached disk of the attempt, or a backup whose origin is its disk:
-   curl -sS --max-time 10 -H @<(auth) -X DELETE "$api/storage/<disk-uuid>?backups=delete"
-   curl -sS --max-time 10 -H @<(auth) -X DELETE "$api/storage/<backup-uuid>"
+   curl -sS --max-time 10 -H @"$auth" -X DELETE "$api/storage/<disk-uuid>?backups=delete"
+   curl -sS --max-time 10 -H @"$auth" -X DELETE "$api/storage/<backup-uuid>"
+   rm -f "$auth"
    ```
 
    What these print is private. If the helper's result is `attention` with
