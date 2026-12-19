@@ -419,10 +419,13 @@ released by a timeout or by an empty list alone. `reason` says why:
 
 - `create-uncertain`: the create's reply was lost, and its record shows no conclusive answer;
 - `cleanup-unresolved`: when the cleanup deadline came, a resource was still listed, the
-  provider's lookup still found one that was sent a delete, or the create was still pending;
+  provider's lookup still found one or did not answer for it, the create was still pending, or
+  nothing showed that the create had ended and which resource it made (a success whose record
+  names no resource, after a lost reply, is never released on listings alone);
 - `cleanup-blocked`: the scope changed, the cleanup credential no longer works, or a resource
-  identity the attempt knew now names something that is not the attempt's. Cleanup never goes to
-  another scope, and never deletes what is not the attempt's.
+  identity the attempt knew now names something that is not the attempt's, at its lookup or at
+  the moment of its deletion. Cleanup never goes to another scope, and never deletes what is not
+  the attempt's.
 
 1. Run `reconcile "$ref"` in the operator's shell. It reads the original create's record, lists
    the plan's scope for the attempt's identity, deletes what it finds and polls for up to 15
@@ -431,10 +434,13 @@ released by a timeout or by an empty list alone. `reason` says why:
    credential at another scope.
 
    `status` and `reconcile` print `observed operation <status> listed <count>`: the cleaner's last
-   answers, and `unconfirmed <count>` for resources that were sent a delete that the provider's
-   lookup has not yet confirmed gone. A delete sent is not a deletion. While the create is
-   `pending`, or either count is above zero, the provider itself shows the attempt alive. `reconcile` keeps it outstanding and does not ask for a resolution: run it
-   again later, until the operation has ended and its resources are deleted.
+   answers, and `unconfirmed <count>` for the attempt's resources that the provider's last lookup
+   still found or did not answer for. Every resource a listing showed once is kept in the journal
+   and counted until its own lookup confirms it gone, even when later listings omit it. A delete
+   sent is not a deletion, and deleting one resource (a volume) proves nothing about the create
+   of another (the server). While the create is `pending`, or either count is above zero, the
+   provider itself shows the attempt alive. `reconcile` keeps it outstanding and does not ask for
+   a resolution: run it again later, until the operation has ended and its resources are deleted.
 2. If it stays `unresolved`, check the provider's own records, in its console as the owner, for
    the plan's scope: the operation or audit history for a create carrying the attempt's identity,
    the inventory (servers, volumes, addresses, images) for anything labelled with it, and the
@@ -442,8 +448,8 @@ released by a timeout or by an empty list alone. `reason` says why:
 3. When the provider's records show nothing of the attempt left, run `reconcile "$ref"` again at a
    terminal and retype the reference when asked. The phase becomes `resolved-by-operator`, and the
    next approval may run. It only asks when its own answers show neither a pending create, nor a
-   listed resource, nor an unconfirmed delete. A delayed create can still land after the console looked empty, so check that
-   its operation has ended, not just that the inventory is empty.
+   listed resource, nor an unconfirmed one. A delayed create can still land after the console
+   looked empty, so check that its operation has ended, not just that the inventory is empty.
 
 **A lost journal.** If `status` or `run` prints `journal-damaged journal`, the journal was
 initialized and is now missing, unreadable, or inconsistent with itself (a record whose phase

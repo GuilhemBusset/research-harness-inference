@@ -46,7 +46,7 @@ not there, or has no `run`, fails closed: Nebius has none yet.
   resolution of an attempt that stays unresolved, or of a lost journal, once the provider's
   records are checked. It is not asked for, and none is recorded, while the cleaner's last answer
   shows the create still pending, something of the attempt still listed, or a resource of it that
-  was sent a delete and not confirmed gone (`unconfirmed <count>`).
+  its last lookup still found or did not answer for (`unconfirmed <count>`).
 - `run` exits 0 only for a trial that passed, was deleted, and whose evidence was written.
 
 Every command, the doctor's included, uses one state folder: `.local/state/rhi-provider-trials`
@@ -353,7 +353,7 @@ def _plan(path: Path, host: Host, now: datetime) -> tuple[plans.Plan | None, lis
 
 
 def show(trial: Trial) -> None:
-    unconfirmed = set(trial.deleting) - set(trial.gone)  # sent a delete, not yet confirmed gone
+    unconfirmed = trial.known - {*trial.gone, *trial.absent}  # the last lookup still found it, or did not answer
     print(f"trial {trial.ref} {trial.provider or '-'} {trial.phase}")
     for line in (
         f"reason {trial.reason}" if trial.reason else "",
@@ -361,7 +361,7 @@ def show(trial: Trial) -> None:
         f"observed operation {trial.observed or '-'} listed {'-' if trial.listed is None else trial.listed}"
         if trial.phase == Phase.UNRESOLVED
         else "",
-        f"unconfirmed {len(unconfirmed)}" if trial.outstanding and unconfirmed else "",
+        f"unconfirmed {len(unconfirmed)}" if trial.phase in (Phase.CLEANUP_PENDING, Phase.UNRESOLVED) and unconfirmed else "",
         f"evidence runs/{trial.evidence}" if trial.evidence else "",
         f"summary {trial.summary}" if trial.summary else "",
     ):

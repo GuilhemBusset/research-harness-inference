@@ -283,6 +283,46 @@ def test_a_stalled_worker_call_never_holds_shutdown_past_the_check_deadline(benc
     assert not bench.cloud.live
 
 
+@pytest.mark.parametrize("stalled", ["create", "list"])
+def test_a_stalled_provider_call_never_holds_the_controller_past_its_deadline(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch, stalled: str
+) -> None:
+    # Real time: the provider's call itself blocks. It is abandoned at its deadline, never repeated.
+    bench.clock = bench.cloud.clock = controller.SystemClock()
+    ref = bench.approve(expires_at=datetime.now(UTC) + timedelta(days=1)).ref
+    monkeypatch.setattr(controller, "READINESS_MAX", timedelta(seconds=1))
+    monkeypatch.setattr(controller, "CLEANUP_MAX", timedelta(seconds=0.5))
+    monkeypatch.setattr(controller, "POLL_SECONDS", 0.05)
+    bench.cloud.ready_after = bench.cloud.arm_seconds = bench.cloud.check_seconds = 0
+    bench.cloud.on[stalled] = lambda: time.sleep(6)
+    began = time.monotonic()
+    bench.run()
+    assert time.monotonic() - began < 4
+    trial = bench.journal.get(ref)
+    assert trial.phase == Phase.UNRESOLVED and bench.cloud.armed  # nothing proves it clean
+    assert bench.cloud.calls.count("create") == 1
+
+
+@pytest.mark.parametrize(("phase", "call"), [(Phase.SUBMITTING, "create"), (Phase.READY, "check")])
+def test_a_slow_cancellation_read_never_lets_a_call_go_out_past_its_deadline(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch, phase: Phase, call: str
+) -> None:
+    ref = bench.approve(max_duration_minutes=1).ref
+    bench.cloud.ready_after = 0
+    get = bench.journal.get
+
+    def slow(ref: str) -> Any:  # the read right before the call takes longer than the time left
+        trial = get(ref)
+        if trial.phase == phase:
+            bench.clock.sleep(75)
+        return trial
+
+    monkeypatch.setattr(bench.journal, "get", slow)
+    bench.run(journal=bench.journal)
+    assert call not in bench.cloud.calls and not bench.cloud.live
+    assert bench.journal.get(ref).reason == Code.DEADLINE_REACHED.value
+
+
 def test_an_unreadable_operation_record_still_cleans_up_by_inventory(bench: Bench) -> None:
     ref = bench.approve().ref
     bench.cloud.on["operation"] = lambda: (_ for _ in ()).throw(TimeoutError())
@@ -385,6 +425,23 @@ def test_cleanup_never_deletes_a_resource_that_is_no_longer_the_attempts(bench: 
     assert foreign and list(bench.cloud.live.values()) == foreign and "delete" not in bench.cloud.calls
     trial = bench.journal.get(ref)
     assert (trial.phase, trial.reason) == (Phase.UNRESOLVED, Code.CLEANUP_BLOCKED.value)
+
+
+def test_a_delete_never_removes_what_its_identity_came_to_name_after_the_lookup(bench: Bench) -> None:
+    ref = bench.approve().ref
+    cloud = bench.cloud
+    replaced: list[controller.Resource] = []
+
+    def reuse() -> None:  # between the lookup that found the attempt's server and the delete taking effect
+        ident = next(iter(cloud.live))
+        replaced.append(controller.Resource(ident, cloud.scope, "other-attempt"))
+        cloud.live[ident] = replaced[-1]
+
+    cloud.on["delete"] = reuse
+    bench.run()
+    assert len(replaced) == 1 and list(cloud.live.values()) == replaced  # the other attempt's is kept
+    trial = bench.journal.get(ref)
+    assert (trial.phase, trial.reason) == (Phase.UNRESOLVED, Code.CLEANUP_BLOCKED.value) and cloud.armed
 
 
 def test_a_resource_that_does_not_go_stays_unresolved_after_the_cleanup_deadline(bench: Bench) -> None:

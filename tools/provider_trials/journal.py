@@ -19,16 +19,36 @@ frozen plan and its digest, then the attempt's phase. `consume` selects exactly 
 approval for a provider and consumes it for good, and only while no attempt is outstanding, for
 either provider. `Phase` lists the phases. Only three release an attempt and admit the next:
 cancelled before dispatch (nothing was submitted), rejected (the provider refused without
-allocating, and nothing was ever seen of it), and deleted (the create's operation has ended, each
-resource it is known to have made is confirmed gone by the provider's lookup by identity, and a
-listing taken after the deletes shows nothing). A delete sent is only an intent (`deleting`); its
-confirmation is separate (`gone`). `conclude` decides between them from what the cleaner found,
-and a timeout, an empty list or a delete sent never releases one, nor does anything while the
-provider shows the create still pending. A cancellation before dispatch is also allowed from the submission marker,
-by the process that wrote it and has not called the create (`revoke_marker`). An attempt that
-stays unresolved is released only by the operator's resolution after checking the provider's
-records (`resolve`), and never while the cleaner's last answer showed the create still pending,
-something of the attempt still listed, or a resource of it not confirmed gone.
+allocating, and nothing was ever seen of it), and deleted (the original create is settled, each
+resource known to be the attempt's is confirmed gone, and a later listing shows nothing). A
+cancellation before dispatch is also allowed from the submission marker, by the process that wrote
+it and has not called the create (`revoke_marker`).
+
+**What the cleaner found** is recorded as it answers (`observe`), and `conclude` decides from the
+record alone, so a restart decides from the same facts:
+
+- `seen`: every identity the provider showed as the attempt's, in a listing or a lookup. It is
+  recorded before anything else is asked about it and never forgotten, so a lookup that fails
+  later cannot lose it.
+- `deleting`: a delete was sent. That is an intent, not a deletion.
+- `gone`: the provider's lookup no longer finds a resource it once showed. An absence observed
+  for an identity the provider never showed (one a create's reply named before it was allocated)
+  proves no deletion and is kept apart (`absent`): the resource may still arrive. An absence
+  recorded before the create's record last changed is confirmed again after it.
+- `observed` and `made`: the original create's record, and the identity it names as what the
+  create made. The create is settled when that record says it was rejected, or when it is not
+  pending and what the create made is identified, by its reply or by its record, and each such
+  identity was shown by the provider. Deleting something else of the attempt (a volume) settles
+  nothing, and neither does a success that names no resource: what it made may only be missing
+  from a late listing.
+- `listed`: the last listing's count, valid only while nothing was found, deleted or learned
+  about the create after it.
+
+A timeout, an empty list or a delete sent never releases an attempt, nor does anything while the
+provider shows the create still pending. An attempt that stays unresolved is released only by the
+operator's resolution after checking the provider's records (`resolve`), and never while the
+cleaner's last answer showed the create still pending, something of the attempt still listed, or a
+resource the provider showed not confirmed gone.
 
 **Damage.** Once a marker exists, a missing `trials/` folder or `journal.json`, an unreadable one,
 or one whose records contradict themselves (a phase that is not where the record's history leads,
@@ -54,7 +74,7 @@ from typing import TYPE_CHECKING, Any
 from .results import Code, Provider, in_work_tree, private_folder
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Iterable
     from datetime import datetime
     from pathlib import Path
 
@@ -113,7 +133,9 @@ _HISTORY_STEPS = {
     | ({Phase.RESOLVED} if phase == Phase.UNRESOLVED else set())
     for phase in Phase
 }
-_FIELDS = frozenset({"reason", "resource", "guard", "dispatched_at", "evidence", "summary", "deleting", "gone", "observed", "listed"})
+_FIELDS = frozenset({"reason", "resource", "guard", "dispatched_at", "evidence", "summary"})  # the cleaner's answers go through `observe`
+_SETS = ("seen", "deleting", "gone", "absent", "made")
+_SETTLED = frozenset({OperationStatus.SUCCEEDED, OperationStatus.REJECTED})
 _TEXT_FIELDS = ("reason", "resource", "guard", "dispatched_at", "evidence", "summary", "observed")
 
 
@@ -140,10 +162,13 @@ class Trial:
     evidence: str | None = None  # the private evidence's file name, under runs/
     summary: str | None = None  # the rendered summary
     history: tuple[tuple[str, str], ...] = ()  # (phase, ISO time)
+    seen: tuple[str, ...] = ()  # every identity the provider showed as the attempt's, listed or looked up
     deleting: tuple[str, ...] = ()  # the resources a delete was sent for, recorded before it was sent: an intent
-    gone: tuple[str, ...] = ()  # the resources the provider's lookup by identity confirmed gone
+    gone: tuple[str, ...] = ()  # the resources the provider showed and its lookup by identity no longer finds
+    absent: tuple[str, ...] = ()  # named by the create's reply or record, never shown, not found by a lookup: no proof
+    made: tuple[str, ...] = ()  # the identities the create's record named as what it made
     observed: str | None = None  # the cleaner's last answered lookup of the create (an OperationStatus)
-    listed: int | None = None  # how many resources of the attempt its last listing showed
+    listed: int | None = None  # the last listing's count; None once something was found, deleted or learned after it
 
     @property
     def outstanding(self) -> bool:
@@ -151,43 +176,57 @@ class Trial:
 
     @property
     def known(self) -> frozenset[str]:
-        """Every resource the attempt is known to have made: the reply's, and each a delete was sent for."""
-        return frozenset({*self.deleting, *([self.resource] if self.resource is not None else [])})
+        """Every resource that is or may be the attempt's: the reply's, the create's record's, and
+        each the provider showed."""
+        return frozenset({*self.seen, *self.deleting, *self.primary})
+
+    @property
+    def primary(self) -> frozenset[str]:
+        """What the create itself made, as its reply or its record names it."""
+        return frozenset({*self.made, *([self.resource] if self.resource is not None else [])})
+
+    @property
+    def settled(self) -> bool:
+        """Whether the original create has ended and what it made is accounted for: its record says
+        it was rejected; or it is not pending, what it made is named, and the provider showed each
+        such identity. Another resource of the attempt proves nothing of it, and a success that
+        names nothing leaves what it made unknown."""
+        if self.observed == OperationStatus.REJECTED:
+            return True
+        return self.observed != OperationStatus.PENDING and bool(self.primary) and self.primary <= set(self.seen)
 
     @property
     def resolvable(self) -> bool:
         """Whether the operator's word may release it: unresolved, and the cleaner's last answers
-        show neither a create still pending, nor anything of the attempt still listed, nor a known
-        resource not confirmed gone."""
+        show neither a create still pending, nor anything of the attempt still listed, nor a
+        resource that its last lookup did not answer for or still found."""
         return (
             self.phase == Phase.UNRESOLVED
             and self.observed != OperationStatus.PENDING
             and not self.listed
-            and self.known <= set(self.gone)
+            and self.known <= {*self.gone, *self.absent}
         )
 
 
 def _encode(trial: Trial) -> dict[str, Any]:
     data = dataclasses.asdict(trial)
     data["history"] = [list(step) for step in trial.history]
-    data["deleting"] = list(trial.deleting)
-    data["gone"] = list(trial.gone)
+    for name in _SETS:
+        data[name] = list(getattr(trial, name))
     return data
 
 
 def _decode(data: dict[str, Any]) -> Trial:
     provider = None if data["provider"] is None else Provider(data["provider"])
     history = tuple((str(phase), str(at)) for phase, at in data["history"])
-    if not isinstance(data.get("deleting", []), list) or not isinstance(data.get("gone", []), list):
+    if not all(isinstance(data.get(name, []), list) for name in _SETS):
         raise TypeError("a malformed record")
-    deleting, gone = tuple(data.get("deleting", [])), tuple(data.get("gone", []))
-    values: dict[str, Any] = {
-        **data, "provider": provider, "phase": Phase(data["phase"]), "history": history, "deleting": deleting, "gone": gone
-    }
+    sets = {name: tuple(data.get(name, [])) for name in _SETS}
+    values: dict[str, Any] = {**data, "provider": provider, "phase": Phase(data["phase"]), "history": history, **sets}
     trial = Trial(**values)
     if type(trial.generation) is not int or type(trial.cancel_requested) is not bool:
         raise TypeError("a malformed record")
-    texts = (trial.ref, trial.attempt, trial.digest, trial.plan, *trial.deleting, *trial.gone)
+    texts = (trial.ref, trial.attempt, trial.digest, trial.plan, *(v for name in _SETS for v in getattr(trial, name)))
     if not all(type(v) is str for v in texts) or not all(getattr(trial, f) is None or type(getattr(trial, f)) is str for f in _TEXT_FIELDS):
         raise TypeError("a malformed record")
     if not (trial.listed is None or type(trial.listed) is int) or not (trial.observed is None or trial.observed in set(OperationStatus)):
@@ -213,9 +252,12 @@ def _consistent(trial: Trial) -> bool:
         return False
     if not isinstance(frozen, dict) or (frozen.get("provider"), frozen.get("attempt")) != (trial.provider.value, trial.attempt):
         return False
-    if trial.phase == Phase.DELETED and (not trial.known or not trial.known <= set(trial.gone)):
+    # Only what the provider showed is ever sent a delete or confirmed gone.
+    if not {*trial.deleting, *trial.gone} <= set(trial.seen) or set(trial.absent) & set(trial.seen):
         return False
-    return not (trial.phase == Phase.REJECTED and (trial.resource is not None or trial.deleting or trial.gone))
+    if trial.phase == Phase.DELETED and not (trial.settled and trial.known and trial.known <= set(trial.gone)):
+        return False
+    return not (trial.phase == Phase.REJECTED and (trial.known or trial.absent))
 
 
 def _validated(trials: list[Trial]) -> list[Trial]:
@@ -378,23 +420,80 @@ class Journal:
 
         return self._change(ref, change)
 
-    def conclude(self, ref: str, operation: OperationStatus, listed_empty: bool, now: datetime) -> Trial:
-        """Release the attempt only on conclusive evidence, from a listing (`listed_empty`) the
-        caller took after every delete it recorded: rejected, when the provider's record says so and
-        nothing of the attempt was ever seen; deleted, when the create's operation has ended (its
-        record says it succeeded, or a resource of it was seen and sent a delete, and the record does
-        not say pending), every resource known to be the attempt's is confirmed gone (`gone`), and
-        nothing is listed. A success never seen, a delete sent but not confirmed, or a create the
-        provider still shows pending stays outstanding: an empty list may only be late, and a
-        returned identifier may name what is still being made. Anything else leaves it as it is."""
+    def observe(
+        self,
+        ref: str,
+        *,
+        operation: OperationStatus | None = None,
+        made: str | None = None,
+        listed: Iterable[str] | None = None,
+        present: Iterable[str] = (),
+        absent: Iterable[str] = (),
+        deleting: Iterable[str] = (),
+    ) -> Trial:
+        """Record what the cleaner answered, in the order it asks: the create's record (`operation`,
+        and `made`, the identity it names as what the create made), the listing (`listed`: the
+        identities it showed as the attempt's), then the lookups by
+        identity (`present`, `absent`) and the deletes about to be sent (`deleting`). Leave out what
+        did not answer: nothing recorded is erased by a call that failed.
+
+        Everything shown is remembered (`seen`). An absence counts as a deletion (`gone`) only for
+        an identity the provider showed before, and for no other: one that a reply named and no
+        listing or lookup ever showed may not be allocated yet. A record that proves nothing
+        (`unknown`) never replaces one that settled the create. When the create's record changes
+        (a pending create ends), the absences recorded before it are dropped and asked again: only
+        an absence confirmed after the create's last known state counts. A listing's count stands
+        only until something is found, a delete is sent or the create's record changes: `conclude`
+        needs a listing taken after all of that."""
+        shown, found, missing, sent = set(listed or ()), set(present), set(absent), set(deleting)
 
         def change(trial: Trial) -> Trial:
-            if trial.phase not in _CONCLUDES_FROM or not listed_empty or operation == OperationStatus.PENDING:
+            if not trial.outstanding:
+                raise JournalError(Code.UNKNOWN_REFERENCE)
+            seen = {*trial.seen, *shown, *found}
+            if not sent <= seen:
+                raise ValueError("a delete is recorded only for a resource the provider showed")
+            confirmed, observed, count = {*trial.gone}, trial.observed, trial.listed
+            if operation is not None and not (operation == OperationStatus.UNKNOWN and observed in _SETTLED):
+                if operation != observed:  # what was found gone or listed before the record changed is asked again
+                    confirmed, count = set(), None
+                observed = operation.value
+            named = {*trial.made, *([made] if operation is not None and made is not None else [])}
+            gone = ((confirmed - shown) | (missing & seen)) - found
+            if found or sent:
+                count = None
+            elif listed is not None:
+                count = len(shown)
+            return dataclasses.replace(
+                trial,
+                seen=tuple(sorted(seen)),
+                deleting=tuple(sorted({*trial.deleting, *sent})),
+                gone=tuple(sorted(gone)),
+                absent=tuple(sorted({*trial.absent, *missing} - seen)),
+                made=tuple(sorted(named)),
+                observed=observed,
+                listed=count,
+            )
+
+        return self._change(ref, change)
+
+    def conclude(self, ref: str, now: datetime) -> Trial:
+        """Release the attempt only on conclusive evidence, all of it in the record (`observe`):
+        the last listing showed nothing and nothing was found, deleted or learned about the create
+        since; the provider does not show the create pending; and then either it was rejected and
+        nothing of the attempt was ever seen, or the create is settled (`Trial.settled`) and every
+        resource known to be the attempt's is confirmed gone. A success never seen or naming nothing,
+        a delete sent but not confirmed, an absence of what was never shown, a resource whose lookup
+        did not answer, or a create not known to have ended stays outstanding: an empty list may only
+        be late, and a returned identifier may name what is still being made. Anything else leaves it
+        as it is."""
+
+        def change(trial: Trial) -> Trial:
+            if trial.phase not in _CONCLUDES_FROM or trial.listed != 0 or trial.observed == OperationStatus.PENDING:
                 return trial
-            if operation == OperationStatus.REJECTED and not (trial.known or trial.gone):
+            if trial.observed == OperationStatus.REJECTED and not (trial.known or trial.absent):
                 return self._step(trial, Phase.REJECTED, now)
-            ended = operation == OperationStatus.SUCCEEDED or (operation == OperationStatus.UNKNOWN and trial.deleting)
-            if ended and trial.known and trial.known <= set(trial.gone):
+            if trial.settled and trial.known and trial.known <= set(trial.gone):
                 return self._step(trial, Phase.DELETED, now)
             return trial
 
@@ -405,7 +504,7 @@ class Journal:
         wrote it, and checked again after writing it, knows that nothing was sent."""
 
         def change(trial: Trial) -> Trial:
-            if trial.phase != Phase.SUBMITTING or trial.resource is not None or trial.deleting or trial.gone:
+            if trial.phase != Phase.SUBMITTING or trial.known or trial.absent:
                 raise JournalError(Code.ATTEMPT_OUTSTANDING)
             return self._step(trial, Phase.CANCELLED_BEFORE_DISPATCH, now, reason=reason)
 
@@ -424,8 +523,8 @@ class Journal:
     def resolve(self, ref: str, now: datetime) -> Trial:
         """The operator's resolution of an unresolved attempt, after checking the provider's
         operation history and inventory (docs/runbooks/provider-trials.md). Refused while the
-        cleaner's last answers show the create pending, something of the attempt listed, or a known
-        resource not confirmed gone."""
+        cleaner's last answers show the create pending, something of the attempt listed, or a
+        resource the provider showed not confirmed gone."""
 
         def change(trial: Trial) -> Trial:
             if not trial.resolvable:  # not unresolved, or the provider still shows it pending or listed

@@ -85,6 +85,7 @@ class DurableCloud(controller.FakeCloud):
         self.live = {ident: controller.Resource(ident, scope, attempt) for ident, (scope, attempt) in saved.get("live", {}).items()}
         self.created_at = {ident: datetime.fromisoformat(at) for ident, at in saved.get("created_at", {}).items()}
         self.operations = {attempt: controller.OperationStatus(status) for attempt, status in saved.get("operations", {}).items()}
+        self.made = dict(saved.get("made", {}))
         self.armed = set(saved.get("armed", []))
 
     def save(self) -> None:
@@ -93,6 +94,7 @@ class DurableCloud(controller.FakeCloud):
             "live": {r.ident: [r.scope, r.attempt] for r in self.live.values()},
             "created_at": {ident: at.isoformat() for ident, at in self.created_at.items()},
             "operations": {attempt: status.value for attempt, status in self.operations.items()},
+            "made": self.made,
             "armed": sorted(self.armed),
         }
         _write_whole(self.store, json.dumps(saved, indent=1, sort_keys=True) + "\n")

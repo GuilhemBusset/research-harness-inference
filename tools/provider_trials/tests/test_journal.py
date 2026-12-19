@@ -134,13 +134,28 @@ def test_a_lost_reply_stays_unresolved_through_timeouts_and_empty_lists(bench: B
     assert bench.run("nebius").trial.phase == Phase.DELETED
 
 
-def test_empty_lists_never_conclude_an_unknown_or_pending_create(bench: Bench) -> None:
+def test_empty_lists_never_conclude_a_create_not_known_to_have_ended_or_never_seen(bench: Bench) -> None:
     ref = bench.approve().ref
     bench.journal.consume(Provider.UPCLOUD, bench.clock.now())
     bench.journal.advance(ref, Phase.SUBMITTING, bench.clock.now())
-    for status in (OperationStatus.UNKNOWN, OperationStatus.PENDING):
-        assert bench.journal.conclude(ref, status, listed_empty=True, now=bench.clock.now()).phase == Phase.SUBMITTING
-    assert bench.journal.conclude(ref, OperationStatus.SUCCEEDED, listed_empty=False, now=bench.clock.now()).outstanding
+    # No record, still pending, or succeeded with nothing of it ever shown: an empty list proves nothing.
+    for status in (OperationStatus.UNKNOWN, OperationStatus.PENDING, OperationStatus.SUCCEEDED):
+        bench.journal.observe(ref, operation=status, listed=[])
+        assert bench.journal.conclude(ref, bench.clock.now()).phase == Phase.SUBMITTING
+
+
+def test_an_absence_recorded_while_the_create_was_pending_is_confirmed_again_once_it_ended(bench: Bench) -> None:
+    ref = bench.approve().ref
+    now = bench.clock.now()
+    bench.journal.consume(Provider.UPCLOUD, now)
+    bench.journal.advance(ref, Phase.SUBMITTING, now)
+    bench.journal.observe(ref, operation=OperationStatus.PENDING, listed=["server-1"])
+    assert bench.journal.observe(ref, absent=["server-1"]).gone == ("server-1",)
+    # The create ends: what was found gone before that may have come back with it.
+    assert bench.journal.observe(ref, operation=OperationStatus.SUCCEEDED, made="server-1", listed=[]).gone == ()
+    assert bench.journal.conclude(ref, now).phase == Phase.SUBMITTING
+    bench.journal.observe(ref, absent=["server-1"])
+    assert bench.journal.conclude(ref, now).phase == Phase.DELETED
 
 
 @pytest.mark.parametrize("late", [timedelta(minutes=5), CLEANUP_MAX + timedelta(minutes=5)], ids=["in the window", "after it"])
@@ -177,34 +192,117 @@ def test_an_empty_listing_never_releases_a_create_it_has_not_seen_deleted(bench:
     assert bench.creates == 2  # one per approval
 
 
-def test_a_returned_identity_never_releases_a_create_the_provider_shows_pending(bench: Bench) -> None:
-    ref = bench.approve(max_duration_minutes=1).ref
-    bench.approve(provider="nebius", attempt="attempt-0002")
-    bench.cloud.create_mode, bench.cloud.late_after = "lose", 7200  # still scheduled for two hours
-    submit = bench.cloud.create
+def _asynchronous(cloud: Any) -> None:
+    """The create answers with the identity its server will have, before the server exists."""
+    submit = cloud.create
 
-    def asynchronous(request: Any) -> Resource:  # the identity it will have, before it exists
+    def create(request: Any) -> Resource:
         try:
             return submit(request)
         except TimeoutError:
             return Resource("server-1", request.scope, request.attempt)
 
-    bench.cloud.create = asynchronous
+    cloud.create = create
+
+
+def test_a_returned_identity_never_releases_a_create_the_provider_shows_pending(bench: Bench) -> None:
+    ref = bench.approve(max_duration_minutes=1).ref
+    bench.approve(provider="nebius", attempt="attempt-0002")
+    bench.cloud.create_mode, bench.cloud.late_after = "lose", 7200  # still scheduled for two hours
+    _asynchronous(bench.cloud)
     bench.run()
     trial = bench.journal.get(ref)
     assert (trial.phase, trial.observed) == (Phase.UNRESOLVED, OperationStatus.PENDING.value)
+    assert trial.absent == ("server-1",) and not trial.gone  # not found yet: no proof of a deletion
     assert _codes(bench.run("nebius")) == [Code.ATTEMPT_OUTSTANDING]
     assert bench.creates == 1
     bench.clock.sleep(7200)  # it lands under that identity: deleted, confirmed gone, then released
     assert bench.reconcile(ref).phase == Phase.DELETED and not bench.cloud.live
 
 
-def test_a_succeeded_create_never_seen_stays_outstanding(bench: Bench) -> None:
+def test_an_absence_seen_before_allocation_never_stands_for_the_servers_deletion(bench: Bench) -> None:
+    ref = bench.approve(max_duration_minutes=1).ref
+    cloud = bench.cloud
+    cloud.create_mode, cloud.late_after = "lose", 120  # allocated while cleanup is already looking
+    _asynchronous(cloud)
+    listing, lag = cloud.list_owned, [()]
+
+    def lagging(attempt: str) -> Any:  # the first listing after it is allocated does not show it yet
+        resources = listing(attempt)
+        return lag.pop() if resources and lag else resources
+
+    cloud.list_owned = lagging
+    bench.run()
+    # Looked up by its identity again once the create ended, found, deleted and only then released.
+    assert not lag and "delete" in cloud.calls and not cloud.live
+    assert bench.journal.get(ref).phase == Phase.DELETED and not cloud.armed
+
+
+def test_deleting_another_resource_of_the_attempt_never_settles_a_lost_create(bench: Bench) -> None:
     ref = bench.approve().ref
-    bench.journal.consume(Provider.UPCLOUD, bench.clock.now())
-    bench.journal.advance(ref, Phase.SUBMITTING, bench.clock.now())
-    trial = bench.journal.conclude(ref, OperationStatus.SUCCEEDED, listed_empty=True, now=bench.clock.now())
-    assert trial.phase == Phase.SUBMITTING
+    bench.approve(provider="nebius", attempt="attempt-0002", expires_at=bench.clock.now() + timedelta(days=10))
+    cloud = bench.cloud
+    cloud.create_mode, cloud.late_after = "lose", 7200  # the server arrives two hours after the lost reply
+    cloud.on["create"] = lambda: cloud.live.update(disk=Resource("disk", cloud.scope, "attempt-0001"))
+    cloud.on["operation"] = lambda: (_ for _ in ()).throw(TimeoutError())  # its record cannot be read
+    report = bench.run()
+    trial = bench.journal.get(ref)
+    assert trial.gone == ("disk",) and "disk" not in cloud.live  # the volume is deleted and confirmed gone
+    assert trial.phase == Phase.UNRESOLVED and cloud.armed  # and the create is no more settled for it
+    assert report.summary.outcome == Outcome.CLEANUP_PENDING
+    assert _codes(bench.run("nebius")) == [Code.ATTEMPT_OUTSTANDING]
+    cloud.on.clear()
+    bench.clock.sleep(7200)
+    assert bench.reconcile(ref).phase == Phase.DELETED and not cloud.live
+    assert bench.creates == 1
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["its record names the server", "its record names nothing"])
+def test_a_succeeded_create_is_released_only_once_what_it_made_is_itself_gone(bench: Bench, named: bool) -> None:
+    ref = bench.approve().ref
+    cloud = bench.cloud
+    cloud.create_mode, cloud.late_after = "lose", 0  # the reply is lost and the server made at once
+    cloud.on["create"] = lambda: cloud.live.update(disk=Resource("disk", cloud.scope, "attempt-0001"))
+    listing, record = cloud.list_owned, cloud.operation
+    cloud.list_owned = lambda attempt: tuple(r for r in listing(attempt) if r.ident == "disk")  # no listing shows the server
+    if not named:
+        cloud.operation = lambda attempt: record(attempt).status
+    bench.run()
+    trial = bench.journal.get(ref)
+    assert trial.observed == OperationStatus.SUCCEEDED.value and "disk" in trial.gone
+    if named:  # looked up by the identity the record names, deleted and confirmed gone
+        assert trial.phase == Phase.DELETED and not cloud.live
+    else:  # the volume's deletion and empty listings say nothing of the server
+        assert trial.phase == Phase.UNRESOLVED and cloud.armed and set(cloud.live) == {"server-1"}
+
+
+def test_a_resource_listed_once_is_never_forgotten_when_its_lookup_fails(bench: Bench) -> None:
+    ref = bench.approve().ref
+    cloud = bench.cloud
+    disk = Resource("disk", cloud.scope, "attempt-0001")
+    cloud.on["create:after"] = lambda: cloud.live.update(disk=disk)
+    listing, lookup, first = cloud.list_owned, cloud.lookup, [True]
+
+    def inventory(attempt: str) -> Any:  # only the first listing shows the volume
+        resources = listing(attempt)
+        return resources if first and first.pop() else tuple(r for r in resources if r != disk)
+
+    def unanswered(ident: str) -> Any:
+        if ident == disk.ident:
+            raise TimeoutError
+        return lookup(ident)
+
+    cloud.list_owned, cloud.lookup = inventory, unanswered
+    report = bench.run()
+    trial = bench.journal.get(ref)
+    assert cloud.live == {"disk": disk} and cloud.armed
+    assert trial.phase == Phase.UNRESOLVED and "disk" in trial.seen and "disk" not in trial.gone
+    assert report.summary.outcome == Outcome.CLEANUP_PENDING
+    with pytest.raises(JournalError):
+        bench.journal.resolve(ref, bench.clock.now())  # nor may the operator's word release it
+    # A restart knows it from the journal, though no listing shows it any more.
+    cloud.lookup = lookup
+    assert bench.reconcile(ref).phase == Phase.DELETED and not cloud.live
 
 
 def _edit(bench: Bench, change: Any) -> None:
