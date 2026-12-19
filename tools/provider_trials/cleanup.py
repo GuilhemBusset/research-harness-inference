@@ -195,6 +195,8 @@ class Reconciler:
         self._read_controller(now)
         auth = self.authorization
         if auth is None or self.result == Result.CLEAN:
+            if auth is not None:
+                self._publish(auth)  # a clean result saved and not yet queued is queued now
             self._save()
             return self.result
         if not self.path.supported:  # no provider call through it, before or after a restart
@@ -291,12 +293,24 @@ class Reconciler:
         if isinstance(record.resource, str):
             self._add("made", record.resource)
         self._save()
+        self._witness()
         bound = self.channel.sent("bind-operation")  # what was sent is the channel's to keep and deliver
         if self.s["observed"] and (not bound or bound[-1].body.get("status") != self.s["observed"]):
             self.channel.send("bind-operation", {"nonce": auth.nonce, "status": self.s["observed"]})
         vms = {e.body.get("vm") for e in self.channel.sent("bind-vm")}
         for vm in sorted(set(self.s["made"]) - vms):
             self.channel.send("bind-vm", {"nonce": auth.nonce, "vm": vm})
+
+    def _witness(self) -> None:
+        """Look up, while it may still be there, each resource the create's record names and this
+        reconciler has not seen: one the provider shows as the attempt's, under that identity, is
+        seen, so that a later deletion by the controller is confirmed by its absence. A resource
+        never seen stays unproven, however absent."""
+        for ident in sorted(set(self.s["made"]) - {*self.s["seen"], *self.s["gone"], *self.s["absent"]}):
+            answered, current = self._ask_uncertain(functools.partial(self.cleaner.lookup, ident))
+            if answered and isinstance(current, Resource) and self._owned(current) and current.ident == ident:
+                self._add("seen", ident)
+                self._save()
 
     @property
     def _settled(self) -> bool:

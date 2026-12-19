@@ -236,11 +236,14 @@ def arm(
         clock.sleep(min(POLL_SECONDS, (issued + wait - now).total_seconds()))
 
 
-def cancel(channel: Channel) -> None:
-    """Ask the cleanup path to reconcile now: signed, and bound to the attempt's authorization."""
+def cancel(channel: Channel) -> bool:
+    """Ask the cleanup path to reconcile now: signed, and bound to the attempt's authorization.
+    There is one cancellation: asked again, it writes what the mailbox did not take yet, the
+    same message under the same sequence. Whether it is in the mailbox now."""
     arms = channel.sent("arm")
     if arms and not channel.sent("cancel"):
         channel.send("cancel", {"nonce": arms[0].body["nonce"]})
+    return channel.flush() and bool(channel.sent("cancel"))
 
 
 class RemoteGuard:

@@ -55,6 +55,7 @@ import base64
 import contextlib
 import dataclasses
 import hashlib
+import http.client
 import importlib
 import json
 import os
@@ -210,7 +211,7 @@ class ObjectStoreMailbox:
                 return response.status, response.read()
         except urllib.error.HTTPError as error:
             return error.code, b""
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, http.client.HTTPException) as error:  # an interrupted answer is none
             raise MailboxError("no answer") from error
 
     def put(self, name: str, data: bytes) -> None:
@@ -372,10 +373,9 @@ class Channel:
         self.state["attempt"] = [attempt, generation]
         if not self.path.exists():  # a lost state: what this role sent is in the mailbox, under its own signature
             self.peers[role] = signer.public_key()
-            mine = self.receive(role)
-            unread = self.gap(role)
+            mine = self._read(role)
             del self.peers[role]
-            if unread:
+            if self.gap(role):  # nothing is kept: the next open reads it all back again
                 raise MailboxError("what this role sent cannot be read back yet")
             self.state["sent"] = [json.loads(e.to_bytes()) for e in mine]
             self.state["delivered"] = len(mine)
@@ -441,6 +441,12 @@ class Channel:
         """Every message of `sender` accepted so far, after reading what the mailbox holds beyond
         them. A mailbox that does not answer leaves what was accepted before, and a gap: what it
         holds beyond them is unknown, so nothing is complete until it answers again."""
+        accepted = self._read(sender)
+        self._save()
+        return accepted
+
+    def _read(self, sender: str) -> tuple[Envelope, ...]:
+        """As `receive`, in memory only."""
         accepted: list[dict[str, Any]] = self.state["accepted"].setdefault(sender, [])
         listed: set[int] = set()
         unread = False
@@ -462,7 +468,6 @@ class Channel:
         except MailboxError:
             unread = True
         self.state["gap"][sender] = unread or any(s > len(accepted) for s in listed)
-        self._save()
         return tuple(Envelope(**raw) for raw in accepted)
 
     def gap(self, sender: str) -> bool:
@@ -555,17 +560,29 @@ def load_config(path: Path) -> SiteConfig:
 
 class Relay:
     """The relay role, at the site. Once the cleanup path said `armed` and bound exactly one VM for
-    the controller's one authorization, it waits for that worker to be ready on the test network,
-    starts its synthetic check once (kept in its state folder, so a restart never starts another),
-    and signs the outcome as `result`, for that VM and the authorization's nonce. Past the
-    authorization's deadline it starts nothing. It holds no provider credential: the worker is
-    reached through the provider's worker channel alone, and what the worker said beyond passed or
-    failed is never sent."""
+    the controller's one authorization, and that authorization names this relay's own approved
+    plan and scope, it waits for that worker to be ready on the test network, starts its synthetic
+    check once and signs the outcome as `result`, for that VM and the authorization's nonce. The
+    start is kept in its state folder before it is asked for, so neither a restart nor a start
+    that did not answer ever starts another. It starts nothing after an authenticated
+    cancellation of that authorization, nor at or past its deadline, both looked at again
+    immediately before the start. It holds no provider credential: the worker is reached through
+    the provider's worker channel alone, and what the worker said beyond passed or failed is
+    never sent."""
 
-    def __init__(self, channel: Channel, worker: WorkerChannel, *, scope: str, clock: Clock) -> None:
+    def __init__(
+        self, channel: Channel, worker: WorkerChannel, *, scope: str, plan_digest: str, latest: datetime, clock: Clock
+    ) -> None:
         if channel.role != RELAY:
             raise ValueError("the relay signs as the relay")
-        self.channel, self.worker, self.scope, self.clock = channel, worker, scope, clock
+        self.channel, self.worker, self.scope, self.digest, self.latest, self.clock = (
+            channel,
+            worker,
+            scope,
+            plan_digest,
+            latest,
+            clock,
+        )
         self.file = channel.path.parent / RELAY_FILE
         self.started: str | None = json.loads(self.file.read_text(encoding="utf-8")) if self.file.exists() else None
 
@@ -575,19 +592,43 @@ class Relay:
         except Exception:  # noqa: BLE001 - a worker that does not answer said nothing
             return False, None
 
+    def _authorization(self) -> tuple[str, datetime] | None:
+        """The nonce and deadline of the controller's one authorization, if it is this relay's own
+        plan and scope and has been neither cancelled nor reached its deadline."""
+        controller = self.channel.receive(CONTROLLER)
+        arms = [e for e in controller if e.kind == "arm"]
+        if len(arms) != 1:
+            return None
+        body = arms[0].body
+        bound = (body.get("attempt"), body.get("generation"), body.get("plan_digest"), body.get("scope")) == (
+            self.channel.attempt,
+            self.channel.generation,
+            self.digest,
+            self.scope,
+        )
+        try:
+            deadline = datetime.fromisoformat(str(body.get("deadline")))
+        except ValueError:
+            return None
+        nonce = body.get("nonce")
+        cancelled = any(e.kind == "cancel" and e.body.get("nonce") == nonce for e in controller)
+        if not bound or not isinstance(nonce, str) or cancelled or deadline.tzinfo is None or deadline > self.latest:
+            return None
+        return nonce, deadline
+
+    def _may_start(self, nonce: str) -> bool:
+        found = self._authorization()
+        return found is not None and found[0] == nonce and self.clock.now() < found[1]
+
     def tick(self) -> bool:
         """One look; whether the result is sent (written or still queued)."""
         self.channel.flush()
         if self.channel.sent("result"):
             return True
-        arms = [e for e in self.channel.receive(CONTROLLER) if e.kind == "arm"]
-        if not arms:
+        found = self._authorization()
+        if found is None:
             return False
-        nonce = arms[0].body.get("nonce")
-        try:
-            deadline = datetime.fromisoformat(str(arms[0].body.get("deadline")))
-        except ValueError:
-            return False
+        nonce, deadline = found
         site = self.channel.receive(CLEANUP)
         vms = {e.body.get("vm") for e in site if e.kind == "bind-vm" and e.body.get("nonce") == nonce}
         armed = any(e.kind == "armed" and e.body.get("nonce") == nonce for e in site)
@@ -595,15 +636,14 @@ class Relay:
             return False
         resource = Resource(vm, self.scope, self.channel.attempt)
         if self.started != vm:
-            if deadline.tzinfo is None or self.clock.now() >= deadline:
+            if not self._may_start(nonce):
                 return False
             answered, ready = self._ask(lambda: self.worker.ready(resource))
-            if not answered or ready is not True:
-                return False
-            if not self._ask(lambda: self.worker.check(resource, deadline))[0]:
+            if not answered or ready is not True or not self._may_start(nonce):
                 return False
             self.started = vm
-            _write_whole(self.file, json.dumps(vm))
+            _write_whole(self.file, json.dumps(vm))  # kept before it is asked: never a second start
+            self._ask(lambda: self.worker.check(resource, deadline))
         answered, outcome = self._ask(lambda: self.worker.result(resource))
         if not answered or not isinstance(outcome, CheckResult) or type(outcome.passed) is not bool:
             return False
@@ -613,7 +653,8 @@ class Relay:
 
 def build_relay(config_file: Path, clock: Clock, importer: Callable[[str], Any]) -> Relay:
     """The relay a relay configuration describes: the approved plan (refused unless it has the
-    approved digest), the channel as the relay role, and the provider's worker channel."""
+    approved digest), the channel as the relay role, and the provider's worker channel. The plan
+    is also compared with the controller's signed authorization before the worker is reached."""
     config = load_config(config_file)
     if config.role != RELAY:
         raise ValueError("wrong-role")
@@ -622,7 +663,9 @@ def build_relay(config_file: Path, clock: Clock, importer: Callable[[str], Any])
     if plan is None or plan.attempt != config.attempt or plan.digest != section["plan_digest"]:
         raise ValueError("plan-changed")
     worker = make_hooks(load_module(plan.provider, importer), plan).channel
-    return Relay(config.open(), worker, scope=plan.scope, clock=clock)
+    return Relay(
+        config.open(), worker, scope=plan.scope, plan_digest=plan.digest, latest=plan.expires_at, clock=clock
+    )
 
 
 USAGE = "usage: python -m tools.provider_trials.channel {keygen KEYFILE | retrieve --config FILE | relay {watch | once} --config FILE}"
@@ -631,8 +674,9 @@ USAGE = "usage: python -m tools.provider_trials.channel {keygen KEYFILE | retrie
 def main(
     argv: Sequence[str], clock: Clock | None = None, importer: Callable[[str], Any] = importlib.import_module
 ) -> int:
-    """`keygen KEYFILE` prints the new key's public half; `retrieve` prints the run's certified
-    outcome in a fixed vocabulary, or `uncertified`; `relay` runs the relay until its result is
+    """`keygen KEYFILE` prints the new key's public half; `retrieve` first writes what the
+    controller's end still holds unwritten, then prints the run's certified outcome in a fixed
+    vocabulary, or `uncertified`; `relay` runs the relay until its result is
     in the mailbox (`watch`), or looks once."""
     match list(argv):
         case ["keygen", keyfile]:
@@ -644,7 +688,9 @@ def main(
                 print("error wrong-role config", file=sys.stderr)
                 return 2
             try:
-                certificate = certify(config.open())
+                wsl = config.open()
+                wsl.flush()  # what this end sent and the mailbox did not take yet, a `cancel` among them
+                certificate = certify(wsl)
             except MailboxError:
                 certificate = None
             if certificate is None:

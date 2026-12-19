@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import dataclasses
 import stat
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
+from http.client import IncompleteRead
 from typing import Any
 
 import pytest
 
-from provider_trials import cleanup, expiry
+from provider_trials import channel, cleanup, controller, expiry
 from provider_trials.channel import CLEANUP, CONTROLLER, MailboxError
 from provider_trials.cleanup import ATTENTION_AFTER, Flag, Result
 from provider_trials.journal import OperationStatus
@@ -216,6 +218,89 @@ def test_a_helper_restarted_with_an_unsupported_path_deletes_nothing_until_a_sup
     sites.start_helper()  # the owner restores the owned-only cleanup path
     assert advance(sites, DEADLINE + timedelta(minutes=2))[-1] == Result.CLEAN
     assert set(sites.scope.live) == {"other-1"}
+
+
+def test_a_cancellation_kept_through_a_mailbox_outage_is_delivered_when_asked_again(
+    sites: Sites, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    armed(sites)
+    sites.scope.create("server-1")
+
+    def offline(name: str, data: bytes) -> None:
+        raise MailboxError("offline")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sites.mailbox, "put", offline)
+        assert expiry.cancel(sites.channel(CONTROLLER)) is False
+    assert expiry.cancel(sites.channel(CONTROLLER)) is True  # WSL restarted, and asks again
+    assert advance(sites, START + timedelta(minutes=2))[-1] == Result.CLEAN
+    assert sites.scope.deletes == ["server-1"]
+    wsl = sites.channel(CONTROLLER)
+    assert [e.kind for e in wsl.sent("arm") + wsl.sent("cancel")] == ["arm", "cancel"]
+
+
+def test_a_clean_result_saved_before_its_publication_is_published_after_a_restart(
+    sites: Sites, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    armed(sites)
+    helper = sites.helper
+    sites.scope.create("server-1")
+    advance(sites, DEADLINE)
+    assert helper.result == Result.PENDING
+    send = helper.channel.send
+
+    def crash(kind: str, body: dict[str, Any]) -> channel.Envelope:
+        if kind == "reconciled" and body["result"] == "clean":
+            raise controller.Crash
+        return send(kind, body)
+
+    monkeypatch.setattr(helper.channel, "send", crash)
+    with pytest.raises(controller.Crash):
+        sites.clock.sleep(15)
+    assert helper.result == Result.CLEAN
+    sites.start_helper()
+    sites.clock.sleep(15)
+    published = [e.body["result"] for e in sites.channel(CONTROLLER).receive(CLEANUP) if e.kind == "reconciled"]
+    assert published[-1] == "clean"
+
+
+def test_a_mailbox_whose_answers_break_off_does_not_stop_cleanup_at_expiry(sites: Sites) -> None:
+    armed(sites)
+    sites.scope.create("server-1")
+    sites.clock.others[:] = []
+    sites.clock.sleep((DEADLINE - sites.clock.now()).total_seconds())
+
+    class BrokenOff:
+        status = 200
+
+        def read(self) -> bytes:
+            raise IncompleteRead(b"")
+
+    for _ in range(2):
+        helper = sites.start_helper()
+        helper.channel.mailbox = channel.ObjectStoreMailbox(
+            "https://objects.example.com", "region-1", "bucket", ("id", "secret"), lambda r, t: nullcontext(BrokenOff())
+        )
+        helper.tick()
+    assert sites.scope.deletes == ["server-1"] and set(sites.scope.live) == {"other-1"}
+
+
+def test_after_the_controller_deletes_its_own_server_the_helper_confirms_it_clean(
+    sites: Sites, bench: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench.clock = bench.cloud.clock = sites.clock
+    bench.cloud.residual = lambda attempt: False
+    config = sites.configure(CLEANUP, "cleanup", 'mechanism = "management-host"\nidentity = "owned-only"')
+    helper = cleanup.build(config, sites.clock, bench.importer)
+    sites.clock.others[:] = [helper.tick]
+    guard = expiry.RemoteGuard(sites.channel(CONTROLLER), sites.binding, helper.path, sites.clock)
+    hooks = bench.cloud.hooks
+    monkeypatch.setattr(bench.cloud, "hooks", lambda plan: dataclasses.replace(hooks(plan), guard=guard))
+    bench.approve()
+    report = bench.run()  # the whole trial on WSL: create, check, delete, confirm, cancel
+    assert report.summary is not None and report.summary.deleted == 1 and not bench.cloud.live
+    sites.clock.sleep(60)
+    assert helper.result == Result.CLEAN, helper.status()
 
 
 @pytest.mark.parametrize("residual", ["answered", "missing"])

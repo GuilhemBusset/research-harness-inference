@@ -10,6 +10,7 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Self
 
 import pytest
@@ -19,7 +20,8 @@ from botocore.credentials import Credentials
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from provider_trials import channel
+from provider_trials import channel, expiry
+from provider_trials import plan as plans
 from provider_trials.channel import (
     CLEANUP,
     CONTROLLER,
@@ -192,6 +194,62 @@ def test_the_relay_signs_the_bound_workers_check_once_and_the_run_is_certified(
     assert channel.main(["relay", "watch", "--config", str(config)], sites.clock, bench.importer) == 0
     assert capsys.readouterr().out == "relayed result\n" and bench.cloud.calls.count("check") == 1
 
+
+@pytest.mark.parametrize("stop", ["another-plan", "cancelled", "deadline-during-readiness", "start-unanswered"])
+def test_the_relay_starts_the_check_only_for_its_own_live_authorization_and_only_once(
+    sites: Sites, bench: Any, stop: str
+) -> None:
+    cloud = bench.cloud
+    cloud.clock = sites.clock
+    sites.start_helper()
+    auth = sites.arm()
+    sites.scope.create(VM)
+    cloud._make(ATTEMPT)
+    cloud.ready_after = cloud.check_seconds = 0
+    sites.clock.sleep(15)  # armed and bound
+    other, _ = plans.parse_table({**bench.plan, "scope": "other-project"})
+    assert other is not None
+    config = sites.configure(RELAY, "relay", "", digest=other.digest if stop == "another-plan" else None)
+    if stop == "another-plan":  # the relay's own plan is approved, but it is not the one authorized
+        copy = config.parent / "plan.toml"
+        copy.write_text(copy.read_text().replace(sites.binding.scope, other.scope))
+        cloud.scope = cloud.bound = other.scope
+    elif stop == "cancelled":
+        expiry.cancel(sites.channel(CONTROLLER))
+    elif stop == "deadline-during-readiness":
+        sites.clock.moment = auth.deadline - timedelta(seconds=1)
+        cloud.on["ready"] = lambda: setattr(sites.clock, "moment", auth.deadline)
+    else:
+
+        def unanswered() -> None:  # the start may have reached the worker: its answer did not come back
+            raise TimeoutError
+
+        cloud.on["check"] = unanswered
+
+    relay = channel.build_relay(config, sites.clock, bench.importer)
+    sites.clock.others.clear()
+    for _ in range(3):
+        relay.tick()
+        relay = channel.build_relay(config, sites.clock, bench.importer)  # and after a restart
+    assert cloud.calls.count("check") == (1 if stop == "start-unanswered" else 0)
+    if stop != "start-unanswered":
+        assert certify(sites.channel(CONTROLLER)) is None
+
+
+def test_a_read_back_the_mailbox_interrupted_is_read_again_on_the_next_open(
+    sites: Sites, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exchange(ends(sites))
+    state = sites.root / "rebuilt"  # WSL's state is lost
+
+    def offline(prefix: str) -> tuple[str, ...]:
+        raise MailboxError("offline")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sites.mailbox, "names", offline)
+        with pytest.raises(MailboxError):
+            sites.channel(CONTROLLER, state=state)
+    assert certify(sites.channel(CONTROLLER, state=state)) == Certificate(VM, True, "clean")
 
 # The real transport: an S3-compatible bucket, here in memory, that checks each request's
 # signature against its access key's secret and lets each role's key write under its own prefix.

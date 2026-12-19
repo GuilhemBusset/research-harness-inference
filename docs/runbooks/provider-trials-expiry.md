@@ -337,10 +337,14 @@ For each new attempt, after step 5, run `systemctl restart rhi-trial-cleanup rhi
 - The reconciler ticks every 15 seconds and logs only `reconciled <result> <flags>` lines. It
   never stops by itself.
 - The relay waits until the reconciler has said `armed` and bound exactly one VM for the
-  authorization. It then waits for that worker to be ready on the test network, starts the one
-  synthetic check through the provider's worker channel, and signs the outcome, passed or failed.
-  It logs `relayed result` and exits 0 once the mailbox has taken it, and it never starts a second
-  check, even after a restart. It starts nothing past the deadline.
+  authorization, and acts only on an authorization whose plan digest and scope are those of its
+  own copy of the approved plan: a relay configured for another project starts nothing. It then
+  waits for that worker to be ready on the test network, starts the one synthetic check through
+  the provider's worker channel, and signs the outcome, passed or failed. It logs
+  `relayed result` and exits 0 once the mailbox has taken it. It records the start before it
+  sends it, so it never starts a second check, even after a restart or a start whose answer did
+  not come back. It starts nothing once the controller has sent `cancel`, nor at or past the
+  deadline: both are read again right before the start, after the worker said it was ready.
 
 **Health**, on the helper as root:
 
@@ -415,6 +419,14 @@ During a trial, the messages go one way at a time and stay in the mailbox:
 4. From the deadline or a `cancel`, the reconciler writes `reconciled` each time its result
    changes.
 
+In a normal run, WSL stays on: the controller deletes the VM itself, confirms it gone, and its
+guard sends `cancel`. The reconciler looked the VM up while it was there, as soon as the create's
+record named it, so it confirms the deletion from the VM's absence and reaches `clean` from the
+cancellation, without waiting for the deadline. A VM it never saw stays unproven however absent:
+then the result is `attention` with `operation-unsettled` (Recover). A `cancel` the mailbox did
+not take is kept in WSL's channel state; each later `retrieve` writes it again, the same message,
+until the mailbox takes it. If it never does, the reconciler acts at the deadline anyway.
+
 A message the mailbox does not take is kept by its sender and written later, in order. After the
 worker is deleted, and after any WSL restart, retrieve in the operator's shell:
 
@@ -428,12 +440,17 @@ gap in a sender's sequence), a message listed in the mailbox that could not be r
 another VM than the one bound, a replayed message from another attempt or generation, a signature
 that is not the sender's, and no result at all. A lost message that arrives later is read on the
 next `retrieve`. `cleanup pending` means the reconciler has not verified the inventory yet:
-`retrieve` again later.
+`retrieve` again later. If WSL's channel state is lost, `retrieve` reads back what this end sent
+from the mailbox; when the mailbox does not answer during that, it keeps nothing and prints
+`uncertified`, and the next `retrieve` reads it all back again.
 
 ### 9. Shut down and remove the helper
 
 Only after `retrieve` shows `cleanup clean`, `status` on the helper agrees, and the controller's
-attempt is settled on WSL (step 7, step 5):
+attempt is settled on WSL (step 7, step 5). After a normal run that is minutes after the
+controller's own cleanup (step 8); after a run WSL did not finish, it is after the deadline. The
+reconciler publishes `clean` even if it stopped between saving the result and sending it: a
+restarted unit sends it on its first tick.
 
 1. Stop both units: `systemctl disable --now rhi-trial-cleanup rhi-trial-relay`.
 2. Revoke the three mailbox keys and the cleanup credential at the provider.
@@ -443,7 +460,9 @@ attempt is settled on WSL (step 7, step 5):
    helper remains, and nothing is still billed for it.
 
 Never remove the helper while a result is `pending` or `attention`: it is the only thing still
-watching the attempt.
+watching the attempt. The one exception is an `attention` the owner has resolved by hand (Recover,
+"When the provider's API fails", step 4): keep the provider's inventory and operation history
+that showed the attempt gone with the helper's state folder (step 3 below), then remove it.
 
 ### Cost
 
@@ -463,7 +482,9 @@ end.
 - `ownership-uncertain`: a listing or a lookup showed something that is not proven to be the
   attempt's. Nothing was deleted on it.
 - `deletion-unapplied`: a delete was sent, and the provider still shows the resource.
-- `operation-unsettled`: the create's record never said how it ended.
+- `operation-unsettled`: the create's record never said how it ended, or it named a VM the
+  reconciler never saw while it was there (the helper was down for the whole run). Check the
+  provider's operation history and inventory for the attempt by hand, then resolve as below.
 - `residual-charges`: the attempt still accrues charges, or nothing could show that it does not.
   With no charge reader in the trial module, check the provider's bill for the attempt by hand
   after the inventory is empty, then resolve as below.
