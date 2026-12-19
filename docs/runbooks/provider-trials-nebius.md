@@ -614,13 +614,14 @@ expires_at = 2027-01-01T18:00:00Z         # the end of this approval, with its o
 ```
 
 `channel` is the attempt's controller channel file (expiry guide, step 5), one per attempt, and
-the fixture's stays in place after its run: the GPU attempt's gate reads it. `[nebius.approval]`
+the fixture's stays in place after its run: the GPU attempt's gate reads it, and so does a later
+`reconcile` of the fixture's attempt, once `channel` names the GPU attempt's. `[nebius.approval]`
 is the owner's current approval of this project for this one plan: rewrite it for each plan. The
 module reads it at the preflight and again at the moment it sends the create: an approval that
 has expired, or was changed, by then sends nothing (`reason create-rejected`, private record
 `outcome unsent`). It is read once more after the request is written to the private record,
-with the preflight's age and the create's deadline: a host suspended during that write sends
-nothing either. Give it an end well after the run's start. A missing or malformed file is
+with the preflight's age and the create's deadline, all against the clock as it reads after the
+file is read: a host suspended during that write, or that read, sends nothing either. Give it an end well after the run's start. A missing or malformed file is
 `error site-config-invalid site`.
 
 ### 6. Rehearse the independent cleanup on the fixture, WSL off (owner and operator)
@@ -655,10 +656,15 @@ The GPU attempt's gate reads this proof from the mailbox: one `arm` and no `canc
 helper's `armed` naming the site file's `cleanup_account`, a create it saw succeed, one VM it
 bound, its results starting `pending` at the deadline and ending `clean`, and that VM among what
 the helper itself deleted and then saw gone (`retired`: a delete Nebius accepted from the helper
-and finished successfully, then a get that found nothing), every message checked again against the cleanup key the GPU attempt's channel file
+and finished successfully, then a get that found nothing), every delete the helper sent
+(`deleting`) made under `cleanup_account`, as Nebius authenticated the helper's connection when it
+sent it, every message checked again against the cleanup key the GPU attempt's channel file
 names now, for this project, within 7 days. A clean result after a `cancel`, after a rejected
 create, with nothing left to delete at the deadline, or for a VM that disappeared without the
-helper's delete (also when Nebius refused that delete and you then removed the VM yourself), is no rehearsal: `error rehearsal-unproven guard`. Rehearse again if more than 7
+helper's delete (also when Nebius refused that delete and you then removed the VM yourself), or
+deleted by a helper restarted with another credential than the cleanup account's (the launch
+editor's, say), is no rehearsal: `error rehearsal-unproven guard`. Keep the helper's credential
+file unchanged from arming to `result clean`. Rehearse again if more than 7
 days pass, or after the helper or its key changes: messages signed by a replaced key no longer
 count.
 
@@ -716,7 +722,14 @@ missing and stop.
   left after the VM keeps the attempt `cleanup-pending` or `unresolved` until it is gone, and so
   does a delete whose operation Nebius has not finished: the module keeps each one
   (`pending_deletes` in the private record) and reads it again at every later pass and
-  `reconcile`. A lost create reply is never sent again: the module finds the VM by its name,
+  `reconcile`. The same holds for a delete the helper sent: the helper publishes each one to the
+  mailbox with its operation, and `reconcile` reads that operation at Nebius itself: until it is
+  done the attempt stays outstanding, and retyping the reference does not resolve it. While the
+  helper's messages cannot be read whole (the mailbox does not answer, or the site file no longer
+  names the attempt's channel file), `reconcile` does not release the attempt by itself on an
+  empty inventory: read the operations in the console before you retype the reference. So
+  `reconcile` before step 11 removes the mailbox. The helper publishes a delete once it has
+  followed it for up to 40 seconds: after the helper's deadline, wait a minute before `reconcile`. A lost create reply is never sent again: the module finds the VM by its name,
   `rhi-trial-<attempt>`, and its create operation in the project's operation list; a VM that was
   only ever seen creating keeps the create pending until that operation says how it ended.
 - The private record of the create (its request's digest, operation and VM IDs, and every delete)

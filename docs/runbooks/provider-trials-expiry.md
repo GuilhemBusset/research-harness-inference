@@ -14,7 +14,7 @@ rehearsal, and manual recovery when the provider's API fails. It complements
 | Piece | Where | Holds | May |
 | --- | --- | --- | --- |
 | controller | the operator's WSL host | the `controller` signing key, a mailbox key that writes `controller/` | sign the one authorization (`arm`) and a `cancel` |
-| reconciler | the *helper*: an isolated CPU management VM in the trial's project, or a provider-native scheduled job | the `cleanup` signing key, a mailbox key that writes `cleanup/`, the plan's cleanup credential | list, look up and delete the attempt's own resources; sign `armed`, `bind-operation`, `bind-vm`, `reconciled` |
+| reconciler | the *helper*: an isolated CPU management VM in the trial's project, or a provider-native scheduled job | the `cleanup` signing key, a mailbox key that writes `cleanup/`, the plan's cleanup credential | list, look up and delete the attempt's own resources; sign `armed`, `bind-operation`, `bind-vm`, `deleting`, `reconciled` |
 | relay | the helper, as a separate Linux user | the `relay` signing key, a mailbox key that writes `relay/`, a route to the worker on the test network, no provider credential | run the bound worker's one synthetic check and sign its `result` |
 | worker | the trial's GPU VM | nothing of the above | nothing that counts |
 | mailbox | a private bucket of the provider's S3-compatible object storage, in the trial's project | the messages | be read and written only through outbound authenticated requests |
@@ -428,7 +428,8 @@ During a trial, the messages go one way at a time and stay in the mailbox:
 3. The relay reaches the bound worker on the test network and writes the worker's `result`,
    signed with its own key, for the bound VM and the authorization's nonce.
 4. From the deadline or a `cancel`, the reconciler writes `reconciled` each time its result
-   changes.
+   changes, and `deleting` for each delete the provider took from it, where the trial module
+   records them (Nebius: the resource, the operation and the account that sent it).
 
 In a normal run, WSL stays on: the controller deletes the VM itself, confirms it gone, and its
 guard sends `cancel`. The reconciler looked the VM up while it was there, as soon as the create's

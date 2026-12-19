@@ -34,8 +34,11 @@ refusal a fixed diagnostic and nothing created:
   create it saw succeed and exactly one VM it bound, its published results starting `pending` at
   the deadline and ending `clean` with no flag, and that VM among what it published as `retired`
   (a delete of its own that Nebius took and finished successfully, then a get that found nothing:
-  a delete it was refused, followed by someone else's removal, is none). Every message, the cached ones too, is checked
-  again under the cleanup key this attempt's channel names now. A recent `clean` alone is no
+  a delete it was refused, followed by someone else's removal, is none), and every delete it
+  published (`deleting`), that VM's among them, sent under that same account, as Nebius
+  authenticated the connection that sent it: a helper restarted with another credential after it
+  armed (the launch editor) removes the fixture just as well, and proves nothing. Every message,
+  the cached ones too, is checked again under the cleanup key this attempt's channel names now. A recent `clean` alone is no
   rehearsal: a cancellation, a rejected create, or a VM removed by someone else while a listing
   failed also ends clean (`rehearsal-unproven guard`);
 - a fresh read-only preflight with the launch credential: it is the configured service account of
@@ -75,8 +78,8 @@ record before it is sent, then the operation's and the VM's identifiers once Neb
 (`Records`), so the request, the operation and the VM stay tied together. A refusal by status
 (quota or stock, denied, invalid) is `Rejected`; any other failure, or no answer, is a lost
 reply. The approval, the preflight's freshness and the create's deadline are read again after
-the record is written, immediately before the send: a write suspended past any of them sends
-nothing (`unsent`). The VM is then read back: a public address, another group, a service account,
+the record is written, immediately before the send, against one clock read taken after the site
+file's last read: a write, or that read, suspended past any of them sends nothing (`unsent`). The VM is then read back: a public address, another group, a service account,
 a preemptible or another shape stops the run (a lost reply), and cleanup starts. Once it runs, its
 interface's status must show the dedicated group, alone, in effect: none shown is no protection.
 
@@ -94,15 +97,23 @@ is off.
 
 **Cleanup** (`Cleaner`, the cleanup credential alone, bound to the project): the instances, boot
 and standalone disks, snapshots, images and allocations labelled with the attempt, each kind
-listed apart from the VM, so that what outlives the VM is still found. A resource's identity is
-`<kind>:<Nebius ID>`. A delete is by immutable ID, after a get in the project that still shows the
+listed apart from the VM, `PAGE` at a time (Compute refuses a larger page), so that what outlives
+the VM is still found. A resource's identity is `<kind>:<Nebius ID>`. A delete is by immutable ID, after a get in the project that still shows the
 attempt's label; a helper resource is never deleted, and nothing is while the helper's list cannot
 be read (`NotOwned`). The deletion's operation is followed until it is done or `DELETE_POLLS` run
 out, and kept in the private record until it is done: a lookup of a resource whose delete is still
 running answers nothing, so the attempt is not released on its absence, in this pass or any later
 one. Only a later get's NOT_FOUND counts as gone. On a helper the record is kept in its own
 channel state (`nebius-cleaner`), so a restarted reconciler still follows the deletes it sent; a
-delete whose operation ended successfully is kept as the cleaner's own (`retired`). `operation` reads the create's operation, from
+delete whose operation ended successfully is kept as the cleaner's own (`retired`). A helper's
+delete is recorded with the service account its connection authenticated as, read on that
+connection just before the delete (`deletions`, which the reconciler publishes as `deleting`:
+the resource, the operation and that account). On the operator's host those operations are read
+at Nebius too (`_helper_deleting`): while one is not done, its resource is listed as the attempt's
+and its lookup answers nothing, so neither a pass nor the operator's word releases the attempt on
+an empty inventory; and an empty inventory is no answer while the cleanup path's messages cannot
+be read whole. A delete is published once the helper's call returns, so one still being followed
+there (`DELETE_POLLS`) is not yet known here. `operation` reads the create's operation, from
 the reply or, after a lost reply, from the project's operation list for the instance its name
 shows: a failed one is a rejected create, whatever it left (still listed and deleted). Without it,
 a running instance under the attempt's name is a create that ended, and one only ever seen
@@ -194,8 +205,8 @@ WRITES = frozenset(
 WORKER_PORT = 8080
 BUNDLE_ROOT = "/opt/rhi-trial/bundle"  # worker.BUNDLE_ROOT, the same on both hosts
 REQUEST_TIMEOUT_S = 10.0
-PAGE = 1000
-MAX_PAGES = 5
+PAGE = nebius.SMALL_PAGE  # Compute refuses a larger page of VMs (INVALID_ARGUMENT): every list is read this way
+MAX_PAGES = 20
 DELETE_POLLS = 20
 POLL_S = 2.0
 PREFLIGHT_MAX_AGE = timedelta(minutes=5)
@@ -686,10 +697,14 @@ class Trial:
         return (subnet, group) if isinstance(subnet, str) and subnet and isinstance(group, str) and group else None
 
     def channel(self) -> Channel:
-        """The attempt's controller end, opened once."""
+        """The attempt's controller end, opened once: the site file's `channel`, or, for the
+        fixture's attempt once that names a later attempt's, the fixture's own."""
         with self.lock:
             if self._channel is None:
-                config = channels.load_config(self.site().channel)
+                site = self.site()
+                config = channels.load_config(site.channel)
+                if config.attempt != self.plan.attempt and self.plan.attempt == site.fixture.attempt:
+                    config = channels.load_config(site.fixture.channel)
                 if (
                     config.role != channels.CONTROLLER
                     or config.attempt != self.plan.attempt
@@ -770,6 +785,12 @@ def rehearsal(site: Site, plan: plans.Plan, now: datetime) -> None:
         raise unproven
     if not vms <= retired:
         raise unproven  # the helper itself deleted the VM it bound, and saw it gone: nothing else counts
+    # Each delete the helper sent names the account Nebius authenticated its credential as when it
+    # was sent: a helper restarted with another credential (the launch editor) after it armed
+    # removes the fixture just as well, and proves nothing of the verified cleanup identity.
+    deletes = [e.body for e in mine if e.kind == "deleting"]
+    if any(d.get("account") != site.cleanup_account for d in deletes) or not vms <= {d.get("resource") for d in deletes}:
+        raise unproven
 
 
 def restrictive(
@@ -1275,6 +1296,12 @@ class Launcher:
         create's deadline, or the owner's approval, as the file holds it now, expired, withdrawn
         or changed since the preflight."""
         t, plan = self.trial, self.trial.plan
+        # The file is read first: a host suspended while it reads comes back to a clock read after
+        # it, once, for the approval, the preflight's freshness and the create's deadline alike.
+        try:
+            current = load_site(site_path())
+        except Refused:
+            raise ValueError("the owner's scope approval cannot be read now") from None
         now = clock.now()
         fresh = t.passed is not None and now - t.passed <= PREFLIGHT_MAX_AGE and t.path is not None
         bound = (request.attempt, request.scope, request.site, request.shape) == (
@@ -1286,9 +1313,8 @@ class Launcher:
         timeout = min(REQUEST_TIMEOUT_S, (request.deadline - now).total_seconds())
         if t.role != channels.CONTROLLER or not fresh or not bound or t.records().folder is None or timeout <= 1:
             raise ValueError("no gate passed for this plan in this process, or no time to hear back")
-        current = load_site(site_path())
         scope, digest, until = current.approval
-        if current != t.site() or (scope, digest) != (plan.scope, plan.digest) or not clock.now() < until:
+        if current != t.site() or (scope, digest) != (plan.scope, plan.digest) or not now < until:
             raise ValueError("the owner's scope approval does not cover this create now")
         return timeout
 
@@ -1578,7 +1604,7 @@ class Cleaner:
         ]
         return creates[0] if len(creates) == 1 and isinstance(creates[0], str) and creates[0] else None
 
-    def list_owned(self, attempt: str) -> tuple[Resource, ...]:
+    def _listed(self, attempt: str) -> tuple[Resource, ...]:
         """Each kind listed on its own, never through the VM: a disk or an address the VM left is still found."""
         found = []
         for kind, service in KINDS.items():
@@ -1590,6 +1616,85 @@ class Cleaner:
                 raise
             found += [self._resource(kind, item) for item in items if _labels(item).get(LABEL) == attempt]
         return tuple(found)
+
+    def list_owned(self, attempt: str) -> tuple[Resource, ...]:
+        """The attempt's inventory (`_listed`). On the operator's host, a resource the cleanup path
+        is still deleting (`_helper_deleting`) is listed with it, shown or not, and an empty
+        inventory is no answer (`DeletionPending`) while that cannot be told."""
+        found = self._listed(attempt)
+        if attempt != self.trial.plan.attempt or self.trial.role != channels.CONTROLLER:
+            return found
+        try:
+            deleting = self._helper_deleting()
+        except DeletionPending:
+            if found:
+                return found  # what is shown is still looked up and deleted: nothing is released on it
+            raise
+        shown = {r.ident for r in found}
+        return (*found, *(Resource(ident, self.scope, attempt) for ident in sorted(deleting - shown)))
+
+    def _helper_deleting(self) -> set[str]:
+        """The resources a delete of the cleanup path's may still be removing: those of the
+        `deleting` messages it published for this host's authorization whose operation, read at
+        Nebius here with this host's cleanup credential, is not done, or is no longer shown. One
+        seen done is kept (`followed` in the private record) and not asked again. Empty on a
+        helper, which follows its own, and where this host armed nothing. `DeletionPending` when
+        it cannot be told: no readable channel, or a gap in the cleanup path's messages."""
+        t = self.trial
+        if t.role != channels.CONTROLLER:
+            return set()
+        try:
+            with t.lock:
+                wsl = t.channel()
+                nonces = {e.body.get("nonce") for e in wsl.sent("arm")}
+                said = wsl.receive(channels.CLEANUP) if nonces else ()
+                unread = bool(nonces) and wsl.gap(channels.CLEANUP)
+        except (Refused, OSError, KeyError, ValueError, TypeError, channels.MailboxError):
+            raise DeletionPending from None
+        if unread:
+            raise DeletionPending
+        records, attempt = t.records(), t.plan.attempt
+        ended = records.load(attempt).get("followed", {})
+        running: set[str] = set()
+        for body in (e.body for e in said if e.kind == "deleting" and e.body.get("nonce") in nonces):
+            operation, resource = body.get("operation"), body.get("resource")
+            if not isinstance(operation, str) or not isinstance(resource, str):
+                raise DeletionPending
+            if not operation or operation in ended:
+                continue  # none to follow (only a get's NOT_FOUND tells), or seen done before
+            try:
+                kind, _ = self._split(resource)
+            except ScopeChanged:
+                raise DeletionPending from None
+            answer = self._operation(KINDS[kind], operation)
+            if answer is None or not _done(answer):
+                running.add(resource)
+            else:
+                records.remember(attempt, "followed", operation, resource)
+        return running
+
+    def deletions(self, attempt: str) -> tuple[dict[str, str], ...]:
+        """Every delete Nebius took from this cleaner, from its private record: the resource, the
+        operation Nebius started (empty: none named) and the service account the credential
+        authenticated as when it was sent (empty: not read). What a reconciler publishes as
+        `deleting`: identifiers only."""
+        sent = self.trial.records().load(attempt).get("deletes", [])
+        return tuple(
+            {key: str(entry.get(key) or "") for key in ("resource", "operation", "account")}
+            for entry in sent
+            if isinstance(entry, dict)
+        )
+
+    def _account(self) -> str:
+        """The service account this session authenticates as now, for a delete's record; empty
+        when Nebius does not say. A token is exchanged once per connection and never renewed, so
+        the next call on the same connection is that account's."""
+        try:
+            caller = self.session.call("iam.v1.ProfileService.Get", {})
+        except CallFailed:
+            return ""
+        account = _get(caller, "service_account_profile", "info", "metadata", "id")
+        return account if isinstance(account, str) else ""
 
     def _ended(self, attempt: str, ident: str, operation: str, answer: Mapping[str, Any]) -> None:
         """A delete's operation is done: kept as this cleaner's own deletion when it succeeded."""
@@ -1632,6 +1737,12 @@ class Cleaner:
     def lookup(self, ident: str) -> Resource | None:
         kind, rid = self._split(ident)
         self._pending(ident)
+        try:
+            deleting = self._helper_deleting()
+        except DeletionPending:
+            deleting = set()  # not told: the listing keeps the attempt, and a lookup still answers
+        if ident in deleting:
+            raise DeletionPending
         item = self._call(f"{KINDS[kind]}.Get", {"id": rid})
         return None if item is None else self._resource(kind, item)
 
@@ -1650,9 +1761,16 @@ class Cleaner:
         if current != resource:
             raise NotOwned
         service = KINDS[kind]
+        # On a helper, who deletes is part of what a rehearsal proves: the account is read on the
+        # connection that then sends the delete, and counts only if that connection is still the one.
+        account = self._account() if self.trial.role != channels.CONTROLLER else ""
+        connection = self.session.transport
         operation = self._call(f"{service}.Delete", {"id": rid}) or {}
+        if self.session.transport is not connection:
+            account = ""
         records, ident = self.trial.records(), operation.get("id")
-        records.append(resource.attempt, "deletes", {"resource": resource.ident, "operation": ident, "at": clock.now()})
+        sent = {"resource": resource.ident, "operation": ident, "at": clock.now(), "account": account}
+        records.append(resource.attempt, "deletes", sent)
         if not isinstance(ident, str) or not ident:
             return  # no operation to follow: only a later get's NOT_FOUND tells
         records.remember(resource.attempt, "pending_deletes", ident, resource.ident)
@@ -1693,7 +1811,7 @@ class Cleaner:
 
     def residual(self, attempt: str) -> bool:
         """Whether anything billable of the attempt is still listed. The bill itself is the owner's to read."""
-        return bool(self.list_owned(attempt))
+        return bool(self._listed(attempt))
 
 
 # The module's interface.

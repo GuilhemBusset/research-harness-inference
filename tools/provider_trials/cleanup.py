@@ -32,7 +32,12 @@ call at all, on any tick, whatever it held before a restart: the attempt is `att
 attempt and not confirmed gone, records the deletes before sending them, and sends each one. Only
 a resource proven owned is deleted: the provider shows it in the plan's scope and labelled with
 this attempt, under its immutable identifier, and the delete is conditional at the provider. A
-listing that also shows what is not the attempt's deletes nothing. It keeps passing, so a late
+listing that also shows what is not the attempt's deletes nothing. For a cleaner that answers
+`deletions(attempt)` (each delete the provider took from it: the resource, the provider's
+operation and the account its credential authenticated as), each one is published once as
+`deleting`, after the delete, or at the next tick if it could not be then: the controller follows
+that operation at the provider itself before it releases the attempt, and a rehearsal counts only
+deletes sent under the verified cleanup account. It keeps passing, so a late
 create is still caught, until the result is verified: the create's record says it ended (rejected,
 or succeeded naming what it made, which the provider showed), every known resource is confirmed
 gone, and a listing taken after the deletes shows nothing. An absence counts only as of the
@@ -233,6 +238,7 @@ class Reconciler:
         if Flag.CLEANUP_UNSUPPORTED in self.s["flags"]:  # a supported path again: the passes resume
             self.s["flags"] = sorted(self.s["sticky"])
             self.s["result"] = (Result.ATTENTION if self.s["sticky"] else Result.PENDING).value
+        self._announce(auth)  # a delete sent before a restart and not published yet
         self._observe_operation(auth)
         if self.s["due_at"] is None and now >= auth.deadline:
             self.s["due_at"] = auth.deadline.isoformat()
@@ -417,12 +423,32 @@ class Reconciler:
         self._add("deleting", *present)
         self.s["flags"] = sorted(transient)  # this pass's, until it concludes
         self._save()  # the intent, before the deletes are sent
+        auth = self.authorization
         for resource in present.values():
             answered, _ = self._ask_uncertain(functools.partial(self.cleaner.delete, resource))  # the next lookup tells
             if answered is True:  # the provider took this reconciler's own delete
                 self._add("deleted", resource.ident)
                 self._save()
+            if auth is not None:
+                self._announce(auth)  # answered or not: what the cleaner's record says was sent
         return bool(verified)
+
+    def _announce(self, auth: expiry.Authorization) -> None:
+        """Publish, once each, the deletes the cleaner's record says the provider took (`deletions`)."""
+        deletions = getattr(self.cleaner, "deletions", None)
+        if not callable(deletions):
+            return
+        try:
+            sent = deletions(auth.attempt)  # the cleaner's own record: no provider call
+        except Exception:  # noqa: BLE001 - an unreadable record announces nothing now
+            return
+        fields = ("resource", "operation", "account")
+        told = {tuple(e.body.get(f) for f in fields) for e in self.channel.sent("deleting")}
+        for entry in sent if isinstance(sent, tuple) else ():
+            said = tuple(entry.get(f) for f in fields) if isinstance(entry, dict) else ()
+            if len(said) == len(fields) and all(isinstance(v, str) for v in said) and said not in told:
+                told.add(said)
+                self.channel.send("deleting", {"nonce": auth.nonce, **dict(zip(fields, said, strict=True))})
 
     def _ask_uncertain(self, call: Callable[[], object]) -> tuple[bool | None, object]:
         """As `_ask`, with an uncertain ownership flagged and answered as `(None, None)`."""

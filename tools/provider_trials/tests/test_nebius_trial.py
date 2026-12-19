@@ -223,6 +223,8 @@ class Nebius:
         self.calls.append((account, operation))
         if operation in self.fail:
             raise CallFailed(self.fail[operation], MESSAGE)
+        if request.get("page_size", 0) > 100:
+            raise CallFailed("INVALID_ARGUMENT", MESSAGE)  # the service's limit for a page
         if self.lands_at is not None and self.clock.now() >= self.lands_at:
             self.lands_at = None
             self._land(self._pending)
@@ -316,9 +318,10 @@ class Nebius:
             return {"metadata": {"id": request["id"]}, "spec": self.image["spec"], "status": status}
         assert kind is not None, operation
         if method == "List":
-            return {
-                "items": [self._instance(i) if kind == "instance" else item for i, item in self.items[kind].items()]
-            }
+            items = [self._instance(i) if kind == "instance" else item for i, item in self.items[kind].items()]
+            start = int(request.get("page_token") or 0)
+            end = start + request["page_size"]
+            return {"items": items[start:end], **({"next_page_token": str(end)} if end < len(items) else {})}
         if request["id"] not in self.items[kind]:
             raise CallFailed("NOT_FOUND", MESSAGE)
         if method == "Get":
@@ -545,6 +548,10 @@ class Rig:
         site.send("armed", {**nonce, **armed, "account": changes.get("account", CLEANUP_SA)})
         site.send("bind-operation", {**nonce, "status": "succeeded"})
         site.send("bind-vm", {**nonce, "vm": "instance:computeinstance-fixture", "address": WORKER_IP})
+        deleter = changes.get("deleter", CLEANUP_SA)
+        if deleter is not None:  # the helper's own delete of the VM, under the account that sent it
+            sent = {"resource": "instance:computeinstance-fixture", "operation": "op-delete-fixture", "account": deleter}
+            site.send("deleting", {**nonce, **sent})
         for result in changes.get("results", ("pending", "clean")):
             retired = (
                 {"retired": ["instance:computeinstance-fixture"]}
@@ -676,6 +683,11 @@ def test_the_fixture_is_removed_while_wsl_is_off_and_its_mailbox_then_admits_the
     assert rig.cloud.labelled(FIXTURE)  # still there: nothing on WSL deletes it now
     rig.advance(START + timedelta(hours=2))
     assert rig.cloud.labelled(FIXTURE) == [] and reconciler.result == cleanup.Result.CLEAN
+    told = [e.body for e in reconciler.channel.sent("deleting")]  # each delete it sent, once, under its account
+    assert sorted((d["resource"], d["account"]) for d in told) == [
+        ("disk:computedisk-boot-1", CLEANUP_SA),
+        ("instance:computeinstance-1", CLEANUP_SA),
+    ]
     assert channel.main(["retrieve", "--config", str(rig.config(CONTROLLER, FIXTURE))], rig.clock) == 0
     assert "certified check passed step passed cleanup clean" in rig.capsys.readouterr().out
     code, out = rig.cli("reconcile", ref, ask=lambda question: ref)  # WSL is back: settle its journal
@@ -697,6 +709,8 @@ def test_the_fixture_is_removed_while_wsl_is_off_and_its_mailbox_then_admits_the
         ({"rehearse": {"forged": True}}, "rehearsal-unproven guard"),
         ({"rehearse": {"unretired": True}}, "rehearsal-unproven guard"),  # gone at expiry, not by the helper's delete
         ({"rehearse": {"account": LAUNCH_SA}}, "rehearsal-unproven guard"),  # armed under another identity
+        ({"rehearse": {"deleter": LAUNCH_SA}}, "rehearsal-unproven guard"),  # deleted under another identity
+        ({"rehearse": {"deleter": None}}, "rehearsal-unproven guard"),  # no delete it names at all
         ({"rehearse": {}, "approval": {"expires_at": "2026-12-31T00:00:00+00:00"}}, "scope-unapproved scope"),
         ({"rehearse": {}, "approval": {"plan_digest": "sha256:" + "1" * 64}}, "scope-unapproved scope"),
     ],
@@ -809,6 +823,34 @@ def test_a_fixture_gone_at_expiry_without_the_helpers_delete_proves_no_rehearsal
     assert status == 1 and "error rehearsal-unproven guard" in out and rig.cloud.created == 1
 
 
+def test_a_fixture_deleted_by_a_helper_restarted_under_the_launch_editor_proves_no_rehearsal(rig: Rig) -> None:
+    ref = rig.approve(FIXTURE)
+    rig.helper(FIXTURE)  # armed under the verified cleanup account
+
+    def wsl_off() -> None:
+        if rig.cloud.created:
+            raise Crash
+
+    rig.clock.others.insert(0, wsl_off)
+    with pytest.raises(Crash):
+        rig.cli("run", "nebius")
+    path = rig.plan(FIXTURE).cleanup_credential_file
+    rig.cloud.accounts[path] = LAUNCH_SA  # the helper restarts with the editor's credential in that file
+    restarted, _ = rig.helper(FIXTURE)
+    assert restarted.authorization is not None
+    rig.advance(restarted.authorization.deadline + timedelta(minutes=2))
+    assert restarted.result == cleanup.Result.CLEAN and rig.cloud.labelled(FIXTURE) == []  # removed all the same
+    assert rig.cloud.writes("compute.v1.InstanceService.Delete") == [LAUNCH_SA]
+    rig.cloud.accounts[path] = CLEANUP_SA
+    rig.write_site()  # the site file already names the GPU attempt's channel: the fixture's own is still read
+    rig.cli("reconcile", ref, ask=lambda question: ref)
+    assert not rig.trial(ref).outstanding
+    rig.approve()
+    rig.helper()
+    status, out = rig.cli("run", "nebius")
+    assert status == 1 and "error rehearsal-unproven guard" in out and rig.cloud.created == 1
+
+
 def test_an_approval_that_expires_while_the_guard_arms_sends_no_create(rig: Rig) -> None:
     rig.rehearse()
     rig.site_changes = {"approval": {"expires_at": (START + timedelta(seconds=1)).isoformat()}}
@@ -836,6 +878,27 @@ def test_a_create_suspended_while_its_request_is_written_sends_nothing_once_its_
             FakeClock.sleep(rig.clock, 25 * 60)
 
     monkeypatch.setattr(nebius_trial.Records, "update", suspended)
+    status, out = rig.cli("run", "nebius")
+    assert status == 1 and rig.cloud.writes("compute.v1.InstanceService.Create") == [], out
+    assert rig.record()["outcome"] == "unsent" and not rig.trial(ref).outstanding
+
+
+def test_a_host_suspended_during_the_last_read_of_the_site_file_sends_nothing_past_the_creates_deadline(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig.rehearse()
+    ref = rig.approve()  # an approval good for a day: only the preflight's age and the deadline can lapse
+    rig.helper()
+    read = nebius_trial.load_site
+
+    def suspended(path: Path) -> nebius_trial.Site:
+        site = read(path)
+        kept = rig.root / "nebius-state" / f"{ATTEMPT}.json"
+        if kept.exists() and rig.record().get("outcome") == "sending":
+            FakeClock.sleep(rig.clock, 25 * 60)  # the host sleeps inside the read that precedes the send
+        return site
+
+    monkeypatch.setattr(nebius_trial, "load_site", suspended)
     status, out = rig.cli("run", "nebius")
     assert status == 1 and rig.cloud.writes("compute.v1.InstanceService.Create") == [], out
     assert rig.record()["outcome"] == "unsent" and not rig.trial(ref).outstanding
@@ -1105,6 +1168,45 @@ def test_a_restarted_helper_still_waits_for_the_deletes_it_sent(rig: Rig) -> Non
     rig.cloud._operation = answer
     rig.clock.sleep(15)
     assert restarted.result == cleanup.Result.CLEAN
+
+
+def test_the_operator_keeps_an_attempt_while_a_delete_the_helper_sent_is_still_running(rig: Rig) -> None:
+    rig.rehearse()
+    ref = rig.approve()
+    helper, _ = rig.helper()
+    rig.cloud.fail["compute.v1.InstanceService.Delete"] = "PERMISSION_DENIED"  # WSL's own delete is refused
+    rig.cli("run", "nebius")
+    rig.cloud.fail.clear()
+    answer = rig.cloud._operation
+
+    def unfinished(ident: str) -> dict[str, Any]:
+        op = answer(ident)
+        if "delete" in rig.cloud.operations[ident]:
+            op.pop("status", None)  # the resources disappear, their operations never end
+        return op
+
+    rig.cloud._operation = unfinished
+    assert helper.authorization is not None
+    rig.advance(helper.authorization.deadline + timedelta(minutes=1))  # the helper deletes at expiry
+    assert rig.cloud.labelled(ATTEMPT) == [] and helper.result != cleanup.Result.CLEAN
+    rig.clock.others.clear()  # the helper stops: what it published is enough to follow its delete
+    for word in (None, ref):  # nor does the operator's word release it
+        _, out = rig.cli("reconcile", ref, ask=lambda question, word=word: word)
+        assert rig.trial(ref).outstanding and rig.trial(ref).phase == Phase.UNRESOLVED, out
+    rig.cloud._operation = answer
+    code, out = rig.cli("reconcile", ref)
+    assert code == 0 and rig.trial(ref).phase == Phase.DELETED, out
+    assert rig.record()["followed"]  # the helper's operation, read at Nebius from this host
+    private(rig, out)
+
+
+def test_an_inventory_longer_than_one_page_is_read_whole_within_the_services_page_limit(rig: Rig) -> None:
+    rig.write_site()
+    for n in range(150):
+        ident = f"computedisk-left-{n}"
+        rig.cloud.items["disk"][ident] = {"metadata": {"id": ident, "parent_id": SCOPE, "labels": {LABEL: ATTEMPT}}}
+    cleaner = nebius_trial.hooks(rig.plan()).cleaner
+    assert len(cleaner.list_owned(ATTEMPT)) == 150  # a page above 100 is refused by the scripted service
 
 
 @pytest.mark.parametrize("unreadable", ["no site file", "no protected list"])

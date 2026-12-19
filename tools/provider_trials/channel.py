@@ -8,7 +8,8 @@ own host and nowhere else:
   and `cancel`;
 - `cleanup`, the site-local reconciler (`cleanup.py`) on the isolated CPU management host or in a
   provider-native job, which holds the cleanup credential and no workload access: writes `armed`,
-  `bind-operation`, `bind-vm` and `reconciled`;
+  `bind-operation`, `bind-vm`, `deleting` (a delete it sent: the resource, the provider's
+  operation and the account that sent it) and `reconciled`;
 - `relay`, the site-local process that reaches the worker on the test network, which holds no
   provider credential: writes `ready` (the bound worker answered ready under its bound key) and
   `result`.
@@ -94,7 +95,7 @@ if TYPE_CHECKING:
 CONTROLLER, CLEANUP, RELAY = "controller", "cleanup", "relay"
 KINDS: dict[str, frozenset[str]] = {
     CONTROLLER: frozenset({"arm", "cancel"}),
-    CLEANUP: frozenset({"armed", "bind-operation", "bind-vm", "reconciled"}),
+    CLEANUP: frozenset({"armed", "bind-operation", "bind-vm", "deleting", "reconciled"}),
     RELAY: frozenset({"ready", "result"}),
 }
 _NAME = re.compile(r"(\d{8})\.json")
