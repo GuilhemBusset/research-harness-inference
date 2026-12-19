@@ -215,7 +215,9 @@ def test_after_expiry_reconciliation_neither_restores_launch_nor_moves_the_deadl
     with pytest.raises(PermissionError):
         helper.channel.send("arm", renewal.body())
     published = [e.body for e in wsl.receive(CLEANUP) if e.kind == "reconciled"]
-    assert published and all(set(body) == {"nonce", "result", "flags"} for body in published)
+    assert published and all(
+        {"nonce", "result", "flags"} <= set(body) <= {"nonce", "result", "flags", "retired"} for body in published
+    )
 
 
 def test_only_a_cancellation_of_this_authorization_reconciles_before_the_deadline(sites: Sites) -> None:

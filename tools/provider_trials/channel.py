@@ -8,9 +8,11 @@ own host and nowhere else:
   and `cancel`;
 - `cleanup`, the site-local reconciler (`cleanup.py`) on the isolated CPU management host or in a
   provider-native job, which holds the cleanup credential and no workload access: writes `armed`,
-  `bind-operation`, `bind-vm` and `reconciled`;
+  `bind-operation`, `bind-vm`, `deleting` (a delete it sent: the resource, the provider's
+  operation and the account that sent it) and `reconciled`;
 - `relay`, the site-local process that reaches the worker on the test network, which holds no
-  provider credential: writes `result`.
+  provider credential: writes `ready` (the bound worker answered ready under its bound key) and
+  `result`.
 
 The worker has no key at all: nothing it says counts until the relay has signed it. A party holds
 its own private key and the other roles' public keys, so a key on WSL cannot sign for the remote
@@ -48,7 +50,10 @@ provider has shown it as this attempt's own (`cleanup.py`): one the create's rec
 the provider shows as something else's is never bound, so no check on it certifies the attempt.
 
 `Relay` is the relay role's loop: it reaches the bound worker through the provider's worker
-channel (`controller.WorkerChannel`), starts its one synthetic check and signs its outcome.
+channel (`controller.WorkerChannel`), says when that worker is ready (`ready`), starts its one
+synthetic check and signs its outcome, with the worker's step code when its detail names one. A
+worker channel that has `bind(resource, body)` is first given the cleanup path's `bind-vm` for
+that VM, which may name its private address and its bootstrap key.
 """
 
 from __future__ import annotations
@@ -90,10 +95,11 @@ if TYPE_CHECKING:
 CONTROLLER, CLEANUP, RELAY = "controller", "cleanup", "relay"
 KINDS: dict[str, frozenset[str]] = {
     CONTROLLER: frozenset({"arm", "cancel"}),
-    CLEANUP: frozenset({"armed", "bind-operation", "bind-vm", "reconciled"}),
-    RELAY: frozenset({"result"}),
+    CLEANUP: frozenset({"armed", "bind-operation", "bind-vm", "deleting", "reconciled"}),
+    RELAY: frozenset({"ready", "result"}),
 }
 _NAME = re.compile(r"(\d{8})\.json")
+_STEP = re.compile(r"[a-z][a-z-]{0,39}")  # a step code of the worker's fixed vocabulary
 STATE_FILE = "channel-{role}.json"
 RELAY_FILE = "relay.json"
 REQUEST_SECONDS = 10
@@ -484,6 +490,7 @@ class Certificate:
     vm: str
     passed: bool
     reconciled: str  # the cleanup path's last published result: pending, clean or attention
+    step: str = ""  # the worker's step code, when the relay sent one
 
 
 def certify(channel: Channel) -> Certificate | None:
@@ -505,7 +512,9 @@ def certify(channel: Channel) -> Certificate | None:
     if not isinstance(vm, str) or result.get("vm") != vm or type(result.get("passed")) is not bool:
         return None
     reconciled = [e.body.get("result") for e in cleanup if e.kind == "reconciled" and e.body.get("nonce") == nonce]
-    return Certificate(vm, result["passed"], str(reconciled[-1]) if reconciled else "pending")
+    step = result.get("step")
+    step = step if isinstance(step, str) and _STEP.fullmatch(step) else ""
+    return Certificate(vm, result["passed"], str(reconciled[-1]) if reconciled else "pending", step)
 
 
 # One site's configuration, the same format at both sites (the runbook).
@@ -574,7 +583,8 @@ class Relay:
     its last act before asking, however late that thread runs. A start kept and not asked for is
     withdrawn. It holds no provider credential: the worker is reached
     through the provider's worker channel alone, and what the worker said beyond passed or failed
-    is never sent."""
+    and its step code (`step <code>`, a fixed word of its report) is never sent. Once the worker
+    is ready, and before its start is kept, it says so (`ready`), once, for that VM."""
 
     def __init__(
         self, channel: Channel, worker: WorkerChannel, *, scope: str, plan_digest: str, latest: datetime, clock: Clock
@@ -667,12 +677,17 @@ class Relay:
         if not armed or len(vms) != 1 or not isinstance(vm := next(iter(vms)), str):
             return False
         resource = Resource(vm, self.scope, self.channel.attempt)
+        bind = getattr(self.worker, "bind", None)
+        if callable(bind):  # what the cleanup path bound with the VM (its private address), for the worker channel
+            bind(resource, [e.body for e in site if e.kind == "bind-vm" and e.body.get("vm") == vm][-1])
         if self.started != vm:
             if not self._may_start(nonce):
                 return False
             answered, ready = self._ask(lambda: self.worker.ready(resource))
             if not answered or ready is not True:
                 return False
+            if not any(e.body.get("vm") == vm and e.body.get("nonce") == nonce for e in self.channel.sent("ready")):
+                self.channel.send("ready", {"nonce": nonce, "vm": vm})
             self.started = vm
             _write_whole(self.file, json.dumps(vm))  # kept before it is asked: never a second start
             # Looked at once the start is kept, and the clock again on the thread that asks.
@@ -683,7 +698,11 @@ class Relay:
         answered, outcome = self._ask(lambda: self.worker.result(resource))
         if not answered or not isinstance(outcome, CheckResult) or type(outcome.passed) is not bool:
             return False
-        self.channel.send("result", {"nonce": nonce, "vm": vm, "passed": outcome.passed})
+        body: dict[str, Any] = {"nonce": nonce, "vm": vm, "passed": outcome.passed}
+        words = outcome.detail.split()
+        if len(words) > 1 and words[0] == "step" and _STEP.fullmatch(words[1]):
+            body["step"] = words[1]  # a fixed word of the worker's report: nothing else it said
+        self.channel.send("result", body)
         return True
 
 
@@ -698,7 +717,7 @@ def build_relay(config_file: Path, clock: Clock, importer: Callable[[str], Any])
     plan, _ = plans.load(Path(section["plan"]))
     if plan is None or plan.attempt != config.attempt or plan.digest != section["plan_digest"]:
         raise ValueError("plan-changed")
-    worker = make_hooks(load_module(plan.provider, importer), plan).channel
+    worker = make_hooks(load_module(plan.provider, importer), plan, site=config.section).channel
     return Relay(
         config.open(), worker, scope=plan.scope, plan_digest=plan.digest, latest=plan.expires_at, clock=clock
     )
@@ -732,7 +751,8 @@ def main(
             if certificate is None:
                 print("uncertified")
                 return 1
-            print(f"certified check {'passed' if certificate.passed else 'failed'} cleanup {certificate.reconciled}")
+            step = f" step {certificate.step}" if certificate.step else ""
+            print(f"certified check {'passed' if certificate.passed else 'failed'}{step} cleanup {certificate.reconciled}")
             return 0
         case ["relay", ("watch" | "once") as command, "--config", file]:
             clock = clock or SystemClock()

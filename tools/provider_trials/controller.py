@@ -1,11 +1,13 @@
 """One trial, driven to completion without a person (docs/design/external-coursework-gpus.md,
 sections 3.1-3.3 and 5; docs/runbooks/provider-trials.md, "Run one trial").
 
-**The provider interface.** A provider's trial module (`trial_upcloud`, `trial_nebius`) exposes
-`hooks(plan) -> Hooks`: typed hooks bound to the plan's scope and credentials.
+**The provider interface.** A provider's trial module (`trial_upcloud`, `nebius_trial`) exposes
+`hooks(plan) -> Hooks`: typed hooks bound to the plan's scope and credentials. On a helper (the
+reconciler, the relay) the module is also given that site's configuration: `hooks(plan, site=...)`.
 
 - `SiteProbe.probe`: reads the scope's identity and isolation, what it already holds, the
-  shape, its price and billing increment, and the charge categories it bills. A read.
+  shape, its price and billing increment, and the charge categories it bills. A read. A probe that
+  refuses with a `Refused` names its own diagnostic.
 - `ExpiryGuard.arm` and `disarm`: the provider-side cleanup that deletes the attempt's resources
   at its expiry, without this host. `arm` returns an `ExpiryProof` bound to the attempt and its
   generation. Each call of the probe or the guard is awaited for `GUARD_MAX` at most: a site that
@@ -127,7 +129,7 @@ if TYPE_CHECKING:
     from pathlib import Path
     from types import ModuleType
 
-TRIALS = {Provider.UPCLOUD: "trial_upcloud", Provider.NEBIUS: "trial_nebius"}
+TRIALS = {Provider.UPCLOUD: "trial_upcloud", Provider.NEBIUS: "nebius_trial"}
 GENERATION = 1
 POLL_SECONDS = 15
 READINESS_MAX = timedelta(minutes=20)
@@ -332,10 +334,11 @@ def load_module(provider: Provider, importer: Callable[[str], ModuleType]) -> Mo
     return module
 
 
-def make_hooks(module: ModuleType, plan: plans.Plan) -> Hooks:
-    """The module's hooks for the plan; a module without every hook, the guard included, fails closed."""
+def make_hooks(module: ModuleType, plan: plans.Plan, site: dict[str, object] | None = None) -> Hooks:
+    """The module's hooks for the plan (and, on a helper, its site's configuration); a module
+    without every hook, the guard included, fails closed."""
     try:
-        hooks = module.hooks(plan)
+        hooks = module.hooks(plan) if site is None else module.hooks(plan, site=site)
     except Exception:  # noqa: BLE001 - a module that cannot build its hooks has none
         raise Refused(Code.TRIAL_UNAVAILABLE, Field.TRIAL) from None
     complete = isinstance(hooks, Hooks) and all(
@@ -405,6 +408,8 @@ def preflight(plan: plans.Plan, hooks: Hooks, now: datetime) -> list[Diagnostic]
         return sorted(set(found))
     try:
         answered, report = bounded(hooks.probe.probe, GUARD_MAX.total_seconds())
+    except Refused as refusal:  # the probe's own reason, from its fixed vocabulary
+        return [refusal.diagnostic]
     except Exception:  # noqa: BLE001 - whatever it was, the site is not verified
         answered, report = False, None
     if not answered or not isinstance(report, SiteReport):
@@ -887,7 +892,8 @@ class FakeCloud:
 
     bound: str | None = None  # the scope the cleaner was built for: the plan's
 
-    def hooks(self, plan: plans.Plan) -> Hooks:
+    def hooks(self, plan: plans.Plan, site: object = None) -> Hooks:
+        del site
         self.bound = plan.scope
         return Hooks(self, self, self, self, self, self.writes, self.create_retries)
 

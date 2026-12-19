@@ -144,6 +144,12 @@ class Code(StrEnum):
     OBSERVATION_MISSING = "observation-missing"
     BUDGET_EXCEEDED = "budget-exceeded"
     STOPPED_INVENTORY = "stopped-inventory"
+    # A trial module's gate before the one create (nebius_trial.py).
+    SITE_CONFIG_INVALID = "site-config-invalid"
+    SCOPE_UNAPPROVED = "scope-unapproved"
+    REHEARSAL_UNPROVEN = "rehearsal-unproven"
+    CLEANUP_BROAD = "cleanup-identity-broad"
+    NETWORK_UNSAFE = "network-unsafe"
 
 
 NOTICES = frozenset({Code.PLACEHOLDER, Code.PRIVATE_NETWORK_MISSING, Code.PRICE_UNREPORTED, Code.STOPPED_INVENTORY})

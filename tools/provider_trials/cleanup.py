@@ -16,10 +16,12 @@ launch, and the deadline it holds never changes.
 message is kept before it is written, so nothing here waits on the mailbox, and an observation
 it did not take is delivered, in order, once it answers. It then reads the controller's messages:
 an `arm` it verifies is held for good, and answered with `armed` only after an enumeration of the
-scope succeeds and shows nothing that is not the attempt's (its health). It then reads the
+scope succeeds and shows nothing that is not the attempt's (its health), and, for a cleaner that
+answers `identity()`, naming the account its own credential authenticates as (`account`). It then reads the
 create's record and publishes the operation as it becomes known (`bind-operation`), and the VM
-(`bind-vm`) once the provider has shown it, under the identity the record names, as this attempt's
-in the plan's scope: a VM the record names and the provider shows as something else's is never
+(`bind-vm`, with what the cleaner's `describe(vm)` answers, such as the VM's private address and
+bootstrap key: a cleaner that has `describe` binds nothing it does not answer for) once the
+provider has shown it, under the identity the record names, as this attempt's in the plan's scope: a VM the record names and the provider shows as something else's is never
 bound, so nothing checked on it counts for the attempt. From the deadline, or from an
 authenticated cancellation, each tick is a reconciliation pass. A cleanup path that is not supported (`expiry.CleanupPath.supported`: a
 local one, or a broad identity without a demonstrated constrained interface) makes no provider
@@ -30,7 +32,12 @@ call at all, on any tick, whatever it held before a restart: the attempt is `att
 attempt and not confirmed gone, records the deletes before sending them, and sends each one. Only
 a resource proven owned is deleted: the provider shows it in the plan's scope and labelled with
 this attempt, under its immutable identifier, and the delete is conditional at the provider. A
-listing that also shows what is not the attempt's deletes nothing. It keeps passing, so a late
+listing that also shows what is not the attempt's deletes nothing. For a cleaner that answers
+`deletions(attempt)` (each delete the provider took from it: the resource, the provider's
+operation and the account its credential authenticated as), each one is published once as
+`deleting`, after the delete, or at the next tick if it could not be then: the controller follows
+that operation at the provider itself before it releases the attempt, and a rehearsal counts only
+deletes sent under the verified cleanup account. It keeps passing, so a late
 create is still caught, until the result is verified: the create's record says it ended (rejected,
 or succeeded naming what it made, which the provider showed), every known resource is confirmed
 gone, and a listing taken after the deletes shows nothing. An absence counts only as of the
@@ -40,7 +47,11 @@ longer gone, so a create that succeeds after its resource looked gone is deleted
 
 **The result** is kept in a private state folder (0700, files 0600, written whole after each
 observation and before each delete), so a restarted reconciler resumes from the same facts, and it
-is published to the mailbox as `reconciled`. It is `pending` until verified, `clean` once
+is published to the mailbox as `reconciled`, with `retired`: what this reconciler's own delete
+removed, a delete the provider took (and, for a cleaner that answers `retired(ident)`, saw end
+successfully) and then found gone, the proof that it, and not another party, removed it: a delete
+only intended, or refused, is none. It is
+`pending` until verified, `clean` once
 verified with no residual charge, and `attention` with fixed `Flag`s when the owner must act:
 at once for uncertain ownership (also before the deadline: an identity the create's record names
 that the provider shows as something else's is kept, and published, when it is seen), residual
@@ -116,7 +127,7 @@ def _empty(binding: expiry.Binding) -> dict[str, Any]:
         "processed": 0,
         "due_at": None,
         "observed": None,
-        **{name: [] for name in ("seen", "deleting", "gone", "absent", "made", "sticky", "flags")},
+        **{name: [] for name in ("seen", "deleting", "deleted", "gone", "absent", "made", "sticky", "flags")},
         "last_enumeration": None,
         "result": Result.PENDING.value,
     }
@@ -150,6 +161,7 @@ class Reconciler:
         self.s = json.loads(self.file.read_text(encoding="utf-8")) if self.file.exists() else _empty(binding)
         if self.s["binding"] != _empty(binding)["binding"]:
             raise ValueError("this state is another attempt's")
+        self.s.setdefault("deleted", [])  # a state kept before deletes were recorded as answered
 
     # What is held.
 
@@ -226,6 +238,7 @@ class Reconciler:
         if Flag.CLEANUP_UNSUPPORTED in self.s["flags"]:  # a supported path again: the passes resume
             self.s["flags"] = sorted(self.s["sticky"])
             self.s["result"] = (Result.ATTENTION if self.s["sticky"] else Result.PENDING).value
+        self._announce(auth)  # a delete sent before a restart and not published yet
         self._observe_operation(auth)
         if self.s["due_at"] is None and now >= auth.deadline:
             self.s["due_at"] = auth.deadline.isoformat()
@@ -280,6 +293,16 @@ class Reconciler:
             self.s["refusals"].append(Flag.OWNERSHIP_UNCERTAIN.value)
             self._uncertain()
             return
+        # A cleaner that answers `identity()` names the account its own credential authenticates
+        # as, read from the provider now: the controller arms only on the account it verified.
+        account: dict[str, str] = {}
+        identity = getattr(self.cleaner, "identity", None)
+        if callable(identity):
+            answered, said = self._ask_uncertain(identity)
+            if not answered or not isinstance(said, str) or not said:
+                self.s["refusals"].append(Flag.CLEANUP_UNSUPPORTED.value)
+                return
+            account = {"account": said}
         when = self.clock.now()
         self.s["last_enumeration"] = when.isoformat()
         self.channel.send(
@@ -290,6 +313,7 @@ class Reconciler:
                 "mechanism": self.path.mechanism.value,
                 "enumeration": "ok",
                 "enumerated_at": when.isoformat(),
+                **account,
             },
         )
 
@@ -320,9 +344,19 @@ class Reconciler:
             self.channel.send("bind-operation", {"nonce": auth.nonce, "status": self.s["observed"]})
         # Only a VM proven owned is the attempt's workload: one the record names and the provider
         # shows as something else's, or never showed, is not bound, and the relay starts nothing on it.
+        # A cleaner that answers `describe(vm)` names, read with the cleanup credential, what the
+        # relay needs of the VM (its private address, its bootstrap key): the VM is bound only once
+        # the provider shows it so.
         vms = {e.body.get("vm") for e in self.channel.sent("bind-vm")}
+        describe = getattr(self.cleaner, "describe", None)
         for vm in sorted(set(self.s["made"]) & set(self.s["seen"]) - vms):
-            self.channel.send("bind-vm", {"nonce": auth.nonce, "vm": vm})
+            body = {"nonce": auth.nonce, "vm": vm}
+            if callable(describe):
+                answered, said = self._ask_uncertain(functools.partial(describe, vm))
+                if not answered or not isinstance(said, dict) or not all(isinstance(v, str) for v in said.values()):
+                    continue
+                body = {**{str(k): v for k, v in said.items()}, **body}
+            self.channel.send("bind-vm", body)
 
     def _witness(self) -> None:
         """Look up, while it may still be there, each resource the create's record names and this
@@ -389,9 +423,32 @@ class Reconciler:
         self._add("deleting", *present)
         self.s["flags"] = sorted(transient)  # this pass's, until it concludes
         self._save()  # the intent, before the deletes are sent
+        auth = self.authorization
         for resource in present.values():
-            self._ask_uncertain(functools.partial(self.cleaner.delete, resource))  # sent or not, the next lookup tells
+            answered, _ = self._ask_uncertain(functools.partial(self.cleaner.delete, resource))  # the next lookup tells
+            if answered is True:  # the provider took this reconciler's own delete
+                self._add("deleted", resource.ident)
+                self._save()
+            if auth is not None:
+                self._announce(auth)  # answered or not: what the cleaner's record says was sent
         return bool(verified)
+
+    def _announce(self, auth: expiry.Authorization) -> None:
+        """Publish, once each, the deletes the cleaner's record says the provider took (`deletions`)."""
+        deletions = getattr(self.cleaner, "deletions", None)
+        if not callable(deletions):
+            return
+        try:
+            sent = deletions(auth.attempt)  # the cleaner's own record: no provider call
+        except Exception:  # noqa: BLE001 - an unreadable record announces nothing now
+            return
+        fields = ("resource", "operation", "account")
+        told = {tuple(e.body.get(f) for f in fields) for e in self.channel.sent("deleting")}
+        for entry in sent if isinstance(sent, tuple) else ():
+            said = tuple(entry.get(f) for f in fields) if isinstance(entry, dict) else ()
+            if len(said) == len(fields) and all(isinstance(v, str) for v in said) and said not in told:
+                told.add(said)
+                self.channel.send("deleting", {"nonce": auth.nonce, **dict(zip(fields, said, strict=True))})
 
     def _ask_uncertain(self, call: Callable[[], object]) -> tuple[bool | None, object]:
         """As `_ask`, with an uncertain ownership flagged and answered as `(None, None)`."""
@@ -428,10 +485,30 @@ class Reconciler:
 
     def _publish(self, auth: expiry.Authorization, *, due: bool = False) -> None:
         published = self.channel.sent("reconciled")
-        current = {"nonce": auth.nonce, "result": self.s["result"], "flags": self.s["flags"]}
+        current: dict[str, Any] = {"nonce": auth.nonce, "result": self.s["result"], "flags": self.s["flags"]}
+        retired = self._retired()
+        if retired:
+            current["retired"] = retired
         if (due or self.s["due_at"] is not None) and (not published or published[-1].body != current):
             self._save()
             self.channel.send("reconciled", current)
+
+    def _retired(self) -> list[str]:
+        """What this reconciler's own delete removed: a delete the cleaner answered (an intent, or a
+        delete it refused, is none), then found gone; and, for a cleaner that answers
+        `retired(ident)`, one whose deletion it saw end successfully."""
+        own = set(self.s["deleted"]) & set(self.s["gone"])
+        confirm = getattr(self.cleaner, "retired", None)
+        if callable(confirm):
+            own = {ident for ident in own if self._confirmed(confirm, ident)}
+        return sorted(own)
+
+    @staticmethod
+    def _confirmed(confirm: Callable[[str], object], ident: str) -> bool:
+        try:
+            return confirm(ident) is True
+        except Exception:  # noqa: BLE001 - no answer is no proof
+            return False
 
     def status(self) -> dict[str, Any]:
         auth = self.authorization
@@ -465,7 +542,7 @@ def build(config_file: Path, clock: Clock, importer: Callable[[str], Any] = impo
         expiry.Mechanism(section["mechanism"]), expiry.IdentityScope(section["identity"]), constrained
     )
     module = controller.load_module(plan.provider, importer)
-    cleaner = controller.make_hooks(module, plan).cleaner
+    cleaner = controller.make_hooks(module, plan, site=config.section).cleaner
     residual = getattr(cleaner, "residual", None)
     return Reconciler(
         config.state,
