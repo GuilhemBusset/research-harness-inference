@@ -21,9 +21,9 @@ model's revision, the plan's expiry and the index's own SHA-256. The model's man
    size and SHA-256, none outside the weights' allow-list (no Python, no remote code); the image
    archive's manifest has the plan's digest, and every blob its own, and its loader manifest names
    that manifest's configuration and layers; the runtime archive holds the worker, the contract,
-   the libraries they use, the pool's configuration and the selected manifest, each the same as
-   the verifying checkout's, and a Python environment with an interpreter and the contract's
-   packages; the coursework pool pins the same model and revision and runs no model code;
+   every module of the repository they import at any depth, the pool's configuration and the
+   selected manifest, each the same as the verifying checkout's, and a Python environment with
+   an interpreter and the contract's packages; the coursework pool pins the same model and revision and runs no model code;
 2. device: exactly one GPU, the `GPU_NAME`, the whole card (`FULL_MEMORY_MIB`, MIG off, no vGPU),
    a driver of `DRIVER_BRANCH_MIN` or later whose CUDA version is at least the image's;
 3. image: the container runtime answers, the archive loads with its config digest as the image's
@@ -59,6 +59,7 @@ for this attempt, generation, VM and challenge. No report key is sent to whoever
 
 from __future__ import annotations
 
+import ast
 import base64
 import dataclasses
 import hashlib
@@ -72,6 +73,7 @@ import re
 import secrets
 import select
 import signal
+import socket
 import subprocess
 import sys
 import tarfile
@@ -113,22 +115,20 @@ EXTRACTED = frozenset({"repo", "runtime"})  # what the boot script unpacks from 
 POOL = "coursework"
 POOL_CONFIG = "config.example.toml"
 MODEL_SUFFIXES = frozenset({".json", ".safetensors", ".jinja", ".txt"})  # the weights' allow-list
-# What the runtime archive must carry under `repo/`, each the same as the verifying checkout's, with
-# every module of `tools/provider_trials/` and the selected manifest; and under `runtime/venv/`.
+# What the runtime archive must carry under `repo/`, each the same as the verifying checkout's: these
+# files, every module of `tools/provider_trials/`, the selected manifest, and every module of the
+# repository that the Python ones import, however deep (`runtime_files`); and under `runtime/venv/`.
 RUNTIME_FILES = (
     "pyproject.toml",
     POOL_CONFIG,
-    "src/rhi/pools/vllm_command.py",
-    "services/common/rhi_common/engine_metrics.py",
-    "services/common/rhi_common/launch_settings.py",
-    "services/common/rhi_common/pool_config.py",
     "services/engine/contract/rhi_contract_outcomes.py",
-    "services/engine/mock/rhi_mock_engine/app.py",
-    "services/gateway/rhi_gateway/sse.py",
     "tests/contract/conftest.py",
     "tests/contract/test_engine_contract.py",
     "tools/provider_trials/worker.py",
 )
+# Where the worker's and the contract's imports are found: these, then pytest's `pythonpath` in
+# `pyproject.toml`, which the contract runs under (`contract_environment` puts the plugin's first).
+SOURCE_ROOTS = ("tools", "services/engine/contract")
 RUNTIME_PYTHON = "runtime/venv/bin/python"
 RUNTIME_PACKAGES = ("pytest", "httpx", "uvicorn", "prometheus_client", "cryptography")
 SITE_PACKAGES = re.compile(r"runtime/venv/lib/python3\.\d+/site-packages/([A-Za-z0-9_]+)/__init__\.py")
@@ -172,6 +172,7 @@ CONTRACT_SECONDS = 1200
 POLL_SECONDS = 5
 REQUEST_SECONDS = 10
 OUTPUT_LIMIT = 1 << 16
+RESPONSE_LIMIT = 1 << 20
 REPORT_LIMIT = 1 << 14
 SIGNED = b"rhi-trial-worker-report\n"
 CHALLENGE = re.compile(r"[A-Za-z0-9_-]{43}")
@@ -274,6 +275,13 @@ def is_loopback(address: str) -> bool:
         return False
 
 
+def _left(end: float) -> float:
+    left = end - time.monotonic()
+    if left <= 0:
+        raise TimeoutError
+    return left
+
+
 _TRAMPOLINE = "import os, sys; fd = int(sys.argv[1]); os.dup2(fd, 3); fd == 3 or os.close(fd); os.execv(sys.argv[2], sys.argv[2:])"
 
 
@@ -367,16 +375,34 @@ class SystemHost:
         return status, b"".join(chunks)[:OUTPUT_LIMIT]
 
     def get(self, url: str, timeout: float) -> tuple[int, bytes]:
-        if not is_loopback(urllib.parse.urlsplit(url).hostname or ""):
-            return 0, b""
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        """One HTTP/1.0 GET on loopback, the whole of it, response included, within `timeout`: a
+        server that keeps sending past it is cut off, and nothing answered."""
+        parts = urllib.parse.urlsplit(url)
+        end = time.monotonic() + max(timeout, 0.0)
+        data = bytearray()
         try:
-            with opener.open(url, timeout=max(timeout, 0.1)) as response:
-                return response.status, response.read(1 << 20)
-        except urllib.error.HTTPError as error:
-            return error.code, b""
-        except (OSError, ValueError):
+            if parts.scheme != "http" or not is_loopback(parts.hostname or "") or parts.port is None:
+                return 0, b""
+            request = f"GET {parts.path or '/'} HTTP/1.0\r\nHost: {parts.netloc}\r\nConnection: close\r\n\r\n"
+            with socket.create_connection((parts.hostname, parts.port), timeout=_left(end)) as connection:
+                connection.settimeout(_left(end))
+                connection.sendall(request.encode("ascii"))
+                while len(data) <= RESPONSE_LIMIT:
+                    connection.settimeout(_left(end))
+                    chunk = connection.recv(1 << 16)
+                    if not chunk:
+                        break
+                    data += chunk
+        except (OSError, ValueError):  # TimeoutError among them: past `timeout`
             return 0, b""
+        head, found, body = bytes(data).partition(b"\r\n\r\n")
+        status = re.match(rb"HTTP/1\.[01] ([1-5]\d\d) ", head)
+        if not found or status is None or len(data) > RESPONSE_LIMIT:
+            return 0, b""
+        length = re.search(rb"^content-length:\s*(\d+)\s*$", head, re.IGNORECASE | re.MULTILINE)
+        if length is not None and len(body) != int(length.group(1)):
+            return 0, b""  # cut short
+        return int(status.group(1)), body
 
     def listeners(self, port: int) -> tuple[str, ...]:
         tables = [Path(f"/proc/net/{name}").read_text(encoding="ascii") for name in ("tcp", "tcp6")]
@@ -677,10 +703,67 @@ def expected_arguments(repo: Path, manifest: Manifest) -> tuple[str, ...]:
     return tuple(built[1:])
 
 
+def source_roots(repo: Path) -> tuple[Path, ...]:
+    table = tomllib.loads((repo / "pyproject.toml").read_text(encoding="utf-8"))
+    configured = table.get("tool", {}).get("pytest", {}).get("ini_options", {}).get("pythonpath", [])
+    return tuple(repo / root for root in dict.fromkeys([*SOURCE_ROOTS, *configured]) if isinstance(root, str))
+
+
+def _module_file(roots: Sequence[Path], module: str) -> list[Path]:
+    """The repository's files Python runs to import `module`: each package's `__init__.py` on the
+    way, then the module's own file; nothing for a module outside the repository (a library's)."""
+    parts = module.split(".")
+    for root in roots:
+        if not (root / parts[0]).is_dir() and not (root / f"{parts[0]}.py").is_file():
+            continue
+        found: list[Path] = []
+        for depth in range(1, len(parts) + 1):
+            base = root.joinpath(*parts[:depth])
+            if (base / "__init__.py").is_file():
+                found.append(base / "__init__.py")
+            elif base.with_suffix(".py").is_file() and depth == len(parts):
+                found.append(base.with_suffix(".py"))
+            elif not base.is_dir():
+                break
+        return found
+    return []
+
+
+def _imports(path: Path, package: str) -> Iterator[str]:
+    """Every module a Python file may import, at any depth of its code: for `from a import b`,
+    both `a` and `a.b`, since `b` may be a submodule."""
+    for node in ast.walk(ast.parse(path.read_bytes(), str(path))):
+        if isinstance(node, ast.Import):
+            yield from (alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if node.level:
+                anchor = package.split(".")[: len(package.split(".")) - node.level + 1]
+                base = ".".join([*anchor, *([base] if base else [])])
+            if base:
+                yield base
+            yield from (f"{base}.{alias.name}" if base else alias.name for alias in node.names)
+
+
 def runtime_files(repo: Path, manifest: Manifest) -> tuple[str, ...]:
-    """The repository's files the runtime archive must carry, the same as `repo`'s."""
+    """The repository's files the runtime archive must carry, the same as `repo`'s: `RUNTIME_FILES`,
+    the worker's package, the selected manifest and every repository module those import."""
     package = (path.relative_to(repo).as_posix() for path in (repo / "tools" / "provider_trials").glob("*.py"))
-    return tuple(sorted({*RUNTIME_FILES, *package, manifest.name}))
+    wanted = {*RUNTIME_FILES, *package, manifest.name}
+    roots = source_roots(repo)
+    queue = sorted(name for name in wanted if name.endswith(".py"))
+    while queue:
+        path = repo / queue.pop()
+        root = next((r for r in roots if path.is_relative_to(r)), None)
+        dotted = ".".join(path.relative_to(root).with_suffix("").parts) if root else ""
+        here = dotted.removesuffix(".__init__") if path.name == "__init__.py" else dotted.rpartition(".")[0]
+        for module in _imports(path, here):
+            for found in _module_file(roots, module):
+                name = found.relative_to(repo).as_posix()
+                if name not in wanted:
+                    wanted.add(name)
+                    queue.append(name)
+    return tuple(sorted(wanted))
 
 
 def _resolve(members: Mapping[str, tarfile.TarInfo], name: str) -> tarfile.TarInfo | None:
@@ -931,6 +1014,7 @@ def generated_tokens(host: Host, budget: Budget) -> float | None:
     from prometheus_client.parser import text_string_to_metric_families
 
     status, body = host.get(f"{ENGINE_URL}/metrics", budget.left(REQUEST_SECONDS))
+    budget.left()  # a request cut off at the deadline is the check's timeout
     if status != 200:
         return None
     name = metric_names(VLLM)[Quantity.OUTPUT_TOKENS]

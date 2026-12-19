@@ -7,11 +7,13 @@ from __future__ import annotations
 import dataclasses
 import email.message
 import hashlib
+import http.server
 import io
 import json
 import os
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
@@ -54,6 +56,26 @@ GPU 00000000:01:00.0
         Host VGPU Mode                    : N/A
         vGPU Heterogeneous Mode           : N/A
 """
+
+
+_SOCKET = socket.socket  # before the package's conftest refuses every socket, test by test
+
+
+class _LoopbackOnly(_SOCKET):
+    """A socket that binds and connects on loopback alone: no test reaches the network."""
+
+    def bind(self, address: Any) -> None:
+        assert worker.is_loopback(address[0])
+        super().bind(address)
+
+    def connect(self, address: Any) -> None:
+        assert worker.is_loopback(address[0])
+        super().connect(address)
+
+
+@pytest.fixture
+def loopback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(socket, "socket", _LoopbackOnly)
 
 
 def _digest(data: bytes) -> str:
@@ -146,8 +168,8 @@ class Site:
 def site(tmp_path: Path) -> Site:
     repo, root = tmp_path / "repo", tmp_path / "bundle"
     (repo / "models" / "manifests").mkdir(parents=True)
-    package = [p.relative_to(worker.REPO).as_posix() for p in (worker.REPO / "tools/provider_trials").glob("*.py")]
-    for name in (*worker.RUNTIME_FILES, *package):
+    shipped = worker.runtime_files(worker.REPO, worker.select_manifest(worker.REPO, REVISION))
+    for name in (name for name in shipped if not name.startswith("models/")):
         (repo / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(worker.REPO / name, repo / name)
     (root / "model").mkdir(parents=True)
@@ -374,6 +396,8 @@ INPUT_CASES: dict[str, tuple[Callable[[Site], None], bool, Step]] = {
     "no-contract": (lambda s: runtime_archive(s, without="repo/tests/contract/test_engine_contract.py"), True, Step.INPUTS_MISSING),
     "no-runtime-manifest": (lambda s: runtime_archive(s, without="repo/models/manifests/coursework.json"), True, Step.INPUTS_MISSING),
     "no-python": (lambda s: runtime_archive(s, without=worker.RUNTIME_PYTHON), True, Step.INPUTS_MISSING),
+    "no-mock-cache": (lambda s: runtime_archive(s, without="repo/services/engine/mock/rhi_mock_engine/cache.py"), True, Step.INPUTS_MISSING),
+    "no-package-init": (lambda s: runtime_archive(s, without="repo/services/gateway/rhi_gateway/__init__.py"), True, Step.INPUTS_MISSING),
     "no-pytest": (lambda s: runtime_archive(s, without="runtime/venv/lib/python3.13/site-packages/pytest/__init__.py"), True, Step.INPUTS_MISSING),
     "another-worker": (lambda s: runtime_archive(s, change="repo/tools/provider_trials/worker.py"), True, Step.HASH_MISMATCH),
 }  # fmt: skip
@@ -571,6 +595,7 @@ def test_only_four_passed_tests_on_the_live_engine_pass(site: Site, case: str) -
     assert report["step"] == (Step.ENGINE_UNUSED if case in COUNTERS else Step.CONTRACT_FAILED).value
 
 
+@pytest.mark.usefixtures("loopback")
 def test_the_contract_against_the_mock_on_loopback_cannot_pass(tmp_path: Path) -> None:
     """A real pytest, as the worker runs it, against the mock engine served on a loopback port."""
     secret = secrets.token_urlsafe(32)
@@ -588,10 +613,12 @@ def test_the_contract_against_the_mock_on_loopback_cannot_pass(tmp_path: Path) -
         assert mock.stdout is not None
         url = f"http://127.0.0.1:{int(mock.stdout.readline())}"
         host = worker.SystemHost()
+        health, metrics = host.get(f"{url}/health", 10), host.get(f"{url}/metrics", 10)
         outcomes = worker.run_contract(host, worker.Budget(host, 300), url, "vllm", secret)
     finally:
         mock.kill()
         mock.wait()
+    assert health[0] == 200 and metrics[0] == 200 and b"# TYPE" in metrics[1]  # the worker's own reads
     # The run itself worked (the metrics test ran and failed: the mock is not vLLM), and a pytest
     # that failed leaves no test passed.
     assert set(outcomes) == set(worker.TESTS) and outcomes["test_metrics"] == "failed"
@@ -604,6 +631,39 @@ def test_a_child_past_its_time_is_killed() -> None:
     with pytest.raises(TimeoutError):
         host.run(["sleep", "30"], 0.2)
     assert time.monotonic() - began < 10 and not host._children
+
+
+@pytest.mark.usefixtures("loopback")
+def test_an_engine_answering_slowly_is_cut_off_at_the_deadline(site: Site) -> None:
+    """A health answer that trickles in past the deadline holds the check no longer than that."""
+
+    class Trickle(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+            for _ in range(100):
+                try:
+                    self.wfile.write(b"x")
+                    self.wfile.flush()
+                except OSError:
+                    return
+                time.sleep(0.05)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Trickle) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        host, system = FakeHost(site), worker.SystemHost()
+        host.monotonic = time.monotonic  # the real clock, for a real server
+        port = server.server_address[1]
+        host.get = lambda url, timeout: system.get(f"http://127.0.0.1:{port}/health", timeout)
+        began = time.monotonic()
+        report = check(site, host, deadline=NOW + timedelta(seconds=0.5))
+        elapsed = time.monotonic() - began
+        server.shutdown()
+    assert report["step"] == Step.TIMEOUT.value and elapsed < 2.0
 
 
 # The report and the channel to the relay.

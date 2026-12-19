@@ -126,14 +126,28 @@ git archive --prefix=repo/ "$commit" | tar -x -C "$bundle"
 (cd "$bundle/repo" && UV_PYTHON_INSTALL_DIR="$bundle/runtime/python" UV_PROJECT_ENVIRONMENT="$bundle/runtime/venv" \
   UV_LINK_MODE=copy uv sync --locked --python-preference only-managed)
 "$bundle/runtime/venv/bin/python" -I -c 'import pytest, httpx, uvicorn, prometheus_client, cryptography'
+(cd "$bundle/repo" && env -i PATH=/usr/bin:/bin \
+  PYTHONPATH=services/engine/contract:services/common:services/engine/mock:src \
+  "$bundle/runtime/venv/bin/python" -P -m pytest --collect-only -q -p no:cacheprovider -p rhi_contract_outcomes \
+  tests/contract/test_engine_contract.py::test_inference tests/contract/test_engine_contract.py::test_health \
+  tests/contract/test_engine_contract.py::test_metrics tests/contract/test_engine_contract.py::test_bearer_secret \
+  3>/dev/null)
 tar -C "$bundle" -cf "$bundle/runtime.tar" repo runtime
 ```
 
 The import line proves that the staged interpreter runs and finds the contract's packages, at
-the path the VM uses. `bundle verify` (step 4) then reads the archive itself. It must hold the
-worker and its package, the four contract tests with their conftest and outcome plugin, the
-libraries they import, `pyproject.toml`, `config.example.toml` and the manifest that pins
-`$revision`, each with the same bytes as in the verifying checkout. It must also hold a
+the path the VM uses. The collection line then loads the outcome plugin, the conftest and the
+contract with that interpreter and the worker's search path, offline: it must end with
+`4 tests collected`. It runs no test and needs no engine. A missing module, such as the mock
+engine's `cache.py` that the conftest's import of `app.py` needs, ends it with a
+`ModuleNotFoundError` and a nonzero status: stage the checkout again.
+
+`bundle verify` (step 4) then reads the archive itself. It must hold the worker and its package,
+the four contract tests with their conftest and outcome plugin, `pyproject.toml`,
+`config.example.toml`, the manifest that pins `$revision`, and every module of the repository
+those import, at any depth, each package's `__init__.py` with it. The worker finds those imports
+by reading the verifying checkout's own code, from `tools`, the contract's folder and pytest's
+`pythonpath` in `pyproject.toml`. Each file must have the same bytes as in that checkout. It must also hold a
 `runtime/venv` with its `pyvenv.cfg`, a `bin/python` whose links lead to an executable file in the
 bundle, and the packages `pytest`, `httpx`, `uvicorn`, `prometheus_client` and `cryptography`.
 An empty, partial or stale archive fails there (`inputs-missing` or `hash-mismatch`), before any
@@ -349,9 +363,12 @@ Once the attempt is reconciled (expiry guide, step 8), or once both trials of a 
   why. The trial fails at readiness, and its deadline and the provider-side cleanup delete the
   VM. Rehearse the user data on a CPU VM first (expiry guide, step 7), where only the device
   steps can fail.
-- **A result fails**: the relay's private record holds the code and timings (`CheckResult.detail`).
-  Fix that cause, approve a new plan and run a new attempt. A failed check is never repeated
-  on the same VM.
+- **A result fails**: the attempt's `result` says only `passed` or `failed`. The relay reads the
+  worker's step code and timings (`CheckResult.detail`) but does not save or print them, so no
+  record holds the cause. Look for it offline first: run `bundle verify` again on the operator
+  host, and compare the site's GPU, driver and image with what step 8 requires. Then fix the
+  cause, approve a new plan and run a new attempt. A failed check is never repeated on the same
+  VM.
 
 ## Verify
 
