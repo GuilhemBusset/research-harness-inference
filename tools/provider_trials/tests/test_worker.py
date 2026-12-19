@@ -5,6 +5,7 @@ runtime or network: a fake host answers for the VM."""
 from __future__ import annotations
 
 import dataclasses
+import email.message
 import hashlib
 import io
 import json
@@ -14,7 +15,10 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import threading
 import time
+import urllib.request
+import urllib.response
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -34,15 +38,31 @@ REVISION = "c3a462cc3d38cf351f3b26cbd763469eeb74ef81"  # the coursework pool's, 
 CANARY = "canary-prompt-text-and-secret"
 ALL_PASSED = b"".join(f"{test} passed\n".encode() for test in worker.TESTS)
 UUID = "GPU-11111111-2222-3333-4444-555555555555"
-GPU_ROW = f"{GPU_NAME}, {UUID}, 97887, 580.95.05, Disabled, Pass-Through"
+GPU_ROW = f"{GPU_NAME}, {UUID}, 97887, 580.95.05, Disabled"
+# Some of the fields `nvidia-smi --help-query-gpu` lists: it refuses any other, `virtualization_mode` among them.
+QUERY_FIELDS = frozenset({"name", "uuid", "memory.total", "driver_version", "mig.mode.current", "pci.bus_id"})
+SMI_Q = """==============NVSMI LOG==============
+
+Driver Version                            : 580.95.05
+CUDA Version                              : {cuda}
+
+Attached GPUs                             : 1
+GPU 00000000:01:00.0
+    Product Name                          : NVIDIA RTX PRO 6000 Blackwell Server Edition
+    GPU Virtualization Mode
+        Virtualization Mode               : {virtualization}
+        Host VGPU Mode                    : N/A
+        vGPU Heterogeneous Mode           : N/A
+"""
 
 
 def _digest(data: bytes) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def oci_archive(path: Path, *, cuda: str = "12.9.1", corrupt: bool = False) -> tuple[str, str]:
-    """A small OCI image archive: its manifest's digest and its config's."""
+def oci_archive(path: Path, *, cuda: str = "12.9.1", corrupt: bool = False, loader: bool = True) -> tuple[str, str]:
+    """A small OCI image archive, as `skopeo copy` writes it, with the loader's manifest that
+    `bundle image` adds: its manifest's digest and its config's."""
     layer = b"a layer"
     config = json.dumps({"config": {"Env": ["PATH=/usr/bin", f"CUDA_VERSION={cuda}"]}}).encode()
     manifest = json.dumps(
@@ -63,7 +83,44 @@ def oci_archive(path: Path, *, cuda: str = "12.9.1", corrupt: bool = False) -> t
             info = tarfile.TarInfo(name)
             info.size = len(data)
             archive.addfile(info, io.BytesIO(data))
+    if loader:
+        worker.add_loader_manifest(path)
     return _digest(manifest), _digest(config)
+
+
+def _add(archive: tarfile.TarFile, name: str, data: bytes = b"", *, mode: int = 0o644, link: str = "") -> None:
+    info = tarfile.TarInfo(name)
+    info.mode = mode
+    if link:
+        info.type, info.linkname = tarfile.SYMTYPE, link
+    else:
+        info.size = len(data)
+    archive.addfile(info, io.BytesIO(data))
+
+
+def runtime_archive(site: Site, *, without: str = "", change: str = "") -> None:
+    """The runtime archive of step 3: the repository's files, and a uv environment whose
+    interpreter is a link, through a version folder's link, to a managed Python."""
+    manifest = worker.select_manifest(site.repo, REVISION)
+    python = "runtime/python/cpython-3.13.14-linux-x86_64-gnu/bin/python3.13"
+    with tarfile.open(site.root / worker.RUNTIME_ARCHIVE, "w") as archive:
+        for name in worker.runtime_files(site.repo, manifest):
+            data = (site.repo / name).read_bytes()
+            if f"repo/{name}" != without:
+                _add(archive, f"repo/{name}", data + (b"# changed\n" if f"repo/{name}" == change else b""))
+        entries = {
+            "runtime/venv/pyvenv.cfg": b"home = /opt/rhi-trial/bundle/runtime/python/cpython-3.13/bin\n",
+            python: b"\x7fELF",
+            **{f"runtime/venv/lib/python3.13/site-packages/{p}/__init__.py": b"" for p in worker.RUNTIME_PACKAGES},
+        }
+        for name, data in entries.items():
+            if name != without:
+                _add(archive, name, data, mode=0o755 if name == python else 0o644)
+        if without != worker.RUNTIME_PYTHON:
+            _add(
+                archive, worker.RUNTIME_PYTHON, link="/opt/rhi-trial/bundle/runtime/python/cpython-3.13/bin/python3.13"
+            )
+        _add(archive, "runtime/python/cpython-3.13", link="cpython-3.13.14-linux-x86_64-gnu")
 
 
 @dataclasses.dataclass
@@ -89,7 +146,10 @@ class Site:
 def site(tmp_path: Path) -> Site:
     repo, root = tmp_path / "repo", tmp_path / "bundle"
     (repo / "models" / "manifests").mkdir(parents=True)
-    shutil.copy(worker.REPO / worker.POOL_CONFIG, repo / worker.POOL_CONFIG)
+    package = [p.relative_to(worker.REPO).as_posix() for p in (worker.REPO / "tools/provider_trials").glob("*.py")]
+    for name in (*worker.RUNTIME_FILES, *package):
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(worker.REPO / name, repo / name)
     (root / "model").mkdir(parents=True)
     files = {"config.json": b'{"model_type": "qwen3"}', "model.safetensors": b"weights" * 100}
     for name, data in files.items():
@@ -98,9 +158,9 @@ def site(tmp_path: Path) -> Site:
     manifest = {"repository": "Qwen/Qwen3.8-27B-FP8", "revision": REVISION, "files": entries}
     (repo / "models" / "manifests" / "coursework.json").write_text(json.dumps(manifest))
     image_digest, config_digest = oci_archive(root / worker.IMAGE_ARCHIVE)
-    (root / worker.RUNTIME_ARCHIVE).write_bytes(b"the repository and its locked environment")
     config = worker.WorkerConfig("attempt-0001", 1, image_digest, REVISION, NOW + timedelta(hours=2), "0" * 64, root)
     found = Site(root, repo, config, config_digest)
+    runtime_archive(found)
     found.reindex()
     return found
 
@@ -110,7 +170,7 @@ class FakeHost:
 
     def __init__(self, site: Site) -> None:
         self.site, self.clock = site, 0.0
-        self.gpus, self.cuda, self.probe = [GPU_ROW], "13.0", UUID
+        self.gpus, self.cuda, self.virtualization, self.probe = [GPU_ROW], "13.0", "Pass-Through", UUID
         self.image_id = site.config_digest
         self.health = 200
         self.before: dict[str, Any] = {}  # the running container, as inspected before the contract
@@ -127,6 +187,7 @@ class FakeHost:
         self.contract_env: dict[str, str] | None = None
         self.engine: list[str] | None = None
         self.contracted = self.removed = self.stopped = 0
+        self.containers: set[str] = set()  # the containers Docker holds, by name
 
     def now(self) -> datetime:
         return NOW + timedelta(seconds=self.clock)
@@ -159,27 +220,47 @@ class FakeHost:
         if self.down is not None and argv[:2] == ["docker", self.down]:
             return 1, CANARY
         match argv:
-            case ["nvidia-smi"]:
-                return 0, f"| NVIDIA-SMI 580.95.05   Driver Version: 580.95.05   CUDA Version: {self.cuda} |"
-            case ["nvidia-smi", *_]:
+            case ["nvidia-smi", "-q"]:
+                return 0, SMI_Q.format(cuda=self.cuda, virtualization=self.virtualization)
+            case ["nvidia-smi", query, "--format=csv,noheader,nounits"] if query.startswith("--query-gpu="):
+                if not set(query.removeprefix("--query-gpu=").split(",")) <= QUERY_FIELDS:
+                    return 2, CANARY  # "Field ... is not a valid field to query."
                 return 0, "\n".join(self.gpus)
-            case ["docker", "version", *_] | ["docker", "load", *_]:
+            case ["docker", "version", *_]:
                 return 0, CANARY
+            case ["docker", "load", "--input", archive]:
+                return self._load(Path(archive)), CANARY
             case ["docker", "image", "inspect", *_]:
                 return 0, json.dumps(self.image_id)
             case ["docker", "run", "--rm", *_]:
                 return 0, self.probe
-            case ["docker", "run", "--detach", *_]:
+            case ["docker", "run", "--detach", "--name", name, *_]:
                 self.engine, self.secret_env = argv, dict(secret_env or {})
+                self.containers.add(name)
                 return 0, "a-container"
-            case ["docker", "rm", "--force", worker.CONTAINER]:
+            case ["docker", "rm", "--force", *names]:
                 self.removed += 1
-                return 0, ""
+                gone = self.containers.intersection(names)
+                self.containers -= gone
+                return (0 if gone == set(names) else 1), ""
+            case ["docker", "ps", "--all", "--quiet", "--filter", worker.CONTAINER_FILTER]:
+                return 0, "\n".join(f"id-{name}" for name in sorted(self.containers))
             case ["docker", "inspect", "--format", worker.INSPECT, worker.CONTAINER]:
                 return 0, json.dumps(self._state())
             case ["docker", "inspect", *_]:
                 return 0, json.dumps(self._state()["running"])
         raise AssertionError(f"an unexpected command {argv[:3]}")
+
+    def _load(self, archive: Path) -> int:
+        """Docker's classic image store, as the VM's daemon is configured: it loads an archive by
+        its `manifest.json`, whose configuration's digest becomes the image's ID."""
+        with tarfile.open(archive) as tar:
+            names = tar.getnames()
+            listed = tar.extractfile("manifest.json") if "manifest.json" in names else None
+            entries = json.loads(listed.read()) if listed else []
+            if len(entries) != 1 or not all(n in names for n in [entries[0]["Config"], *entries[0]["Layers"]]):
+                return 1
+        return 0
 
     def contract(self, argv: Sequence[str], cwd: Path, env: Mapping[str, str], timeout: float) -> tuple[int, bytes]:
         self.contract_env, self.contracted = dict(env), self.contracted + 1
@@ -205,9 +286,8 @@ def check(site: Site, host: FakeHost, **start: Any) -> dict[str, Any]:
     text = json.dumps(report)
     bearer = host.secret_env.get("VLLM_API_KEY")
     assert CANARY not in text and (bearer is None or bearer not in text)
-    assert host.removed >= 1 and host.stopped >= 1  # the engine's container and every child, on every exit
-    if host.engine is not None:
-        assert host.calls[-1] == ["docker", "rm", "--force", worker.CONTAINER]
+    assert host.removed >= 1 and host.stopped >= 1  # the trial's containers and every child, on every exit
+    assert host.calls[-2] == ["docker", "rm", "--force", *worker.CONTAINERS] and not host.containers
     return report
 
 
@@ -240,7 +320,8 @@ GPU_CASES = {
     "another-card": ({"gpus": [GPU_ROW.replace("Server Edition", "Workstation Edition")]}, Step.DEVICE_MISMATCH),
     "a-slice": ({"gpus": [GPU_ROW.replace("97887", "48000")]}, Step.DEVICE_MISMATCH),
     "mig-on": ({"gpus": [GPU_ROW.replace("Disabled", "Enabled")]}, Step.DEVICE_MISMATCH),
-    "vgpu": ({"gpus": [GPU_ROW.replace("Pass-Through", "VGPU")]}, Step.DEVICE_MISMATCH),
+    "vgpu": ({"virtualization": "VGPU"}, Step.DEVICE_MISMATCH),
+    "host-vgpu": ({"virtualization": "Host VGPU"}, Step.DEVICE_MISMATCH),
     "no-device": ({"gpus": []}, Step.DEVICE_MISMATCH),
     "old-driver": ({"gpus": [GPU_ROW.replace("580.95.05", "570.124.06")]}, Step.DRIVER_INCOMPATIBLE),
     "old-cuda": ({"cuda": "12.4"}, Step.DRIVER_INCOMPATIBLE),
@@ -287,7 +368,15 @@ INPUT_CASES: dict[str, tuple[Callable[[Site], None], bool, Step]] = {
     "unindexed-change": (lambda s: _rewrite(s.root / worker.RUNTIME_ARCHIVE, b"changed"), False, Step.HASH_MISMATCH),
     "image-blob": (lambda s: _image(s, corrupt=True), True, Step.IMAGE_MISMATCH),
     "other-image": (lambda s: _image(s, cuda="12.8.0"), True, Step.IMAGE_MISMATCH),
-}
+    "unloadable-image": (lambda s: _image(s, loader=False), True, Step.IMAGE_MISMATCH),
+    "empty-runtime": (lambda s: tarfile.open(s.root / worker.RUNTIME_ARCHIVE, "w").close(), True, Step.INPUTS_MISSING),
+    "no-worker": (lambda s: runtime_archive(s, without="repo/tools/provider_trials/worker.py"), True, Step.INPUTS_MISSING),
+    "no-contract": (lambda s: runtime_archive(s, without="repo/tests/contract/test_engine_contract.py"), True, Step.INPUTS_MISSING),
+    "no-runtime-manifest": (lambda s: runtime_archive(s, without="repo/models/manifests/coursework.json"), True, Step.INPUTS_MISSING),
+    "no-python": (lambda s: runtime_archive(s, without=worker.RUNTIME_PYTHON), True, Step.INPUTS_MISSING),
+    "no-pytest": (lambda s: runtime_archive(s, without="runtime/venv/lib/python3.13/site-packages/pytest/__init__.py"), True, Step.INPUTS_MISSING),
+    "another-worker": (lambda s: runtime_archive(s, change="repo/tools/provider_trials/worker.py"), True, Step.HASH_MISMATCH),
+}  # fmt: skip
 
 
 @pytest.mark.parametrize("case", INPUT_CASES)
@@ -373,7 +462,50 @@ def test_the_deadline_bounds_the_check(site: Site) -> None:
     for deadline in (NOW, NOW + timedelta(days=1)):
         late = FakeHost(site)
         late.clock = timedelta(hours=3).total_seconds() if deadline > NOW else 0
-        assert check(site, late, deadline=deadline)["step"] == Step.TIMEOUT.value and late.calls[:-1] == []
+        assert check(site, late, deadline=deadline)["step"] == Step.TIMEOUT.value and late.calls[:-2] == []
+
+
+def test_a_check_passes_only_once_its_containers_are_gone(site: Site) -> None:
+    host = FakeHost(site)
+    host.during_contract = lambda: setattr(host, "down", "rm")  # Docker stops removing containers
+    report = worker.run_check(host, site.config, site.start(), site.repo)
+    assert (report["passed"], report["step"]) == (False, Step.CLEANUP_FAILED.value)
+    removals = [call for call in host.calls if call[:2] == ["docker", "rm"]]
+    assert host.containers == {worker.CONTAINER} and len(removals) == 1 + worker.CLEANUP_TRIES  # bounded
+
+
+def test_a_check_that_ends_past_its_deadline_fails_after_its_cleanup(site: Site) -> None:
+    host = FakeHost(site)
+    run = host.run
+
+    def slow_removal(
+        argv: Sequence[str], timeout: float, secret_env: Mapping[str, str] | None = None
+    ) -> tuple[int, str]:
+        if list(argv[:2]) == ["docker", "rm"] and host.contracted:
+            host.sleep(min(5, timeout))
+        return run(argv, timeout, secret_env)
+
+    host.run = slow_removal
+    report = check(site, host, deadline=NOW + timedelta(seconds=2))
+    assert (report["passed"], report["step"]) == (False, Step.TIMEOUT.value) and report["timings"]["end"] == 5
+
+
+def test_a_probe_past_its_time_is_removed(site: Site) -> None:
+    # Docker started the probe, then its client timed out: `--rm` alone would leave it running.
+    host = FakeHost(site)
+    run = host.run
+
+    def stuck_probe(
+        argv: Sequence[str], timeout: float, secret_env: Mapping[str, str] | None = None
+    ) -> tuple[int, str]:
+        if list(argv[:4]) == ["docker", "run", "--rm", "--name"]:
+            host.containers.add(argv[4])
+            raise TimeoutError
+        return run(argv, timeout, secret_env)
+
+    host.run = stuck_probe
+    report = check(site, host)
+    assert (report["passed"], report["step"]) == (False, Step.TIMEOUT.value) and host.engine is None
 
 
 def test_an_exception_fails_the_check_and_says_nothing(site: Site) -> None:
@@ -422,17 +554,21 @@ OUTCOME_CASES = {
 }
 
 
-@pytest.mark.parametrize("case", [*OUTCOME_CASES, "pytest-failed", "engine-unused"])
+COUNTERS = {"engine-unused": [10.0, 10.0], "not-a-number": [10.0, float("nan")], "infinite": [10.0, float("inf")],
+            "negative": [-50.0, 10.0], "nan-before": [float("nan"), 60.0]}  # fmt: skip
+
+
+@pytest.mark.parametrize("case", [*OUTCOME_CASES, "pytest-failed", *COUNTERS])
 def test_only_four_passed_tests_on_the_live_engine_pass(site: Site, case: str) -> None:
     host = FakeHost(site)
     host.outcomes = OUTCOME_CASES.get(case, ALL_PASSED) + CANARY.encode()
     if case == "pytest-failed":
         host.contract_status = 1
-    if case == "engine-unused":  # every test passed against something that is not this engine
-        host.tokens = [10.0, 10.0]
+    # Every test passed, and the engine's counter did not grow, or is not a count.
+    host.tokens = COUNTERS.get(case, host.tokens)
     report = check(site, host)
     assert report["passed"] is False
-    assert report["step"] == (Step.ENGINE_UNUSED if case == "engine-unused" else Step.CONTRACT_FAILED).value
+    assert report["step"] == (Step.ENGINE_UNUSED if case in COUNTERS else Step.CONTRACT_FAILED).value
 
 
 def test_the_contract_against_the_mock_on_loopback_cannot_pass(tmp_path: Path) -> None:
@@ -579,10 +715,69 @@ def test_the_relay_accepts_the_bound_workers_report_alone(site: Site, tmp_path: 
     assert bound.start(network.sent[-1] | {"attempt": "attempt-0002"}) == 400
     assert channel("http://10.0.0.5:8080", bound.key).ready(Resource("vm-2", "trials-project", "attempt-0001")) is False
 
-    # On SIGTERM or SIGINT, `serve` closes the worker: its children are stopped and the engine removed.
-    stopped = bound_host.stopped
-    bound.close()
-    assert bound_host.stopped == stopped + 1 and bound_host.calls[-1] == ["docker", "rm", "--force", worker.CONTAINER]
+    # The relay sends nothing to a worker that is not on a private address of the test network.
+    public = Network({"8.8.8.8:8080": bound, "127.0.0.1:8080": bound, "10.0.0.5:8080": bound})
+    for url in ("http://8.8.8.8:8080", "http://127.0.0.1:8080", "https://10.0.0.5:8080", "http://10.0.0.5",
+                "http://10.0.0.5:8080/elsewhere", "http://user@10.0.0.5:8080", "http://example.com:8080"):  # fmt: skip
+        relay = worker.RemoteWorker(
+            lambda r, url=url: worker.Binding(url, bound.key.public_key()),
+            generation=1,
+            state=tmp_path / "public",
+            request=public,
+        )
+        assert relay.ready(resource) is False and relay.result(resource) is None, url
+        relay.check(resource, deadline)
+    assert public.sent == []
+
+
+def test_the_relay_follows_no_redirect(monkeypatch: pytest.MonkeyPatch) -> None:
+    opened: list[str] = []
+
+    class Found(urllib.response.addinfourl):
+        msg = "Found"
+
+    def redirected(handler: object, request: urllib.request.Request) -> urllib.response.addinfourl:
+        opened.append(request.full_url)
+        headers = email.message.Message()
+        headers["Location"] = "http://8.8.8.8:8080/ready"  # off the test network
+        return Found(io.BytesIO(b""), headers, request.full_url, 302)
+
+    monkeypatch.setattr(urllib.request.HTTPHandler, "http_open", redirected)
+    assert worker._request("GET", "http://10.0.0.5:8080/ready", None, 5) == (302, b"")
+    assert opened == ["http://10.0.0.5:8080/ready"]
+
+
+def test_closing_the_worker_cancels_its_running_check(site: Site) -> None:
+    # SIGTERM or SIGINT while the image loads: the check starts nothing more, and closing returns
+    # once its children are stopped and its containers removed.
+    host = FakeHost(site)
+    loading, released = threading.Event(), threading.Event()
+    run = host.run
+
+    def slow_load(argv: Sequence[str], timeout: float, secret_env: Mapping[str, str] | None = None) -> tuple[int, str]:
+        if list(argv[:2]) == ["docker", "load"]:
+            loading.set()
+            released.wait(5)
+        return run(argv, timeout, secret_env)
+
+    host.run = slow_load
+    stop = host.stop_children
+
+    def stop_and_release() -> None:
+        stop()
+        released.set()
+
+    host.stop_children = stop_and_release
+    running = worker.Worker(site.config, host, repo=site.repo)
+    request = dataclasses.asdict(site.start()) | {"deadline": site.start().deadline.isoformat()}
+    assert running.start(request) == 202 and loading.wait(5)
+    running.close()
+    assert running.thread is not None and not running.thread.is_alive()
+    assert host.contracted == 0 and host.engine is None and not host.containers
+    assert host.calls[-2] == ["docker", "rm", "--force", *worker.CONTAINERS]
+    report = json.loads(running.result(site.start().challenge) or b"{}")["report"]
+    assert (report["passed"], report["step"]) == (False, Step.CANCELLED.value)
+    assert running.start(request | {"challenge": "e" * 43}) == 503  # and no check after it
 
 
 def test_the_worker_listens_on_its_private_address_only() -> None:

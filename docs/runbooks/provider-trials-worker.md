@@ -75,20 +75,29 @@ sudo apt-get install --yes skopeo rclone
 
 Everything else runs in the operator's shell (`sudo -iu rhi-trials`), from the checkout's root.
 
-### 1. The test image, as an OCI archive
+### 1. The test image, as an OCI archive Docker can load
 
 The plan's digest is the image's manifest for `linux/amd64`, not a multi-platform index. To find
 it, read the index once with `skopeo inspect --raw docker://$image@<index digest>`. Then copy that
-one manifest and its blobs, unchanged:
+one manifest and its blobs, unchanged, and add the loader manifest that Docker's classic image
+store needs:
 
 ```sh
 bundle=/opt/rhi-trial/bundle
 skopeo copy --preserve-digests "docker://$image@$image_digest" "oci-archive:$bundle/image.oci.tar"
+PYTHONPATH=src:services/common uv run --locked python -m tools.provider_trials.worker bundle image "$bundle/image.oci.tar"
 ```
 
 `--preserve-digests` refuses any copy that would rewrite the manifest. If it refuses, that digest
 cannot be the test image: choose an image published in OCI form. The image's configuration must
 carry `CUDA_VERSION`: the worker compares the driver with it.
+
+Skopeo writes `index.json`, `oci-layout` and `blobs/` only. The VM's Docker uses its classic
+image store (step 7), whose `docker load` reads an archive by its `manifest.json` and rejects one
+without it. `bundle image` appends that `manifest.json`, which names the same configuration and
+layer blobs as the plan's manifest, with no tag. It changes no blob, so the archive still holds
+the plan's manifest unchanged. It prints `bundle image loadable`. The worker refuses an archive
+with no loader manifest, or one that names other blobs (`image-mismatch`).
 
 ### 2. The model's files, at the pinned revision
 
@@ -108,19 +117,34 @@ Nothing else goes into `model/`: no Python file, no file the manifest does not l
 
 ### 3. The runtime archive
 
-This archive holds the repository at `$commit` and its locked environment, with uv's own Python:
+This archive holds the repository at `$commit` and its locked environment, with uv's own Python.
+Prepare it from a checkout of `$commit`: verification compares the archive with the checkout it
+runs in.
 
 ```sh
 git archive --prefix=repo/ "$commit" | tar -x -C "$bundle"
 (cd "$bundle/repo" && UV_PYTHON_INSTALL_DIR="$bundle/runtime/python" UV_PROJECT_ENVIRONMENT="$bundle/runtime/venv" \
-  uv sync --locked --python-preference only-managed)
+  UV_LINK_MODE=copy uv sync --locked --python-preference only-managed)
+"$bundle/runtime/venv/bin/python" -I -c 'import pytest, httpx, uvicorn, prometheus_client, cryptography'
 tar -C "$bundle" -cf "$bundle/runtime.tar" repo runtime
 ```
+
+The import line proves that the staged interpreter runs and finds the contract's packages, at
+the path the VM uses. `bundle verify` (step 4) then reads the archive itself. It must hold the
+worker and its package, the four contract tests with their conftest and outcome plugin, the
+libraries they import, `pyproject.toml`, `config.example.toml` and the manifest that pins
+`$revision`, each with the same bytes as in the verifying checkout. It must also hold a
+`runtime/venv` with its `pyvenv.cfg`, a `bin/python` whose links lead to an executable file in the
+bundle, and the packages `pytest`, `httpx`, `uvicorn`, `prometheus_client` and `cryptography`.
+An empty, partial or stale archive fails there (`inputs-missing` or `hash-mismatch`), before any
+GPU is launched.
 
 ### 4. The index and the worker's configuration
 
 The index lists the two archives and every model file with its SHA-256, in `sha256sum`'s format.
-Its own digest goes into the worker's configuration, with the plan's selection:
+Its own digest goes into the worker's configuration, with the plan's selection. Verification
+checks the index, every file it lists, the model against the manifest, the image archive and its
+loader manifest, and the runtime archive's contents (step 3):
 
 ```sh
 digest=$(PYTHONPATH=src:services/common uv run --locked python -m tools.provider_trials.worker bundle index "$bundle" | cut -d' ' -f2)
@@ -143,16 +167,23 @@ lifecycle rule. Create two access keys, each for a separate service identity:
 - `bundle-read`: lists and reads objects under `<attempt>/`, and nothing else. This is the only
   key the VM ever holds.
 
-Put each in its own `rclone` remote of type `s3` (`provider = Other`, the provider's HTTPS
-endpoint and region), in a 0600 file such as `~/.config/rhi-provider-trials/rclone.conf`, never on
-a command line. Upload the index and what it lists, and nothing else:
+"New objects" includes the multipart upload calls that large objects use. Put each key in its
+own `rclone` remote of type `s3` (`provider = Other`, the provider's HTTPS endpoint and region), in
+a 0600 file such as `~/.config/rhi-provider-trials/rclone.conf`, never on a command line. Upload
+the index and what it lists, and nothing else:
 
 ```sh
 cut -c67- "$bundle/bundle.sha256" > /tmp/rhi-bundle-files
 echo bundle.sha256 >> /tmp/rhi-bundle-files
 rclone --config ~/.config/rhi-provider-trials/rclone.conf copy --files-from /tmp/rhi-bundle-files \
-  "$bundle" "bundle-upload:<bucket>/<attempt>/"
+  --no-check-dest --s3-no-check-bucket --s3-no-head "$bundle" "bundle-upload:<bucket>/<attempt>/"
 ```
+
+The three flags keep `rclone` to the writes that `bundle-upload` may make. By default it lists the
+destination (`--no-check-dest`), checks or creates the bucket (`--s3-no-check-bucket`), and
+reads each object back after its upload (`--s3-no-head`). The upload key may do none of these,
+and the read-back that counts is step 6, with `bundle-read`. Start each upload under a new,
+empty prefix: without the destination check, `rclone` copies every listed file.
 
 Then delete the `bundle-upload` key at the provider. With only a read key left, nobody can
 change what is staged. A provider that offers object lock or a write-once retention for the
@@ -186,9 +217,10 @@ following at the first boot, with no person logged in:
 1. **The runtime.** It uses the provider's GPU image, which ships the NVIDIA driver, Docker
    Engine and the NVIDIA Container Toolkit. If one is missing, it installs pinned versions from
    Ubuntu's and NVIDIA's package repositories. It runs `nvidia-ctk runtime configure --runtime=docker`.
-   It writes `/etc/docker/daemon.json` with `"features": {"containerd-snapshotter": false}`, so
-   that an image's ID is its configuration's digest, as the worker checks. Then it masks
-   `ssh.service`.
+   It writes `/etc/docker/daemon.json` with `"features": {"containerd-snapshotter": false}`.
+   This selects Docker's classic image store, in which an image's ID is its configuration's
+   digest, as the worker checks. That store loads the archive by the `manifest.json` that
+   `bundle image` added (step 1). Then it masks `ssh.service`.
 2. **Its files**, each 0600 and owned by root:
    - `/etc/rhi-trial/worker.toml`: the configuration of step 4;
    - `/etc/rhi-trial/bundle.conf`: the `bundle-read` remote, or an equivalent `--netrc-file` for
@@ -215,10 +247,12 @@ following at the first boot, with no person logged in:
    ```
 
    The worker refuses to listen on a wildcard, loopback or public address. The firewall of the
-   test network admits the relay's address to the worker's port, and nothing else. The worker
-   serves until the plan's expiry, and the unit's runtime limit stops it before that. On SIGTERM
-   or SIGINT it kills its children and removes the engine's container. `ExecStopPost` removes
-   that container in any case.
+   test network admits the relay's address to the worker's port, and nothing else. The relay
+   sends nothing to a worker URL that is not a private address, and follows no redirect. The
+   worker serves until the plan's expiry, and the unit's runtime limit stops it before that. On
+   SIGTERM or SIGINT it starts no further check and cancels the running one. It then kills its
+   children, waits for the check's own cleanup, and removes the trial's containers.
+   `ExecStopPost` removes the engine's container in any case.
 
 The VM holds the `bundle-read` key, scoped to the bundle and good for nothing else, and its own
 worker key, in memory. It holds no other credential. The provider-side cleanup and the plan's
@@ -236,10 +270,13 @@ command by it. In order:
    its size and SHA-256, none of them code. The image archive's one manifest has the plan's
    digest, and each of its blobs has its own;
 2. **device**: one GPU, an NVIDIA RTX PRO 6000 Blackwell Server Edition, the whole card (about
-   97,800 MiB, MIG off, no vGPU). Its driver is of the 575 branch or later, and its CUDA
-   version is at least the image's;
-3. **image**: Docker answers, and the archive loads with its configuration's digest as the image
-   ID. A one-shot container of that image sees the same single GPU;
+   97,800 MiB, MIG off), read with `nvidia-smi --query-gpu=name,uuid,memory.total,driver_version,mig.mode.current`.
+   Its virtualization mode, read from `nvidia-smi -q`, is `None` or `Pass-Through`, never a vGPU.
+   Its driver is of the 575 branch or later, and the CUDA version `nvidia-smi -q` reports is at
+   least the image's;
+3. **image**: Docker answers, any container left by an earlier start is removed, and the archive
+   loads with its configuration's digest as the image ID. A one-shot container of that image,
+   named `rhi-trial-probe`, sees the same single GPU;
 4. **engine**: vLLM runs in container `rhi-trial-engine`. `model/` is mounted read-only at
    `/var/lib/rhi-model`, and port 8000 is published on `127.0.0.1` only. The container has the
    image's environment (no usage statistics, `HF_HUB_OFFLINE=1`) and a bearer drawn for this
@@ -255,6 +292,12 @@ command by it. In order:
 6. **recheck**, after warm-up: the running image, fingerprint, mount, ports and listeners again,
    and every model file hashed again against the manifest.
 
+Whatever the outcome, the worker then kills its children and removes `rhi-trial-engine` and
+`rhi-trial-probe`. It tries for at most a minute, past the deadline if need be, until
+`docker ps --all` lists neither. A check passes only if that removal is confirmed and the whole
+check, cleanup included, ended before the deadline. The engine's generated-token counter must
+read as a finite, nonnegative number, both times.
+
 The report holds the attempt, generation, VM and challenge, `passed`, one code, the four
 outcome words and whole seconds since the start. The worker signs it with its bound key. The
 relay accepts it only under that key and for its own challenge, and it signs only `passed` or
@@ -263,13 +306,13 @@ relay accepts it only under that key and for its own challenge, and it signs onl
 | Code | Meaning |
 | --- | --- |
 | `passed` | Every step above held |
-| `timeout` | The deadline or the plan's expiry came first |
-| `inputs-missing` | The index, an archive, the manifests or a model file is not there |
+| `timeout` | The deadline or the plan's expiry came first, or the check, cleanup included, ended past it |
+| `inputs-missing` | The index, an archive, the manifests or a model file is not there, or the runtime archive lacks a file, the interpreter or a package of step 3 |
 | `inputs-unexpected` | A file the index or the manifest does not list, a malformed index, model code, or a pool that runs remote code |
-| `hash-mismatch` | The index's digest, or a file's hash, is not the one expected |
+| `hash-mismatch` | The index's digest, or a file's hash, is not the one expected, or a file of the runtime archive differs from the verifying checkout's |
 | `revision-mismatch` | No single manifest pins the plan's revision, or the coursework pool pins another model |
-| `image-mismatch` | The archive's manifest is not the plan's digest, a blob is wrong, or the loaded image has another ID |
-| `device-mismatch` | Not exactly one whole RTX PRO 6000 Blackwell Server Edition, or no device at all |
+| `image-mismatch` | The archive's manifest is not the plan's digest, a blob is wrong, the loader manifest is missing or names other blobs, the load failed, or the loaded image has another ID |
+| `device-mismatch` | Not exactly one whole RTX PRO 6000 Blackwell Server Edition, a vGPU, or no device at all |
 | `driver-incompatible` | A driver branch below 575, a CUDA version below the image's, or no CUDA version in the image |
 | `container-unavailable` | Docker does not answer |
 | `container-gpu` | A container of the image does not see that GPU |
@@ -279,8 +322,10 @@ relay accepts it only under that key and for its own challenge, and it signs onl
 | `fingerprint-mismatch` | The running arguments are not the expected ones, are unknown, or run remote code |
 | `target-refused` | A contract target that is missing, not loopback, or the mock; or a start for another attempt |
 | `contract-failed` | A test that did not pass: failed, error, skipped, missing or reported twice |
-| `engine-unused` | The tests passed, but the engine generated nothing |
+| `engine-unused` | The tests passed, but the engine's counter did not grow, or did not read as a count |
 | `image-changed`, `fingerprint-changed`, `model-changed` | The recheck after warm-up found another image, other arguments or a changed model |
+| `cleanup-failed` | A container of the trial could not be confirmed removed |
+| `cancelled` | The worker was stopped (SIGTERM or SIGINT) during the check |
 | `worker-error` | Anything else went wrong |
 
 ### 9. Remove the bundle and its keys

@@ -7,7 +7,8 @@ worker's side, and the relay's end of the worker channel (`RemoteWorker`).
 
 **Inputs.** The owner-prepared bundle, at the same path on the operator host and on the VM
 (`BUNDLE_ROOT`), holds an index (`bundle.sha256`, in `sha256sum`'s format), the approved test
-image as an OCI archive, the model's files under `model/`, and the runtime archive (this
+image as an OCI archive that Docker's classic image store also loads (`bundle image` adds the
+`manifest.json` of its loader), the model's files under `model/`, and the runtime archive (this
 repository at a reviewed commit and its locked Python environment). The worker's configuration
 comes from the approved plan (`config`): the attempt, its generation, the image's digest, the
 model's revision, the plan's expiry and the index's own SHA-256. The model's manifest is the one of
@@ -18,8 +19,11 @@ model's revision, the plan's expiry and the index's own SHA-256. The model's man
 1. inputs: the index has the configured digest; the folder holds what it lists and nothing else;
    every file has its hash; the model folder holds exactly the manifest's files, each with its
    size and SHA-256, none outside the weights' allow-list (no Python, no remote code); the image
-   archive's manifest has the plan's digest, and every blob its own; the coursework pool pins the
-   same model and revision and runs no model code;
+   archive's manifest has the plan's digest, and every blob its own, and its loader manifest names
+   that manifest's configuration and layers; the runtime archive holds the worker, the contract,
+   the libraries they use, the pool's configuration and the selected manifest, each the same as
+   the verifying checkout's, and a Python environment with an interpreter and the contract's
+   packages; the coursework pool pins the same model and revision and runs no model code;
 2. device: exactly one GPU, the `GPU_NAME`, the whole card (`FULL_MEMORY_MIB`, MIG off, no vGPU),
    a driver of `DRIVER_BRANCH_MIN` or later whose CUDA version is at least the image's;
 3. image: the container runtime answers, the archive loads with its config digest as the image's
@@ -38,8 +42,11 @@ model's revision, the plan's expiry and the index's own SHA-256. The model's man
 6. recheck, after warm-up: the running image, arguments, mount, ports and listeners again, and
    every model file hashed again against the manifest.
 
-Whatever happens, `run_check` removes the engine's container and kills every child's process
-group before it returns (`finally`), and `serve` does the same on SIGTERM or SIGINT.
+Whatever happens, `run_check` kills every child's process group, removes the trial's containers
+(the engine and the GPU probe) and confirms that none is left before it returns (`finally`). A check
+passes only if that cleanup is confirmed and it all ended before the deadline. On SIGTERM or SIGINT,
+`serve` closes the worker: no check starts any more, the running one is cancelled and waited for,
+and the containers are removed.
 
 **The report** holds the attempt, generation, VM and the relay's challenge, `passed`, one step
 code (`Step`), the four tests' outcome words and whole seconds since the check started, and
@@ -53,12 +60,13 @@ for this attempt, generation, VM and challenge. No report key is sent to whoever
 from __future__ import annotations
 
 import base64
-import contextlib
 import dataclasses
 import hashlib
 import http.server
+import io
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
@@ -75,7 +83,7 @@ import urllib.parse
 import urllib.request
 from datetime import UTC, datetime
 from enum import StrEnum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 from cryptography.exceptions import InvalidSignature
@@ -98,20 +106,46 @@ REPO = Path(__file__).resolve().parents[2]
 BUNDLE_ROOT = Path("/opt/rhi-trial/bundle")
 INDEX = "bundle.sha256"
 IMAGE_ARCHIVE = "image.oci.tar"
+LOADER_MANIFEST = "manifest.json"  # what Docker's classic image store loads an archive by
 RUNTIME_ARCHIVE = "runtime.tar"
 MODEL = "model"
 EXTRACTED = frozenset({"repo", "runtime"})  # what the boot script unpacks from the runtime archive
 POOL = "coursework"
 POOL_CONFIG = "config.example.toml"
 MODEL_SUFFIXES = frozenset({".json", ".safetensors", ".jinja", ".txt"})  # the weights' allow-list
+# What the runtime archive must carry under `repo/`, each the same as the verifying checkout's, with
+# every module of `tools/provider_trials/` and the selected manifest; and under `runtime/venv/`.
+RUNTIME_FILES = (
+    "pyproject.toml",
+    POOL_CONFIG,
+    "src/rhi/pools/vllm_command.py",
+    "services/common/rhi_common/engine_metrics.py",
+    "services/common/rhi_common/launch_settings.py",
+    "services/common/rhi_common/pool_config.py",
+    "services/engine/contract/rhi_contract_outcomes.py",
+    "services/engine/mock/rhi_mock_engine/app.py",
+    "services/gateway/rhi_gateway/sse.py",
+    "tests/contract/conftest.py",
+    "tests/contract/test_engine_contract.py",
+    "tools/provider_trials/worker.py",
+)
+RUNTIME_PYTHON = "runtime/venv/bin/python"
+RUNTIME_PACKAGES = ("pytest", "httpx", "uvicorn", "prometheus_client", "cryptography")
+SITE_PACKAGES = re.compile(r"runtime/venv/lib/python3\.\d+/site-packages/([A-Za-z0-9_]+)/__init__\.py")
 
 GPU_NAME = "NVIDIA RTX PRO 6000 Blackwell Server Edition"
 FULL_MEMORY_MIB = 90_000  # the whole card reports about 97,800 MiB; any slice of it at most half
 DRIVER_BRANCH_MIN = 575  # the first driver branch for this card
 VIRTUALIZATION = frozenset({"None", "Pass-Through"})
-GPU_QUERY = "name,uuid,memory.total,driver_version,mig.mode.current,virtualization_mode"
+GPU_QUERY = "name,uuid,memory.total,driver_version,mig.mode.current"
+# `nvidia-smi --query-gpu` has no field for it: the virtualization mode is read from `nvidia-smi -q`.
+VIRTUALIZATION_LINE = re.compile(r"^\s*Virtualization Mode\s*:\s*(\S.*?)\s*$", re.MULTILINE)
+CUDA_LINE = re.compile(r"^\s*CUDA Version\s*:\s*(\d+)\.(\d+)", re.MULTILINE)
 
 CONTAINER = "rhi-trial-engine"
+PROBE = "rhi-trial-probe"
+CONTAINERS = (CONTAINER, PROBE)  # every container a check starts, each by its name
+CONTAINER_FILTER = "name=^rhi-trial-"
 LOOPBACK = "127.0.0.1"
 PORT = vllm_command.PORT
 ENGINE_URL = f"http://{LOOPBACK}:{PORT}"
@@ -130,6 +164,9 @@ TIMINGS = ("inputs", "device", "image", "engine", "contract", "recheck", "end")
 TIMING_MAX = 86_400
 
 COMMAND_SECONDS = 60
+CLEANUP_SECONDS = 60  # given to cleanup even past the deadline; a check that ends past it fails
+CLEANUP_TRIES = 3
+CLOSE_SECONDS = 180  # how long closing waits for the running check
 LOAD_SECONDS = 900
 CONTRACT_SECONDS = 1200
 POLL_SECONDS = 5
@@ -167,6 +204,8 @@ class Step(StrEnum):
     IMAGE_CHANGED = "image-changed"
     MODEL_CHANGED = "model-changed"
     FINGERPRINT_CHANGED = "fingerprint-changed"
+    CLEANUP_FAILED = "cleanup-failed"
+    CANCELLED = "cancelled"
     WORKER_ERROR = "worker-error"
 
 
@@ -330,7 +369,7 @@ class SystemHost:
     def get(self, url: str, timeout: float) -> tuple[int, bytes]:
         if not is_loopback(urllib.parse.urlsplit(url).hostname or ""):
             return 0, b""
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
         try:
             with opener.open(url, timeout=max(timeout, 0.1)) as response:
                 return response.status, response.read(1 << 20)
@@ -351,17 +390,24 @@ class SystemHost:
 
 
 class Budget:
-    """The time left before the check's deadline, on the host's monotonic clock."""
+    """The time left before the check's deadline, on the host's monotonic clock. Once `cancel` is
+    set, no step gets any more time."""
 
-    def __init__(self, host: Host, seconds: float) -> None:
+    def __init__(self, host: Host, seconds: float, cancel: threading.Event | None = None) -> None:
         self.host, self.start = host, host.monotonic()
         self.end = self.start + seconds
+        self.cancel = cancel or threading.Event()
 
     def left(self, cap: float | None = None) -> float:
+        if self.cancel.is_set():
+            raise Failed(Step.CANCELLED)
         left = self.end - self.host.monotonic()
         if left <= 0:
             raise TimeoutError
         return left if cap is None else min(left, cap)
+
+    def expired(self) -> bool:
+        return self.host.monotonic() >= self.end
 
     def elapsed(self) -> int:
         return max(0, min(TIMING_MAX, int(self.host.monotonic() - self.start)))
@@ -433,6 +479,7 @@ class Manifest(NamedTuple):
     repository: str
     revision: str
     files: dict[str, tuple[int, str]]  # path: (size, sha256)
+    name: str  # its path in the repository
 
 
 class Image(NamedTuple):
@@ -482,7 +529,7 @@ def select_manifest(repo: Path, revision: str) -> Manifest:
             ):
                 raise Failed(Step.INPUTS_UNEXPECTED)  # code, or what the allow-list does not name
             files[name] = (size, sha)
-        found.append(Manifest(str(raw["repository"]), revision, files))
+        found.append(Manifest(str(raw["repository"]), revision, files, path.relative_to(repo).as_posix()))
     if len(found) != 1:
         raise Failed(Step.REVISION_MISMATCH)
     return found[0]
@@ -520,8 +567,53 @@ def read_index(text: str) -> dict[str, str]:
     return listed
 
 
+def _blob_path(digest: object) -> str:
+    found = DIGEST.fullmatch(str(digest))
+    if found is None:
+        raise Failed(Step.IMAGE_MISMATCH)
+    return f"blobs/sha256/{found.group(1)}"
+
+
+def loader_manifest(manifest: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The `manifest.json` by which Docker's classic image store loads the archive: the image's
+    configuration and layers, the very blobs of its OCI manifest, and no tag."""
+    layers = [_blob_path(layer["digest"]) for layer in manifest["layers"]]
+    return [{"Config": _blob_path(manifest["config"]["digest"]), "RepoTags": [], "Layers": layers}]
+
+
+def _member_bytes(archive: tarfile.TarFile, name: str) -> bytes:
+    member = archive.extractfile(name)
+    if member is None:
+        raise Failed(Step.IMAGE_MISMATCH)
+    return member.read(OUTPUT_LIMIT)
+
+
+def add_loader_manifest(path: Path) -> None:
+    """Add to an OCI archive the `manifest.json` of its one manifest, unless it already has it."""
+    try:
+        with tarfile.open(path) as archive:
+            names = {m.name.removeprefix("./") for m in archive.getmembers()}
+            manifests = json.loads(_member_bytes(archive, "index.json"))["manifests"]
+            if not isinstance(manifests, list) or len(manifests) != 1:
+                raise Failed(Step.IMAGE_MISMATCH)
+            wanted = loader_manifest(json.loads(_member_bytes(archive, _blob_path(manifests[0]["digest"]))))
+            present = json.loads(_member_bytes(archive, LOADER_MANIFEST)) if LOADER_MANIFEST in names else None
+    except (OSError, tarfile.TarError, ValueError, KeyError, TypeError, AttributeError):
+        raise Failed(Step.IMAGE_MISMATCH) from None
+    if present is not None:
+        if present != wanted:
+            raise Failed(Step.IMAGE_MISMATCH)
+        return
+    data = json.dumps(wanted, separators=(",", ":")).encode()
+    with tarfile.open(path, "a") as archive:
+        info = tarfile.TarInfo(LOADER_MANIFEST)
+        info.size, info.mode = len(data), 0o644
+        archive.addfile(info, io.BytesIO(data))
+
+
 def check_image_archive(path: Path, digest: str, budget: Budget) -> Image:
-    """The OCI archive's one manifest has `digest`, and every blob it names is in it with its hash."""
+    """The OCI archive's one manifest has `digest`, every blob it names is in it with its hash, and
+    the loader's `manifest.json` names that manifest's configuration and layers."""
     match = DIGEST.fullmatch(digest)
     if match is None:
         raise Failed(Step.IMAGE_MISMATCH)
@@ -556,6 +648,10 @@ def check_image_archive(path: Path, digest: str, budget: Budget) -> Image:
             config = json.loads(blob(config_descriptor, keep=True))
             for layer in manifest["layers"]:
                 blob(layer, keep=False)
+            if LOADER_MANIFEST not in members or json.loads(_member_bytes(archive, LOADER_MANIFEST)) != loader_manifest(
+                manifest
+            ):
+                raise Failed(Step.IMAGE_MISMATCH)  # Docker would load another image, or none
     except (OSError, tarfile.TarError, ValueError, KeyError, TypeError, AttributeError):
         raise Failed(Step.IMAGE_MISMATCH) from None
     env = dict(item.partition("=")[::2] for item in config.get("config", {}).get("Env") or [])
@@ -579,6 +675,77 @@ def expected_arguments(repo: Path, manifest: Manifest) -> tuple[str, ...]:
     if not built[0].startswith(vllm_command.FETCH_OPTION) or built[1] != vllm_command.MODEL_FOLDER:
         raise Failed(Step.FINGERPRINT_MISMATCH)
     return tuple(built[1:])
+
+
+def runtime_files(repo: Path, manifest: Manifest) -> tuple[str, ...]:
+    """The repository's files the runtime archive must carry, the same as `repo`'s."""
+    package = (path.relative_to(repo).as_posix() for path in (repo / "tools" / "provider_trials").glob("*.py"))
+    return tuple(sorted({*RUNTIME_FILES, *package, manifest.name}))
+
+
+def _resolve(members: Mapping[str, tarfile.TarInfo], name: str) -> tarfile.TarInfo | None:
+    """The regular member `name` leads to through the archive's links, as unpacked at `BUNDLE_ROOT`."""
+    parts, done, hops = name.split("/"), [], 0
+    while parts:
+        part = parts.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not done:
+                return None
+            done.pop()
+            continue
+        member = members.get("/".join([*done, part]))
+        if member is None or not member.issym():
+            done.append(part)
+            continue
+        hops += 1
+        target = PurePosixPath(member.linkname)
+        if hops > 32:
+            return None
+        if target.is_absolute():
+            if not target.is_relative_to(BUNDLE_ROOT):
+                return None  # an interpreter outside the bundle: not the staged one
+            done, target = [], target.relative_to(BUNDLE_ROOT)
+        parts = [*target.parts, *parts]
+    found = members.get("/".join(done))
+    if found is not None and found.islnk():
+        found = members.get(found.linkname.removeprefix("./"))
+    return found if found is not None and found.isfile() else None
+
+
+def check_runtime(path: Path, repo: Path, manifest: Manifest, budget: Budget) -> None:
+    """The runtime archive holds the repository's files the check runs, each the same as `repo`'s,
+    and a Python environment: an interpreter in the bundle and the contract's packages."""
+    try:
+        with tarfile.open(path) as archive:
+            members: dict[str, tarfile.TarInfo] = {}
+            for member in archive:
+                name = member.name.removeprefix("./").rstrip("/")
+                if not _relative(name) or name.split("/")[0] not in EXTRACTED:
+                    raise Failed(Step.INPUTS_UNEXPECTED)
+                if not (member.isfile() or member.isdir() or member.issym() or member.islnk()):
+                    raise Failed(Step.INPUTS_UNEXPECTED)
+                members[name] = member
+                budget.left()
+            for name in runtime_files(repo, manifest):
+                member = members.get(f"repo/{name}")
+                stream = archive.extractfile(member) if member is not None and member.isfile() else None
+                if stream is None:
+                    raise Failed(Step.INPUTS_MISSING)
+                if hashlib.sha256(stream.read()).hexdigest() != sha256_file(repo / name, budget):
+                    raise Failed(Step.HASH_MISMATCH)  # another worker, contract or selection than verified
+    except (OSError, tarfile.TarError):
+        raise Failed(Step.INPUTS_MISSING) from None
+    python = _resolve(members, RUNTIME_PYTHON)
+    packages = {found.group(1) for name in members if (found := SITE_PACKAGES.fullmatch(name))}
+    if (
+        "runtime/venv/pyvenv.cfg" not in members
+        or python is None
+        or not python.mode & 0o111
+        or not set(RUNTIME_PACKAGES) <= packages
+    ):
+        raise Failed(Step.INPUTS_MISSING)
 
 
 def verify_bundle(config: WorkerConfig, budget: Budget, repo: Path = REPO) -> Inputs:
@@ -611,6 +778,7 @@ def verify_bundle(config: WorkerConfig, budget: Budget, repo: Path = REPO) -> In
         if sha256_file(path, budget) != listed[name]:
             raise Failed(Step.HASH_MISMATCH)
     check_model(root / MODEL, manifest, budget)
+    check_runtime(root / RUNTIME_ARCHIVE, repo, manifest, budget)
     image = check_image_archive(root / IMAGE_ARCHIVE, config.image_digest, budget)
     arguments = expected_arguments(repo, manifest)
     expected = fingerprint(arguments)
@@ -631,27 +799,24 @@ def check_device(host: Host, budget: Budget, image: Image) -> Gpu:
         ["nvidia-smi", f"--query-gpu={GPU_QUERY}", "--format=csv,noheader,nounits"], budget.left(COMMAND_SECONDS)
     )
     rows = [[field.strip() for field in line.split(",")] for line in out.splitlines() if line.strip()]
-    if code != 0 or len(rows) != 1 or len(rows[0]) != 6:
+    if code != 0 or len(rows) != 1 or len(rows[0]) != 5:
         raise Failed(Step.DEVICE_MISMATCH)
-    name, uuid, memory, driver, mig, virtualization = rows[0]
+    name, uuid, memory, driver, mig = rows[0]
     try:
         whole = int(memory) >= FULL_MEMORY_MIB
     except ValueError:
         whole = False
-    if (
-        name != GPU_NAME
-        or not whole
-        or mig != "Disabled"
-        or virtualization not in VIRTUALIZATION
-        or not uuid.startswith("GPU-")
-    ):
+    if name != GPU_NAME or not whole or mig != "Disabled" or not uuid.startswith("GPU-"):
         raise Failed(Step.DEVICE_MISMATCH)
+    code, out = host.run(["nvidia-smi", "-q"], budget.left(COMMAND_SECONDS))
+    modes = VIRTUALIZATION_LINE.findall(out) if code == 0 else []
+    if len(modes) != 1 or modes[0] not in VIRTUALIZATION:
+        raise Failed(Step.DEVICE_MISMATCH)  # a vGPU, or not that one GPU
     branch = re.match(r"(\d+)\.", driver)
     if branch is None or int(branch.group(1)) < DRIVER_BRANCH_MIN:
         raise Failed(Step.DRIVER_INCOMPATIBLE)
-    code, out = host.run(["nvidia-smi"], budget.left(COMMAND_SECONDS))
-    cuda = re.search(r"CUDA Version:\s*(\d+)\.(\d+)", out)
-    if code != 0 or cuda is None or (int(cuda.group(1)), int(cuda.group(2))) < image.cuda:
+    cuda = CUDA_LINE.search(out)
+    if cuda is None or (int(cuda.group(1)), int(cuda.group(2))) < image.cuda:
         raise Failed(Step.DRIVER_INCOMPATIBLE)
     return Gpu(uuid)
 
@@ -659,6 +824,8 @@ def check_device(host: Host, budget: Budget, image: Image) -> Gpu:
 def load_image(host: Host, budget: Budget, inputs: Inputs, gpu: Gpu, root: Path) -> None:
     if host.run(["docker", "version", "--format", "{{json .Server.Version}}"], budget.left(COMMAND_SECONDS))[0] != 0:
         raise Failed(Step.CONTAINER_UNAVAILABLE)
+    if not remove_containers(host, budget.left(CLEANUP_SECONDS)):
+        raise Failed(Step.CLEANUP_FAILED)  # a container of an earlier start that will not go
     if host.run(["docker", "load", "--input", str(root / IMAGE_ARCHIVE)], budget.left(LOAD_SECONDS))[0] != 0:
         raise Failed(Step.IMAGE_MISMATCH)
     ident = inputs.image.config_digest
@@ -667,7 +834,8 @@ def load_image(host: Host, budget: Budget, inputs: Inputs, gpu: Gpu, root: Path)
     )
     if code != 0 or _json(out) != ident:
         raise Failed(Step.IMAGE_MISMATCH)
-    probe = ["docker", "run", "--rm", "--network", "none", "--gpus", f"device={gpu.uuid}", "--entrypoint", "nvidia-smi"]
+    probe = ["docker", "run", "--rm", "--name", PROBE, "--network", "none", "--gpus", f"device={gpu.uuid}"]
+    probe += ["--entrypoint", "nvidia-smi"]
     code, out = host.run([*probe, ident, "--query-gpu=uuid", "--format=csv,noheader"], budget.left(COMMAND_SECONDS))
     if code != 0 or [line.strip() for line in out.splitlines() if line.strip()] != [gpu.uuid]:
         raise Failed(Step.CONTAINER_GPU)
@@ -691,9 +859,25 @@ def engine_command(inputs: Inputs, gpu: Gpu) -> list[str]:
     ]
 
 
-def stop_engine(host: Host) -> None:
-    with contextlib.suppress(Exception):  # the unit's stop removes it too
-        host.run(["docker", "rm", "--force", CONTAINER], COMMAND_SECONDS)
+def remove_containers(host: Host, seconds: float) -> bool:
+    """Remove the trial's containers, running or not, within `seconds`: True once Docker lists none
+    of them. Docker's `--rm` removes a container only once it exits, so the probe is removed too."""
+    end = host.monotonic() + seconds
+    for _ in range(CLEANUP_TRIES):
+        try:
+            left = end - host.monotonic()
+            if left <= 0:
+                return False
+            host.run(["docker", "rm", "--force", *CONTAINERS], left)  # nonzero for a name already gone
+            left = end - host.monotonic()
+            if left <= 0:
+                return False
+            code, out = host.run(["docker", "ps", "--all", "--quiet", "--filter", CONTAINER_FILTER], left)
+        except Exception:  # noqa: BLE001, S112 - a failed try is tried again, and then not confirmed
+            continue
+        if code == 0 and not out.strip():
+            return True
+    return False
 
 
 def check_running(host: Host, budget: Budget, inputs: Inputs, *, after_warm_up: bool) -> None:
@@ -754,8 +938,11 @@ def generated_tokens(host: Host, budget: Budget) -> float | None:
         families = list(text_string_to_metric_families(body.decode("utf-8", "replace")))
     except (ValueError, TypeError, IndexError):
         return None
-    values = [s.value for f in families for s in f.samples if s.name in (name, f"{name}_total")]
-    return float(sum(values)) if values else None
+    values = [float(s.value) for f in families for s in f.samples if s.name in (name, f"{name}_total")]
+    if not values or not all(math.isfinite(value) and value >= 0 for value in values):
+        return None  # no counter, or no count: NaN, infinite or negative
+    total = math.fsum(values)
+    return total if math.isfinite(total) else None
 
 
 # The contract.
@@ -847,10 +1034,13 @@ class Start:
         return cls(attempt, generation, vm, challenge, moment) if moment.tzinfo else None
 
 
-def run_check(host: Host, config: WorkerConfig, start: Start, repo: Path = REPO) -> dict[str, Any]:
-    """One check, to its report (unsigned). Its children are stopped whatever happens."""
+def run_check(
+    host: Host, config: WorkerConfig, start: Start, repo: Path = REPO, cancel: threading.Event | None = None
+) -> dict[str, Any]:
+    """One check, to its report (unsigned). Its children are stopped whatever happens, and it passes
+    only if their containers are confirmed gone before the deadline."""
     seconds = (min(start.deadline, config.expires_at) - host.now()).total_seconds()
-    budget = Budget(host, seconds)
+    budget = Budget(host, seconds, cancel)
     timings: dict[str, int] = {}
     tests = dict.fromkeys(TESTS, "missing")
     step = Step.WORKER_ERROR
@@ -866,7 +1056,6 @@ def run_check(host: Host, config: WorkerConfig, start: Start, repo: Path = REPO)
         load_image(host, budget, inputs, gpu, config.bundle)
         timings["image"] = budget.elapsed()
         bearer = secrets.token_urlsafe(32)  # this check's alone, discarded at its end
-        stop_engine(host)
         code, _ = host.run(
             engine_command(inputs, gpu), budget.left(COMMAND_SECONDS), dict.fromkeys(BEARER_NAMES, bearer)
         )
@@ -881,7 +1070,7 @@ def run_check(host: Host, config: WorkerConfig, start: Start, repo: Path = REPO)
         if any(outcome != "passed" for outcome in tests.values()):
             raise Failed(Step.CONTRACT_FAILED)
         after = generated_tokens(host, budget)
-        if before is None or after is None or after <= before:
+        if before is None or after is None or not after > before:
             raise Failed(Step.ENGINE_UNUSED)  # the answers did not come from this engine
         check_running(host, budget, inputs, after_warm_up=True)
         check_model(inputs.model, inputs.manifest, budget, Step.MODEL_CHANGED)
@@ -896,7 +1085,13 @@ def run_check(host: Host, config: WorkerConfig, start: Start, repo: Path = REPO)
     finally:
         bearer = ""
         host.stop_children()
-        stop_engine(host)
+        clean = remove_containers(host, CLEANUP_SECONDS)  # even past the deadline
+    if step is Step.PASSED and not clean:
+        step = Step.CLEANUP_FAILED
+    if step is Step.PASSED and budget.cancel.is_set():
+        step = Step.CANCELLED
+    if step is Step.PASSED and budget.expired():
+        step = Step.TIMEOUT  # it ended past its deadline: no result counts
     timings["end"] = budget.elapsed()
     passed = step is Step.PASSED and all(outcome == "passed" for outcome in tests.values())
     return {
@@ -996,6 +1191,7 @@ class Worker:
         self.report: bytes | None = None
         self.lock = threading.Lock()
         self.thread: threading.Thread | None = None
+        self.cancel = threading.Event()  # set once the worker closes: no check runs any further
 
     def ready(self) -> dict[str, object]:
         return {"ready": True, "key": public_text(self.key.public_key())}
@@ -1005,6 +1201,8 @@ class Worker:
         if start is None or (start.attempt, start.generation) != (self.config.attempt, self.config.generation):
             return 400
         with self.lock:
+            if self.cancel.is_set():
+                return 503
             if self.start_request is not None:
                 return 202 if self.start_request == start else 409
             if self.host.now() >= min(start.deadline, self.config.expires_at):
@@ -1015,7 +1213,7 @@ class Worker:
         return 202
 
     def _check(self, start: Start) -> None:
-        report = run_check(self.host, self.config, start, self.repo)
+        report = run_check(self.host, self.config, start, self.repo, self.cancel)
         with self.lock:
             self.report = sign_report(report, self.key)
 
@@ -1026,8 +1224,15 @@ class Worker:
             return self.report
 
     def close(self) -> None:
+        """Cancel the check, stop its children, wait for its own cleanup, then remove the containers."""
+        with self.lock:
+            self.cancel.set()  # no start from now on, and no step of the running check
+            thread = self.thread
         self.host.stop_children()
-        stop_engine(self.host)
+        if thread is not None:
+            thread.join(CLOSE_SECONDS)
+        self.host.stop_children()
+        remove_containers(self.host, CLEANUP_SECONDS)
 
 
 def listen_address(text: str) -> str:
@@ -1081,9 +1286,30 @@ class Binding(NamedTuple):
     key: Ed25519PublicKey
 
 
+def worker_url(url: str) -> str | None:
+    """The worker's base URL, if `url` is `http://<private address>:<port>` and nothing more; else None."""
+    parts = urllib.parse.urlsplit(url)
+    try:
+        port, address = parts.port, listen_address(parts.hostname or "")
+    except ValueError:
+        return None
+    if parts.scheme != "http" or port is None or parts.username is not None or parts.password is not None:
+        return None
+    if parts.path not in ("", "/") or parts.query or parts.fragment:
+        return None
+    return f"http://[{address}]:{port}" if ":" in address else f"http://{address}:{port}"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is an answer of its own: the relay follows none out of the worker's endpoint."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        del args, kwargs
+
+
 def _request(method: str, url: str, body: bytes | None, timeout: float) -> tuple[int, bytes]:
     request = urllib.request.Request(url, data=body, method=method, headers={"Content-Type": "application/json"})
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
         with opener.open(request, timeout=timeout) as response:
             return response.status, response.read(REPORT_LIMIT + 1)
@@ -1096,8 +1322,9 @@ def _request(method: str, url: str, body: bytes | None, timeout: float) -> tuple
 class RemoteWorker:
     """`controller.WorkerChannel` over the test network. `locate` is the provider module's: the
     worker's private URL and the public key its bootstrap channel bound to that VM and generation,
-    or None. A report counts only under that key, for the challenge drawn here and kept in `state`
-    (a private folder) before the start is sent."""
+    or None. Nothing is sent to a URL that is not a private address of the test network. A report
+    counts only under that key, for the challenge drawn here and kept in `state` (a private folder)
+    before the start is sent."""
 
     def __init__(
         self,
@@ -1110,11 +1337,16 @@ class RemoteWorker:
         self.locate, self.generation, self.request = locate, generation, request
         self.state = ensure_private(state) / "worker-challenge.json"
 
+    def _locate(self, resource: Resource) -> Binding | None:
+        binding = self.locate(resource)
+        url = worker_url(binding.url) if binding is not None else None
+        return Binding(url, binding.key) if binding is not None and url is not None else None
+
     def _challenges(self) -> dict[str, str]:
         return json.loads(self.state.read_text(encoding="utf-8")) if self.state.exists() else {}
 
     def ready(self, resource: Resource) -> bool:
-        binding = self.locate(resource)
+        binding = self._locate(resource)
         if binding is None:
             return False
         status, body = self.request("GET", f"{binding.url}/ready", None, REQUEST_SECONDS)
@@ -1122,7 +1354,7 @@ class RemoteWorker:
         return isinstance(said, dict) and said.get("ready") is True and said.get("key") == public_text(binding.key)
 
     def check(self, resource: Resource, deadline: datetime) -> None:
-        binding = self.locate(resource)
+        binding = self._locate(resource)
         if binding is None:
             return
         challenges = self._challenges()
@@ -1138,7 +1370,7 @@ class RemoteWorker:
         self.request("POST", f"{binding.url}/check", json.dumps(body).encode(), REQUEST_SECONDS)
 
     def result(self, resource: Resource) -> CheckResult | None:
-        binding = self.locate(resource)
+        binding = self._locate(resource)
         challenge = self._challenges().get(resource.ident)
         if binding is None or challenge is None:
             return None
@@ -1160,7 +1392,8 @@ class RemoteWorker:
 
 USAGE = (
     "usage: python -m tools.provider_trials.worker "
-    "{config --plan PLAN --bundle-sha256 HEX | bundle index ROOT | bundle verify ROOT --config FILE | "
+    "{config --plan PLAN --bundle-sha256 HEX | bundle image ARCHIVE | bundle index ROOT | "
+    "bundle verify ROOT --config FILE | "
     "serve --config FILE --listen ADDRESS}"
 )
 
@@ -1204,6 +1437,14 @@ def main(argv: Sequence[str], host: Host | None = None, repo: Path = REPO) -> in
                 print("error plan-invalid plan", file=sys.stderr)
                 return 2
             print(render_config(config_from_plan(plan, digest)), end="")
+            return 0
+        case ["bundle", "image", archive]:
+            try:
+                add_loader_manifest(Path(archive))
+            except Failed as failure:
+                print(f"bundle {failure.step.value}")
+                return 1
+            print("bundle image loadable")
             return 0
         case ["bundle", "index", root]:
             print(f"bundle {write_index(Path(root))}")
