@@ -46,6 +46,7 @@ INSTANCES = "compute.v1.InstanceService.List"
 ADVICE = "capacity.v1.ResourceAdviceService.List"
 ESTIMATE = "billing.v1alpha1.CalculatorService.Estimate"
 READ_ONLY = frozenset({PROFILE, PROJECT, PLATFORMS, IMAGES, NETWORKS, SUBNETS, QUOTAS, INSTANCES, ADVICE, ESTIMATE})
+PAGED = frozenset({IMAGES, INSTANCES, ADVICE})  # read SMALL_PAGE at a time, keyed here by page token
 
 
 def _allowance(name: str, limit: int, usage: int, unit: str = "", region: str = SITE) -> dict[str, Any]:
@@ -179,8 +180,8 @@ class FakeNebius:
         elif operation == ESTIMATE:
             key = "compute" if "compute_instance_spec" in request["resource_spec"] else "disk"
         else:
-            key = request.get("page_token", "") if operation == IMAGES else ""
-            if operation == IMAGES:  # Nebius refuses a larger page of public images with INVALID_ARGUMENT
+            key = request.get("page_token", "") if operation in PAGED else ""
+            if operation in PAGED:  # Nebius refuses a larger page of these lists with INVALID_ARGUMENT
                 assert request["page_size"] <= 100, request
             expected = {PROJECT: ("id", SCOPE), IMAGES: ("region", SITE), ADVICE: ("parent_id", TENANT)}
             field, value = expected.get(operation, ("parent_id", SCOPE) if operation != PROFILE else ("", None))
@@ -559,15 +560,15 @@ def test_the_cuda_image_is_found_on_a_later_page(machine: Any, fake: FakeNebius)
 
 
 def test_an_image_list_longer_than_the_page_bound_stays_incomplete(machine: Any, fake: FakeNebius) -> None:
-    """Past `IMAGE_PAGES` pages without the family, the answer is unusable, never "unsupported"."""
+    """Past `LIST_PAGES` pages without the family, the answer is unusable, never "unsupported"."""
     other = fake.responses[IMAGES, ""]["items"][1]
-    for page in range(nebius.IMAGE_PAGES):
+    for page in range(nebius.LIST_PAGES):
         key = f"page-{page}" if page else ""
         fake.responses[IMAGES, key] = {"items": [other], "next_page_token": f"page-{page + 1}"}
     code, lines, summary, _ = _probe(machine)
     assert (code, lines[-2], summary["outcome"]) == (1, "decision inconclusive", "unknown"), lines
     assert "error response-unusable image" in lines
-    assert len([1 for operation, _ in fake.calls if operation == IMAGES]) == nebius.IMAGE_PAGES
+    assert len([1 for operation, _ in fake.calls if operation == IMAGES]) == nebius.LIST_PAGES
 
 
 def test_a_cuda_image_that_recommends_no_platform_is_accepted(machine: Any, fake: FakeNebius) -> None:
@@ -576,3 +577,16 @@ def test_a_cuda_image_that_recommends_no_platform_is_accepted(machine: Any, fake
     fake.responses[IMAGES, ""]["items"][0]["spec"]["recommended_platforms"] = []
     code, lines, summary, _ = _probe(machine)
     assert (code, lines[-2], summary["outcome"]) == (0, "decision proceed", "passed"), lines
+
+
+def test_the_vms_and_the_advice_are_read_a_page_at_a_time(machine: Any, fake: FakeNebius) -> None:
+    """The VM list and the advice also refuse a page of 1000: a VM and the advice on a second page count."""
+    advice = fake.responses[ADVICE, ""]
+    fake.responses[ADVICE, ""] = {"items": [], "next_page_token": "advice-2"}
+    fake.responses[ADVICE, "advice-2"] = advice
+    vm = {"metadata": {"id": "computeinstance-a"}, "spec": {"resources": {"platform": PLATFORM, "preset": SHAPE}}, "status": {"state": "RUNNING"}}
+    fake.responses[INSTANCES, ""] = {"items": [], "next_page_token": "vms-2"}
+    fake.responses[INSTANCES, "vms-2"] = {"items": [vm], "next_page_token": ""}
+    code, lines, summary, _ = _probe(machine)
+    assert (code, lines[-2], summary["outcome"]) == (0, "decision proceed", "passed"), lines
+    assert "inventory vms 1" in lines and "advice available age 60s" in lines, lines
