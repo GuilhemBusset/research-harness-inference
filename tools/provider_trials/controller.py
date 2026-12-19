@@ -8,7 +8,9 @@ sections 3.1-3.3 and 5; docs/runbooks/provider-trials.md, "Run one trial").
   shape, its price and billing increment, and the charge categories it bills. A read.
 - `ExpiryGuard.arm` and `disarm`: the provider-side cleanup that deletes the attempt's resources
   at its expiry, without this host. `arm` returns an `ExpiryProof` bound to the attempt and its
-  generation.
+  generation. Each call of the probe or the guard is awaited for `GUARD_MAX` at most: a site that
+  does not answer is not verified, a guard that does not is no proof, and a disarm that does not
+  is left, since an armed guard with nothing to delete is harmless.
 - `Launcher.create`: the one create. The module declares `create_retries = 0`: no implicit retry,
   in an SDK or elsewhere. A `Rejected` is the provider's conclusive refusal. Any other exception,
   or no reply by the create's deadline, is a lost reply: the call is abandoned, never repeated.
@@ -21,7 +23,8 @@ sections 3.1-3.3 and 5; docs/runbooks/provider-trials.md, "Run one trial").
   resources labelled with the attempt's identity, one resource as the provider describes it now
   (`None` when the provider conclusively has no such resource), and its deletion. They are bound to
   the plan's scope and use the cleanup credential alone, so they work after launch authority
-  expires. A `Resource.ident` is the provider's immutable identifier, never a name that can be
+  expires. `operation` answers `unknown` when the provider has no readable record: that proves
+  nothing, and never replaces a record that said the create was pending. A `Resource.ident` is the provider's immutable identifier, never a name that can be
   given again. `delete` is conditional at the provider, at the point of deletion: it removes the
   resource only while that identifier still names, in the plan's scope, a resource of this attempt
   (a delete by immutable identifier, or one with a precondition on its label), and otherwise
@@ -40,7 +43,11 @@ marker was written may have outlived the plan or the guard), one create, the rep
 checked against the plan's scope and the attempt, readiness, the synthetic check, result
 collection, shutdown and inventory reconciliation, then the private evidence and the summary
 (`results`). The create is sent only while its own deadline is still ahead, and its reply is
-awaited until that deadline and no longer. Every wait and every provider call has a deadline. A
+awaited until that deadline and no longer. The thread that sends it reads the clock again as its
+last act before the call: a host suspended before that thread ran sends nothing once the plan,
+the guard or the create's deadline is past, and a thread that had not reached the call by the
+deadline never makes it. In both cases nothing was sent and the marker is withdrawn. The request
+carries the deadline for the module to refuse a send that it would itself delay past it. Every wait and every provider call has a deadline. A
 stage gets at most its own bound (`READINESS_MAX`, `CHECK_MAX`, `CLEANUP_MAX`), and none before
 cleanup goes past the run's deadline: the earliest of the maximum duration, the absolute expiry
 less the cleanup window, and the moment the next billing increment would take the spend past the
@@ -62,8 +69,11 @@ refusal leaves the attempt cancelled before dispatch, and only the journal and t
 touched.
 
 **Cleanup** (`settle`, also `reconcile`) works in passes. A pass reads the original create's
-record and the attempt's inventory and records both in the journal (`journal.observe`) before
-anything else: an identity the provider showed once is never forgotten, whatever fails afterwards.
+record, then the attempt's inventory, and records each answer in the journal (`journal.observe`)
+before the provider is asked anything else: a create the provider showed pending and an identity
+it showed once are never forgotten, whatever fails afterwards. A listing that also shows what is
+not the plan's scope's and the attempt's blocks the pass, and nothing is deleted on it, but what
+it showed of the attempt is recorded first.
 It then looks up by identity every resource known from the journal (the create's reply, each one
 ever listed or found) and not confirmed gone. A resource that is not the plan's scope's and the
 attempt's is never deleted: cleanup stops, blocked. What is still there is deleted, each delete
@@ -75,7 +85,8 @@ release needs the create settled (ended, and what it made named by its reply or 
 shown by the provider), every known resource confirmed gone, and a listing taken after all of it
 that shows nothing. Until then, and at its deadline, the attempt stays outstanding:
 cleanup pending or unresolved, with the cleaner's last answers recorded for the operator's
-resolution, and the guard armed.
+resolution, and the guard armed. Nothing in cleanup waits past its deadline: not a call of the
+cleaner, not the sleep between two passes, and not the disarming of the guard after a release.
 
 `FakeClock` and `FakeCloud` at the end stand in for time and a provider in tests and rehearsals.
 """
@@ -119,6 +130,7 @@ POLL_SECONDS = 15
 READINESS_MAX = timedelta(minutes=20)
 CHECK_MAX = timedelta(minutes=15)
 CLEANUP_MAX = timedelta(minutes=15)
+GUARD_MAX = timedelta(minutes=1)  # one call of the site probe or of the guard
 PROOF_MAX_AGE = timedelta(minutes=2)
 CLOCK_SKEW = timedelta(seconds=30)
 INSTANCE_CHARGE = "instance"
@@ -260,6 +272,14 @@ class SystemClock:
         time.sleep(seconds)
 
 
+class Unsent(Exception):
+    """The create was not called: out of time on the thread that was about to send it."""
+
+    def __init__(self, found: list[Diagnostic]) -> None:
+        super().__init__(found[0].code.value)
+        self.found = found
+
+
 class Refused(Exception):
     def __init__(self, code: Code, field: Field | None = None) -> None:
         super().__init__(code.value)
@@ -381,8 +401,10 @@ def preflight(plan: plans.Plan, hooks: Hooks, now: datetime) -> list[Diagnostic]
     if found:
         return sorted(set(found))
     try:
-        report = hooks.probe.probe()
+        answered, report = bounded(hooks.probe.probe, GUARD_MAX.total_seconds())
     except Exception:  # noqa: BLE001 - whatever it was, the site is not verified
+        answered, report = False, None
+    if not answered or not isinstance(report, SiteReport):
         return [Diagnostic(Code.SITE_UNVERIFIED, Field.SITE)]
     return sorted(set(site_checks(plan, report)))
 
@@ -422,8 +444,10 @@ class _Driver:
         self._record(Stage.PREFLIGHT, Outcome.PASSED, self.started)
         guard_until = min(self.clock.now() + timedelta(minutes=self.plan.max_duration_minutes) + CLEANUP_MAX, self.plan.expires_at)
         try:
-            proof = self.hooks.guard.arm(self.plan.attempt, GENERATION, guard_until)
+            _, proof = bounded(lambda: self.hooks.guard.arm(self.plan.attempt, GENERATION, guard_until), GUARD_MAX.total_seconds())
         except Exception:  # noqa: BLE001 - no proof is stale evidence
+            proof = None
+        if not isinstance(proof, ExpiryProof):  # none in time either: it may still be armed, so it is disarmed
             return self._refuse([Diagnostic(Code.GUARD_STALE, Field.GUARD)], armed=True)
         self._advance(None, guard=json.dumps(dataclasses.asdict(proof), default=str))
         # Immediately before the one create: cancellation, then the time and the guard as they stand
@@ -440,32 +464,66 @@ class _Driver:
         # nothing that can wait stands between this time check and the create.
         cancelled = self._cancelled()
         now = self.clock.now()
-        found = static_checks(self.plan, now) + proof_checks(self.plan, proof, now, self._run_deadline(dispatched))
-        if now >= self._create_deadline(dispatched):
-            found.append(Diagnostic(Code.DEADLINE_REACHED, Field.PLAN))
+        found = self._out_of_time(proof, dispatched, now)
         if found or cancelled:
-            _disarm(self.hooks, self.plan)
-            reason = found[0].code if found else Code.CANCELLED
-            self.trial = self.journal.revoke_marker(self.trial.ref, self.clock.now(), reason.value)
-            return Report(self.trial, None, tuple(sorted(set(found))) or (Diagnostic(Code.CANCELLED, Field.TRIAL),))
-        resource = self._create(dispatched, now)
+            return self._unsend(found)
+        try:
+            resource = self._create(proof, dispatched, now)
+        except Unsent as unsent:
+            return self._unsend(unsent.found)
         if resource is not None:
             self._serve(resource, dispatched)
         self.cleanup_started = self.clock.now()
         settle(self.journal, self.trial.ref, self.plan, self.hooks, self.clock)
         return self._finish(state)
 
-    def _create(self, dispatched: datetime, now: datetime) -> Resource | None:
-        """The one create, sent at `now`, which the caller has just checked against its deadline.
-        Its reply is awaited until that deadline: without one by then, the call is abandoned and
-        the reply is lost."""
+    def _out_of_time(self, proof: ExpiryProof, dispatched: datetime, now: datetime) -> list[Diagnostic]:
+        """Why the create may no longer be sent at `now`, the plan's reason first: the plan or the
+        guard no longer covers it, or its own deadline has come."""
+        found = static_checks(self.plan, now) + proof_checks(self.plan, proof, now, self._run_deadline(dispatched))
+        if now >= self._create_deadline(dispatched):
+            found.append(Diagnostic(Code.DEADLINE_REACHED, Field.PLAN))
+        return found
+
+    def _unsend(self, found: list[Diagnostic]) -> Report:
+        """After the marker and before the create was called: nothing was sent, and this process
+        alone knows it. Disarm, and withdraw the marker."""
+        _disarm(self.hooks, self.plan)
+        reason = found[0].code if found else Code.CANCELLED
+        self.trial = self.journal.revoke_marker(self.trial.ref, self.clock.now(), reason.value)
+        return Report(self.trial, None, tuple(sorted(set(found))) or (Diagnostic(Code.CANCELLED, Field.TRIAL),))
+
+    def _create(self, proof: ExpiryProof, dispatched: datetime, now: datetime) -> Resource | None:
+        """The one create. The caller checked `now` against its deadline; the thread that sends it
+        reads the clock again as its last act before the call, so a host suspended before that
+        thread ran sends nothing once out of time (`Unsent`). Its reply is awaited until the
+        create's deadline: without one by then, the call is abandoned and the reply is lost,
+        unless the thread had not reached the call, in which case it never will."""
         p = self.plan
         deadline = self._create_deadline(dispatched)
         request = CreateRequest(p.attempt, GENERATION, p.scope, p.site, p.shape, p.image_digest, p.model_revision, deadline)
+        gate = threading.Lock()  # held to decide, once, whether the call goes out
+        sent = abandoned = False
+
+        def send() -> Resource:
+            nonlocal sent
+            with gate:
+                late = self._out_of_time(proof, dispatched, self.clock.now())
+                if abandoned or late:
+                    raise Unsent(late or [Diagnostic(Code.DEADLINE_REACHED, Field.PLAN)])
+                sent = True
+            return self.hooks.launcher.create(request)
+
         try:
-            replied, resource = bounded(lambda: self.hooks.launcher.create(request), (deadline - now).total_seconds())
+            replied, resource = bounded(send, (deadline - now).total_seconds())
             if not replied:
+                with gate:
+                    abandoned = not sent
+                if abandoned:
+                    raise Unsent([Diagnostic(Code.DEADLINE_REACHED, Field.PLAN)])
                 raise TimeoutError
+        except Unsent:
+            raise
         except Rejected:
             self._record(Stage.CREATE, Outcome.DENIED, dispatched)
             self._advance(Phase.CLEANUP_PENDING, reason=Code.CREATE_REJECTED.value)
@@ -592,10 +650,16 @@ class _Driver:
         return Report(self.trial, summary, ())
 
 
-def _disarm(hooks: Hooks, plan: plans.Plan) -> None:
+def _disarm(hooks: Hooks, plan: plans.Plan, seconds: float | None = None) -> None:
+    """Disarm the guard, waiting at most `seconds` (`GUARD_MAX` when not given). With no time left
+    it is not asked at all, and one that does not answer is left: an armed guard with nothing to
+    delete is harmless, and lapses at its own expiry."""
+    seconds = GUARD_MAX.total_seconds() if seconds is None else min(seconds, GUARD_MAX.total_seconds())
+    if seconds <= 0:
+        return
     try:
-        hooks.guard.disarm(plan.attempt)
-    except Exception:  # noqa: BLE001, S110 - an armed guard with nothing to delete is harmless
+        bounded(lambda: hooks.guard.disarm(plan.attempt), seconds)
+    except Exception:  # noqa: BLE001, S110 - as above: harmless
         pass
 
 
@@ -627,7 +691,8 @@ def settle(journal: Journal, ref: str, plan: plans.Plan, hooks: Hooks, clock: Cl
             return False, None
 
     def owned(resource: object) -> bool:
-        return isinstance(resource, Resource) and (resource.scope, resource.attempt) == (plan.scope, plan.attempt)
+        mine = isinstance(resource, Resource) and (resource.scope, resource.attempt) == (plan.scope, plan.attempt)
+        return mine and isinstance(resource.ident, str)
 
     def sweep() -> Trial:
         """One pass: the create's record, the inventory, each known resource by its identity, the
@@ -637,29 +702,42 @@ def settle(journal: Journal, ref: str, plan: plans.Plan, hooks: Hooks, clock: Cl
         known = answered and isinstance(record, CreateRecord) and isinstance(record.status, OperationStatus)
         operation = record.status if known else None
         made = record.resource if known and isinstance(record.resource, str) else None
+        # Before the provider is asked anything else: a create it showed pending stays recorded
+        # as pending, whatever the next call does.
+        trial = journal.observe(ref, operation=operation, made=made)
         answered, listing = ask(lambda: cleaner.list_owned(plan.attempt))
         listed = tuple(listing) if answered and isinstance(listing, tuple) else None
-        foreign = listed is not None and not all(owned(r) for r in listed)
-        # Before anything is asked about them: what the provider showed is kept, whatever fails next.
-        idents = None if listed is None or foreign else [r.ident for r in listed]
-        trial = journal.observe(ref, operation=operation, made=made, listed=idents)
+        mine = None if listed is None else [r.ident for r in listed if owned(r)]
+        foreign = listed is not None and mine is not None and len(mine) != len(listed)
+        # Before anything is asked about them: what the provider showed of the attempt is kept,
+        # whatever fails next and whatever else the listing showed.
+        trial = journal.observe(ref, listed=mine, mixed=foreign)
         if foreign:
-            raise ScopeChanged
+            raise ScopeChanged  # the listing is not the attempt's alone: nothing is deleted on it
         present: dict[str, Resource] = {}
         absent: set[str] = set()
         unread = listed is None
+        blocked: Exception | None = None
         for ident in sorted(trial.known - set(trial.gone)):
-            answered, current = ask(functools.partial(cleaner.lookup, ident))
+            try:
+                answered, current = ask(functools.partial(cleaner.lookup, ident))
+            except BLOCKED as error:
+                blocked = error
+                break
             if not answered:
                 unread = True  # neither there nor gone, as far as anyone can tell
             elif current is None:
                 absent.add(ident)
             elif not isinstance(current, Resource) or current.ident != ident or not owned(current):
-                raise ScopeChanged  # the identity now names something that is not the attempt's
+                blocked = ScopeChanged()  # the identity now names something that is not the attempt's
+                break
             else:
                 present[ident] = current
-        # Before the deletes are sent: the intent, and what the lookups found.
-        trial = journal.observe(ref, present=present, absent=absent, deleting=present)
+        # Before the deletes are sent: the intent, and what the lookups found. A blocked pass
+        # records what it found and sends none.
+        trial = journal.observe(ref, present=present, absent=absent, deleting=() if blocked else present)
+        if blocked is not None:
+            raise blocked
         for resource in present.values():
             ask(functools.partial(cleaner.delete, resource))  # sent or not, the next lookup tells
         if not unread and not present and not listed:
@@ -671,12 +749,13 @@ def settle(journal: Journal, ref: str, plan: plans.Plan, hooks: Hooks, clock: Cl
             trial = sweep()
         except BLOCKED:
             return journal.advance(ref, Phase.UNRESOLVED, clock.now(), reason=Code.CLEANUP_BLOCKED.value)
+        remaining = (deadline - clock.now()).total_seconds()
         if not trial.outstanding:
-            _disarm(hooks, plan)
+            _disarm(hooks, plan, remaining)
             return trial
-        if clock.now() >= deadline:
+        if remaining <= 0:
             return journal.advance(ref, Phase.UNRESOLVED, clock.now(), reason=Code.CLEANUP_UNRESOLVED.value)
-        clock.sleep(POLL_SECONDS)
+        clock.sleep(min(POLL_SECONDS, remaining))
 
 
 def run(

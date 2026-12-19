@@ -422,10 +422,12 @@ released by a timeout or by an empty list alone. `reason` says why:
   provider's lookup still found one or did not answer for it, the create was still pending, or
   nothing showed that the create had ended and which resource it made (a success whose record
   names no resource, after a lost reply, is never released on listings alone);
-- `cleanup-blocked`: the scope changed, the cleanup credential no longer works, or a resource
-  identity the attempt knew now names something that is not the attempt's, at its lookup or at
-  the moment of its deletion. Cleanup never goes to another scope, and never deletes what is not
-  the attempt's.
+- `cleanup-blocked`: the scope changed, the cleanup credential no longer works, the listing for
+  the attempt also showed something that is not the attempt's, or a resource identity the attempt
+  knew now names something that is not the attempt's, at its lookup or at the moment of its
+  deletion. Cleanup never goes to another scope, and never deletes what is not the attempt's.
+  What such a listing showed of the attempt is kept in the journal, and the next `reconcile`
+  looks each of those resources up by its own identity.
 
 1. Run `reconcile "$ref"` in the operator's shell. It reads the original create's record, lists
    the plan's scope for the attempt's identity, deletes what it finds and polls for up to 15
@@ -441,6 +443,15 @@ released by a timeout or by an empty list alone. `reason` says why:
    of another (the server). While the create is `pending`, or either count is above zero, the
    provider itself shows the attempt alive. `reconcile` keeps it outstanding and does not ask for
    a resolution: run it again later, until the operation has ended and its resources are deleted.
+
+   Once the provider has shown the create `pending`, the journal keeps `pending` until the
+   provider's record says how the create ended, succeeded or rejected. A record that later cannot
+   be read, or is no longer found, changes nothing, and neither does a restart or an empty
+   inventory: a create that is still running can make its resource after everything looked gone.
+   No command overrides this. If the record cannot be read, restore access to it (step 1) and
+   run `reconcile` again once the provider's operation history (step 2) shows the create ended.
+   If the provider never serves that record again, the attempt stays `unresolved` and no other
+   trial is admitted. That is the safe outcome, and what follows is the owner's decision.
 2. If it stays `unresolved`, check the provider's own records, in its console as the owner, for
    the plan's scope: the operation or audit history for a create carrying the attempt's identity,
    the inventory (servers, volumes, addresses, images) for anything labelled with it, and the

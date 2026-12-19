@@ -36,18 +36,22 @@ record alone, so a restart decides from the same facts:
   proves no deletion and is kept apart (`absent`): the resource may still arrive. An absence
   recorded before the create's record last changed is confirmed again after it.
 - `observed` and `made`: the original create's record, and the identity it names as what the
-  create made. The create is settled when that record says it was rejected, or when it is not
-  pending and what the create made is identified, by its reply or by its record, and each such
-  identity was shown by the provider. Deleting something else of the attempt (a volume) settles
+  create made. A record that says something (pending, succeeded, rejected) is kept until another
+  that says something replaces it: one that cannot be read or is not found (`unknown`) erases
+  nothing, so a create the provider once showed pending stays pending, across failures and
+  restarts, until its record says how it ended. The create is settled when that record says it
+  was rejected, or when it is not pending and what the create made is identified, by its reply or
+  by its record, and each such identity was shown by the provider. Deleting something else of the attempt (a volume) settles
   nothing, and neither does a success that names no resource: what it made may only be missing
   from a late listing.
 - `listed`: the last listing's count, valid only while nothing was found, deleted or learned
-  about the create after it.
+  about the create after it. A listing that also showed what is not the attempt's (`mixed`)
+  leaves no count, and what it showed of the attempt is remembered like any other.
 
 A timeout, an empty list or a delete sent never releases an attempt, nor does anything while the
-provider shows the create still pending. An attempt that stays unresolved is released only by the
-operator's resolution after checking the provider's records (`resolve`), and never while the
-cleaner's last answer showed the create still pending, something of the attempt still listed, or a
+create's last readable record shows it still pending. An attempt that stays unresolved is released
+only by the operator's resolution after checking the provider's records (`resolve`), and never
+while that record showed the create still pending, something of the attempt still listed, or a
 resource the provider showed not confirmed gone.
 
 **Damage.** Once a marker exists, a missing `trials/` folder or `journal.json`, an unreadable one,
@@ -135,7 +139,8 @@ _HISTORY_STEPS = {
 }
 _FIELDS = frozenset({"reason", "resource", "guard", "dispatched_at", "evidence", "summary"})  # the cleaner's answers go through `observe`
 _SETS = ("seen", "deleting", "gone", "absent", "made")
-_SETTLED = frozenset({OperationStatus.SUCCEEDED, OperationStatus.REJECTED})
+# What a record says when it says something: an `unknown` that follows erases none of these.
+_AFFIRMED = frozenset({OperationStatus.PENDING, OperationStatus.SUCCEEDED, OperationStatus.REJECTED})
 _TEXT_FIELDS = ("reason", "resource", "guard", "dispatched_at", "evidence", "summary", "observed")
 
 
@@ -167,7 +172,7 @@ class Trial:
     gone: tuple[str, ...] = ()  # the resources the provider showed and its lookup by identity no longer finds
     absent: tuple[str, ...] = ()  # named by the create's reply or record, never shown, not found by a lookup: no proof
     made: tuple[str, ...] = ()  # the identities the create's record named as what it made
-    observed: str | None = None  # the cleaner's last answered lookup of the create (an OperationStatus)
+    observed: str | None = None  # the create's last record that said something (an OperationStatus); unknown until one did
     listed: int | None = None  # the last listing's count; None once something was found, deleted or learned after it
 
     @property
@@ -197,9 +202,9 @@ class Trial:
 
     @property
     def resolvable(self) -> bool:
-        """Whether the operator's word may release it: unresolved, and the cleaner's last answers
-        show neither a create still pending, nor anything of the attempt still listed, nor a
-        resource that its last lookup did not answer for or still found."""
+        """Whether the operator's word may release it: unresolved, and the cleaner's answers show
+        neither a create still pending by its last readable record, nor anything of the attempt
+        still listed, nor a resource that its last lookup did not answer for or still found."""
         return (
             self.phase == Phase.UNRESOLVED
             and self.observed != OperationStatus.PENDING
@@ -427,20 +432,24 @@ class Journal:
         operation: OperationStatus | None = None,
         made: str | None = None,
         listed: Iterable[str] | None = None,
+        mixed: bool = False,
         present: Iterable[str] = (),
         absent: Iterable[str] = (),
         deleting: Iterable[str] = (),
     ) -> Trial:
-        """Record what the cleaner answered, in the order it asks: the create's record (`operation`,
-        and `made`, the identity it names as what the create made), the listing (`listed`: the
-        identities it showed as the attempt's), then the lookups by
-        identity (`present`, `absent`) and the deletes about to be sent (`deleting`). Leave out what
-        did not answer: nothing recorded is erased by a call that failed.
+        """Record what the cleaner answered, each answer before the cleaner is asked anything else:
+        the create's record (`operation`, and `made`, the identity it names as what the create
+        made), the listing (`listed`: the identities it showed as the attempt's; `mixed` when it
+        also showed what is not the attempt's), then the lookups by identity (`present`, `absent`)
+        and the deletes about to be sent (`deleting`). Leave out what did not answer: nothing
+        recorded is erased by a call that failed.
 
         Everything shown is remembered (`seen`). An absence counts as a deletion (`gone`) only for
         an identity the provider showed before, and for no other: one that a reply named and no
         listing or lookup ever showed may not be allocated yet. A record that proves nothing
-        (`unknown`) never replaces one that settled the create. When the create's record changes
+        (`unknown`) never replaces one that said something: neither one that settled the create,
+        nor one that showed it pending, which only a record of how it ended replaces. A mixed
+        listing leaves no count for `conclude` or `resolve` to rest on. When the create's record changes
         (a pending create ends), the absences recorded before it are dropped and asked again: only
         an absence confirmed after the create's last known state counts. A listing's count stands
         only until something is found, a delete is sent or the create's record changes: `conclude`
@@ -454,13 +463,13 @@ class Journal:
             if not sent <= seen:
                 raise ValueError("a delete is recorded only for a resource the provider showed")
             confirmed, observed, count = {*trial.gone}, trial.observed, trial.listed
-            if operation is not None and not (operation == OperationStatus.UNKNOWN and observed in _SETTLED):
+            if operation is not None and not (operation == OperationStatus.UNKNOWN and observed in _AFFIRMED):
                 if operation != observed:  # what was found gone or listed before the record changed is asked again
                     confirmed, count = set(), None
                 observed = operation.value
             named = {*trial.made, *([made] if operation is not None and made is not None else [])}
             gone = ((confirmed - shown) | (missing & seen)) - found
-            if found or sent:
+            if found or sent or mixed:
                 count = None
             elif listed is not None:
                 count = len(shown)
@@ -523,7 +532,7 @@ class Journal:
     def resolve(self, ref: str, now: datetime) -> Trial:
         """The operator's resolution of an unresolved attempt, after checking the provider's
         operation history and inventory (docs/runbooks/provider-trials.md). Refused while the
-        cleaner's last answers show the create pending, something of the attempt listed, or a
+        create's last readable record shows it pending, or the cleaner's last answers show something of the attempt listed, or a
         resource the provider showed not confirmed gone."""
 
         def change(trial: Trial) -> Trial:

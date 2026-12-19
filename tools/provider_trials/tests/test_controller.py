@@ -198,17 +198,46 @@ SUSPENSIONS = {
 }
 
 
+def _before_the_create_thread(bench: Bench, monkeypatch: pytest.MonkeyPatch, ref: str, then: Callable[[Callable[[], object], float], Any]) -> None:
+    """Hand the create's own call, and no other, to `then(call, seconds)` in place of `bounded`."""
+    bounded = controller.bounded
+
+    def intercepted(call: Callable[[], object], seconds: float) -> tuple[bool, object]:
+        if Journal(bench.state).get(ref).phase != Phase.SUBMITTING:
+            return bounded(call, seconds)
+        return then(call, seconds)
+
+    monkeypatch.setattr(controller, "bounded", intercepted)
+
+
+@pytest.mark.parametrize("where", ["while the marker is written", "before the create's thread runs"])
 @pytest.mark.parametrize(("plan", "seconds", "code"), SUSPENSIONS.values(), ids=SUSPENSIONS.keys())
-def test_a_suspension_while_the_marker_is_written_creates_nothing_once_out_of_time(
-    bench: Bench, monkeypatch: pytest.MonkeyPatch, plan: dict[str, Any], seconds: int, code: Code
+def test_a_suspension_before_the_create_is_called_creates_nothing_once_out_of_time(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch, plan: dict[str, Any], seconds: int, code: Code, where: str
 ) -> None:
     ref = bench.approve(**plan).ref
-    _suspend_after(bench, monkeypatch, Phase.SUBMITTING, lambda ref: bench.clock.sleep(seconds))
+    if where == "while the marker is written":
+        _suspend_after(bench, monkeypatch, Phase.SUBMITTING, lambda ref: bench.clock.sleep(seconds))
+    else:  # every check on the controller's thread has passed; the thread that sends starts late
+        bounded = controller.bounded
+        _before_the_create_thread(bench, monkeypatch, ref, lambda call, limit: (bench.clock.sleep(seconds), bounded(call, limit))[1])
     report = bench.run(journal=bench.journal)
     assert code in [d.code for d in report.diagnostics]
     assert "create" not in bench.cloud.calls and bench.cloud.calls[-1] == "disarm"
     trial = bench.journal.get(ref)
     assert (trial.phase, trial.reason) == (Phase.CANCELLED_BEFORE_DISPATCH, code.value)
+
+
+def test_a_create_whose_thread_never_ran_by_its_deadline_is_never_sent_afterwards(bench: Bench, monkeypatch: pytest.MonkeyPatch) -> None:
+    ref = bench.approve().ref
+    held: list[Callable[[], object]] = []
+    _before_the_create_thread(bench, monkeypatch, ref, lambda call, limit: (held.append(call), (False, None))[1])
+    bench.run(journal=bench.journal)
+    trial = bench.journal.get(ref)
+    assert (trial.phase, trial.reason) == (Phase.CANCELLED_BEFORE_DISPATCH, Code.DEADLINE_REACHED.value)
+    with pytest.raises(controller.Unsent):  # the thread gets to run at last, well within the plan's time
+        held[0]()
+    assert "create" not in bench.cloud.calls
 
 
 @pytest.mark.parametrize("event", ["cancel", "suspend"])
@@ -301,6 +330,21 @@ def test_a_stalled_provider_call_never_holds_the_controller_past_its_deadline(
     trial = bench.journal.get(ref)
     assert trial.phase == Phase.UNRESOLVED and bench.cloud.armed  # nothing proves it clean
     assert bench.cloud.calls.count("create") == 1
+
+
+def test_a_stalled_guard_never_holds_cleanup_past_its_deadline(bench: Bench, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Real time: the guard's disarm blocks after the server is confirmed gone.
+    bench.clock = bench.cloud.clock = controller.SystemClock()
+    ref = bench.approve(expires_at=datetime.now(UTC) + timedelta(days=1)).ref
+    monkeypatch.setattr(controller, "CLEANUP_MAX", timedelta(seconds=0.5))
+    monkeypatch.setattr(controller, "POLL_SECONDS", 0.05)
+    bench.cloud.ready_after = bench.cloud.arm_seconds = bench.cloud.check_seconds = 0
+    seen: dict[str, float] = {}
+    bench.cloud.on["delete"] = lambda: seen.setdefault("delete", time.monotonic())
+    bench.cloud.on["disarm"] = lambda: time.sleep(6)
+    report = bench.run()
+    assert time.monotonic() - seen["delete"] < 3
+    assert bench.journal.get(ref).phase == Phase.DELETED and report.summary is not None
 
 
 @pytest.mark.parametrize(("phase", "call"), [(Phase.SUBMITTING, "create"), (Phase.READY, "check")])
@@ -444,13 +488,16 @@ def test_a_delete_never_removes_what_its_identity_came_to_name_after_the_lookup(
     assert (trial.phase, trial.reason) == (Phase.UNRESOLVED, Code.CLEANUP_BLOCKED.value) and cloud.armed
 
 
-def test_a_resource_that_does_not_go_stays_unresolved_after_the_cleanup_deadline(bench: Bench) -> None:
+def test_a_resource_that_does_not_go_stays_unresolved_after_the_cleanup_deadline(bench: Bench, monkeypatch: pytest.MonkeyPatch) -> None:
     ref = bench.approve().ref
     bench.cloud.delete_sticks = True
+    monkeypatch.setattr(controller, "POLL_SECONDS", 420)  # a poll interval that does not divide the cleanup window
     report = bench.run()
     trial = bench.journal.get(ref)
     assert (trial.phase, trial.reason) == (Phase.UNRESOLVED, Code.CLEANUP_UNRESOLVED.value)
     assert report.summary is not None and report.summary.outcome == Outcome.CLEANUP_PENDING
+    cleanup = report.summary.stages[-1]
+    assert cleanup.end_s - cleanup.start_s == controller.CLEANUP_MAX.total_seconds()  # no poll sleeps past it
     bench.cloud.delete_sticks = False
     assert bench.reconcile(ref).phase == Phase.DELETED
 

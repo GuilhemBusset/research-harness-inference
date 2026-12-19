@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from provider_trials.controller import CLEANUP_MAX, Crash, Resource
+from provider_trials.controller import CLEANUP_MAX, AccessExpired, Crash, CreateRecord, Resource
 from provider_trials.journal import CLEAN, Journal, JournalError, OperationStatus, Phase
 from provider_trials.results import Code, Outcome, Provider
 
@@ -190,6 +190,67 @@ def test_an_empty_listing_never_releases_a_create_it_has_not_seen_deleted(bench:
     assert "delete" in bench.cloud.calls and not bench.cloud.live
     assert bench.run("nebius").trial.phase == Phase.DELETED
     assert bench.creates == 2  # one per approval
+
+
+@pytest.mark.parametrize("then", ["its record cannot be read", "inventory access expires at once"])
+def test_a_create_once_shown_pending_stays_outstanding_until_its_record_says_how_it_ended(bench: Bench, then: str) -> None:
+    trial = bench.approve()
+    bench.approve(provider="nebius", attempt="attempt-0002", expires_at=bench.clock.now() + timedelta(days=10))
+    cloud = bench.cloud
+    # The reply names the server while the provider's record still shows the create pending.
+    cloud.on["create:after"] = lambda: cloud.operations.update({trial.attempt: OperationStatus.PENDING})
+    record, readable = cloud.operation, [True]
+
+    def once(attempt: str) -> CreateRecord:  # readable one time, then not found
+        answer = record(attempt)
+        return answer if readable and readable.pop() else CreateRecord(OperationStatus.UNKNOWN)
+
+    def expired() -> None:
+        raise AccessExpired
+
+    cloud.operation = once
+    if then == "inventory access expires at once":
+        cloud.on["list"] = expired  # the call right after the one that showed it pending
+    report = bench.run()
+    assert bench.journal.get(trial.ref).observed == OperationStatus.PENDING.value
+    cloud.on.clear()
+    after = bench.reconcile(trial.ref)  # a restart: the server is deleted, the record still unreadable
+    assert not cloud.live and after.gone == ("server-1",)
+    assert (after.phase, after.observed) == (Phase.UNRESOLVED, OperationStatus.PENDING.value) and cloud.armed
+    assert report.summary.outcome == Outcome.CLEANUP_PENDING
+    with pytest.raises(JournalError):
+        bench.journal.resolve(trial.ref, bench.clock.now())  # nor may the operator's word release it
+    assert _codes(bench.run("nebius")) == [Code.ATTEMPT_OUTSTANDING]
+    # Only the record of how the create ended, and its server confirmed gone after that, release it.
+    cloud.operation = record
+    cloud.operations[trial.attempt] = OperationStatus.SUCCEEDED
+    assert bench.reconcile(trial.ref).phase == Phase.DELETED and not cloud.armed
+    assert bench.creates == 1
+
+
+def test_a_listing_that_also_shows_a_foreign_resource_loses_nothing_it_showed_of_the_attempt(bench: Bench) -> None:
+    trial = bench.approve()
+    cloud = bench.cloud
+    disk = Resource("disk", cloud.scope, trial.attempt)
+    foreign = Resource("other", cloud.scope, "attempt-9999")
+    cloud.on["create:after"] = lambda: cloud.live.update(disk=disk, other=foreign)
+    listing, first = cloud.list_owned, [True]
+
+    def inventory(attempt: str) -> Any:  # the first listing shows all three; later ones omit the volume
+        resources = listing(attempt)
+        return (*resources, foreign) if first and first.pop() else tuple(r for r in resources if r != disk)
+
+    cloud.list_owned = inventory
+    bench.run()
+    blocked = bench.journal.get(trial.ref)
+    # Blocked on what is not the attempt's: nothing deleted, and the attempt's own two recorded.
+    assert (blocked.phase, blocked.reason) == (Phase.UNRESOLVED, Code.CLEANUP_BLOCKED.value)
+    assert "delete" not in cloud.calls and blocked.seen == ("disk", "server-1") and blocked.listed is None
+    with pytest.raises(JournalError):
+        bench.journal.resolve(trial.ref, bench.clock.now())
+    # A restart deletes the volume from the journal's record of it, and never the foreign resource.
+    assert bench.reconcile(trial.ref).phase == Phase.DELETED
+    assert cloud.live == {"other": foreign} and not cloud.armed
 
 
 def _asynchronous(cloud: Any) -> None:
