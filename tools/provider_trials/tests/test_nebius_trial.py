@@ -371,7 +371,7 @@ class Rig:
     capsys: pytest.CaptureFixture[str]
     site_changes: dict[str, Any] = dataclasses.field(default_factory=dict)
     starts: list[dict[str, Any]] = dataclasses.field(default_factory=list)
-    worker_key: Ed25519PrivateKey = dataclasses.field(default_factory=Ed25519PrivateKey.generate)
+    worker_signer: Ed25519PrivateKey = dataclasses.field(default_factory=Ed25519PrivateKey.generate)
     check_passes: bool = True
 
     def plan(self, attempt: str = ATTEMPT) -> plans.Plan:
@@ -470,7 +470,7 @@ class Rig:
         parts = urllib.parse.urlsplit(url)
         assert parts.hostname == WORKER_IP
         if parts.path == "/ready":
-            key = public_text(self.worker_key.public_key())
+            key = public_text(self.worker_signer.public_key())
             vm = [item for item in self.cloud.items["instance"].values() if "created_at" in item][-1]
             document = json.loads(vm["spec"]["cloud_init_user_data"].removeprefix("#cloud-config\n"))
             pem = next(f["content"] for f in document["write_files"] if f["path"] == nebius_trial.BOOTSTRAP_FILE)
@@ -490,7 +490,7 @@ class Rig:
             "tests": dict.fromkeys(worker.TESTS, outcome),
             "timings": {"end": 60},
         }
-        return 200, worker.sign_report(report, self.worker_key)
+        return 200, worker.sign_report(report, self.worker_signer)
 
     def cli(self, *argv: str, ask: Any = None) -> tuple[int, str]:
         self.capsys.readouterr()
