@@ -162,6 +162,7 @@ def test_a_health_check_that_shows_another_attempts_resource_arms_nothing(sites:
     sites.start_helper()
     with pytest.raises(Refusal, match=Code.NOT_ARMED.value):
         sites.arm()
+    assert sites.helper.status()["flags"] == ["ownership-uncertain"]  # and the owner is told at once
 
 
 def test_a_cleanup_key_that_is_the_controllers_own_is_refused(sites: Sites) -> None:

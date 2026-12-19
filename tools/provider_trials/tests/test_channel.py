@@ -195,9 +195,43 @@ def test_the_relay_signs_the_bound_workers_check_once_and_the_run_is_certified(
     assert capsys.readouterr().out == "relayed result\n" and bench.cloud.calls.count("check") == 1
 
 
-@pytest.mark.parametrize("stop", ["another-plan", "cancelled", "deadline-during-readiness", "start-unanswered"])
+def unreadable(monkeypatch: pytest.MonkeyPatch, when: Any) -> None:
+    """While `when()`, no mailbox answers a read of what the controller wrote after its `arm`."""
+    get = channel.DirectoryMailbox.get
+
+    def broken(self: channel.DirectoryMailbox, name: str) -> bytes | None:
+        if when() and f"/{CONTROLLER}/" in name and not name.endswith("00000001.json"):
+            raise MailboxError("no answer")
+        return get(self, name)
+
+    monkeypatch.setattr(channel.DirectoryMailbox, "get", broken)
+
+
+def slow_start_record(monkeypatch: pytest.MonkeyPatch, meanwhile: Any) -> None:
+    """Keeping the relay's start takes long enough for `meanwhile()` to happen first."""
+    write = channel._write_whole
+
+    def slow(path: Path, text: str) -> None:
+        if path.name == channel.RELAY_FILE:
+            meanwhile()
+        write(path, text)
+
+    monkeypatch.setattr(channel, "_write_whole", slow)
+
+
+STOPS = (
+    "another-plan",
+    "cancelled",
+    "cancellation-unread",
+    "deadline-during-readiness",
+    "deadline-while-the-start-is-kept",
+    "start-unanswered",
+)
+
+
+@pytest.mark.parametrize("stop", STOPS)
 def test_the_relay_starts_the_check_only_for_its_own_live_authorization_and_only_once(
-    sites: Sites, bench: Any, stop: str
+    sites: Sites, bench: Any, stop: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cloud = bench.cloud
     cloud.clock = sites.clock
@@ -216,9 +250,15 @@ def test_the_relay_starts_the_check_only_for_its_own_live_authorization_and_only
         cloud.scope = cloud.bound = other.scope
     elif stop == "cancelled":
         expiry.cancel(sites.channel(CONTROLLER))
+    elif stop == "cancellation-unread":  # it is in the mailbox, listed, and the relay cannot read it
+        expiry.cancel(sites.channel(CONTROLLER))
+        unreadable(monkeypatch, lambda: True)
     elif stop == "deadline-during-readiness":
         sites.clock.moment = auth.deadline - timedelta(seconds=1)
         cloud.on["ready"] = lambda: setattr(sites.clock, "moment", auth.deadline)
+    elif stop == "deadline-while-the-start-is-kept":
+        sites.clock.moment = auth.deadline - timedelta(seconds=1)
+        slow_start_record(monkeypatch, lambda: setattr(sites.clock, "moment", auth.deadline))
     else:
 
         def unanswered() -> None:  # the start may have reached the worker: its answer did not come back
@@ -234,6 +274,29 @@ def test_the_relay_starts_the_check_only_for_its_own_live_authorization_and_only
     assert cloud.calls.count("check") == (1 if stop == "start-unanswered" else 0)
     if stop != "start-unanswered":
         assert certify(sites.channel(CONTROLLER)) is None
+
+
+def test_a_cancellation_the_relay_cannot_read_while_keeping_its_start_delays_the_one_start(
+    sites: Sites, bench: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cloud = bench.cloud
+    cloud.clock = sites.clock
+    sites.start_helper()
+    sites.arm()
+    sites.scope.create(VM)
+    cloud._make(ATTEMPT)
+    cloud.ready_after = cloud.check_seconds = 0
+    sites.clock.sleep(15)  # armed and bound
+    relay = channel.build_relay(sites.configure(RELAY, "relay", ""), sites.clock, bench.importer)
+    wsl = sites.channel(CONTROLLER)
+    with monkeypatch.context() as patch:
+        unreadable(patch, lambda: True)
+        # While the start is kept, the controller writes something the relay cannot read yet.
+        slow_start_record(patch, lambda: wsl.sent("cancel") or wsl.send("cancel", {"nonce": "00" * 16}))
+        assert relay.tick() is False and cloud.calls.count("check") == 0  # it may cancel this authorization
+    assert relay.tick() is True and relay.tick() is True  # read: it was another's, and stops nothing
+    assert cloud.calls.count("check") == 1
+    assert certify(sites.channel(CONTROLLER)) == Certificate(VM, True, "pending")
 
 
 def test_a_read_back_the_mailbox_interrupted_is_read_again_on_the_next_open(

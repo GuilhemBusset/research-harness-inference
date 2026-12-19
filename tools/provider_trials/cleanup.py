@@ -31,13 +31,18 @@ this attempt, under its immutable identifier, and the delete is conditional at t
 listing that also shows what is not the attempt's deletes nothing. It keeps passing, so a late
 create is still caught, until the result is verified: the create's record says it ended (rejected,
 or succeeded naming what it made, which the provider showed), every known resource is confirmed
-gone, and a listing taken after the deletes shows nothing.
+gone, and a listing taken after the deletes shows nothing. An absence counts only as of the
+create's last known state: when its record changes (a pending create ends), every absence found
+before is dropped and each known resource is looked up again, and a resource shown again is no
+longer gone, so a create that succeeds after its resource looked gone is deleted, not certified.
 
 **The result** is kept in a private state folder (0700, files 0600, written whole after each
 observation and before each delete), so a restarted reconciler resumes from the same facts, and it
 is published to the mailbox as `reconciled`. It is `pending` until verified, `clean` once
 verified with no residual charge, and `attention` with fixed `Flag`s when the owner must act:
-at once for uncertain ownership, residual charges or an unsupported path, and, past
+at once for uncertain ownership (also before the deadline: an identity the create's record names
+that the provider shows as something else's is kept, and published, when it is seen), residual
+charges or an unsupported path, and, past
 `ATTENTION_AFTER` from the time it fell due, for a failed enumeration, an unapplied deletion or an
 operation not yet settled. Residual charges are read from the provider's cleaner when it answers
 `residual(attempt)` (the trial module's, with the cleanup credential); a cleaner without it, or a
@@ -170,6 +175,17 @@ class Reconciler:
     def _add(self, name: str, *values: str) -> None:
         self.s[name] = sorted({*self.s[name], *values})
 
+    def _shown(self, *idents: str) -> None:
+        """The provider showed these as the attempt's: seen, and neither gone nor absent any more."""
+        self._add("seen", *idents)
+        for name in ("gone", "absent"):
+            self.s[name] = sorted(set(self.s[name]) - set(idents))
+
+    def _uncertain(self) -> None:
+        """Ownership is uncertain: the owner's from now on, kept at once."""
+        self._add("sticky", Flag.OWNERSHIP_UNCERTAIN.value)
+        self._save()
+
     def _ask(self, call: Callable[[], object]) -> tuple[bool, object]:
         """One provider call, bounded: whether it answered, and its answer. What says the identity is
         not the attempt's is raised; anything else it raises is no answer."""
@@ -213,7 +229,9 @@ class Reconciler:
             self.s["due_at"] = auth.deadline.isoformat()
         if self.s["due_at"] is not None:
             self._conclude(now, self._pass(now))
-        self._publish(auth)
+        elif self.s["sticky"]:  # seen before the deadline: the owner's at once, and published
+            self.s["flags"], self.s["result"] = sorted(self.s["sticky"]), Result.ATTENTION.value
+        self._publish(auth, due=bool(self.s["sticky"]))
         self._save()
         return self.result
 
@@ -252,15 +270,13 @@ class Reconciler:
         if not self.path.supported:
             self.s["refusals"].append(expiry.Code.UNSUPPORTED.value)
             return
-        try:
-            answered, listing = self._ask(lambda: self.cleaner.list_owned(auth.attempt))
-        except _UNCERTAIN:
-            answered, listing = False, None
+        answered, listing = self._ask_uncertain(lambda: self.cleaner.list_owned(auth.attempt))
         if not answered or not isinstance(listing, tuple):
             self.s["refusals"].append(Flag.ENUMERATION_FAILED.value)
             return
         if not all(self._owned(r) for r in listing):  # the isolation boundary does not hold: no launch
             self.s["refusals"].append(Flag.OWNERSHIP_UNCERTAIN.value)
+            self._uncertain()
             return
         when = self.clock.now()
         self.s["last_enumeration"] = when.isoformat()
@@ -276,11 +292,13 @@ class Reconciler:
         )
 
     def _observe_operation(self, auth: expiry.Authorization) -> None:
-        """The create's record, kept as it says something: an unknown erases nothing."""
+        """The create's record, kept as it says something: an unknown erases nothing. When it
+        changes (a pending create ends), what was found gone or absent before is dropped, in the
+        same write, and asked again: a create that ends may still deliver what looked gone."""
         try:
             answered, record = self._ask(lambda: self.cleaner.operation(auth.attempt))
         except _UNCERTAIN:
-            self._add("sticky", Flag.OWNERSHIP_UNCERTAIN.value)
+            self._uncertain()
             return
         if (
             not answered
@@ -288,8 +306,9 @@ class Reconciler:
             or not isinstance(record.status, OperationStatus)
         ):
             return
-        if record.status != OperationStatus.UNKNOWN:
+        if record.status not in (OperationStatus.UNKNOWN, self.s["observed"]):
             self.s["observed"] = record.status.value
+            self.s["gone"], self.s["absent"] = [], []
         if isinstance(record.resource, str):
             self._add("made", record.resource)
         self._save()
@@ -305,12 +324,17 @@ class Reconciler:
         """Look up, while it may still be there, each resource the create's record names and this
         reconciler has not seen: one the provider shows as the attempt's, under that identity, is
         seen, so that a later deletion by the controller is confirmed by its absence. A resource
-        never seen stays unproven, however absent."""
+        never seen stays unproven, however absent. One the provider shows under that identity as
+        something else's is uncertain ownership, kept whatever a later lookup finds."""
         for ident in sorted(set(self.s["made"]) - {*self.s["seen"], *self.s["gone"], *self.s["absent"]}):
             answered, current = self._ask_uncertain(functools.partial(self.cleaner.lookup, ident))
-            if answered and isinstance(current, Resource) and self._owned(current) and current.ident == ident:
-                self._add("seen", ident)
+            if not answered or current is None:
+                continue
+            if isinstance(current, Resource) and self._owned(current) and current.ident == ident:
+                self._shown(ident)
                 self._save()
+            else:
+                self._uncertain()
 
     @property
     def _settled(self) -> bool:
@@ -329,7 +353,7 @@ class Reconciler:
         foreign = listed and isinstance(listing, tuple) and len(mine) != len(listing)
         if listed:
             self.s["last_enumeration"] = now.isoformat()
-            self._add("seen", *mine)
+            self._shown(*mine)  # one listed again is no longer gone: it is looked up and deleted
         else:
             transient.add(Flag.ENUMERATION_FAILED)
         if foreign:
@@ -350,7 +374,7 @@ class Reconciler:
             elif not self._owned(current) or not isinstance(current, Resource) or current.ident != ident:
                 self._add("sticky", Flag.OWNERSHIP_UNCERTAIN.value)  # never deleted
             else:
-                self._add("seen", ident)
+                self._shown(ident)
                 present[ident] = current
         if set(present) & set(self.s["deleting"]):
             transient.add(Flag.DELETION_UNAPPLIED)
@@ -370,7 +394,7 @@ class Reconciler:
         try:
             return self._ask(call)
         except _UNCERTAIN:
-            self._add("sticky", Flag.OWNERSHIP_UNCERTAIN.value)
+            self._uncertain()
             return None, None
 
     def _conclude(self, now: datetime, verified: bool) -> None:

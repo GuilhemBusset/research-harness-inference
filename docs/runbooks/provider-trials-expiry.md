@@ -343,8 +343,11 @@ For each new attempt, after step 5, run `systemctl restart rhi-trial-cleanup rhi
   the provider's worker channel, and signs the outcome, passed or failed. It logs
   `relayed result` and exits 0 once the mailbox has taken it. It records the start before it
   sends it, so it never starts a second check, even after a restart or a start whose answer did
-  not come back. It starts nothing once the controller has sent `cancel`, nor at or past the
-  deadline: both are read again right before the start, after the worker said it was ready.
+  not come back. It starts nothing once the controller has sent `cancel`, nor while the mailbox
+  holds a message of the controller that the relay could not read yet (it may be a `cancel`), nor
+  at or past the deadline: all three are read again right before the start, after the worker said
+  it was ready and the start was recorded. A start that was recorded and not sent is withdrawn,
+  and the relay looks again at its next tick.
 
 **Health**, on the helper as root:
 
@@ -423,7 +426,9 @@ In a normal run, WSL stays on: the controller deletes the VM itself, confirms it
 guard sends `cancel`. The reconciler looked the VM up while it was there, as soon as the create's
 record named it, so it confirms the deletion from the VM's absence and reaches `clean` from the
 cancellation, without waiting for the deadline. A VM it never saw stays unproven however absent:
-then the result is `attention` with `operation-unsettled` (Recover). A `cancel` the mailbox did
+then the result is `attention` with `operation-unsettled` (Recover). An absence found while the
+create was still pending proves nothing once the create ends: the reconciler then looks every
+known resource up again, and deletes what a late success delivered. A `cancel` the mailbox did
 not take is kept in WSL's channel state; each later `retrieve` writes it again, the same message,
 until the mailbox takes it. If it never does, the reconciler acts at the deadline anyway.
 
@@ -480,7 +485,9 @@ end.
 - `enumeration-failed`: the provider's API or the cleanup credential did not answer, through the
   window. The reconciler keeps trying.
 - `ownership-uncertain`: a listing or a lookup showed something that is not proven to be the
-  attempt's. Nothing was deleted on it.
+  attempt's. Nothing was deleted on it. It is reported as soon as it is seen, also before the
+  deadline (the health check at `arm`, or the VM that the create's record names), and it stays
+  until the owner has resolved the attempt, whatever the provider shows later.
 - `deletion-unapplied`: a delete was sent, and the provider still shows the resource.
 - `operation-unsettled`: the create's record never said how it ended, or it named a VM the
   reconciler never saw while it was there (the helper was down for the whole run). Check the

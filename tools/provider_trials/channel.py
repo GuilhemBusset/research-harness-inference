@@ -565,10 +565,12 @@ class Relay:
     check once and signs the outcome as `result`, for that VM and the authorization's nonce. The
     start is kept in its state folder before it is asked for, so neither a restart nor a start
     that did not answer ever starts another. It starts nothing after an authenticated
-    cancellation of that authorization, nor at or past its deadline, both looked at again
-    immediately before the start. It holds no provider credential: the worker is reached through
-    the provider's worker channel alone, and what the worker said beyond passed or failed is
-    never sent."""
+    cancellation of that authorization, nor while the controller's messages may hold one it could
+    not read (a gap), nor at or past its deadline: all three are looked at again once the start
+    is kept, immediately before it is asked for, however long keeping it took, and a start kept
+    and not asked for is withdrawn. It holds no provider credential: the worker is reached
+    through the provider's worker channel alone, and what the worker said beyond passed or failed
+    is never sent."""
 
     def __init__(
         self, channel: Channel, worker: WorkerChannel, *, scope: str, plan_digest: str, latest: datetime, clock: Clock
@@ -617,7 +619,12 @@ class Relay:
         return nonce, deadline
 
     def _may_start(self, nonce: str) -> bool:
+        """Whether the check may be started now: the controller's messages were all read just now
+        (none listed and unread, where a cancellation may be), and they hold the authorization,
+        not cancelled and before its deadline."""
         found = self._authorization()
+        if self.channel.gap(CONTROLLER):
+            return False
         return found is not None and found[0] == nonce and self.clock.now() < found[1]
 
     def tick(self) -> bool:
@@ -639,10 +646,14 @@ class Relay:
             if not self._may_start(nonce):
                 return False
             answered, ready = self._ask(lambda: self.worker.ready(resource))
-            if not answered or ready is not True or not self._may_start(nonce):
+            if not answered or ready is not True:
                 return False
             self.started = vm
             _write_whole(self.file, json.dumps(vm))  # kept before it is asked: never a second start
+            if not self._may_start(nonce):  # looked at once the start is kept: nothing was asked
+                self.file.unlink()
+                self.started = None
+                return False
             self._ask(lambda: self.worker.check(resource, deadline))
         answered, outcome = self._ask(lambda: self.worker.result(resource))
         if not answered or not isinstance(outcome, CheckResult) or type(outcome.passed) is not bool:

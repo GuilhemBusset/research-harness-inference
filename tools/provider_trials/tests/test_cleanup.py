@@ -63,6 +63,40 @@ def test_a_create_that_lands_after_an_empty_inventory_is_caught(sites: Sites) ->
     assert set(sites.scope.live) == {"other-1"}
 
 
+def test_a_create_that_succeeds_after_its_resource_looked_gone_is_never_behind_a_clean_result(
+    sites: Sites, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    armed(sites)
+    sites.scope.create("server-1")
+    sites.scope.status = OperationStatus.PENDING  # shown while its create is still pending
+    sites.clock.sleep(15)
+    del sites.scope.live["server-1"]  # and no longer shown when the deadline comes
+    advance(sites, DEADLINE)
+    assert sites.helper.result == Result.PENDING and sites.scope.deletes == []
+    sites.scope.create("server-1")  # the create ends: it succeeded, and what it made is there
+    with monkeypatch.context() as patch:
+        patch.setattr(sites.scope, "list_owned", lambda attempt: ())  # the listing is late
+        sites.clock.sleep(15)
+    assert sites.helper.result == Result.PENDING  # the absence found while it was pending proves nothing now
+    assert sites.scope.deletes == ["server-1"]
+    assert advance(sites, DEADLINE + timedelta(minutes=1))[-1] == Result.CLEAN
+    assert set(sites.scope.live) == {"other-1"}
+    published = [e.body["result"] for e in sites.channel(CONTROLLER).receive(CLEANUP) if e.kind == "reconciled"]
+    assert published.count("clean") == 1 and published[-1] == "clean"
+
+
+def test_a_resource_listed_again_after_it_was_confirmed_gone_is_deleted_again(sites: Sites) -> None:
+    armed(sites)
+    sites.scope.create("server-1")
+    sites.scope.status = OperationStatus.PENDING
+    advance(sites, DEADLINE + timedelta(seconds=15))
+    assert sites.scope.deletes == ["server-1"] and "server-1" not in sites.scope.live
+    sites.scope.live["server-1"] = controller.Resource("server-1", sites.scope.scope, "attempt-0001")
+    advance(sites, DEADLINE + timedelta(seconds=45))  # the create's record says nothing new
+    assert sites.scope.deletes == ["server-1", "server-1"] and sites.helper.result == Result.PENDING
+    assert set(sites.scope.live) == {"other-1"}
+
+
 def test_a_restarted_reconciler_resumes_from_its_private_state(sites: Sites) -> None:
     armed(sites)
     sites.scope.create("server-1")
@@ -113,6 +147,21 @@ def test_a_listing_that_shows_another_attempts_resource_deletes_nothing(sites: S
     advance(sites, DEADLINE + timedelta(minutes=2))
     assert sites.helper.result == Result.ATTENTION and Flag.OWNERSHIP_UNCERTAIN in sites.helper.flags
     assert sites.scope.deletes == [] and set(sites.scope.live) == {"other-1", "server-1"}
+
+
+def test_an_identity_shown_as_another_attempts_before_the_deadline_stays_the_owners(sites: Sites) -> None:
+    armed(sites)
+    sites.scope.status, sites.scope.made = OperationStatus.SUCCEEDED, "server-1"  # the create's record names it,
+    sites.scope.live["server-1"] = controller.Resource("server-1", sites.scope.scope, "another-attempt")  # not ours
+    sites.clock.sleep(15)
+    assert sites.helper.result == Result.ATTENTION and sites.helper.flags == (Flag.OWNERSHIP_UNCERTAIN,)
+    published = [e.body for e in sites.channel(CONTROLLER).receive(CLEANUP) if e.kind == "reconciled"]
+    assert [(body["result"], body["flags"]) for body in published] == [("attention", ["ownership-uncertain"])]
+    del sites.scope.live["server-1"]  # it is gone when the deadline comes: what was seen is still kept
+    sites.start_helper()
+    advance(sites, DEADLINE + timedelta(minutes=1))
+    assert sites.helper.result == Result.ATTENTION and Flag.OWNERSHIP_UNCERTAIN in sites.helper.flags
+    assert sites.scope.deletes == [] and set(sites.scope.live) == {"other-1"}
 
 
 @pytest.mark.parametrize("charges", ["accruing", "unreadable"])
