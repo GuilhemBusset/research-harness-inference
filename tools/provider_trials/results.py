@@ -144,6 +144,13 @@ class Code(StrEnum):
     OBSERVATION_MISSING = "observation-missing"
     BUDGET_EXCEEDED = "budget-exceeded"
     STOPPED_INVENTORY = "stopped-inventory"
+    # What UpCloud's trial module may refuse a run for (upcloud_trial.py), before its one create.
+    SITE_INVALID = "site-file-invalid"
+    SETUP_UNAUTHORIZED = "setup-unauthorized"
+    SCOPE_APPROVAL_MISSING = "scope-approval-missing"
+    REHEARSAL_UNPROVEN = "rehearsal-unproven"
+    ATTEMPT_REUSED = "attempt-reused"
+    PUBLIC_EXPOSURE = "public-exposure-refused"
 
 
 NOTICES = frozenset({Code.PLACEHOLDER, Code.PRIVATE_NETWORK_MISSING, Code.PRICE_UNREPORTED, Code.STOPPED_INVENTORY})
@@ -188,6 +195,9 @@ class Field(StrEnum):
     TENANT = "tenant"
     INSTANCES = "instances"
     INVENTORY = "inventory"
+    APPROVAL = "approval"
+    REHEARSAL = "rehearsal"
+    WORKER = "worker"
 
 
 @dataclasses.dataclass(frozen=True, order=True)

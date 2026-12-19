@@ -38,7 +38,10 @@ create's last known state: when its record changes (a pending create ends), ever
 before is dropped and each known resource is looked up again, and a resource shown again is no
 longer gone, so a create that succeeds after its resource looked gone is deleted, not certified.
 
-**The result** is kept in a private state folder (0700, files 0600, written whole after each
+**The result** is published with why the passes began (`cause`: the deadline, or a cancellation)
+and the resources this reconciler itself sent a delete for and then confirmed gone (`deleted`):
+an independent expiry is shown by a `clean` result whose cause is the deadline and that names
+what it deleted, never by an absence alone. It is kept in a private state folder (0700, files 0600, written whole after each
 observation and before each delete), so a restarted reconciler resumes from the same facts, and it
 is published to the mailbox as `reconciled`. It is `pending` until verified, `clean` once
 verified with no residual charge, and `attention` with fixed `Flag`s when the owner must act:
@@ -92,6 +95,13 @@ class Result(StrEnum):
     ATTENTION = "attention"
 
 
+class Cause(StrEnum):
+    """Why the passes began: the authorization's own deadline, or the controller's cancellation."""
+
+    DEADLINE = "deadline"
+    CANCEL = "cancel"
+
+
 class Flag(StrEnum):
     ENUMERATION_FAILED = "enumeration-failed"
     OWNERSHIP_UNCERTAIN = "ownership-uncertain"
@@ -115,6 +125,7 @@ def _empty(binding: expiry.Binding) -> dict[str, Any]:
         "refusals": [],
         "processed": 0,
         "due_at": None,
+        "cause": None,
         "observed": None,
         **{name: [] for name in ("seen", "deleting", "gone", "absent", "made", "sticky", "flags")},
         "last_enumeration": None,
@@ -150,6 +161,8 @@ class Reconciler:
         self.s = json.loads(self.file.read_text(encoding="utf-8")) if self.file.exists() else _empty(binding)
         if self.s["binding"] != _empty(binding)["binding"]:
             raise ValueError("this state is another attempt's")
+        if self.authorization is not None:
+            self._anchor(self.authorization)
 
     # What is held.
 
@@ -182,6 +195,13 @@ class Reconciler:
         self._add("seen", *idents)
         for name in ("gone", "absent"):
             self.s[name] = sorted(set(self.s[name]) - set(idents))
+
+    def _anchor(self, auth: expiry.Authorization) -> None:
+        """Tell a cleaner that needs it when the held authorization was issued: the create, if
+        any, came after it (a provider whose ownership proof needs a time, `upcloud_trial`)."""
+        authorize = getattr(self.cleaner, "authorize", None)
+        if callable(authorize):
+            authorize(auth.issued_at)
 
     def _uncertain(self) -> None:
         """Ownership is uncertain: the owner's from now on, kept at once."""
@@ -228,7 +248,7 @@ class Reconciler:
             self.s["result"] = (Result.ATTENTION if self.s["sticky"] else Result.PENDING).value
         self._observe_operation(auth)
         if self.s["due_at"] is None and now >= auth.deadline:
-            self.s["due_at"] = auth.deadline.isoformat()
+            self.s["due_at"], self.s["cause"] = auth.deadline.isoformat(), Cause.DEADLINE.value
         if self.s["due_at"] is not None:
             self._conclude(now, self._pass(now))
         elif self.s["sticky"]:  # seen before the deadline: the owner's at once, and published
@@ -244,9 +264,12 @@ class Reconciler:
             if envelope.kind == "arm":
                 self._take(envelope, now)
             elif (
-                envelope.kind == "cancel" and (auth := self.authorization) and envelope.body.get("nonce") == auth.nonce
+                envelope.kind == "cancel"
+                and (auth := self.authorization)
+                and envelope.body.get("nonce") == auth.nonce
+                and self.s["due_at"] is None
             ):
-                self.s["due_at"] = self.s["due_at"] or min(now, auth.deadline).isoformat()
+                self.s["due_at"], self.s["cause"] = min(now, auth.deadline).isoformat(), Cause.CANCEL.value
 
     def _take(self, envelope: channels.Envelope, now: datetime) -> None:
         """Hold the authorization if it verifies, then prove the path works before saying armed.
@@ -267,6 +290,7 @@ class Reconciler:
             late = True
         self.s["authorization"] = {**auth.body(), "sequence": auth.sequence}
         self._save()  # held for good before anything else, whatever fails next
+        self._anchor(auth)
         if late:
             return
         if not self.path.supported:
@@ -428,7 +452,13 @@ class Reconciler:
 
     def _publish(self, auth: expiry.Authorization, *, due: bool = False) -> None:
         published = self.channel.sent("reconciled")
-        current = {"nonce": auth.nonce, "result": self.s["result"], "flags": self.s["flags"]}
+        current = {
+            "nonce": auth.nonce,
+            "result": self.s["result"],
+            "flags": self.s["flags"],
+            "cause": self.s.get("cause"),
+            "deleted": sorted(set(self.s["deleting"]) & set(self.s["gone"])),
+        }
         if (due or self.s["due_at"] is not None) and (not published or published[-1].body != current):
             self._save()
             self.channel.send("reconciled", current)

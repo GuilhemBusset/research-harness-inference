@@ -1,0 +1,710 @@
+"""UpCloud's trial module, run through the real CLI (`run upcloud`, `status`, `reconcile`) against
+a scripted UpCloud API on the one send (`upcloud._send`; sockets stay closed), with the site's
+reconciler and relay (`cleanup.Reconciler`, `channel.Relay`) on the same mailbox and fake clock.
+Before any GPU create, the owner's gates hold and the independent expiry rehearsal is proven from
+the mailbox; the create is one private request, never repeated; and nothing the provider did not
+prove the attempt's is deleted."""
+
+from __future__ import annotations
+
+import dataclasses
+import email.utils
+import importlib
+import itertools
+import json
+import os
+import subprocess
+import urllib.parse
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from provider_trials import channel as channels
+from provider_trials import cleanup, controller, expiry, upcloud, upcloud_trial
+from provider_trials import plan as plans
+from provider_trials import worker as workers
+from provider_trials.__main__ import Host, main
+from provider_trials.channel import CLEANUP, CONTROLLER, RELAY, Channel, DirectoryMailbox, public_text
+from provider_trials.controller import Crash, FakeClock, Resource
+
+SCOPE, CLEANUP_ACCOUNT, ZONE = "trials-workspace", "trials-cleanup", "zone-1"
+SHAPE, FIXTURE_SHAPE = "GPU-16xCPU-80GB-1xRTXPRO6000", "1xCPU-2GB"
+NETWORK, HELPER, PROTECTED, FIXTURE_TEMPLATE = (f"0{n}000000-0000-4000-8000-00000000000{n}" for n in range(1, 5))
+LAUNCH_TOKEN, CLEANUP_TOKEN = "launch-token-sentinel-5b1e", "cleanup-token-sentinel-77d0"
+MESSAGE = "provider-message-sentinel-c3a9"
+BOOTSTRAP = "ab" * 32
+RATE = 3.5
+WORKER_ADDRESS, HELPER_ADDRESS = "10.255.0.20", "10.255.0.10"
+GPU, FIXTURE = "attempt-gpu-0001", "rehearsal-0001"
+SECRETS = (LAUNCH_TOKEN, CLEANUP_TOKEN, BOOTSTRAP, MESSAGE)
+START = datetime(2027, 1, 1, tzinfo=UTC)
+
+
+class TickingClock(FakeClock):
+    """A fake clock whose every sleep also lets the helper act (`others`), as conftest's."""
+
+    def __init__(self, start: datetime) -> None:
+        super().__init__(start)
+        self.others: list[Any] = []
+
+    def sleep(self, seconds: float) -> None:
+        super().sleep(seconds)
+        for other in self.others:
+            other()
+
+
+def _iso(moment: datetime) -> str:
+    return moment.isoformat()
+
+
+class FakeUpCloud:
+    """UpCloud's API 1.3 as far as the trial uses it, scripted. `create` is ok, reject (with
+    `reject_status`), lose (the server lands `lands_after` later, or never if None) or vanish."""
+
+    def __init__(self, clock: TickingClock) -> None:
+        self.clock = clock
+        self.ids = (f"{n:08x}-aaaa-4bbb-8ccc-{n:012x}" for n in itertools.count(0x100))
+        self.servers: dict[str, dict[str, Any]] = {HELPER: self._summary(HELPER, "rhi-helper", FIXTURE_SHAPE, [])}
+        self.storages: dict[str, dict[str, Any]] = {}
+        self.requests: list[tuple[str, str, dict[str, list[str]]]] = []
+        self.bodies: list[dict[str, Any]] = []
+        self.stock, self.gpu_limit, self.denied = 1, 2, set[str]()
+        self.create, self.reject_status, self.lands_after = "ok", 409, None
+        self.landing: tuple[datetime, dict[str, Any]] | None = None
+        self.leaves: str | None = None  # storage or backup: what a cascading delete leaves behind
+        self.disguise: str | None = None  # the name a lost create's late server lands under, if not its own
+        self.after_create: Any = None
+        self.protected_visible = False  # a protected server the trial's tokens can read: the scope is not isolated
+
+    @staticmethod
+    def _summary(uuid: str, name: str, plan: str, labels: list[dict[str, str]]) -> dict[str, Any]:
+        return {"uuid": uuid, "hostname": name, "title": name, "zone": ZONE, "plan": plan, "state": "started", "labels": {"label": labels}}
+
+    def posts(self, path: str = "/server") -> int:
+        return sum(m == "POST" and p == path for m, p, _ in self.requests)
+
+    def make(self, body: dict[str, Any]) -> dict[str, Any]:
+        server = body["server"]
+        uuid, disk = next(self.ids), next(self.ids)
+        device = server["storage_devices"]["storage_device"][0]
+        self.storages[disk] = {
+            "uuid": disk,
+            "title": device["title"],
+            "type": "normal",
+            "created": _iso(self.clock.now()),
+            "servers": {"server": [uuid]},
+            "backups": {"backup": []},
+        }
+        details = self._summary(uuid, server["hostname"], server["plan"], server["labels"]["label"])
+        details.update(
+            storage_devices={"storage_device": [{"storage": disk, "storage_title": device["title"], "type": "disk"}]},
+            networking={"interfaces": {"interface": server["networking"]["interfaces"]["interface"]}},
+            ip_addresses={"ip_address": [{"access": "utility", "address": "10.1.0.5", "family": "IPv4"}]},
+        )
+        self.servers[uuid] = details
+        if self.after_create:
+            self.after_create(uuid, disk)
+        return details
+
+    def _answer(self, status: int, data: object = None, headers: dict[str, str] | None = None) -> upcloud.Reply:
+        body = json.dumps(data).encode() if data is not None else json.dumps({"error": {"error_message": MESSAGE}}).encode()
+        return upcloud.Reply(status, headers or {}, body)
+
+    def send(self, request: Any, timeout: float) -> upcloud.Reply:
+        parts = urllib.parse.urlsplit(request.full_url)
+        path, query = parts.path.removeprefix("/1.3"), urllib.parse.parse_qs(parts.query)
+        method = request.get_method()
+        self.requests.append((method, path, query))
+        user = {f"Bearer {LAUNCH_TOKEN}": SCOPE, f"Bearer {CLEANUP_TOKEN}": CLEANUP_ACCOUNT}[request.get_header("Authorization")]
+        if user in self.denied:
+            return self._answer(401)
+        if self.landing and self.clock.now() >= self.landing[0]:
+            self.make(self.landing[1])
+            self.landing = None
+        segments = path.strip("/").split("/")
+        if method == "POST" and path == "/server":
+            return self._create(json.loads(request.data))
+        if method == "POST" and segments[-1] == "stop" and segments[1] in self.servers:
+            self.servers[segments[1]]["state"] = "stopped"
+            return self._answer(202, {"server": self.servers[segments[1]]})
+        if method == "DELETE":
+            return self._delete(segments[1], query)
+        return self._get(user, path, segments, query)
+
+    def _create(self, body: dict[str, Any]) -> upcloud.Reply:
+        self.bodies.append(body)
+        if self.create == "reject":
+            return self._answer(self.reject_status)
+        if self.create == "lose":
+            if self.lands_after is not None:
+                landed = json.loads(json.dumps(body))
+                if self.disguise:
+                    landed["server"]["hostname"] = landed["server"]["title"] = self.disguise
+                self.landing = (self.clock.now() + self.lands_after, landed)
+            raise TimeoutError
+        return self._answer(202, {"server": self.make(body)})
+
+    def _delete(self, uuid: str, query: dict[str, list[str]]) -> upcloud.Reply:
+        server = self.servers.get(uuid)
+        if server is None:
+            return self._answer(404)
+        if server["state"] != "stopped":
+            return self._answer(400)
+        del self.servers[uuid]
+        for device in server.get("storage_devices", {}).get("storage_device", []):
+            disk = self.storages[device["storage"]]
+            if self.leaves == "backup":
+                backup = next(self.ids)
+                self.storages[backup] = {"uuid": backup, "title": "backup", "type": "backup", "origin": disk["uuid"], "servers": {"server": []}}
+            if query.get("storages") == ["1"] and self.leaves != "storage":
+                del self.storages[disk["uuid"]]
+            else:
+                disk["servers"]["server"] = []
+        return self._answer(204, {})
+
+    def _get(self, user: str, path: str, segments: list[str], query: dict[str, list[str]]) -> upcloud.Reply:
+        if path == "/account":
+            limits = {"gpus": self.gpu_limit, "cores": 200, "memory": 524288, "storage_maxiops": 10240, "storage_total": 40960}
+            return self._answer(200, {"account": {"username": user, "resource_limits": limits}})
+        if path == "/account/resource-usage":
+            return self._answer(200, {"gpus": 0, "cores": 8, "memory": 8192, "storage_maxiops": 50, "storage_total": 50})
+        if path == "/plan":
+            gpu = {"name": SHAPE, "family": "gpu", "gpu_model": "NVIDIA RTX PRO 6000", "gpu_amount": 1, "core_number": 16, "memory_amount": 81920, "storage_size": 0, "current_offering": "yes"}
+            cpu = {"name": FIXTURE_SHAPE, "core_number": 1, "memory_amount": 2048, "storage_size": 50}
+            return self._answer(200, {"plans": {"plan": [gpu, cpu]}})
+        if path == f"/storage/{upcloud.GPU_TEMPLATE}":
+            title = "Ubuntu Server 24.04 LTS (with NVIDIA drivers & CUDA)"
+            return self._answer(200, {"storage": {"uuid": upcloud.GPU_TEMPLATE, "type": "template", "state": "online", "size": 20, "title": title}})
+        if path == "/network/":
+            return self._answer(200, {"networks": {"network": [{"type": "utility", "zone": ZONE}, {"type": "private", "zone": ZONE, "uuid": NETWORK}]}})
+        if path == f"/network/{NETWORK}":
+            return self._answer(200, {"network": {"uuid": NETWORK, "type": "private", "zone": ZONE}})
+        if path == "/price":
+            prices = {"name": ZONE, f"server_plan_{SHAPE}": {"price": RATE}, "storage_maxiops": {"price": 0.01, "amount": 1}}
+            return self._answer(200, {"prices": {"currency": "XTS", "zone": [prices]}})
+        if path == "/device/availability":
+            date = email.utils.formatdate(usegmt=True)  # the provider's clock: the real one
+            return self._answer(200, {ZONE: {"gpu_plans": {SHAPE: {"amount": self.stock}}}}, {"date": date})
+        if path == "/server":
+            label = query.get("label", [""])[0]
+            listed = [s for s in self.servers.values() if not label or tuple(label.split("=", 1)) in {(i["key"], i["value"]) for i in s["labels"]["label"]}]
+            return self._answer(200, {"servers": {"server": [{k: s[k] for k in ("uuid", "hostname", "title", "zone", "plan", "state", "labels")} for s in listed]}})
+        if segments[0] == "server":
+            if segments[1] == PROTECTED:
+                return self._answer(200, {"server": {"uuid": PROTECTED}}) if self.protected_visible else self._answer(403)
+            return self._answer(200, {"server": self.servers[segments[1]]}) if segments[1] in self.servers else self._answer(404)
+        if path in ("/storage/private", "/storage/backup"):
+            kind = "backup" if path.endswith("backup") else "normal"
+            return self._answer(200, {"storages": {"storage": [s for s in self.storages.values() if s["type"] == kind]}})
+        if segments[0] == "storage" and segments[1] in self.storages:
+            return self._answer(200, {"storage": self.storages[segments[1]]})
+        return self._answer(404)
+
+    def attempt_server(self, attempt: str) -> str | None:
+        return next((u for u, s in self.servers.items() if s["hostname"] == f"rhi-trial-{attempt}"), None)
+
+
+class FakeWorker:
+    """The GPU VM's worker on the private network, as the relay reaches it."""
+
+    def __init__(self, cloud: FakeUpCloud) -> None:
+        self.cloud, self.key, self.answers, self.challenge = cloud, Ed25519PrivateKey.generate(), True, None
+        self.secret = BOOTSTRAP  # the bootstrap secret it was given
+
+    def request(self, method: str, url: str, body: bytes | None, timeout: float) -> tuple[int, bytes]:
+        vm = self.cloud.attempt_server(GPU)
+        parts = urllib.parse.urlsplit(url)
+        if vm is None or not self.answers or parts.hostname != WORKER_ADDRESS:
+            return 0, b""
+        key = public_text(self.key.public_key())
+        if parts.path == "/ready":
+            proof = workers.attestation(bytes.fromhex(self.secret), attempt=GPU, generation=1, vm=vm, key=key)
+            return 200, json.dumps({"ready": True, "key": key, "vm": vm, "attestation": proof}).encode()
+        if parts.path == "/check" and body is not None:
+            self.challenge = json.loads(body)["challenge"]
+            return 202, b""
+        if parts.path == "/result" and self.challenge:
+            tests = dict.fromkeys(workers.TESTS, "passed")
+            report = {"attempt": GPU, "generation": 1, "vm": vm, "challenge": self.challenge, "passed": True, "step": "passed", "tests": tests, "timings": {"end": 60}}
+            return 200, workers.sign_report(report, self.key)
+        return 204, b""
+
+
+def _private(path: Path, text: str | bytes) -> Path:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.write_bytes(text if isinstance(text, bytes) else text.encode())
+    path.chmod(0o600)
+    return path
+
+
+def _plan(attempt: str, **changes: Any) -> dict[str, Any]:
+    fixture = attempt == FIXTURE
+    return {
+        "attempt": attempt,
+        "provider": "upcloud",
+        "scope": SCOPE,
+        "site": ZONE,
+        "shape": FIXTURE_SHAPE if fixture else SHAPE,
+        "image_digest": "sha256:" + "0" * 64,
+        "model_revision": "a" * 40,
+        "unit_price_usd_per_hour": 0.05 if fixture else RATE,
+        "billing_increment_seconds": 3600,
+        "max_duration_minutes": 15 if fixture else 60,
+        "expires_at": START + timedelta(days=1),
+        "spend_ceiling_usd": 2.0 if fixture else 10.0,
+        "cleanup_allowance_usd": 0.5 if fixture else 1.0,
+        "approved_writes": sorted(upcloud_trial.WRITES),
+        "charges": {"storage": 0.2, "network": 0.0, "helper": 0.5, "other": 0.0},
+        **changes,
+    }
+
+
+@dataclasses.dataclass
+class Env:
+    root: Path
+    clock: TickingClock
+    cloud: FakeUpCloud
+    worker: FakeWorker
+    keys: dict[str, Ed25519PrivateKey]
+    mailbox: DirectoryMailbox
+    capsys: pytest.CaptureFixture[str]
+    parties: list[Any] = dataclasses.field(default_factory=list)
+    fixture_vm: str = ""
+    outputs: list[str] = dataclasses.field(default_factory=list)
+
+    @property
+    def state(self) -> Path:
+        return self.root / "state"
+
+    @property
+    def site(self) -> Path:
+        return self.state / upcloud_trial.SITE_FILE
+
+    def values(self, attempt: str) -> dict[str, Any]:
+        return _plan(attempt, launch_credential_file=str(self.root / "config" / "launch"), cleanup_credential_file=str(self.root / "config" / "cleanup"))
+
+    def plan(self, attempt: str) -> plans.Plan:
+        plan, found = plans.parse_table(self.values(attempt))
+        assert plan is not None, found
+        return plan
+
+    def plan_file(self, attempt: str) -> Path:
+        values = self.values(attempt)
+        fields = [f"{k} = {v.isoformat() if isinstance(v, datetime) else json.dumps(v)}" for k, v in values.items() if k != "charges"]
+        charges = [f"{k} = {v}" for k, v in values["charges"].items()]
+        return _private(self.root / "config" / f"{attempt}.toml", "\n".join(["[trial]", *fields, "[trial.charges]", *charges]) + "\n")
+
+    def write_site(self, role: str = "controller", **changes: Any) -> Path:
+        values = {
+            "role": role,
+            "network": NETWORK,
+            "worker_address": WORKER_ADDRESS,
+            "helper_address": HELPER_ADDRESS,
+            "worker_port": 8080,
+            "bundle_port": 8081,
+            "bundle_sha256": "c" * 64,
+            "boot_disk_gib": 100,
+            "price_list_rate": RATE,
+            "cleanup_account": CLEANUP_ACCOUNT,
+            "protected": [PROTECTED],
+            "helpers": [HELPER],
+            "mechanism": "management-host",
+            "identity": "owned-only",
+            "constrained_interface": False,
+            "rehearsal_attempt": FIXTURE,
+            "fixture_template": FIXTURE_TEMPLATE,
+            **changes,
+        }
+        lines = ["[site]", *(f"{k} = {json.dumps(v)}" for k, v in values.items())]
+        if role == "controller":
+            lines += ["[controller]", f'channels = "{self.state / "expiry"}"', f'approval = "{self.root / "config" / "approval.toml"}"']
+            return _private(self.site, "\n".join(lines) + "\n")
+        lines += ["[helper]", f'relay_state = "{self.root / "helper" / "relay"}"', f'bootstrap_key = "{self.root / "helper" / "bootstrap.key"}"']
+        return _private(self.root / "helper" / upcloud_trial.SITE_FILE, "\n".join(lines) + "\n")
+
+    def approve_scope(self, *, scope: str = SCOPE, expires: datetime | None = None, digest: str | None = None, setup: bool = True) -> None:
+        digest = digest or upcloud_trial.load_site(self.site).digest
+        expires = expires or START + timedelta(days=2)
+        text = ""
+        if setup:
+            text += f"[setup]\nauthorized_at = {_iso(START)}\nretire_by = {_iso(START + timedelta(days=3))}\nceiling_usd = 20.0\n"
+        text += (
+            f'[scope]\nscope = "{scope}"\nsite = "{ZONE}"\nsite_digest = "{digest}"\n'
+            f'cleanup_key = "{public_text(self.keys[CLEANUP].public_key())}"\nrelay_key = "{public_text(self.keys[RELAY].public_key())}"\n'
+            f"approved_at = {_iso(START)}\nexpires_at = {_iso(expires)}\n"
+        )
+        _private(self.root / "config" / "approval.toml", text)
+
+    def channel_config(self, attempt: str) -> Path:
+        key = self.root / "config" / "controller.pem"
+        peers = "\n".join(f'{r} = "{public_text(k.public_key())}"' for r, k in self.keys.items() if r != CONTROLLER)
+        return _private(
+            self.state / "expiry" / f"{attempt}.toml",
+            f'[channel]\nrole = "controller"\nattempt = "{attempt}"\ngeneration = 1\nstate = "{self.state / "expiry" / (attempt + "-state")}"\n'
+            f'signing_key = "{key}"\n[channel.peers]\n{peers}\n[mailbox]\ndirectory = "{self.mailbox.root}"\n',
+        )
+
+    def channel(self, role: str, attempt: str) -> Channel:
+        peers = {r: k.public_key() for r, k in self.keys.items() if r != role}
+        state = self.root / "helper" / f"{role}-{attempt}"
+        return Channel(self.mailbox, attempt=attempt, generation=1, role=role, signer=self.keys[role], peers=peers, state=state)
+
+    def start_helper(self, attempt: str) -> cleanup.Reconciler:
+        """The site's reconciler (and, for the GPU attempt, its relay) for `attempt`, on the helper's
+        own site file, ticking on every sleep of the clock."""
+        plan = self.plan(attempt)
+        trial = upcloud_trial.Trial(plan, upcloud_trial.load_site(self.write_site("helper")))
+        cleaner = upcloud_trial.Cleaner(trial)
+        reconciler = cleanup.Reconciler(
+            self.root / "helper" / f"reconciler-{attempt}",
+            binding=expiry.Binding.from_plan(plan, 1),
+            path=trial.site.path,
+            channel=self.channel(CLEANUP, attempt),
+            controller_key=self.keys[CONTROLLER].public_key(),
+            cleaner=cleaner,
+            clock=self.clock,
+            charges=cleaner,
+        )
+        relay = channels.Relay(self.channel(RELAY, attempt), upcloud_trial.Worker(trial), scope=SCOPE, plan_digest=plan.digest, latest=plan.expires_at, clock=self.clock)
+        busy = False
+
+        def tick() -> None:
+            nonlocal busy
+            if not busy:
+                busy = True
+                try:
+                    reconciler.tick()
+                    relay.tick()
+                finally:
+                    busy = False
+
+        self.clock.others[:] = [tick]
+        self.parties = [reconciler, relay]
+        return reconciler
+
+    def cli(self, *argv: str | Path, answer: str | None = None) -> tuple[int, str]:
+        self.capsys.readouterr()
+        host = Host(os.getuid(), self.root / "checkout", self.state, "", (), lambda: True, lambda a: subprocess.CompletedProcess(a, 1), lambda p: 2**40)
+        code = main([str(w) for w in argv], host=host, importer=importlib.import_module, clock=self.clock, ask=lambda question: answer)
+        out = self.capsys.readouterr()
+        self.outputs.append(out.out + out.err)
+        return code, out.out + out.err
+
+    def approve(self, attempt: str) -> str:
+        """`approve --plan`, the digest retyped; the attempt's reference."""
+        path = self.plan_file(attempt)
+        self.channel_config(attempt)
+        code, out = self.cli("approve", "--plan", path, answer=self.plan(attempt).digest)
+        assert code == 0, out
+        return next(line.split()[1] for line in out.splitlines() if line.startswith("trial "))
+
+    def wait(self, minutes: float) -> None:
+        for _ in range(int(minutes * 4)):
+            self.clock.sleep(15)
+
+    def module(self, *argv: str | Path) -> tuple[int, str]:
+        self.capsys.readouterr()
+        code = upcloud_trial.main([str(w) for w in argv])
+        out = self.capsys.readouterr()
+        self.outputs.append(out.out + out.err)
+        return code, out.out + out.err
+
+    def rehearse(self, how: str = "offline") -> None:
+        """The non-GPU rehearsal, as the runbook runs it: the fixture created, WSL lost, the
+        helper's expiry at the deadline, then WSL back and the attempt settled. `online` keeps WSL
+        up (its own cleanup and cancellation); `cancelled` cancels it while WSL is away, so the
+        helper deletes it on request; `vanished` removes the fixture behind the helper."""
+        ref = self.approve(FIXTURE)
+        self.start_helper(FIXTURE)
+        if how == "online":
+            assert self.cli("run", "upcloud")[0] == 1
+        else:
+            lose_wsl(self)
+            self.fixture_vm = self.cloud.attempt_server(FIXTURE) or ""
+            self.wait(2)  # the helper binds the fixture
+            if how == "vanished":  # someone else deletes it, disk and all, before the deadline
+                server = self.cloud.servers.pop(self.cloud.attempt_server(FIXTURE) or "")
+                for device in server["storage_devices"]["storage_device"]:
+                    del self.cloud.storages[device["storage"]]
+            if how == "cancelled":  # an early cancellation, not an expiry: the helper deletes, on request
+                assert expiry.cancel(channels.load_config(self.state / "expiry" / f"{FIXTURE}.toml").open())
+            self.wait(35)
+            self.cli("reconcile", ref, answer=ref)
+        assert self.cloud.attempt_server(FIXTURE) is None
+
+    def secrets_kept(self) -> None:
+        """No token, bootstrap secret or provider message in anything the trial printed or kept."""
+        kept = [*self.outputs, *(p.read_text(errors="replace") for p in self.state.rglob("*") if p.is_file() and p.suffix in (".json", ""))]
+        kept += [p.read_text() for p in self.mailbox.root.rglob("*.json")]
+        assert not [s for s in SECRETS if any(s in text for text in kept)]
+
+
+@pytest.fixture
+def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> Env:
+    for folder in ("state", "config", "helper", "checkout"):
+        (tmp_path / folder).mkdir(mode=0o700)
+    clock = TickingClock(START)
+    cloud = FakeUpCloud(clock)
+    keys = {role: Ed25519PrivateKey.generate() for role in (CONTROLLER, CLEANUP, RELAY)}
+    made = Env(tmp_path, clock, cloud, FakeWorker(cloud), keys, DirectoryMailbox(tmp_path / "mailbox"), capsys)
+    pem = keys[CONTROLLER].private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    _private(tmp_path / "config" / "controller.pem", pem)
+    _private(tmp_path / "config" / "launch", LAUNCH_TOKEN)
+    _private(tmp_path / "config" / "cleanup", CLEANUP_TOKEN)
+    _private(tmp_path / "helper" / "bootstrap.key", BOOTSTRAP)
+    made.write_site()
+    made.approve_scope()
+    monkeypatch.setattr(upcloud, "_send", cloud.send)
+    monkeypatch.setattr(upcloud_trial, "CLOCK", clock)
+    monkeypatch.setattr(upcloud_trial, "site_path", lambda: made.site)
+    monkeypatch.setattr(upcloud_trial, "worker_request", made.worker.request)
+    return made
+
+
+def lose_wsl(env: Env) -> None:
+    """`run upcloud`, with WSL gone at the first readiness poll after the create."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(upcloud_trial.Worker, "_bound", lambda *a: (_ for _ in ()).throw(Crash()))
+        with pytest.raises(Crash):
+            env.cli("run", "upcloud")
+
+
+def _gpu_run(env: Env) -> tuple[str, int, str]:
+    ref = env.approve(GPU)
+    env.start_helper(GPU)
+    code, out = env.cli("run", "upcloud")
+    return ref, code, out
+
+
+# A clean pass.
+
+
+def test_a_rehearsed_attempt_creates_one_private_vm_and_leaves_nothing(env: Env) -> None:
+    env.rehearse()
+    assert env.module("rehearsal", "--plan", env.plan_file(GPU)) == (0, "rehearsal proven\n")
+    ref, code, out = _gpu_run(env)
+    assert code == 0 and f"trial {ref} upcloud deleted" in out and '"outcome": "passed"' in out
+    body = env.cloud.bodies[-1]
+    assert env.cloud.posts() == 2 and body["server"]["plan"] == SHAPE  # the fixture's, then the GPU's
+    assert upcloud_trial.private_body(body, upcloud_trial.load_site(env.site), SECRETS[:3])
+    assert body["server"]["labels"]["label"] == [{"key": "rhi-trial-attempt", "value": GPU}]
+    assert "ssh_keys" not in json.dumps(body) and BOOTSTRAP not in body["server"]["user_data"]
+    deletes = [(m, p, q) for m, p, q in env.cloud.requests if m in ("POST", "DELETE") and p != "/server"]
+    assert [m for m, _, _ in deletes][-2:] == ["POST", "DELETE"] and deletes[-1][2] == {"storages": ["1"], "backups": ["delete"]}
+    assert not [r for r in env.cloud.requests if PROTECTED in r[1] and r[0] != "GET"]
+    reconciler = env.parties[0]
+    env.wait(1)
+    assert reconciler.result == cleanup.Result.CLEAN
+    assert env.module("inventory", "--plan", env.plan_file(GPU)) == (0, "inventory servers 0 disks 0 backups 0\n")
+    record = json.loads((env.state / upcloud_trial.RECORDS / f"{GPU}.json").read_text())
+    assert record["label"] == f"rhi-trial-attempt={GPU}" and record["status"] == "succeeded"
+    env.secrets_kept()
+
+
+# Refusals before anything is created.
+
+
+@pytest.mark.parametrize(
+    ("change", "line"),
+    [
+        (lambda cloud: setattr(cloud, "stock", 0), "error no-stock availability"),
+        (lambda cloud: setattr(cloud, "gpu_limit", 0), "error quota-exhausted quota"),
+        (lambda cloud: cloud.denied.add(SCOPE), "error access-denied account"),
+        (lambda cloud: cloud.denied.add(CLEANUP_ACCOUNT), "error access-denied account"),
+    ],
+    ids=["no-stock", "no-quota", "launch-denied", "cleanup-denied"],
+)
+def test_no_stock_no_quota_or_denied_access_refuses_before_the_guard_or_the_create(env: Env, change: Any, line: str) -> None:
+    change(env.cloud)
+    ref, code, out = _gpu_run(env)
+    assert code == 1 and line in out.splitlines() and f"trial {ref} upcloud cancelled-before-dispatch" in out
+    assert env.cloud.posts() == 0 and not list(env.mailbox.root.rglob(f"{GPU}/g1/controller/*"))
+    env.secrets_kept()
+
+
+@pytest.mark.parametrize(
+    ("rehearsal", "gate", "line"),
+    [
+        ("offline", lambda env: (env.root / "config" / "approval.toml").unlink(), "error setup-unauthorized approval"),
+        ("offline", lambda env: env.approve_scope(expires=START + timedelta(minutes=10)), "error scope-approval-missing approval"),
+        ("offline", lambda env: env.approve_scope(scope="another-workspace"), "error scope-approval-missing approval"),
+        ("offline", lambda env: env.approve_scope(digest="sha256:" + "f" * 64), "error scope-approval-missing approval"),
+        ("offline", lambda env: env.write_site(boot_disk_gib=200), "error scope-approval-missing approval"),
+        ("offline", lambda env: env.write_site(worker_address="100.64.0.20"), "error public-exposure-refused site"),
+        ("offline", lambda env: env.write_site(helper_address="0.0.0.0"), "error public-exposure-refused site"),
+        ("offline", lambda env: setattr(env.cloud, "protected_visible", True), "error scope-unsafe scope"),
+        (None, lambda env: None, "error rehearsal-unproven rehearsal"),
+        ("online", lambda env: None, "error rehearsal-unproven rehearsal"),
+        ("cancelled", lambda env: None, "error rehearsal-unproven rehearsal"),
+        ("offline", lambda env: env.cloud.servers.update({env.fixture_vm: {**env.cloud.servers[HELPER], "uuid": env.fixture_vm}}), "error rehearsal-unproven rehearsal"),
+        ("vanished", lambda env: None, "error rehearsal-unproven rehearsal"),
+    ],
+    ids=[
+        "no-approval",
+        "expired",
+        "other-scope",
+        "other-site",
+        "site-changed",
+        "public-worker",
+        "wildcard-helper",
+        "protected-visible",
+        "no-rehearsal",
+        "rehearsal-cleaned-by-wsl",
+        "rehearsal-cancelled",
+        "fixture-still-there",
+        "fixture-vanished",
+    ],
+)
+def test_a_gate_that_does_not_hold_creates_no_gpu(env: Env, rehearsal: str | None, gate: Any, line: str) -> None:
+    if rehearsal:
+        env.rehearse(rehearsal)
+    gate(env)
+    posts = env.cloud.posts()
+    ref, code, out = _gpu_run(env)
+    assert code == 1 and line in out.splitlines() and f"trial {ref} upcloud cancelled-before-dispatch" in out
+    assert env.cloud.posts() == posts and env.cloud.attempt_server(GPU) is None
+
+
+def test_an_approval_that_lapses_while_the_guard_arms_sends_no_create(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    env.rehearse()
+    lapse = env.clock.now() + timedelta(minutes=10)
+    env.approve_scope(expires=lapse)
+    arm = expiry.RemoteGuard.arm
+
+    def slow(guard: expiry.RemoteGuard, *args: Any) -> controller.ExpiryProof:
+        proof = arm(guard, *args)
+        env.clock.moment = lapse - timedelta(seconds=30)  # armed, and the approval runs out before the create's deadline
+        return dataclasses.replace(proof, issued_at=env.clock.now())
+
+    monkeypatch.setattr(expiry.RemoteGuard, "arm", slow)
+    ref, code, out = _gpu_run(env)
+    assert code == 1 and "error scope-approval-missing approval" in out and f"trial {ref} upcloud cancelled-before-dispatch" in out
+    assert env.cloud.posts() == 1 and not (env.state / upcloud_trial.RECORDS / f"{GPU}.json").exists()
+
+
+# The create's outcomes.
+
+
+@pytest.mark.parametrize("status", [409, 403, 402], ids=["stock-or-quota", "denied", "credit"])
+def test_a_create_the_provider_refuses_is_settled_as_rejected(env: Env, status: int) -> None:
+    env.rehearse()
+    env.cloud.create, env.cloud.reject_status = "reject", status
+    ref, code, out = _gpu_run(env)
+    assert code == 1 and f"trial {ref} upcloud rejected" in out and "reason create-rejected" in out
+    assert env.cloud.posts() == 2
+    env.secrets_kept()
+
+
+def test_a_lost_reply_is_never_repeated_and_a_late_server_is_proven_and_deleted(env: Env) -> None:
+    env.rehearse()
+    env.cloud.create, env.cloud.lands_after = "lose", timedelta(minutes=20)
+    ref, code, out = _gpu_run(env)
+    assert code == 1 and f"trial {ref} upcloud unresolved" in out
+    env.wait(10)  # the server lands, unannounced
+    assert env.cloud.attempt_server(GPU) is not None
+    code, out = env.cli("reconcile", ref)
+    assert code == 0 and f"trial {ref} upcloud deleted" in out
+    assert env.cloud.posts() == 2 and env.cloud.attempt_server(GPU) is None  # one create for each attempt, ever
+    env.secrets_kept()
+
+
+def test_a_result_that_never_comes_ends_at_its_deadline_and_the_vm_is_still_deleted(env: Env) -> None:
+    env.rehearse()
+    env.worker.answers = False
+    ref, code, out = _gpu_run(env)
+    assert code == 1 and f"trial {ref} upcloud deleted" in out and "reason deadline-reached" in out
+    assert env.cloud.attempt_server(GPU) is None
+
+
+def test_after_wsl_is_lost_the_helper_keeps_the_result_and_deletes_the_vm_at_its_deadline(env: Env) -> None:
+    env.rehearse()
+    ref = env.approve(GPU)
+    reconciler = env.start_helper(GPU)
+    lose_wsl(env)
+    assert env.cli("status", ref) == (0, f"trial {ref} upcloud created\n")
+    env.wait(80)  # WSL stays off past the deadline
+    assert reconciler.result == cleanup.Result.CLEAN and env.cloud.attempt_server(GPU) is None
+    env.capsys.readouterr()
+    assert channels.main(["retrieve", "--config", str(env.state / "expiry" / f"{GPU}.toml")]) == 0
+    assert env.capsys.readouterr().out == "certified check passed cleanup clean\n"
+    code, out = env.cli("reconcile", ref, answer=ref)
+    assert code == 0 and f"trial {ref} upcloud resolved-by-operator" in out
+    assert env.cloud.posts() == 2
+    env.secrets_kept()
+
+
+@pytest.mark.parametrize("leaves", ["storage", "backup"])
+def test_a_storage_or_backup_left_behind_keeps_the_site_from_reporting_clean(env: Env, leaves: str) -> None:
+    env.rehearse()
+    env.cloud.leaves = leaves
+    _, code, out = _gpu_run(env)
+    env.wait(2)
+    reconciler = env.parties[0]
+    assert reconciler.result == cleanup.Result.ATTENTION and cleanup.Flag.RESIDUAL_CHARGES in reconciler.flags
+    code, out = env.module("inventory", "--plan", env.plan_file(GPU))
+    assert code == 1 and out == ("inventory servers 0 disks 1 backups 0\n" if leaves == "storage" else "inventory servers 0 disks 0 backups 1\n")
+
+
+# Ownership: proven independently of the label, and exclusive before any cascading delete.
+
+
+def _impostor(env: Env) -> None:
+    """After a lost reply, a server under the attempt's label that the proof does not name."""
+    env.cloud.create, env.cloud.lands_after, env.cloud.disguise = "lose", timedelta(), "someone-elses"
+
+
+def _shared(env: Env) -> None:
+    env.cloud.after_create = lambda uuid, disk: env.cloud.storages[disk]["servers"]["server"].append(HELPER)
+
+
+def _foreign_backup(env: Env) -> None:
+    def add(uuid: str, disk: str) -> None:
+        env.cloud.storages["0f000000-0000-4000-8000-00000000000f"] = {"uuid": "0f000000-0000-4000-8000-00000000000f", "type": "backup", "origin": HELPER}
+        env.cloud.storages[disk]["backups"]["backup"].append("0f000000-0000-4000-8000-00000000000f")
+
+    env.cloud.after_create = add
+
+
+@pytest.mark.parametrize("change", [_impostor, _shared, _foreign_backup], ids=["unproven-label", "shared-disk", "foreign-backup"])
+def test_what_is_not_proven_the_attempts_alone_is_never_deleted(env: Env, change: Any) -> None:
+    env.rehearse()
+    change(env)
+    ref, code, out = _gpu_run(env)
+    assert code == 1 and f"trial {ref} upcloud unresolved" in out and "reason cleanup-blocked" in out
+    assert [r for r in env.cloud.requests if r[0] == "DELETE"][1:] == []  # only the fixture's, in the rehearsal
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda s: s["networking"]["interfaces"]["interface"].append({"type": "public", "ip_addresses": {"ip_address": [{"family": "IPv4"}]}}),
+        lambda s: s["networking"]["interfaces"]["interface"][1]["ip_addresses"]["ip_address"][0].update(floating="yes"),
+        lambda s: s["networking"]["interfaces"]["interface"][1].update(network="0f000000-0000-4000-8000-0000000000ff"),
+        lambda s: s["login_user"].update(ssh_keys={"ssh_key": ["ssh-ed25519 AAAA"]}),
+        lambda s: s.update(password_delivery="email"),
+        lambda s: s.update(metadata="no"),
+        lambda s: s.update(user_data=s["user_data"] + f"\n# {LAUNCH_TOKEN}\n"),
+        lambda s: s.update(simple_backup="0100,dailies"),
+    ],
+    ids=["public-interface", "floating-address", "other-network", "ssh-key", "password", "no-metadata", "token", "backups"],
+)
+def test_a_create_body_that_is_not_private_and_credential_free_is_refused(env: Env, change: Any) -> None:
+    site = upcloud_trial.load_site(env.site)
+    body = upcloud_trial.create_body(env.plan(GPU), site, fixture=False)
+    assert upcloud_trial.private_body(body, site, (LAUNCH_TOKEN,))
+    change(body["server"])
+    assert not upcloud_trial.private_body(body, site, (LAUNCH_TOKEN,))
+
+
+def test_the_relay_trusts_a_worker_key_only_with_its_vms_attestation(env: Env) -> None:
+    site = upcloud_trial.load_site(env.write_site("helper"))
+    relay_end = upcloud_trial.Worker(upcloud_trial.Trial(env.plan(GPU), site))
+    vm = env.cloud.make(upcloud_trial.create_body(env.plan(GPU), site, fixture=False))["uuid"]
+    assert relay_end.ready(Resource(vm, SCOPE, GPU))
+    assert not relay_end.ready(Resource(HELPER, SCOPE, GPU))  # it attests another VM than this one
+    env.worker.secret = "cd" * 32  # whoever answers at the address without the attempt's secret
+    assert not relay_end.ready(Resource(vm, SCOPE, GPU))

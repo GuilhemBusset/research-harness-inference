@@ -54,7 +54,11 @@ nothing else: no text any program printed. The worker signs it with an Ed25519 k
 starts and never writes. Its public half is printed once, for the provider's bootstrap channel to
 bind to the created VM and generation (design, section 5, "Private path"); the relay is given that
 key by the provider module (`Binding`), so a report counts only if the bound VM's key signed it,
-for this attempt, generation, VM and challenge. No report key is sent to whoever answers.
+for this attempt, generation, VM and challenge. No report key is sent to whoever answers. Where
+the provider module binds the key through a bootstrap secret (`upcloud_trial`: the VM's metadata
+identity and a per-attempt secret only the VM and the relay hold), the configuration names the
+VM and the secret's file, `ready` adds the VM and an HMAC of the key (`attestation`), and a start
+for another VM is refused.
 """
 
 from __future__ import annotations
@@ -63,6 +67,7 @@ import ast
 import base64
 import dataclasses
 import hashlib
+import hmac
 import http.server
 import io
 import ipaddress
@@ -452,6 +457,10 @@ class WorkerConfig:
     bundle_sha256: str
     bundle: Path = BUNDLE_ROOT
     port: int = 8080
+    # The VM's bootstrap binding, when its provider gives one (`upcloud_trial`): the created VM's
+    # identity, as its metadata service reports it, and the file of the attempt's bootstrap secret.
+    vm: str = ""
+    attestation_key: Path | None = None
 
 
 def config_from_plan(plan: plans.Plan, bundle_sha256: str, *, port: int = 8080) -> WorkerConfig:
@@ -488,9 +497,12 @@ def load_config(path: Path) -> WorkerConfig:
         str(table["bundle_sha256"]),
         Path(table.get("bundle", str(BUNDLE_ROOT))),
         int(table.get("port", 8080)),
+        str(table.get("vm", "")),
+        Path(table["attestation_key"]) if "attestation_key" in table else None,
     )
     if (
-        config.expires_at.tzinfo is None
+        (config.attestation_key is not None and not VM.fullmatch(config.vm))
+        or config.expires_at.tzinfo is None
         or not DIGEST.fullmatch(config.image_digest)
         or not HEX.fullmatch(config.bundle_sha256)
     ):
@@ -1259,6 +1271,29 @@ def accept_report(
     return CheckResult(report["passed"], render_detail(report)) if bound else None
 
 
+# The bootstrap binding: the worker's key bound to the created VM.
+
+ATTESTED = b"rhi-trial-worker-attestation\n"
+
+
+def attestation(secret: bytes, *, attempt: str, generation: int, vm: str, key: str) -> str:
+    """The binding of the worker's public `key` to one VM of one attempt and generation, keyed
+    by the attempt's bootstrap secret, which only the VM and the relay hold."""
+    message = ATTESTED + json.dumps([attempt, generation, vm, key], separators=(",", ":")).encode()
+    return hmac.new(secret, message, hashlib.sha256).hexdigest()
+
+
+def read_secret(path: Path) -> bytes:
+    """A bootstrap secret file: 64 hexadecimal digits, in a file of this user's, mode 0600."""
+    info = path.stat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise PermissionError("a bootstrap secret must be this user's, mode 0600")
+    text = path.read_text(encoding="ascii").strip()
+    if not HEX.fullmatch(text):
+        raise ValueError("a bootstrap secret is 64 hexadecimal digits")
+    return bytes.fromhex(text)
+
+
 # The worker's service, on its private test-network address.
 
 
@@ -1278,12 +1313,23 @@ class Worker:
         self.cancel = threading.Event()  # set once the worker closes: no check runs any further
 
     def ready(self) -> dict[str, object]:
-        return {"ready": True, "key": public_text(self.key.public_key())}
+        """Ready, with its key; and, where the VM is bound (`WorkerConfig.attestation_key`), the
+        VM and that key's attestation. The secret itself is never sent."""
+        key = public_text(self.key.public_key())
+        said: dict[str, object] = {"ready": True, "key": key}
+        if self.config.attestation_key is not None:
+            secret = read_secret(self.config.attestation_key)
+            c = self.config
+            proof = attestation(secret, attempt=c.attempt, generation=c.generation, vm=c.vm, key=key)
+            said.update(vm=c.vm, attestation=proof)
+        return said
 
     def start(self, raw: object) -> int:
         start = Start.parse(raw)
         if start is None or (start.attempt, start.generation) != (self.config.attempt, self.config.generation):
             return 400
+        if self.config.attestation_key is not None and start.vm != self.config.vm:
+            return 400  # a start for another VM than the one this worker is bound to
         with self.lock:
             if self.cancel.is_set():
                 return 503

@@ -847,6 +847,27 @@ def test_the_worker_listens_on_its_private_address_only() -> None:
     assert worker.listen_address("10.0.0.5") == "10.0.0.5"
 
 
+def test_a_bound_worker_attests_its_key_for_its_vm_alone(site: Site, tmp_path: Path) -> None:
+    """The configuration the VM's bootstrap completes (the metadata's VM and the bootstrap
+    secret's file, appended): `ready` attests the key for that VM, never sends the secret, and a
+    start for another VM is refused."""
+    secret = tmp_path / "bootstrap.key"
+    secret.write_text("ab" * 32)
+    secret.chmod(0o600)
+    config_file = tmp_path / "worker.toml"
+    config_file.write_text(worker.render_config(site.config) + f'vm = "vm-1"\nattestation_key = "{secret}"\n')
+    config = worker.load_config(config_file)
+    bound = worker.Worker(config, FakeHost(site), repo=site.repo)
+    said = bound.ready()
+    expected = worker.attestation(bytes.fromhex("ab" * 32), attempt="attempt-0001", generation=1, vm="vm-1", key=str(said["key"]))
+    assert said["vm"] == "vm-1" and said["attestation"] == expected and "ab" * 32 not in json.dumps(said)
+    other = dataclasses.asdict(site.start(vm="vm-2"))
+    assert bound.start({**other, "deadline": other["deadline"].isoformat()}) == 400
+    secret.chmod(0o644)  # a secret others can read is no secret
+    with pytest.raises(PermissionError):
+        bound.ready()
+
+
 def test_the_bundle_is_verified_before_any_gpu_is_paid_for(
     site: Site, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
