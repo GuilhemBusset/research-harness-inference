@@ -43,7 +43,9 @@ deleted and WSL restarted.
 
 `certify` accepts a run only with, on both helper roles, no gap; the cleanup path's `armed` for
 this authorization's nonce; exactly one VM bound by it; and the relay's `result` for the same
-nonce naming that VM. Anything else certifies nothing.
+nonce naming that VM. Anything else certifies nothing. The cleanup path binds a VM only once the
+provider has shown it as this attempt's own (`cleanup.py`): one the create's record names and
+the provider shows as something else's is never bound, so no check on it certifies the attempt.
 
 `Relay` is the relay role's loop: it reaches the bound worker through the provider's worker
 channel (`controller.WorkerChannel`), starts its one synthetic check and signs its outcome.
@@ -61,6 +63,7 @@ import json
 import os
 import re
 import sys
+import threading
 import tomllib
 import urllib.error
 import urllib.parse
@@ -567,8 +570,9 @@ class Relay:
     that did not answer ever starts another. It starts nothing after an authenticated
     cancellation of that authorization, nor while the controller's messages may hold one it could
     not read (a gap), nor at or past its deadline: all three are looked at again once the start
-    is kept, immediately before it is asked for, however long keeping it took, and a start kept
-    and not asked for is withdrawn. It holds no provider credential: the worker is reached
+    is kept, however long keeping it took, and the clock once more on the thread that asks, as
+    its last act before asking, however late that thread runs. A start kept and not asked for is
+    withdrawn. It holds no provider credential: the worker is reached
     through the provider's worker channel alone, and what the worker said beyond passed or failed
     is never sent."""
 
@@ -627,6 +631,27 @@ class Relay:
             return False
         return found is not None and found[0] == nonce and self.clock.now() < found[1]
 
+    def _start(self, resource: Resource, deadline: datetime) -> bool:
+        """Ask the worker for its check, at most once; whether it was asked. The thread that asks
+        reads the clock as its last act before asking: at or past the deadline it asks nothing,
+        and neither does a thread that had not got that far when the wait for it ended."""
+        gate = threading.Lock()  # held to decide, once, whether the start goes out
+        sent = abandoned = False
+
+        def send() -> None:
+            nonlocal sent
+            with gate:
+                if abandoned or self.clock.now() >= deadline:
+                    return
+                sent = True
+            self.worker.check(resource, deadline)
+
+        answered, _ = self._ask(send)
+        if not answered:
+            with gate:
+                abandoned = not sent
+        return sent
+
     def tick(self) -> bool:
         """One look; whether the result is sent (written or still queued)."""
         self.channel.flush()
@@ -650,11 +675,11 @@ class Relay:
                 return False
             self.started = vm
             _write_whole(self.file, json.dumps(vm))  # kept before it is asked: never a second start
-            if not self._may_start(nonce):  # looked at once the start is kept: nothing was asked
-                self.file.unlink()
+            # Looked at once the start is kept, and the clock again on the thread that asks.
+            if not self._may_start(nonce) or not self._start(resource, deadline):
+                self.file.unlink()  # nothing was asked
                 self.started = None
                 return False
-            self._ask(lambda: self.worker.check(resource, deadline))
         answered, outcome = self._ask(lambda: self.worker.result(resource))
         if not answered or not isinstance(outcome, CheckResult) or type(outcome.passed) is not bool:
             return False

@@ -336,6 +336,10 @@ For each new attempt, after step 5, run `systemctl restart rhi-trial-cleanup rhi
 
 - The reconciler ticks every 15 seconds and logs only `reconciled <result> <flags>` lines. It
   never stops by itself.
+- The reconciler binds a VM only once the provider has shown it, under the identity the create's
+  record names, as this attempt's in the plan's project. A VM the record names and the provider
+  shows as another attempt's is never bound: the result is `attention` with `ownership-uncertain`
+  at once, no check runs on it and the run stays `uncertified`.
 - The relay waits until the reconciler has said `armed` and bound exactly one VM for the
   authorization, and acts only on an authorization whose plan digest and scope are those of its
   own copy of the approved plan: a relay configured for another project starts nothing. It then
@@ -345,9 +349,10 @@ For each new attempt, after step 5, run `systemctl restart rhi-trial-cleanup rhi
   sends it, so it never starts a second check, even after a restart or a start whose answer did
   not come back. It starts nothing once the controller has sent `cancel`, nor while the mailbox
   holds a message of the controller that the relay could not read yet (it may be a `cancel`), nor
-  at or past the deadline: all three are read again right before the start, after the worker said
-  it was ready and the start was recorded. A start that was recorded and not sent is withdrawn,
-  and the relay looks again at its next tick.
+  at or past the deadline: all three are read again after the worker said it was ready and the
+  start was recorded, and the clock once more as the last act before the start is sent, however
+  late that happens. A start that was recorded and not sent is withdrawn, and the relay looks
+  again at its next tick.
 
 **Health**, on the helper as root:
 
@@ -416,7 +421,8 @@ During a trial, the messages go one way at a time and stay in the mailbox:
 
 1. The controller writes `arm`. The reconciler verifies it, enumerates the scope and writes
    `armed`.
-2. The reconciler writes `bind-operation` and `bind-vm` as the create's record names them.
+2. The reconciler writes `bind-operation` as the create's record changes, and `bind-vm` once the
+   provider shows the VM that record names as this attempt's own.
 3. The relay reaches the bound worker on the test network and writes the worker's `result`,
    signed with its own key, for the bound VM and the authorization's nonce.
 4. From the deadline or a `cancel`, the reconciler writes `reconciled` each time its result
@@ -442,7 +448,8 @@ uv run --locked --offline python -m tools.provider_trials.channel retrieve --con
 It prints `certified check <passed|failed> cleanup <pending|clean|attention>`, or `uncertified`
 and exits 1. `uncertified` means the run proves nothing. It covers: a missing or lost message (a
 gap in a sender's sequence), a message listed in the mailbox that could not be read, a result for
-another VM than the one bound, a replayed message from another attempt or generation, a signature
+another VM than the one bound, a VM that was never bound because the provider did not show it as
+this attempt's, a replayed message from another attempt or generation, a signature
 that is not the sender's, and no result at all. A lost message that arrives later is read on the
 next `retrieve`. `cleanup pending` means the reconciler has not verified the inventory yet:
 `retrieve` again later. If WSL's channel state is lost, `retrieve` reads back what this end sent

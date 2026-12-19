@@ -35,6 +35,9 @@ from provider_trials.channel import (
     certify,
     seal,
 )
+from provider_trials.cleanup import Flag
+from provider_trials.controller import Resource
+from provider_trials.journal import OperationStatus
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -124,6 +127,30 @@ def test_a_result_for_another_vm_certifies_nothing(sites: Sites) -> None:
     run = ends(sites)
     exchange(run, vm="server-9")
     assert certify(run[CONTROLLER]) is None
+
+
+def test_a_vm_the_provider_shows_as_another_attempts_is_never_bound_checked_or_certified(
+    sites: Sites, bench: Any
+) -> None:
+    cloud = bench.cloud
+    cloud.clock = sites.clock
+    cloud.ready_after = cloud.check_seconds = 0
+    helper = sites.start_helper()
+    sites.arm()
+    # The create's record names a server that is another attempt's, ready and passing its check.
+    sites.scope.status, sites.scope.made = OperationStatus.SUCCEEDED, VM
+    sites.scope.live[VM] = Resource(VM, sites.scope.scope, "another-attempt")
+    assert cloud._make("another-attempt").ident == VM  # as the worker channel reaches it
+    relay = channel.build_relay(sites.configure(RELAY, "relay", ""), sites.clock, bench.importer)
+    sites.clock.others.append(relay.tick)
+    for _ in range(4):
+        sites.clock.sleep(15)
+    wsl = sites.channel(CONTROLLER)
+    assert certify(wsl) is None and "check" not in cloud.calls
+    kinds = {e.kind: e.body for e in wsl.receive(CLEANUP)}
+    assert "bind-vm" not in kinds and not relay.channel.sent("result")
+    # The warning is the owner's, kept and published.
+    assert helper.flags == (Flag.OWNERSHIP_UNCERTAIN,) and kinds["reconciled"]["flags"] == ["ownership-uncertain"]
 
 
 def test_a_lost_message_certifies_nothing_until_it_arrives(sites: Sites) -> None:
@@ -225,6 +252,7 @@ STOPS = (
     "cancellation-unread",
     "deadline-during-readiness",
     "deadline-while-the-start-is-kept",
+    "deadline-before-the-start-is-sent",
     "start-unanswered",
 )
 
@@ -259,6 +287,16 @@ def test_the_relay_starts_the_check_only_for_its_own_live_authorization_and_only
     elif stop == "deadline-while-the-start-is-kept":
         sites.clock.moment = auth.deadline - timedelta(seconds=1)
         slow_start_record(monkeypatch, lambda: setattr(sites.clock, "moment", auth.deadline))
+    elif stop == "deadline-before-the-start-is-sent":  # the thread that sends it runs late
+        sites.clock.moment = auth.deadline - timedelta(seconds=1)
+        bounded = channel.bounded
+
+        def delayed(call: Any, seconds: float) -> tuple[bool, object]:
+            if (sites.root / RELAY / channel.RELAY_FILE).exists():  # the start is kept, and all was read again
+                sites.clock.moment = auth.deadline
+            return bounded(call, seconds)
+
+        monkeypatch.setattr(channel, "bounded", delayed)
     else:
 
         def unanswered() -> None:  # the start may have reached the worker: its answer did not come back

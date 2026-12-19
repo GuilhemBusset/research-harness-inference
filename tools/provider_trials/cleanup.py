@@ -17,9 +17,11 @@ message is kept before it is written, so nothing here waits on the mailbox, and 
 it did not take is delivered, in order, once it answers. It then reads the controller's messages:
 an `arm` it verifies is held for good, and answered with `armed` only after an enumeration of the
 scope succeeds and shows nothing that is not the attempt's (its health). It then reads the
-create's record and publishes the operation and the VM (`bind-operation`, `bind-vm`) as they
-become known. From the deadline, or from an authenticated cancellation, each tick is a
-reconciliation pass. A cleanup path that is not supported (`expiry.CleanupPath.supported`: a
+create's record and publishes the operation as it becomes known (`bind-operation`), and the VM
+(`bind-vm`) once the provider has shown it, under the identity the record names, as this attempt's
+in the plan's scope: a VM the record names and the provider shows as something else's is never
+bound, so nothing checked on it counts for the attempt. From the deadline, or from an
+authenticated cancellation, each tick is a reconciliation pass. A cleanup path that is not supported (`expiry.CleanupPath.supported`: a
 local one, or a broad identity without a demonstrated constrained interface) makes no provider
 call at all, on any tick, whatever it held before a restart: the attempt is `attention` with
 `cleanup-unsupported` until the helper runs again with a supported path.
@@ -316,8 +318,10 @@ class Reconciler:
         bound = self.channel.sent("bind-operation")  # what was sent is the channel's to keep and deliver
         if self.s["observed"] and (not bound or bound[-1].body.get("status") != self.s["observed"]):
             self.channel.send("bind-operation", {"nonce": auth.nonce, "status": self.s["observed"]})
+        # Only a VM proven owned is the attempt's workload: one the record names and the provider
+        # shows as something else's, or never showed, is not bound, and the relay starts nothing on it.
         vms = {e.body.get("vm") for e in self.channel.sent("bind-vm")}
-        for vm in sorted(set(self.s["made"]) - vms):
+        for vm in sorted(set(self.s["made"]) & set(self.s["seen"]) - vms):
             self.channel.send("bind-vm", {"nonce": auth.nonce, "vm": vm})
 
     def _witness(self) -> None:
