@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from provider_trials import worker
@@ -861,3 +862,21 @@ def test_the_bundle_is_verified_before_any_gpu_is_paid_for(
     assert worker.main(argv, host, site.repo) == 1
     assert capsys.readouterr().out == "bundle inputs-missing\n"
     assert host.calls == []  # nothing ran on the device
+
+
+def test_a_worker_given_a_bootstrap_key_endorses_its_own_key_for_its_attempt_alone(site: Site, tmp_path: Path) -> None:
+    bootstrap = Ed25519PrivateKey.generate()
+    pem = bootstrap.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    key_file = tmp_path / "bootstrap.pem"
+    key_file.write_bytes(pem)
+    key_file.chmod(0o600)
+    config = dataclasses.replace(site.config, bootstrap=key_file)
+    rendered = tmp_path / "worker.toml"
+    rendered.write_text(worker.render_config(config))
+    assert worker.load_config(rendered) == config
+    said = worker.Worker(config, FakeHost(site), repo=site.repo).ready()
+    key, endorsement = str(said["key"]), said["endorsement"]
+    assert worker.endorsed(bootstrap.public_key(), config.attempt, config.generation, key, endorsement)
+    assert not worker.endorsed(bootstrap.public_key(), "another-attempt", config.generation, key, endorsement)
+    assert not worker.endorsed(Ed25519PrivateKey.generate().public_key(), config.attempt, config.generation, key, endorsement)
+    assert "endorsement" not in worker.Worker(site.config, FakeHost(site), repo=site.repo).ready()

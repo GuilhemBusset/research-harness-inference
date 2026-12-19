@@ -457,8 +457,11 @@ lifetime of each piece the trial needs besides the GPU:
 | helper | the smallest CPU VM in the trials project, with its boot disk and its private address | hourly price × hours from step 4 to step 11, rounded up |
 | storage | two Object Storage buckets: the mailbox and the bundle | the minimum monthly charge, plus the bundle's size for its days |
 | network | the trials network's dedicated subnet and security group | Nebius's price for them, if any (read it in the console) |
-| fixture | one non-GPU VM of a CPU preset for at most 30 minutes, its boot disk | hourly price × 1 hour |
+| fixture | one non-GPU VM of a CPU preset for at most 60 minutes, its boot disk | hourly price × 1 hour |
 
+The fixture's 60 minutes are its plan's 30 (step 6), the 15 minutes the controller always adds
+to the helper's deadline for cleanup, and the few minutes the helper takes to delete it once that
+deadline has passed: with WSL off, the helper deletes it about 45 minutes after it is created.
 Each gets a start date and an end date, no later than the trial window's end. The GPU plan's
 `[trial.charges]` table bounds `helper`, `storage` and `network` for the GPU attempt, and the
 fixture's own plan bounds the fixture. Without this approval, nothing in this section starts.
@@ -486,14 +489,17 @@ In the trials project, **Networking → Virtual Networks**:
    match decides. Open each rule and read its effective priority: the deny rules' must be lower
    than the default group's rules'. The module reads the rules of this group and of the network's
    default group, which it counts in, and refuses any allow that reaches beyond the relay and the
-   storage addresses before a deny-all, any allow of a source group, and any rule without an
-   effective priority (`network-unsafe network`).
+   storage addresses before a deny-all, any allow of a source group, any rule without an
+   effective priority, and any rule that is not `READY` (one being created or deleted protects
+   nothing yet, or any more): `network-unsafe network`. Wait for every rule to show `READY`.
 3. **The relay's address.** The helper's private address on this subnet (step 4) is the relay's.
    Put it in `relay_cidrs` as `/32`, and the storage addresses in `egress_cidrs`.
 
 The VM's interface gets a private address only and no public address; the module reads the VM
-back after the create and stops the run if it shows a public address, another group or a service
-account.
+back after the create, and again once it runs, and stops the run if it shows a public address,
+another group or a service account. The helper reads it again too before it binds the VM for the
+relay (its `helper.toml` names the same subnet and group, step 4): a VM it finds unsafe is never
+bound, so no worker on it is started, and it is deleted.
 
 ### 3. Access: the launch and cleanup identities (owner, in the console)
 
@@ -504,20 +510,28 @@ group **scoped to the project**:
    creates the one VM and reads the preflight. The module also reads, with it, the groups and
    permits of both accounts (`ListMemberOf`, `AccessPermitService.List`). Whether `viewer` covers
    those reads is **unknown**: `error access-denied account` means it does not.
-2. `rhi-trials-cleanup`, in group `rhi-trials-cleaners`: one permit, on the trials project, with
-   a role that can only read and delete. The catalogue offers none (Before any write, step 3). So
-   either a role you have verified to be deletion-only goes into the site file's `deletion_roles`
-   (never `editor` or `admin`: the module refuses the file), or a constrained cleanup service with
-   its own identity stands in front of a broader one, and you record privately the demonstration
-   that it refuses another label and another project (`constrained_interface = true`). Otherwise
-   the run refuses with `error cleanup-identity-broad account`: this is the expected result while
-   neither exists. Record it as the gap, and stop.
+2. `rhi-trials-cleanup`, in group `rhi-trials-cleaners`: at least one permit, all on the trials
+   project, each with a role that can only read and delete. The catalogue offers none (Before any
+   write, step 3). A role you have verified to be deletion-only goes into the site file's
+   `deletion_roles` (never `editor` or `admin`: the module refuses the file). The module's cleaner
+   calls Nebius itself with this credential, on WSL and on the helper: no constrained service
+   stands in front of it, so the module accepts no such claim. A cleanup account with no permit,
+   a permit beyond the project, or any role outside `deletion_roles` refuses the run with
+   `error cleanup-identity-broad account`. That is the expected result while no deletion-only
+   role exists. Record it as the gap, and stop: a constrained cleanup service would be a change of
+   this module, not a setting.
 3. Neither account is in a tenant group, and neither is the probe's. The GPU VM carries no
    service account.
 4. Make an authorized key and a credential file for each (Act, step 4), at
-   `~/.config/rhi-provider-trials/nebius-launch.json` and `.../nebius-cleanup.json`. These paths
-   are the plan's `launch_credential_file` and `cleanup_credential_file`. The cleanup one is also
-   copied to the helper, at the same path, readable by `rhi-trial-cleanup` alone.
+   `/etc/rhi-trial-cleanup/nebius-launch.json` and `/etc/rhi-trial-cleanup/nebius-cleanup.json`
+   on WSL. These paths are the plan's `launch_credential_file` and `cleanup_credential_file`. They
+   are outside the operator's home because the helper's units cannot read any home folder
+   (`ProtectHome = yes`) and its cleanup credential must sit at the path the plan names (expiry
+   guide, Act, step 5). On WSL, create the folder as the operator's own first:
+   `sudo install -d -o rhi-trials -g rhi-trials -m 0700 /etc/rhi-trial-cleanup`, then write
+   both files there 0600. Copy only `nebius-cleanup.json` to the helper, to
+   `/etc/rhi-trial-cleanup/nebius-cleanup.json`, owned by `rhi-trial-cleanup`, 0600. The launch
+   credential never leaves WSL.
 
 ### 4. The helper, the mailbox and the bundle (owner and operator)
 
@@ -525,11 +539,25 @@ group **scoped to the project**:
    on the smallest CPU preset in the trials project, on the trial subnet, with no public address
    and a group that admits nothing inbound. On Nebius, `mechanism = "management-host"`. Copy the
    IDs of the helper's VM, its boot disk and its private address allocation: they go into the
-   site file's `protected` list as `instance:<id>`, `disk:<id>` and `allocation:<id>`, and into
-   the helper's configuration (`[nebius] protected = [...]` in `helper.toml`). The module never
-   deletes them, and refuses a project that holds anything else unlabelled.
-2. **The relay needs the worker's code.** Its unit sets `PYTHONPATH=src:services/common` (expiry
-   guide, step 6). Without it, the relay prints `error trial-unavailable trial`.
+   site file's `protected` list as `instance:<id>`, `disk:<id>` and `allocation:<id>`. The module
+   never deletes them, refuses a project that holds anything else unlabelled, and deletes nothing
+   at all while it cannot read that list (no site file on WSL, no `protected` in `helper.toml`).
+   The helper's `/etc/rhi-trial-cleanup/helper.toml` gets, after its `[cleanup]` table (expiry
+   guide, step 5):
+
+   ```toml
+   [nebius]
+   protected = ["instance:<helper VM>", "disk:<helper disk>", "allocation:<helper address>"]
+   subnet = "<the trial subnet's ID>"
+   security_group = "<rhi-trial-worker's ID>"
+   ```
+
+   With `subnet` and `security_group` the helper binds the GPU VM for the relay only once Nebius
+   shows it running on that subnet, in that group alone, with no public address and no service
+   account. Without them it binds nothing, and the run ends `readiness-timeout`.
+2. **The relay needs the worker's code.** Its unit and the guide's `helper` shell function both
+   set `PYTHONPATH=src:services/common` (expiry guide, steps 3 and 6). Without it, the relay
+   prints `error trial-unavailable trial`.
 3. **The mailbox.** The expiry guide's step 2, as a bucket of Nebius Object Storage in the trials
    project, endpoint `https://storage.<region>.nebius.cloud`, with one access key per role.
 4. **The bundle.** The worker guide, steps 1 to 6, in its own bucket. Write the `bundle-read`
@@ -553,9 +581,8 @@ security_group = "<rhi-trial-worker's ID>"
 relay_cidrs = ["<the relay's address>/32"]
 egress_cidrs = ["<the storage addresses' CIDR>"]
 protected = ["instance:<helper VM>", "disk:<helper disk>", "allocation:<helper address>"]
-deletion_roles = []
+deletion_roles = ["<a role you verified deletion-only>"]  # empty: the run refuses (step 3.2)
 mechanism = "management-host"
-constrained_interface = false
 bundle_sha256 = "<the index's SHA-256>"
 bundle_url = "https://storage.<region>.nebius.cloud/<bundle bucket>/<attempt>"
 bundle_region = "<region>"
@@ -579,8 +606,11 @@ expires_at = 2027-01-01T18:00:00Z         # the end of this approval, with its o
 
 `channel` is the attempt's controller channel file (expiry guide, step 5), one per attempt, and
 the fixture's stays in place after its run: the GPU attempt's gate reads it. `[nebius.approval]`
-is the owner's current approval of this project for this one plan: rewrite it for each plan. A
-missing or malformed file is `error site-config-invalid site`.
+is the owner's current approval of this project for this one plan: rewrite it for each plan. The
+module reads it at the preflight and again at the moment it sends the create: an approval that
+has expired, or was changed, by then sends nothing (`reason create-rejected`, private record
+`outcome unsent`). Give it an end well after the run's start. A missing or malformed file is
+`error site-config-invalid site`.
 
 ### 6. Rehearse the independent cleanup on the fixture, WSL off (owner and operator)
 
@@ -597,11 +627,13 @@ by itself when WSL is gone.
    6).
 3. Start the run under the supervisor (trials guide, step 5, with `nebius`). When `status` shows
    `created`, stop WSL from PowerShell: `wsl --shutdown`.
-4. Wait for the deadline plus five minutes. On the helper, `status` shows `result clean`, and the
+4. Wait for the deadline plus five minutes. The deadline is the helper's `status` line's
+   `deadline`: the arming time plus the plan's 30 minutes plus the controller's 15-minute cleanup
+   window, within the 60 minutes of step 1. On the helper, `status` shows `result clean`, and the
    console shows nothing labelled `rhi-attempt=<fixture attempt>`; the helper's resources are
    still there.
 5. Start WSL. `uv run --locked --offline python -m tools.provider_trials.channel retrieve --config <the fixture's channel file>`
-   prints `certified check <passed|failed> cleanup clean`. A CPU worker may fail the check; that
+   prints `certified check <passed|failed> step <code> cleanup clean`. A CPU worker may fail the check; that
    is a successful rehearsal. `uncertified` is not.
 6. Settle the fixture's attempt: `status "$ref"`, then `reconcile "$ref"`. It shows `unresolved`
    when WSL never saw the VM listed: once the console shows nothing of the attempt and its
@@ -609,11 +641,14 @@ by itself when WSL is gone.
    unresolved attempt").
 
 The GPU attempt's gate reads this proof from the mailbox: one `arm` and no `cancel` from WSL, the
-helper's `armed`, a create it saw succeed, one VM it bound, and its results starting `pending` at
-the deadline and ending `clean`, all signed by the same cleanup key, for this project, within 7
-days. A clean result after a `cancel`, after a rejected create, or with nothing left to delete at
-the deadline is no rehearsal: `error rehearsal-unproven guard`. Rehearse again if more than 7 days
-pass, or after the helper or its key changes.
+helper's `armed`, a create it saw succeed, one VM it bound, its results starting `pending` at the
+deadline and ending `clean`, and that VM among what the helper itself deleted and then saw gone
+(`retired`), every message checked again against the cleanup key the GPU attempt's channel file
+names now, for this project, within 7 days. A clean result after a `cancel`, after a rejected
+create, with nothing left to delete at the deadline, or for a VM that disappeared without the
+helper's delete, is no rehearsal: `error rehearsal-unproven guard`. Rehearse again if more than 7
+days pass, or after the helper or its key changes: messages signed by a replaced key no longer
+count.
 
 ### 7. Record the observations, then authorize (owner)
 
@@ -622,8 +657,8 @@ or message:
 
 - **independent expiry rehearsal**: the `retrieve` line and the helper's `status` line;
 - **least privilege**: each of the three accounts' groups, and for each group its permits as
-  `project` or `tenant` and the role's name; whether `deletion_roles` or a constrained service
-  holds for cleanup;
+  `project` or `tenant` and the role's name; and whether every role of the cleanup
+  account's is one you verified deletion-only (`deletion_roles`);
 - **private channel**: no public pool on the subnet, the security group's rules in effective order
   as the table of step 2 shows them, the default group's place in that order, no public address
   on the fixture's VM, and that the helper accepts no inbound connection.
@@ -645,9 +680,15 @@ missing and stop.
    | Stage | Where it shows | Words |
    | --- | --- | --- |
    | supply | the summary's `preflight` and `create` stages; `reason` | `passed`; `create-rejected` with stage `denied` for a quota, stock or access refusal |
-   | actual device | the summary's `boot` and `engine` stages, and the private evidence's check transcript (`step device` passed or not) | the worker's step code |
-   | launch | the summary's `create` and `boot` stages | `passed`, `unknown` (a lost reply), `failed` |
+   | actual device | the worker's step code: `retrieve` on the attempt's channel file prints `certified check <passed\|failed> step <code> cleanup <result>`, and the private evidence's `engine` stage keeps the same words | `step passed`, or a step past the device (`image-mismatch`, `container-unavailable`, `engine-unready`, ...): the device matched. `device-mismatch`, `driver-incompatible`, `container-gpu`: it did not. A step before it (`inputs-…`, `hash-mismatch`, `revision-mismatch`, `timeout`) or no certified result: unmeasured |
+   | launch | the summary's `create` and `boot` stages | `passed`, `unknown` (a lost reply), `failed` (`readiness-timeout`: no worker the bootstrap key endorsed answered, or the VM was unsafe or its create failed) |
    | contract | the summary's `engine` stage, and `retrieve` | `certified check passed` or `failed` |
+
+   The relay passes on the worker's step code and nothing else it said: no transcript leaves the
+   VM. `boot` passes only once the relay has said, signed, that the bound worker answered ready
+   under the key the attempt's bootstrap key endorsed (the module puts that one-time key in the
+   VM's user data and its public half in the VM's `rhi-bootstrap` label, which the helper reads
+   back from Nebius with the VM).
 
    A stage the run never reached is **unmeasured**: write it so. A refusal before any create
    prints its `error` line: record that line as the blocked preflight.
@@ -660,8 +701,12 @@ missing and stop.
   confirmed gone, and the summary.
 - `reconcile "$ref"` lists and deletes what is still labelled with the attempt, with the cleanup
   credential alone, after the launch authority has expired too. A disk, a snapshot or an address
-  left after the VM keeps the attempt `cleanup-pending` or `unresolved` until it is gone. A lost
-  create reply is never sent again: the module finds the VM by its name, `rhi-trial-<attempt>`.
+  left after the VM keeps the attempt `cleanup-pending` or `unresolved` until it is gone, and so
+  does a delete whose operation Nebius has not finished: the module keeps each one
+  (`pending_deletes` in the private record) and reads it again at every later pass and
+  `reconcile`. A lost create reply is never sent again: the module finds the VM by its name,
+  `rhi-trial-<attempt>`, and its create operation in the project's operation list; a VM that was
+  only ever seen creating keeps the create pending until that operation says how it ended.
 - The private record of the create (its request's digest, operation and VM IDs, and every delete)
   is `~/.local/state/rhi-provider-trials/nebius/<attempt>.json`, beside the evidence.
 
@@ -713,11 +758,12 @@ the helper is unreachable too), from a trusted device, in the owner's console se
 | `site-config-invalid site` | The site file is missing, not the operator's 0600 file, incomplete, names `editor` or `admin` as a deletion role, the same account twice, a GPU platform for the fixture, or a channel file of another attempt | Step 5 |
 | `scope-unapproved scope` | `[nebius.approval]` names another project or plan, or has expired | The owner renews it for this plan |
 | `rehearsal-unproven guard` | No complete, recent, independent rehearsal for this project and cleanup key | Step 6 |
-| `cleanup-identity-broad account` | The cleanup account has a permit beyond the project, or a role not verified deletion-only, without a demonstrated constrained service | Step 3.2, or record the gap and stop |
+| `cleanup-identity-broad account` | The cleanup account has no permit, a permit beyond the project, or a role not in `deletion_roles` | Step 3.2, or record the gap and stop |
 | `scope-unsafe account` | The launch account has a permit beyond the project | Narrow its group's permit |
 | `wrong-scope account` | A credential is not the configured account of the project | Step 3.4 |
-| `network-unsafe network` | A public pool on the subnet, another network's group, or rules that admit more than the relay | Step 2 |
+| `network-unsafe network` | A public pool on the subnet, another network's group, rules that admit more than the relay, or a rule not `READY` | Step 2 |
+| `option-unsupported image` or `storage` | The image is not ready, Nebius marks it unsupported for the platform or the preset, recommends other platforms, or needs a larger boot disk than 150 GiB | Pick the image again (Check, step 4) |
 | `scope-unsafe scope` | The project holds a resource that is neither the helper's nor the attempt's, or a helper resource labelled as a trial's | Find it in the console. Never delete what is not the trials' |
-| `create-rejected` | Nebius refused the create (quota, stock, access): nothing was allocated | The private record's `refusal`; try later or record the block |
+| `create-rejected` | Nebius refused the create (quota, stock, access), or the approval had expired at the moment of sending: nothing was allocated | The private record's `refusal` or `outcome unsent`; try later or record the block |
 | `create-uncertain` | No reply, or the VM read back unsafe | Wait for cleanup; never run again until `deleted` |
 

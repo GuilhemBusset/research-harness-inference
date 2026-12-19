@@ -24,32 +24,37 @@ refusal a fixed diagnostic and nothing created:
 - the site file is the operator's and complete (`site-config-invalid site`); the channel
   configuration is this attempt's controller end;
 - the owner's scope approval names this plan's project and digest and has not expired
-  (`scope-unapproved scope`);
+  (`scope-unapproved scope`); the launcher reads it again at the moment it sends the create, and
+  sends nothing once it has expired or changed;
 - for a GPU attempt, the authenticated rehearsal (`rehearsal`): the fixture attempt's mailbox, read
   through its own controller channel with no gap, shows that a non-GPU VM of this project was
   removed by the independent expiry while the controller was gone, recently, through the same
   cleanup key: one `arm` and no `cancel` from this host, the cleanup path's `armed`, a create it
-  saw succeed and exactly one VM it bound, and its published results starting `pending` at the
-  deadline (the VM was still there and it deleted it) and ending `clean` with no flag. A recent
-  `clean` alone is no rehearsal: a cancellation or a rejected create also ends clean
-  (`rehearsal-unproven guard`);
+  saw succeed and exactly one VM it bound, its published results starting `pending` at the
+  deadline and ending `clean` with no flag, and that VM among what it published as `retired`
+  (deleted by its own delete, then seen gone). Every message, the cached ones too, is checked
+  again under the cleanup key this attempt's channel names now. A recent `clean` alone is no
+  rehearsal: a cancellation, a rejected create, or a VM removed by someone else while a listing
+  failed also ends clean (`rehearsal-unproven guard`);
 - a fresh read-only preflight with the launch credential: it is the configured service account of
   the project, the project is in the plan's region, the platform lists the preset (for a GPU
   attempt one RTX PRO 6000 of 96 GB on a platform of `nebius.PLATFORMS`; for the fixture no GPU),
-  the image is ready, the regular GPU quota has room, and the calculator's hourly estimate;
+  the image is ready, neither unsupported for the platform or the preset nor recommending only
+  other platforms, with a stated minimum disk that fits the boot disk, the regular GPU quota has
+  room, and the calculator's hourly estimate;
 - the network (`network-unsafe network`): the subnet is the project's, ready, with private pools
   only; the interface's groups are the dedicated one and, since Nebius does not say whether it
   still applies beside a named group, the network's default group (allow-all); their rules,
   combined and ordered by `status.effective_priority` as Nebius reads them, admit ingress only from
   the relay to the worker's port and egress only to the relay and the site's addresses: any rule
-  that allows more before a deny-all of its direction, a rule naming a group, or a rule without an
-  effective priority, is refused;
+  that allows more before a deny-all of its direction, a rule naming a group, a rule without an
+  effective priority, or a rule that is not `READY` (one coming or going), is refused;
 - the effective authorization: the launch account's permits are all on the project; the cleanup
-  credential is the configured cleanup account, distinct from the launch one, whose permits are
-  all on the project; its identity is owned-only when each role is one the owner verified as
-  deletion-only (`deletion_roles`, never `editor` or `admin`), and broad otherwise. A broad
-  identity passes only behind a demonstrated constrained interface (`expiry.CleanupPath`): an
-  unrestricted `editor` fails (`cleanup-identity-broad account`);
+  credential is the configured cleanup account, distinct from the launch one, with at least one
+  permit, all on the project, each of a role the owner verified as deletion-only
+  (`deletion_roles`, never `editor` or `admin`). The cleaner calls Nebius itself with that
+  credential, so no constrained interface stands in front of it: anything else is broad and
+  refused (`cleanup-identity-broad account`);
 - the inventory: every instance, disk, snapshot, image and allocation of the project is one of the
   helper's (`protected`, and none of those carries a trial's label); anything else is a foreign
   resource, and the controller refuses the scope.
@@ -60,32 +65,41 @@ VM (on demand, no preemption, reservations forbidden, no recovery) of the plan's
 mode's platform, a managed boot disk of the image, one interface on the dedicated subnet in the
 dedicated group with a private address and no public one, no service account, and cloud-init user
 data that boots the worker from the bundle with no management credential (`user_data`). Every
-resource carries the attempt's label. The request's digest and time are written to the private
+resource carries the attempt's label. The user data also carries the attempt's one-time bootstrap
+key, drawn for this create, and the instance its public half (`rhi-bootstrap`): the provider-side
+bootstrap channel that binds the worker's own key to this VM and generation. The request's digest and time are written to the private
 record before it is sent, then the operation's and the VM's identifiers once Nebius answers
 (`Records`), so the request, the operation and the VM stay tied together. A refusal by status
 (quota or stock, denied, invalid) is `Rejected`; any other failure, or no answer, is a lost
 reply. The VM is then read back: a public address, another group, a service account, a
 preemptible or another shape stops the run (a lost reply), and cleanup starts.
 
-**The channel.** On the operator's host the worker channel reads the mailbox only: the VM is ready
-once the cleanup path has bound it (`bind-vm`), `check` sends nothing (the controller writes
-only `arm` and `cancel`: the relay starts the check), and the result is the run's certificate
+**The channel.** On the operator's host the worker channel (`MailboxWorker`) is ready once the
+create's operation has succeeded, the VM runs as requested (read again: a public address assigned
+once it runs stops the run), the cleanup path bound it (`bind-vm`) and the relay said, signed,
+that its worker answered ready (`ready`); `check` sends nothing (the controller writes only `arm`
+and `cancel`: the relay starts the check), and the result is the run's certificate
 (`channel.certify`), for that VM. On the relay's host it is `worker.RemoteWorker` over the test
-network (`RelayWorker`): the cleanup path binds the VM with its private address, read with the
-cleanup credential (`Cleaner.address`), the relay pins the worker's key from its first `ready` at
-that address, then starts the check and signs its result. The result stays in the mailbox after
-the VM is deleted and while WSL is off.
+network (`RelayWorker`): the cleanup path binds a running VM it shows as private
+(`Cleaner.describe`, with the cleanup credential) with its private address and bootstrap label,
+and the relay pins the worker's key only when the bootstrap key endorsed it, then starts the
+check and signs its result. The result stays in the mailbox after the VM is deleted and while WSL
+is off.
 
 **Cleanup** (`Cleaner`, the cleanup credential alone, bound to the project): the instances, boot
 and standalone disks, snapshots, images and allocations labelled with the attempt, each kind
 listed apart from the VM, so that what outlives the VM is still found. A resource's identity is
 `<kind>:<Nebius ID>`. A delete is by immutable ID, after a get in the project that still shows the
-attempt's label; a helper resource is never deleted (`NotOwned`). The deletion's operation is
-followed until it is done or `DELETE_POLLS` run out; only a later get's NOT_FOUND counts as gone.
-`operation` finds the create by the instance's name and the private record: an instance once
-shown under the attempt's name and gone since is a create that ended, since Nebius gives a name to
-one instance only. `residual` is whether anything of the attempt is still listed, the billable
-inventory. Nebius's bill is still the owner's to read (the runbook).
+attempt's label; a helper resource is never deleted, and nothing is while the helper's list cannot
+be read (`NotOwned`). The deletion's operation is followed until it is done or `DELETE_POLLS` run
+out, and kept in the private record until it is done: a lookup of a resource whose delete is still
+running answers nothing, so the attempt is not released on its absence, in this pass or any later
+one. Only a later get's NOT_FOUND counts as gone. `operation` reads the create's operation, from
+the reply or, after a lost reply, from the project's operation list for the instance its name
+shows: a failed one is a rejected create, whatever it left (still listed and deleted). Without it,
+a running instance under the attempt's name is a create that ended, and one only ever seen
+creating keeps it pending, found or not. `residual` is whether anything of the attempt is still
+listed, the billable inventory. Nebius's bill is still the owner's to read (the runbook).
 
 **The guard** is `expiry.RemoteGuard` over the attempt's channel, on the cleanup path the
 preflight demonstrated. Its `disarm` sends the `cancel` only before the authorization's deadline:
@@ -100,6 +114,7 @@ identifiers, digests and fixed words.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import dataclasses
 import hashlib
@@ -116,6 +131,9 @@ import warnings
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 from . import channel as channels
 from . import expiry, nebius
@@ -143,8 +161,6 @@ from .results import Code, Field, Provider
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
-
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
     from .channel import Channel
     from .controller import Clock
@@ -225,6 +241,13 @@ CALLS: dict[str, tuple[str, str, str, str, str]] = {
     "compute.v1.PlatformService.List": (_C, "PlatformServiceClient", "list", _C, "ListPlatformsRequest"),
     "compute.v1.InstanceService.GetByName": (_C, "InstanceServiceClient", "get_by_name", _CM, "GetByNameRequest"),
     "compute.v1.InstanceService.Create": (_C, "InstanceServiceClient", "create", _C, "CreateInstanceRequest"),
+    "compute.v1.InstanceService.ListOperationsByParent": (
+        _C,
+        "InstanceServiceClient",
+        "list_operations_by_parent",
+        _C,
+        "ListOperationsByParentRequest",
+    ),
     "compute.v1.OperationService.Get": (_C, "InstanceServiceClient", "operation_service", _CM, "GetOperationRequest"),
     "vpc.v1.OperationService.Get": (_V, "AllocationServiceClient", "operation_service", _CM, "GetOperationRequest"),
     "vpc.v1.SubnetService.Get": (_V, "SubnetServiceClient", "get", _V, "GetSubnetRequest"),
@@ -386,13 +409,13 @@ class Session:
             raise CallFailed("INVALID_ARGUMENT")
         return answer
 
-    def pages(self, operation: str, request: Mapping[str, Any]) -> list[dict[str, Any]]:
+    def pages(self, operation: str, request: Mapping[str, Any], field: str = "items") -> list[dict[str, Any]]:
         """Every item of a list, page by page; an incomplete list is no answer."""
         items: list[dict[str, Any]] = []
         token = ""
         for _ in range(MAX_PAGES):
             page = self.call(operation, {**request, "page_size": PAGE, **({"page_token": token} if token else {})})
-            items += _items(page)
+            items += _items({"items": page.get(field, [])})
             token = str(page.get("next_page_token") or "")
             if not token:
                 return items
@@ -450,7 +473,6 @@ class Site:
     protected: frozenset[str]
     deletion_roles: frozenset[str]
     mechanism: expiry.Mechanism
-    constrained_interface: bool
     bundle_sha256: str
     bundle_url: str
     bundle_region: str
@@ -483,10 +505,9 @@ def load_site(path: Path) -> Site:
         gpu, fixture, approval = table["gpu"], table["fixture"], table["approval"]
         roles = table["deletion_roles"]
         until = approval["expires_at"]
-        constrained = table["constrained_interface"]
         if not isinstance(roles, list) or not all(isinstance(r, str) for r in roles) or BROAD_ROLES & set(roles):
             raise ValueError("deletion_roles")
-        if type(constrained) is not bool or not isinstance(until, datetime) or until.tzinfo is None:
+        if not isinstance(until, datetime) or until.tzinfo is None:
             raise ValueError("types")
         protected = table.get("protected", [])
         if not isinstance(protected, list) or not all(isinstance(p, str) and p.partition(":")[0] in KINDS for p in protected):
@@ -507,7 +528,6 @@ def load_site(path: Path) -> Site:
             protected=frozenset(protected),
             deletion_roles=frozenset(roles),
             mechanism=expiry.Mechanism(_text(table, "mechanism")),
-            constrained_interface=constrained,
             bundle_sha256=sha,
             bundle_url=url.rstrip("/"),
             bundle_region=_text(table, "bundle_region"),
@@ -561,6 +581,16 @@ class Records:
             record = self.load(attempt)
             self._save(attempt, {**record, key: [*record.get(key, []), entry]})
 
+    def remember(self, attempt: str, key: str, name: str, value: str) -> None:
+        with self.lock:
+            record = self.load(attempt)
+            self._save(attempt, {**record, key: {**record.get(key, {}), name: value}})
+
+    def forget(self, attempt: str, key: str, name: str) -> None:
+        with self.lock:
+            record = self.load(attempt)
+            self._save(attempt, {**record, key: {k: v for k, v in record.get(key, {}).items() if k != name}})
+
 
 # One process's view of the trial: what the hooks share.
 
@@ -593,15 +623,33 @@ class Trial:
             self._records = Records(folder)
         return self._records
 
-    def protected(self) -> frozenset[str]:
+    def _helper_table(self) -> dict[str, Any]:
+        table = (self.helper_site or {}).get("nebius")
+        return table if isinstance(table, dict) else {}
+
+    def protected(self) -> frozenset[str] | None:
+        """The helper's own resources, never deleted; None when they cannot be established (no
+        readable site file, no list in a helper's configuration): then nothing is deleted at all."""
         if self.role != channels.CONTROLLER:
-            table = (self.helper_site or {}).get("nebius", {})
-            listed = table.get("protected", []) if isinstance(table, dict) else []
-            return frozenset(p for p in listed if isinstance(p, str))
+            listed = self._helper_table().get("protected")
+            if not isinstance(listed, list) or not all(isinstance(p, str) for p in listed):
+                return None
+            return frozenset(listed)
         try:
             return self.site().protected
         except Refused:
-            return frozenset()
+            return None
+
+    def network(self) -> tuple[str, str] | None:
+        """The dedicated subnet and security group, from the site file or a helper's `[nebius]`."""
+        if self.role == channels.CONTROLLER:
+            try:
+                return self.site().subnet, self.site().security_group
+            except Refused:
+                return None
+        table = self._helper_table()
+        subnet, group = table.get("subnet"), table.get("security_group")
+        return (subnet, group) if isinstance(subnet, str) and subnet and isinstance(group, str) and group else None
 
     def channel(self) -> Channel:
         """The attempt's controller end, opened once."""
@@ -645,11 +693,17 @@ def rehearsal(site: Site, plan: plans.Plan, now: datetime) -> None:
         config, current = channels.load_config(site.fixture.channel), channels.load_config(site.channel)
         if config.role != channels.CONTROLLER or config.attempt != site.fixture.attempt or config.attempt == plan.attempt:
             raise unproven
-        if config.peers.get(channels.CLEANUP) != current.peers.get(channels.CLEANUP):
+        key = current.peers.get(channels.CLEANUP)
+        if key is None or config.peers.get(channels.CLEANUP) != key:
             raise unproven  # another cleanup path than the one this attempt arms
         wsl = config.open()
         arms, cancels = wsl.sent("arm"), wsl.sent("cancel")
         cleanup = wsl.receive(channels.CLEANUP)
+        # Every message counts only under the cleanup key configured now, the cached ones too: a
+        # rehearsal signed by a key since replaced proves nothing of the path this attempt arms.
+        current_key = channels.load_public(key)
+        if not all(e.sender == channels.CLEANUP and channels.authentic(e, current_key) for e in cleanup):
+            raise unproven
         deadline = datetime.fromisoformat(str(arms[0].body.get("deadline"))) if len(arms) == 1 else None
     except (OSError, KeyError, ValueError, TypeError, channels.MailboxError):
         raise unproven from None
@@ -662,11 +716,14 @@ def rehearsal(site: Site, plan: plans.Plan, now: datetime) -> None:
     vms = {e.body.get("vm") for e in mine if e.kind == "bind-vm"}
     operations = [e.body.get("status") for e in mine if e.kind == "bind-operation"]
     results = [(e.body.get("result"), e.body.get("flags")) for e in mine if e.kind == "reconciled"]
+    retired = {r for e in mine if e.kind == "reconciled" and isinstance(e.body.get("retired"), list) for r in e.body["retired"]}
     armed = any(e.kind == "armed" for e in mine)
     if not armed or len(vms) != 1 or operations[-1:] != [OperationStatus.SUCCEEDED.value]:
         raise unproven
     if not results or results[0][0] != "pending" or results[-1] != ("clean", []):
         raise unproven
+    if not vms <= retired:
+        raise unproven  # the helper itself deleted the VM it bound, and saw it gone: nothing else counts
 
 
 def restrictive(rules: list[dict[str, Any]], relay: tuple[ipaddress.IPv4Network, ...], egress: tuple[ipaddress.IPv4Network, ...]) -> bool:
@@ -676,8 +733,8 @@ def restrictive(rules: list[dict[str, Any]], relay: tuple[ipaddress.IPv4Network,
     ordered: list[tuple[int, dict[str, Any]]] = []
     for rule in rules:
         priority = _count(_get(rule, "status", "effective_priority"))
-        if priority is None:
-            return False  # an order Nebius did not state is no order
+        if priority is None or _get(rule, "status", "state") != "READY":
+            return False  # an order Nebius did not state is no order, and a rule coming or going no protection
         ordered.append((priority, rule))
     closed: set[str] = set()
     for _, rule in sorted(ordered, key=lambda pair: pair[0]):
@@ -763,9 +820,7 @@ class Probe:
         if _get(project, "spec", "region") != plan.site:
             raise Refused(Code.WRONG_SCOPE, Field.SITE)
         self._shape(mode)
-        image = self._read(launch, "compute.v1.ImageService.Get", {"id": mode.image}, Field.IMAGE)
-        if _get(image, "status", "state") != "READY":
-            raise Refused(Code.OPTION_UNSUPPORTED, Field.IMAGE)
+        self._image(mode)
         self._network(site)
         if not t.fixture():
             self._quota()
@@ -793,6 +848,25 @@ class Probe:
                 raise Refused(Code.SHAPE_UNSUPPORTED, Field.SHAPE)  # the fixture holds no GPU
         elif gpus != 1 or _count(_get(platform, "spec", "gpu_memory_gigabytes")) != nebius.GPU_MEMORY_GB:
             raise Refused(Code.SHAPE_UNSUPPORTED, Field.SHAPE)
+
+    def _image(self, mode: Mode) -> None:
+        """The image as Nebius describes it now: ready, not refused for the platform or the preset,
+        recommending this platform if it recommends any, and a stated minimum that fits the boot disk."""
+        image = self._read(self.trial.launch, "compute.v1.ImageService.Get", {"id": mode.image}, Field.IMAGE)
+        spec = _table(image.get("spec"))
+        unsupported = spec.get("unsupported_platforms") or {}
+        presets = spec.get("unsupported_presets") or []
+        recommended = spec.get("recommended_platforms") or []
+        refused = any(isinstance(p, dict) and p.get("platform") == mode.platform and p.get("preset") == self.trial.plan.shape for p in presets)
+        if _get(image, "status", "state") != "READY" or refused or (recommended and mode.platform not in recommended):
+            raise Refused(Code.OPTION_UNSUPPORTED, Field.IMAGE)
+        if isinstance(unsupported, dict | list) and mode.platform in unsupported:
+            raise Refused(Code.OPTION_UNSUPPORTED, Field.IMAGE)
+        minimum = _count(_get(image, "status", "min_disk_size_bytes")) or None
+        if minimum is None:
+            raise Refused(Code.RESPONSE_UNUSABLE, Field.IMAGE)
+        if minimum > nebius.BOOT_DISK_GIB * nebius.GIB:
+            raise Refused(Code.OPTION_UNSUPPORTED, Field.STORAGE)
 
     def _network(self, site: Site) -> None:
         plan, launch = self.trial.plan, self.trial.launch
@@ -838,16 +912,18 @@ class Probe:
 
     def _authority(self, site: Site) -> None:
         """The effective permits of both accounts, read now: project-scoped, and the cleanup
-        identity deletion-only or behind a demonstrated constrained interface."""
+        identity deletion-only, with at least one permit shown."""
         scope = self.trial.plan.scope
         if any(resource != scope for resource, _ in self._permits(site.launch_account)):
             raise Refused(Code.SCOPE_UNSAFE, Field.ACCOUNT)
         permits = self._permits(site.cleanup_account)
-        if any(resource != scope for resource, _ in permits):
-            raise Refused(Code.CLEANUP_BROAD, Field.ACCOUNT)  # beyond the project: never, constrained or not
-        narrow = all(role in site.deletion_roles and role not in BROAD_ROLES for _, role in permits)
-        identity = expiry.IdentityScope.OWNED_ONLY if narrow else expiry.IdentityScope.BROAD
-        path = expiry.CleanupPath(site.mechanism, identity, site.constrained_interface)
+        if not permits or any(resource != scope for resource, _ in permits):
+            raise Refused(Code.CLEANUP_BROAD, Field.ACCOUNT)  # no proven authority, or beyond the project
+        # The cleaner calls Nebius itself with this credential: no constrained service stands in
+        # front of it, so only roles the owner verified deletion-only count, and anything else is broad.
+        if not all(role in site.deletion_roles and role not in BROAD_ROLES for _, role in permits):
+            raise Refused(Code.CLEANUP_BROAD, Field.ACCOUNT)
+        path = expiry.CleanupPath(site.mechanism, expiry.IdentityScope.OWNED_ONLY)
         if not path.supported:
             raise Refused(Code.CLEANUP_BROAD, Field.ACCOUNT)
         self.trial.path = path
@@ -910,11 +986,29 @@ class Guard:
 
 # The one create.
 
+BOOTSTRAP_LABEL = "rhi-bootstrap"
+BOOTSTRAP_FILE = "/etc/rhi-trial/bootstrap.pem"
 
-def worker_config(plan: plans.Plan, bundle_sha256: str) -> str:
+
+def bootstrap_label(key: Ed25519PublicKey) -> str:
+    """A bootstrap key's public half as a label value: base32, lower case, no padding."""
+    raw = key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    return base64.b32encode(raw).decode().rstrip("=").lower()
+
+
+def bootstrap_public(label: object) -> Ed25519PublicKey | None:
+    if not isinstance(label, str) or not label:
+        return None
+    try:
+        return Ed25519PublicKey.from_public_bytes(base64.b32decode(label.upper() + "=" * (-len(label) % 8)))
+    except ValueError:
+        return None
+
+
+def worker_config(plan: plans.Plan, bundle_sha256: str, *, bootstrap: bool = False) -> str:
     """The worker's configuration (`worker.render_config` of `worker.config_from_plan`), written
     here so that this module needs none of the worker's imports on the operator's host."""
-    values = {
+    values: dict[str, object] = {
         "attempt": plan.attempt,
         "generation": GENERATION,
         "image_digest": plan.image_digest,
@@ -923,6 +1017,8 @@ def worker_config(plan: plans.Plan, bundle_sha256: str) -> str:
         "bundle": BUNDLE_ROOT,
         "port": WORKER_PORT,
     }
+    if bootstrap:
+        values["bootstrap"] = BOOTSTRAP_FILE
     lines = [f"{key} = {json.dumps(value)}" for key, value in values.items()]
     return "[worker]\n" + "\n".join(lines) + f"\nexpires_at = {plan.expires_at.isoformat()}\n"
 
@@ -947,10 +1043,11 @@ PYTHONPATH=src:services/common exec {root}/runtime/venv/bin/python -m tools.prov
 """
 
 
-def user_data(plan: plans.Plan, site: Site) -> str:
+def user_data(plan: plans.Plan, site: Site, bootstrap: str = "") -> str:
     """The VM's cloud-init: no SSH, no login, no management credential. The bundle's read key
-    (good for the staged bundle alone), the worker's configuration, the fetch and the worker's
-    units (docs/runbooks/provider-trials-worker.md, step 7). JSON is YAML too."""
+    (good for the staged bundle alone), the attempt's one-time bootstrap key (`bootstrap`, PEM: it
+    endorses the worker's own key, and nothing else), the worker's configuration, the fetch and
+    the worker's units (docs/runbooks/provider-trials-worker.md, step 7). JSON is YAML too."""
     netrc = channels._private_file(site.bundle_netrc).decode()
     seconds = plan.max_duration_minutes * 60
     fetch = FETCH.format(root=BUNDLE_ROOT, region=site.bundle_region, url=site.bundle_url, sha=site.bundle_sha256)
@@ -963,8 +1060,9 @@ def user_data(plan: plans.Plan, site: Site) -> str:
         "KillMode=control-group\nStandardOutput=journal+console\n",
     }
     files = [
-        ("/etc/rhi-trial/worker.toml", "0600", worker_config(plan, site.bundle_sha256)),
+        ("/etc/rhi-trial/worker.toml", "0600", worker_config(plan, site.bundle_sha256, bootstrap=bool(bootstrap))),
         ("/etc/rhi-trial/bundle.netrc", "0600", netrc),
+        *([(BOOTSTRAP_FILE, "0600", bootstrap)] if bootstrap else []),
         ("/etc/rhi-trial/fetch.sh", "0700", fetch),
         ("/etc/rhi-trial/serve.sh", "0700", SERVE.format(root=BUNDLE_ROOT)),
         ("/etc/docker/daemon.json", "0644", json.dumps({"features": {"containerd-snapshotter": False}}) + "\n"),
@@ -987,12 +1085,14 @@ def user_data(plan: plans.Plan, site: Site) -> str:
     return "#cloud-config\n" + json.dumps(document, indent=1) + "\n"
 
 
-def create_request(plan: plans.Plan, site: Site, mode: Mode, data: str) -> dict[str, Any]:
+def create_request(plan: plans.Plan, site: Site, mode: Mode, data: str, bootstrap: str = "") -> dict[str, Any]:
+    """The one create's request. `bootstrap` is the bootstrap key's label value: on the instance
+    alone, where the cleanup path reads it back with the VM it binds."""
     labels = {LABEL: plan.attempt, GENERATION_LABEL: str(GENERATION)}
     name = vm_name(plan.attempt)
     disk = {"size_gibibytes": nebius.BOOT_DISK_GIB, "type": nebius.BOOT_DISK_TYPE, "source_image_id": mode.image}
     return {
-        "metadata": {"parent_id": plan.scope, "name": name, "labels": labels},
+        "metadata": {"parent_id": plan.scope, "name": name, "labels": {**labels, **({BOOTSTRAP_LABEL: bootstrap} if bootstrap else {})}},
         "spec": {
             "resources": {"platform": mode.platform, "preset": plan.shape},
             "boot_disk": {"attach_mode": "READ_WRITE", "managed_disk": {"name": f"{name}-boot", "labels": labels, "spec": disk}},
@@ -1007,26 +1107,36 @@ def create_request(plan: plans.Plan, site: Site, mode: Mode, data: str) -> dict[
     }
 
 
-def safe_readback(instance: Mapping[str, Any], plan: plans.Plan, site: Site, mode: Mode) -> bool:
-    """The VM as Nebius describes it now: the plan's shape, regular, the attempt's, no service
-    account, and one interface on the dedicated subnet and group with no public address."""
+def private_interface(instance: Mapping[str, Any], attempt: str, scope: str, subnet: str, group: str) -> bool:
+    """The VM as Nebius describes it now is the attempt's, in the project, with no service account,
+    not preemptible, and one interface on the dedicated subnet in the dedicated group alone, as
+    requested and, where its status names them, as in effect, with no public address requested or
+    assigned."""
     spec = _table(instance.get("spec"))
     nics = spec.get("network_interfaces") or []
     shown = _get(instance, "status", "network_interfaces") or []
     nic = nics[0] if len(nics) == 1 and isinstance(nics[0], dict) else {}
     groups = [_get(g, "id") for g in nic.get("security_groups") or []]
     return (
-        _labels(instance).get(LABEL) == plan.attempt
-        and _get(instance, "metadata", "parent_id") == plan.scope
-        and _get(spec, "resources", "platform") == mode.platform
-        and _get(spec, "resources", "preset") == plan.shape
+        _labels(instance).get(LABEL) == attempt
+        and _get(instance, "metadata", "parent_id") == scope
         and not spec.get("service_account_id")
         and not spec.get("preemptible")
-        and nic.get("subnet_id") == site.subnet
-        and groups == [site.security_group]
+        and nic.get("subnet_id") == subnet
+        and groups == [group]
         and not nic.get("public_ip_address")
-        and not any(isinstance(s, dict) and s.get("public_ip_address") for s in shown)
+        and isinstance(shown, list)
+        and len(shown) <= 1
+        and not any(not isinstance(s, dict) or s.get("public_ip_address") for s in shown)
+        and all([_get(g, "id") for g in s.get("security_groups") or []] in ([], [group]) for s in shown)
     )
+
+
+def safe_readback(instance: Mapping[str, Any], plan: plans.Plan, site: Site, mode: Mode) -> bool:
+    """`private_interface`, and the plan's shape on the mode's platform."""
+    spec = _table(instance.get("spec"))
+    shaped = _get(spec, "resources", "platform") == mode.platform and _get(spec, "resources", "preset") == plan.shape
+    return shaped and private_interface(instance, plan.attempt, plan.scope, site.subnet, site.security_group)
 
 
 class Launcher:
@@ -1046,7 +1156,16 @@ class Launcher:
             if t.role != channels.CONTROLLER or not fresh or not bound or records.folder is None or timeout <= 1:
                 raise ValueError("no gate passed for this plan in this process, or no time to hear back")
             site, mode = t.site(), t.mode()
-            body = create_request(plan, site, mode, user_data(plan, site))
+            # The owner's approval as the file holds it now, at the moment of sending: one that has
+            # expired, or was withdrawn or changed since the preflight, sends nothing.
+            current = load_site(site_path())
+            scope, digest, until = current.approval
+            if current != site or (scope, digest) != (plan.scope, plan.digest) or not clock.now() < until:
+                raise ValueError("the owner's scope approval does not cover this create now")
+            signer = Ed25519PrivateKey.generate()  # the attempt's one-time bootstrap key: in the user data alone
+            pem = signer.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+            label = bootstrap_label(signer.public_key())
+            body = create_request(plan, site, mode, user_data(plan, site, pem.decode()), label)
         except (OSError, ValueError, Refused):
             records.update(plan.attempt, outcome="unsent", at=now)
             raise Rejected from None  # nothing was sent
@@ -1079,22 +1198,46 @@ class Launcher:
 
 
 class MailboxWorker:
+    """The operator's end. Ready only when Nebius says the create's operation succeeded, the VM
+    is running as requested (`safe_readback`, read again: a public address assigned once it runs
+    stops the run), and the relay said the bound worker answered ready under its bootstrapped key."""
+
     def __init__(self, trial: Trial) -> None:
         self.trial = trial
 
     def ready(self, resource: Resource) -> bool:
-        with self.trial.lock:
-            wsl = self.trial.channel()
+        t, plan = self.trial, self.trial.plan
+        record = t.records().load(plan.attempt)
+        known = record.get("operation")
+        if not isinstance(known, str) or not known or resource.ident != f"instance:{record.get('vm')}":
+            return False
+        created = t.launch.call("compute.v1.OperationService.Get", {"id": known})
+        if not _done(created):
+            return False
+        if _failed(created):  # whatever it left is cleaned up; nothing on it is certified
+            t.records().update(plan.attempt, outcome="failed")
+            return False
+        instance = t.launch.call("compute.v1.InstanceService.Get", {"id": str(record["vm"])})
+        if _get(instance, "status", "state") != "RUNNING" or not safe_readback(instance, plan, t.site(), t.mode()):
+            if _get(instance, "status", "state") == "RUNNING":
+                t.records().update(plan.attempt, outcome="unsafe")
+            return False
+        with t.lock:
+            wsl = t.channel()
             arms = wsl.sent("arm")
             nonce = arms[0].body.get("nonce") if len(arms) == 1 else None
             bound = [e for e in wsl.receive(channels.CLEANUP) if e.kind == "bind-vm" and e.body.get("nonce") == nonce]
-            return nonce is not None and any(e.body.get("vm") == resource.ident for e in bound)
+            said = [e for e in wsl.receive(channels.RELAY) if e.kind == "ready" and e.body.get("nonce") == nonce]
+        vms = {e.body.get("vm") for e in bound}
+        return nonce is not None and vms == {resource.ident} and any(e.body.get("vm") == resource.ident for e in said)
 
     def check(self, resource: Resource, deadline: datetime) -> None:
         """Nothing to send: the controller writes only `arm` and `cancel`, and the relay starts the check."""
         del resource, deadline
 
     def result(self, resource: Resource) -> CheckResult | None:
+        if self.trial.records().load(self.trial.plan.attempt).get("outcome") in ("failed", "unsafe"):
+            return None
         with self.trial.lock:
             wsl = self.trial.channel()
             wsl.flush()
@@ -1102,7 +1245,8 @@ class MailboxWorker:
         if certificate is None or certificate.vm != resource.ident:
             return None
         verdict = "passed" if certificate.passed else "failed"
-        return CheckResult(certificate.passed, f"certified check {verdict} cleanup {certificate.reconciled}")
+        step = f" step {certificate.step}" if certificate.step else ""
+        return CheckResult(certificate.passed, f"certified check {verdict}{step} cleanup {certificate.reconciled}")
 
 
 def worker_request(method: str, url: str, body: bytes | None, timeout: float) -> tuple[int, bytes]:
@@ -1113,39 +1257,45 @@ def worker_request(method: str, url: str, body: bytes | None, timeout: float) ->
 
 class RelayWorker:
     """The relay's worker channel: `worker.RemoteWorker`, at the private address the cleanup path
-    bound with the VM, under the key the worker gave at its first `ready` there, kept in `state`."""
+    bound with the VM, under the worker's key, pinned in `state` only once the attempt's bootstrap
+    key endorsed it. The cleanup path read that key's public half from the VM's label at Nebius
+    with the VM it bound; its private half reached that VM alone, in its user data. A responder
+    without that endorsement is never pinned, and nothing it says counts."""
 
     def __init__(self, state: Path) -> None:
         self.worker: Any = importlib.import_module(f"{__package__}.worker")  # needs the worker's imports: the relay's host has them
         self.file = channels.ensure_private(state) / "worker-keys.json"
-        self.addresses: dict[str, str] = {}
+        self.bound: dict[str, tuple[str, str]] = {}  # vm -> (address, bootstrap label)
         self.remote = self.worker.RemoteWorker(
             self._locate, generation=GENERATION, state=state, request=lambda *call: worker_request(*call)
         )
 
     def bind(self, resource: Resource, body: Mapping[str, Any]) -> None:
-        address = body.get("address")
-        if isinstance(address, str):
-            self.addresses[resource.ident] = address
+        address, bootstrap = body.get("address"), body.get("bootstrap")
+        if isinstance(address, str) and isinstance(bootstrap, str):
+            self.bound[resource.ident] = (address, bootstrap)
 
     def _keys(self) -> dict[str, str]:
         return json.loads(self.file.read_text(encoding="utf-8")) if self.file.exists() else {}
 
     def _locate(self, resource: Resource) -> Any:
-        address = self.addresses.get(resource.ident)
+        address, label = self.bound.get(resource.ident, (None, None))
         url = self.worker.worker_url(f"http://{address}:{WORKER_PORT}") if address else None
-        if url is None:
+        public = bootstrap_public(label)
+        if url is None or public is None:
             return None
         keys = self._keys()
         if resource.ident not in keys:
             status, data = worker_request("GET", f"{url}/ready", None, REQUEST_TIMEOUT_S)
-            said = json.loads(data) if status == 200 and data else None
-            text = said.get("key") if isinstance(said, dict) else None
             try:
-                channels.load_public(str(text))
+                said = json.loads(data) if status == 200 and data else None
+                text = str(said.get("key")) if isinstance(said, dict) else ""
+                channels.load_public(text)
             except ValueError:
                 return None
-            keys[resource.ident] = str(text)
+            if not isinstance(said, dict) or not self.worker.endorsed(public, resource.attempt, GENERATION, text, said.get("endorsement")):
+                return None  # not the key the attempt's bootstrap key endorsed: never pinned
+            keys[resource.ident] = text
             _write_whole(self.file, json.dumps(keys))
         key: Ed25519PublicKey = channels.load_public(keys[resource.ident])
         return self.worker.Binding(url, key)
@@ -1161,6 +1311,10 @@ class RelayWorker:
 
 
 # Cleanup.
+
+
+class DeletionPending(Exception):
+    """A delete Nebius has not finished: the resource is neither there nor gone yet."""
 
 
 class Cleaner:
@@ -1196,34 +1350,61 @@ class Cleaner:
         return self._call(f"{prefix}.v1.OperationService.Get", {"id": ident})
 
     def operation(self, attempt: str) -> CreateRecord:
-        record = self.trial.records().load(attempt)
+        """The create's record. Its operation decides once it is done (a failed one is a rejected
+        create, whatever it left, which is still listed and deleted); without it, a running
+        instance under the attempt's name shows a create that ended, and an instance only ever
+        seen creating shows a create still pending, whether or not it can be found now."""
+        records = self.trial.records()
+        record = records.load(attempt)
         instance = self._call("compute.v1.InstanceService.GetByName", {"parent_id": self.scope, "name": vm_name(attempt)})
         known = record.get("operation")
+        shown = _get(instance, "metadata", "id") if instance is not None else str(record.get("seen") or "").partition(":")[2]
+        if not (isinstance(known, str) and known) and shown:
+            # A lost reply: the create's own operation, as Nebius lists it for that instance.
+            known = self._create_operation(str(shown))
+            if known:
+                records.update(attempt, operation=known, recovered=True)
         created = self._operation(KINDS["instance"], known) if isinstance(known, str) and known else None
-        if instance is not None:
-            resource = self._resource("instance", instance)
-            if (resource.scope, resource.attempt) != (self.scope, attempt):
-                raise ScopeChanged  # the attempt's name on something that is not the attempt's
-            if record.get("seen") != resource.ident:
-                self.trial.records().update(attempt, seen=resource.ident)
-            if created is not None:
-                return CreateRecord(OperationStatus.SUCCEEDED, resource.ident) if _done(created) else CreateRecord(OperationStatus.PENDING)
-            if _get(instance, "status", "state") in CREATING:
-                return CreateRecord(OperationStatus.PENDING)
-            return CreateRecord(OperationStatus.SUCCEEDED, resource.ident)
-        if created is not None:
-            if not _done(created):
-                return CreateRecord(OperationStatus.PENDING)
+        if created is not None and _done(created):
             if _failed(created):
                 return CreateRecord(OperationStatus.REJECTED)
             vm = created.get("resource_id")
             return CreateRecord(OperationStatus.SUCCEEDED, f"instance:{vm}") if vm else CreateRecord(OperationStatus.UNKNOWN)
+        if instance is not None:
+            resource = self._resource("instance", instance)
+            if (resource.scope, resource.attempt) != (self.scope, attempt):
+                raise ScopeChanged  # the attempt's name on something that is not the attempt's
+            ended = _get(instance, "status", "state") not in CREATING
+            if record.get("seen") != resource.ident or (ended and not record.get("seen_ended")):
+                records.update(attempt, seen=resource.ident, seen_ended=bool(ended or record.get("seen_ended")))
+            if created is not None or not ended:
+                return CreateRecord(OperationStatus.PENDING)
+            return CreateRecord(OperationStatus.SUCCEEDED, resource.ident)
+        if created is not None:
+            return CreateRecord(OperationStatus.PENDING)
         if isinstance(record.get("seen"), str):
-            # Shown once under the attempt's name, now gone: with one name per instance, its create has ended.
-            return CreateRecord(OperationStatus.SUCCEEDED, record["seen"])
+            # Shown under the attempt's name and gone since: ended only if it was seen past creating.
+            if record.get("seen_ended") is True:
+                return CreateRecord(OperationStatus.SUCCEEDED, record["seen"])
+            return CreateRecord(OperationStatus.PENDING)
         if record.get("outcome") in ("rejected", "unsent") and not known:
             return CreateRecord(OperationStatus.REJECTED)
         return CreateRecord(OperationStatus.UNKNOWN)
+
+    def _create_operation(self, rid: str) -> str | None:
+        """The ID of the one create operation Nebius lists in the project for instance `rid`."""
+        try:
+            listed = self.session.pages("compute.v1.InstanceService.ListOperationsByParent", {"parent_id": self.scope}, "operations")
+        except CallFailed as failure:
+            if failure.status in ("UNAUTHENTICATED", "PERMISSION_DENIED"):
+                raise AccessExpired from None
+            raise
+        creates = [
+            o.get("id")
+            for o in listed
+            if o.get("resource_id") == rid and str(_get(o, "request", "@type")).endswith(".CreateInstanceRequest")
+        ]
+        return creates[0] if len(creates) == 1 and isinstance(creates[0], str) and creates[0] else None
 
     def list_owned(self, attempt: str) -> tuple[Resource, ...]:
         """Each kind listed on its own, never through the VM: a disk or an address the VM left is still found."""
@@ -1238,15 +1419,30 @@ class Cleaner:
             found += [self._resource(kind, item) for item in items if _labels(item).get(LABEL) == attempt]
         return tuple(found)
 
+    def _pending(self, ident: str) -> None:
+        """`DeletionPending` while a delete sent for `ident` has not finished at Nebius, as its
+        operation says now. The record keeps each until its operation is done, across passes,
+        runs and reconciliations."""
+        kind, _ = self._split(ident)
+        records, attempt = self.trial.records(), self.trial.plan.attempt
+        pending = records.load(attempt).get("pending_deletes", {})
+        for operation in sorted(op for op, target in pending.items() if target == ident):
+            answer = self._operation(KINDS[kind], operation)
+            if answer is None or not _done(answer):
+                raise DeletionPending  # one Nebius no longer shows proves no end either
+            records.forget(attempt, "pending_deletes", operation)
+
     def lookup(self, ident: str) -> Resource | None:
         kind, rid = self._split(ident)
+        self._pending(ident)
         item = self._call(f"{KINDS[kind]}.Get", {"id": rid})
         return None if item is None else self._resource(kind, item)
 
     def delete(self, resource: Resource) -> None:
         kind, rid = self._split(resource.ident)
-        if resource.ident in self.trial.protected() or (resource.scope, resource.attempt) != (self.scope, self.trial.plan.attempt):
-            raise NotOwned  # a helper's resource, or not this attempt's: never deleted
+        protected = self.trial.protected()
+        if protected is None or resource.ident in protected or (resource.scope, resource.attempt) != (self.scope, self.trial.plan.attempt):
+            raise NotOwned  # the helper's resources unknown, one of them, or not this attempt's: never deleted
         current = self.lookup(resource.ident)
         if current is None:
             return
@@ -1254,27 +1450,44 @@ class Cleaner:
             raise NotOwned
         service = KINDS[kind]
         operation = self._call(f"{service}.Delete", {"id": rid}) or {}
-        records = self.trial.records()
-        records.append(resource.attempt, "deletes", {"resource": resource.ident, "operation": operation.get("id"), "at": clock.now()})
+        records, ident = self.trial.records(), operation.get("id")
+        records.append(resource.attempt, "deletes", {"resource": resource.ident, "operation": ident, "at": clock.now()})
+        if not isinstance(ident, str) or not ident:
+            return  # no operation to follow: only a later get's NOT_FOUND tells
+        records.remember(resource.attempt, "pending_deletes", ident, resource.ident)
         for _ in range(DELETE_POLLS):  # followed to its end: only a later get's NOT_FOUND counts as gone
-            if _done(operation) or not isinstance(operation.get("id"), str):
+            if _done(operation):
                 break
             pause(POLL_S)
-            operation = self._operation(service, operation["id"]) or {}
+            operation = self._operation(service, ident) or {}
+        if not _done(operation):
+            return  # still running: kept, and followed again by the next lookup
+        records.forget(resource.attempt, "pending_deletes", ident)
         if _failed(operation):
             raise RuntimeError("the deletion failed: the next lookup still shows it")
 
-    def address(self, ident: str) -> str | None:
-        """The VM's private address, for the relay: an instance of the attempt's interface."""
+    def describe(self, ident: str) -> dict[str, str] | None:
+        """What the relay needs of the VM, for the cleanup path's `bind-vm`, read with the cleanup
+        credential: its private address and its bootstrap key's label. Only for an instance that
+        is running, the attempt's, with the private interface it was created with
+        (`private_interface`): one assigned a public address, another group or a service account
+        is never bound, so no worker on it is started."""
         kind, rid = self._split(ident)
-        item = self._call(f"{KINDS[kind]}.Get", {"id": rid}) if kind == "instance" else None
+        network = self.trial.network()
+        item = self._call(f"{KINDS[kind]}.Get", {"id": rid}) if kind == "instance" and network else None
+        if item is None or network is None or _get(item, "status", "state") != "RUNNING":
+            return None
+        if not private_interface(item, self.trial.plan.attempt, self.scope, *network):
+            return None
         shown = _get(item, "status", "network_interfaces") or []
         text = _get(shown[0], "ip_address", "address") if shown else None
-        if not isinstance(text, str):
+        label = _labels(item).get(BOOTSTRAP_LABEL)
+        if not isinstance(text, str) or bootstrap_public(label) is None:
             return None
         with contextlib.suppress(ValueError):
             address = ipaddress.IPv4Interface(text).ip
-            return str(address) if address.is_private and not address.is_loopback else None
+            if address.is_private and not address.is_loopback:
+                return {"address": str(address), "bootstrap": str(label)}
         return None
 
     def residual(self, attempt: str) -> bool:

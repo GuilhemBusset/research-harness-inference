@@ -160,10 +160,11 @@ guide's Act, step 4: the reviewed commit the operator host runs.
 
    Every helper command below runs this way, as one of the two users, from the checkout. In this
    guide, `helper <user> <module> <arguments>` stands for that, so define it once in root's
-   bash shell:
+   bash shell. It sets the same import path as the relay's unit (step 6), relative to the
+   checkout: a provider's relay worker channel (Nebius's) imports the worker's code from there.
 
    ```sh
-   function helper { user=$1; shift; sudo -u "$user" -H env UV_PROJECT_ENVIRONMENT="/var/lib/$user/venv" /opt/rhi-trial-helper/bin/uv --directory /opt/rhi-trial-helper/research-harness-inference run --locked --offline python -m "$@"; }
+   function helper { user=$1; shift; sudo -u "$user" -H env UV_PROJECT_ENVIRONMENT="/var/lib/$user/venv" PYTHONPATH=src:services/common /opt/rhi-trial-helper/bin/uv --directory /opt/rhi-trial-helper/research-harness-inference run --locked --offline python -m "$@"; }
    ```
 
    To move to another reviewed commit, `git fetch` and `git checkout --detach` the new hash as
@@ -275,7 +276,7 @@ Each plan copy must have the approved digest: the helper refuses another one
 prints `result pending flags - deadline - last-enumeration -`, and
 `helper rhi-trial-relay tools.provider_trials.channel relay once --config /etc/rhi-trial-relay/relay.toml`
 prints `relayed nothing`. `error trial-unavailable trial` means the provider's trial module is
-missing (Check, step 2).
+missing (Check, step 2), or the command ran without the helper function's `PYTHONPATH`.
 
 ### 6. Supervise the reconciler and the relay, and check their health
 
