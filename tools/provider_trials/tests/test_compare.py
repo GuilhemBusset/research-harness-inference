@@ -198,6 +198,22 @@ def test_an_unresolved_create_is_never_shown_as_resolved(capsys: pytest.CaptureF
     assert {"nebius cleanup-unresolved", "nebius charges-unknown"} <= findings(lines)
 
 
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"created": 0, "deleted": 0, "cleanup": {"phase": "rejected", "reason": "create-rejected", "resource": None}},
+        {"created": 0, "deleted": 0},  # deleted, with nothing made
+        {"cleanup": {"phase": "rejected", "reason": "create-rejected", "resource": None}},  # refused, with something made
+    ],
+)
+def test_passing_stages_that_contradict_the_allocation_are_not_a_trial(
+    capsys: pytest.CaptureFixture[str], state: Path, changes: dict[str, Any]
+) -> None:
+    code, lines = both(capsys, state, evidence(Provider.UPCLOUD, **changes), evidence(Provider.NEBIUS))
+    assert code == 1 and lines[-1] == "verdict not-comparable" and "upcloud incomplete-evidence" in findings(lines)
+    assert "stage upcloud engine observed" not in lines or "cleanup upcloud unresolved" in lines
+
+
 def test_a_damaged_or_another_providers_file_is_unreadable(capsys: pytest.CaptureFixture[str], state: Path) -> None:
     damaged = state / "damaged.json"
     damaged.write_text('{"scope": "scope-canary"')
@@ -211,6 +227,9 @@ def test_a_damaged_or_another_providers_file_is_unreadable(capsys: pytest.Captur
     odd = evidence(Provider.NEBIUS, origin=["provider-api"], created="1")  # a damaged file
     code, lines = run(capsys, "--nebius", write_evidence(odd, state))
     assert code == 1 and {"nebius synthetic-evidence", "nebius cleanup-unresolved"} <= findings(lines)
+    huge = evidence(Provider.NEBIUS, costs={"estimate_usd": 10**309, "ceiling_usd": 1})  # no float holds it
+    code, lines = run(capsys, "--nebius", write_evidence(huge, state))
+    assert code == 1 and "charges nebius unknown" in lines and "nebius charges-unknown" in findings(lines)
 
 
 @pytest.mark.parametrize(

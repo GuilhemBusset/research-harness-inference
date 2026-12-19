@@ -53,7 +53,7 @@ from typing import TYPE_CHECKING, Any
 from . import nebius, upcloud
 from . import rehearsal as rehearsals
 from .__main__ import CREDENTIAL_WORD, URL_WORD
-from .journal import CLEAN
+from .journal import CLEAN, Phase
 from .results import Code, Diagnostic, Outcome, PrivateEvidence, Provider, Stage
 
 if TYPE_CHECKING:
@@ -61,6 +61,7 @@ if TYPE_CHECKING:
 
 USAGE = "usage: python -m tools.provider_trials.compare [--upcloud FILE] [--nebius FILE]"
 TRIAL_STAGES = (Stage.PREFLIGHT, Stage.CREATE, Stage.BOOT, Stage.ENGINE, Stage.CLEANUP)
+ALLOCATED = frozenset({Stage.CREATE, Stage.BOOT, Stage.ENGINE})  # the stages only a GPU that was made can pass
 ORIGIN = "provider-api"  # what the controller writes for a trial's evidence
 PROBE_ORIGINS = {Provider.UPCLOUD: upcloud.ORIGIN, Provider.NEBIUS: nebius.ORIGIN}  # a read-only probe's
 SETTINGS = ("max_duration_minutes",)  # the settings both trials share; the others are per attempt
@@ -216,8 +217,14 @@ def _texts(table: object, keys: Sequence[str]) -> tuple[str, ...] | None:
 
 
 def _number(value: object) -> float | None:
-    ok = isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
-    return float(value) if ok else None
+    """A finite, non-negative number, or None: a value of another type, or one too large for a float."""
+    if not isinstance(value, int | float) or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
 
 
 def _records(records: object) -> list[tuple[Stage, Outcome]] | None:
@@ -260,8 +267,9 @@ def _cleanup(data: Mapping[str, Any], kind: Kind, records: Sequence[tuple[Stage,
     """A trial's is settled only when the journal's phase is a clean end, every resource made was
     deleted, and its teardown stage passed. A probe's is `nothing-created` only when it says it made
     nothing. Anything else is unresolved: a pending, unresolved or operator-resolved phase, a
-    stopped resource still there (created and not deleted), counts that do not add up, a stage left
-    `cleanup_pending`, or a teardown that did not pass."""
+    stopped resource still there (created and not deleted), counts that do not add up, a clean end
+    that contradicts them (`deleted` with nothing made, or a refusal or a cancellation with
+    something made), a stage left `cleanup_pending`, or a teardown that did not pass."""
     created, deleted, table = data["created"], data["deleted"], data["cleanup"]
     if type(created) is not int or type(deleted) is not int or not isinstance(table, dict):
         return Cleanup.UNMEASURED
@@ -273,13 +281,18 @@ def _cleanup(data: Mapping[str, Any], kind: Kind, records: Sequence[tuple[Stage,
     if not isinstance(phase, str):
         return Cleanup.UNMEASURED
     teardown = [outcome for stage, outcome in records if stage == Stage.CLEANUP]
-    clean = phase in {p.value for p in CLEAN} and 0 <= created == deleted and not pending
+    made = (created > 0) == (phase == Phase.DELETED)  # only a deletion follows an allocation
+    clean = phase in {p.value for p in CLEAN} and 0 <= created == deleted and made and not pending
     return Cleanup.SETTLED if clean and teardown and set(teardown) == {Outcome.PASSED} else Cleanup.UNRESOLVED
 
 
-def _stages(records: Sequence[tuple[Stage, Outcome]], kind: Kind, cleanup: Cleanup) -> tuple[tuple[Stage, Category], ...]:
+def _stages(
+    records: Sequence[tuple[Stage, Outcome]], kind: Kind, cleanup: Cleanup, allocated: bool
+) -> tuple[tuple[Stage, Category], ...]:
     """Each stage the evidence's kind expects, and any other it records, in order. A stage recorded
-    more than once is its first record that did not pass, so no later pass hides a failure."""
+    more than once is its first record that did not pass, so no later pass hides a failure. A stage
+    that needs a GPU made (`ALLOCATED`) is never observed when the evidence says none was: a
+    refused create with nothing made proves no create, boot or engine, whatever they say."""
     outcomes: dict[Stage, list[Outcome]] = {}
     for stage, outcome in records:
         outcomes.setdefault(stage, []).append(outcome)
@@ -291,6 +304,8 @@ def _stages(records: Sequence[tuple[Stage, Outcome]], kind: Kind, cleanup: Clean
         category = CATEGORY[next((o for o in found if o != Outcome.PASSED), Outcome.PASSED)] if found else Category.UNMEASURED
         if stage == Stage.CLEANUP and category == Category.OBSERVED and cleanup != Cleanup.SETTLED:
             category = Category.UNMEASURED  # never shown as torn down while anything may remain
+        if stage in ALLOCATED and category == Category.OBSERVED and not allocated:
+            category = Category.UNMEASURED
         shown.append((stage, category))
     return tuple(shown)
 
@@ -314,14 +329,15 @@ def read(provider: Provider, path: Path | None) -> Site:
         return unreadable
     try:
         return _site(provider, data, path, records)
-    except (TypeError, ValueError, AttributeError, KeyError):  # a value of another shape is unreadable, never a traceback
+    except (TypeError, ValueError, AttributeError, KeyError, OverflowError):  # a value of another shape is unreadable, never a traceback
         return unreadable
 
 
 def _site(provider: Provider, data: Mapping[str, Any], path: Path, records: Sequence[tuple[Stage, Outcome]]) -> Site:
     kind = _kind(provider, data, path)
     cleanup = _cleanup(data, kind, records)
-    stages = _stages(records, kind, cleanup)
+    created = data["created"]
+    stages = _stages(records, kind, cleanup, allocated=type(created) is int and created > 0)
     costs, table = data["costs"], data["hardware"]
     estimate, ceiling = (_number(costs.get(key)) if isinstance(costs, dict) else None for key in ("estimate_usd", "ceiling_usd"))
     if cleanup == Cleanup.NOTHING:
