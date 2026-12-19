@@ -367,7 +367,8 @@ private GPU trial", step 13).
    `attention` with `ownership-uncertain`, and the owner decides ("Emergency: WSL cannot
    reconnect", item 2). Each host keeps what it saw: a storage seen once since the baseline
    counts for good, so if the other disk later disappears, the one left attached is still not
-   deleted, and the decision stays the owner's. The trial
+   deleted, and the decision stays the owner's. A look that UpCloud answers only in part (the
+   disks listed, the backups not) still keeps what it did see. The trial
    workspace must therefore stay quiet from the preflight to the end of the attempt: create
    nothing else in it. The first server and disk established are kept, in the
    module's private record beside the site file, across restarts. A later look-alike is not the
@@ -757,8 +758,9 @@ inventory>` otherwise: an empty count under another member proves nothing. Then 
 `inventory servers <n> disks <n> backups <n>`. It counts every trial's labelled servers, every
 disk titled as a trial's, and every backup of one, or of a disk that is gone. A new title hides
 nothing: it also counts what this host's private records name (each attempt's server and disk,
-and every storage seen since its baseline), and whatever was made since the baseline of any
-recorded attempt, besides the helpers, the disks attached to them and the fixture's template. So
+and every storage seen since its baseline), wherever it is attached now, a helper included. And
+it counts whatever else was made since the baseline of any recorded attempt, besides the helpers,
+the fixture's template and the disks attached to the helpers that no record names. So
 run it on WSL, where the records of the attempts are, and keep them
 (`~/.local/state/rhi-provider-trials/upcloud-trial/`) until this step is done: a record it cannot
 read prints `error api-unavailable inventory`, never an empty count. It exits 0 only when

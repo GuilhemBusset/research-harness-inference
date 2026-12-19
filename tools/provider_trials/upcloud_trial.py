@@ -135,7 +135,8 @@ whose origin it is are the attempt's resources too: `list_owned` names them whil
 neither the controller nor the reconciler concludes while one is billed, and this module never
 deletes them on its own (the runbook's removal does). `residual` reports one still present, and
 raises when it cannot tell. `inventory` counts what is left of every trial by these recorded
-identifiers and baselines as well as by label and title, so a renamed disk is still counted.
+identifiers and baselines as well as by label and title, so a renamed disk is still counted, and
+one a record names is counted even attached to a helper.
 
 Nothing here prints or keeps a provider's message or a token: replies are parsed, never stored.
 """
@@ -187,7 +188,7 @@ from .journal import OperationStatus, _write_whole
 from .results import Code, Diagnostic, Field, Outcome, Provider, Severity
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Sequence
 
     from .controller import Clock, CreateRequest
 
@@ -1304,21 +1305,25 @@ class Cleaner:
         """Every storage and backup this host ever saw that is not in the baseline, by identifier,
         with the origin of a backup (empty for a disk): what the record held, and what UpCloud
         lists now, kept before it is used. One seen once stays, whatever becomes of it: a disk
-        that disappears explains nothing of the one that took its place."""
+        that disappears explains nothing of the one that took its place. A look that fails part
+        way (one listing answered, the next did not) still keeps what it saw before it raises:
+        the answer that did come is evidence the next look may no longer find."""
         base = record["baseline"]["storages"]
         made = {str(k): str(v) for k, v in (record.get("made") or {}).items()}
-        for path in ("/storage/private", "/storage/backup"):
-            status, data = self._get(path)
-            if status != 200:
-                raise Unanswered
-            for storage in _list(data, "storages", "storage"):
-                uuid, origin = storage.get("uuid"), storage.get("origin")
-                if not isinstance(uuid, str) or not UUID.fullmatch(uuid):
+        try:
+            for path in ("/storage/private", "/storage/backup"):
+                status, data = self._get(path)
+                if status != 200:
                     raise Unanswered
-                if uuid not in base and uuid not in made:
-                    made[uuid] = origin if storage.get("type") == "backup" and isinstance(origin, str) else ""
-        if made != record.get("made"):
-            self._keep(made=made)
+                for storage in _list(data, "storages", "storage"):
+                    uuid, origin = storage.get("uuid"), storage.get("origin")
+                    if not isinstance(uuid, str) or not UUID.fullmatch(uuid):
+                        raise Unanswered
+                    if uuid not in base and uuid not in made:
+                        made[uuid] = origin if storage.get("type") == "backup" and isinstance(origin, str) else ""
+        finally:
+            if made != record.get("made"):
+                self._keep(made=made)
         return made
 
     def _proof(self, server: dict[str, Any], record: dict[str, Any], made: dict[str, str]) -> str | None:
@@ -1367,20 +1372,24 @@ class Cleaner:
             return None
         return disk
 
-    def _identity(self, candidates: Iterable[dict[str, Any]] | None = None) -> tuple[str | None, str | None]:
+    def _identity(self) -> tuple[str | None, str | None]:
         """The attempt's server and disk: as established before, kept for good, or proven now
-        from `candidates` (the labelled servers, read when not given) and kept. Two servers that
-        each pass the proof are an incident (`ScopeChanged`)."""
+        from the labelled servers and kept. Two servers that each pass the proof are an incident
+        (`ScopeChanged`)."""
+        return self._established()[:2]
+
+    def _established(self) -> tuple[str | None, str | None, list[dict[str, Any]] | None]:
+        """`_identity`, and the labelled servers when this look read them. Until the identity is
+        established, every look reads the storages first (`_made`), before the member and the
+        servers: whichever later read fails, what was seen of the storages is already kept."""
         record = self._record()
         if record is None:
-            return None, None
+            return None, None, None
         named, disk = record.get("uuid"), record.get("disk")
-        if named is not None and disk is not None:
-            return named, disk
-        if record.get("baseline") is None:
-            return named, disk
-        made = self._made(record)  # at every look until the identity is established
-        listed = list(self._candidates() if candidates is None else candidates)
+        if (named is not None and disk is not None) or record.get("baseline") is None:
+            return named, disk, None
+        made = self._made(record)
+        listed = self._candidates()
         proven = [
             (s["uuid"], d)
             for s in listed
@@ -1391,7 +1400,7 @@ class Cleaner:
         if proven:
             named, disk = proven[0]
             self._keep(uuid=named, disk=disk, **({"status": "succeeded"} if record.get("status") == "sent" else {}))
-        return named, disk
+        return named, disk, listed
 
     def _member(self) -> None:
         """The token this cleaner sends with is the site file's cleanup member's, as UpCloud says
@@ -1444,8 +1453,9 @@ class Cleaner:
 
     def list_owned(self, attempt: str) -> tuple[Resource, ...]:
         plan = self.t.plan
-        candidates = self._candidates()
-        named, disk = self._identity(candidates)
+        named, disk, candidates = self._established()
+        if candidates is None:
+            candidates = self._candidates()
         servers = [
             Resource(s["uuid"], plan.scope if s["uuid"] == named else UNVERIFIED, plan.attempt) for s in candidates
         ]
@@ -1660,11 +1670,12 @@ USAGE = "usage: python -m tools.provider_trials.upcloud_trial {digest | cleaner 
 def inventory(api: Api, site: Site) -> tuple[int, int, int]:
     """What the cleanup member sees of every trial, as counts of servers, disks and backups. A
     trial's is what is labelled or titled as one; what this host's records name, whatever it is
-    called now (an attempt's server and disk, and every storage seen since its baseline); and
-    what was made since the baseline of any recorded attempt, besides the helpers and the disks
-    attached to them: the scope holds nothing else. A backup is a trial's with its origin, or when
-    its origin is gone. Only once the token is shown to be the configured cleanup member, in the
-    trial workspace (it sees each helper server); `scope-unsafe` otherwise. Records it cannot
+    called now and whatever it is attached to, a helper included (an attempt's server and disk,
+    and every storage seen since its baseline); and what was made since the baseline of any
+    recorded attempt, besides the helpers, the fixture's template and the disks attached to the
+    helpers that no record names: the scope holds nothing else. A backup is a trial's with its
+    origin, or when its origin is gone. Only once the token is shown to be the configured cleanup
+    member, in the trial workspace (it sees each helper server); `scope-unsafe` otherwise. Records it cannot
     read are an unknown inventory (`Unanswered`), never an empty one."""
     status, data = api.call("GET", "/account")
     account = data.get("account", {}).get("username") if status == 200 and isinstance(data, dict) else None
@@ -1696,22 +1707,25 @@ def inventory(api: Api, site: Site) -> tuple[int, int, int]:
     except (OSError, KeyError, ValueError, TypeError, AttributeError):
         raise Unanswered from None
 
-    def recorded(kind: str, uuid: object) -> bool:
-        """This host's records name it, or it was made since a recorded attempt's baseline."""
-        return uuid in named or any(uuid not in base for base in before[kind])
+    def since(kind: str, uuid: object) -> bool:
+        """It was made since a recorded attempt's baseline: an inference, not a record."""
+        return any(uuid not in base for base in before[kind])
 
     labelled = sum(
         s.get("uuid") not in site.helpers
-        and (any(k == LABEL_KEY for k, _ in _labels(s)) or recorded("servers", s.get("uuid")))
+        and (any(k == LABEL_KEY for k, _ in _labels(s)) or s.get("uuid") in named or since("servers", s.get("uuid")))
         for s in servers
     )
+    # `kept` only bounds the inference: a helper's own disk, made after some attempt's baseline,
+    # is not a trial's. What a record names is a trial's wherever it is attached now.
     disks = {
         s.get("uuid")
         for s in storages
         if s.get("type") != "backup"
         and (
             str(s.get("title", "")).startswith("rhi-trial-")
-            or (s.get("uuid") not in kept and recorded("storages", s.get("uuid")))
+            or s.get("uuid") in named
+            or (s.get("uuid") not in kept and since("storages", s.get("uuid")))
         )
     }
     present = {s.get("uuid") for s in storages}
@@ -1720,7 +1734,8 @@ def inventory(api: Api, site: Site) -> tuple[int, int, int]:
     left = sum(
         b.get("origin") in disks
         or b.get("origin") not in present
-        or (b.get("origin") not in kept and recorded("storages", b.get("uuid")))
+        or b.get("uuid") in named
+        or (b.get("origin") not in kept and since("storages", b.get("uuid")))
         for b in backups
     )
     return labelled, len(disks), left

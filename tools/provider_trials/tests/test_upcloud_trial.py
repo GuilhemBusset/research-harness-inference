@@ -1121,6 +1121,36 @@ def test_a_disk_swapped_in_before_the_helper_looked_is_never_deleted(
     assert not [r for r in env.cloud.requests if r[0] == "DELETE"]
 
 
+@pytest.mark.parametrize("unanswered", ["/storage/backup", "/account", "/server"])
+def test_a_swapped_disk_seen_in_a_look_that_failed_part_way_is_still_never_deleted(
+    env: Env, monkeypatch: pytest.MonkeyPatch, unanswered: str
+) -> None:
+    env.approve(FIXTURE)
+    helper = env.start_helper(FIXTURE)
+    lose_wsl(env)
+    vm = env.cloud.attempt_server(FIXTURE) or ""
+    env.cloud.servers[vm]["state"] = "stopped"
+    device = env.cloud.servers[vm]["storage_devices"]["storage_device"][0]
+    boot = env.cloud.storages[device["storage"]]
+    swapped = next(env.cloud.ids)
+    env.cloud.storages[swapped] = {**boot, "uuid": swapped}
+    boot.update(servers={"server": []}, title="detached-original")
+    device["storage"] = swapped
+    get = env.cloud._get
+
+    def disks_only(user: str, path: str, segments: list[str], query: dict[str, list[str]]) -> upcloud.Reply:
+        return env.cloud._answer(503) if path == unanswered else get(user, path, segments, query)
+
+    with monkeypatch.context() as outage:  # the helper's only look at both disks: a later read does not answer
+        outage.setattr(env.cloud, "_get", disks_only)
+        helper.tick()
+    del env.cloud.storages[boot["uuid"]]  # the original goes before any complete look
+    env.wait(37)
+    assert swapped in env.cloud.storages and vm in env.cloud.servers
+    assert not [r for r in env.cloud.requests if r[0] == "DELETE"]
+    assert helper.result == cleanup.Result.ATTENTION and cleanup.Flag.OWNERSHIP_UNCERTAIN in helper.flags
+
+
 def test_a_backup_of_another_disk_made_since_the_baseline_leaves_the_fixture_unproven(env: Env) -> None:
     other = "0f000000-0000-4000-8000-0000000000bb"  # what was backed up is gone: the fixture's first disk, perhaps
     env.cloud.after_create = lambda uuid, disk: env.cloud.storages.update(
@@ -1207,6 +1237,9 @@ def test_the_inventory_counts_what_the_records_name_whatever_it_is_called_now(en
     backup = next(env.cloud.ids)
     env.cloud.storages[backup] = {"uuid": backup, "type": "backup", "origin": disk["uuid"]}
     disk["title"] = "detached-original"
+    assert env.module("inventory", "--plan", env.plan_file(GPU)) == (1, "inventory servers 0 disks 1 backups 1\n")
+    disk["servers"] = {"server": [HELPER]}  # attached to the helper: still the record's disk, not the helper's own
+    env.cloud.servers[HELPER]["storage_devices"] = {"storage_device": [{"storage": disk["uuid"]}]}
     assert env.module("inventory", "--plan", env.plan_file(GPU)) == (1, "inventory servers 0 disks 1 backups 1\n")
     (env.state / upcloud_trial.RECORDS / f"{GPU}.json").write_text("{")  # a record it cannot read: unknown, not empty
     env.cloud.storages.clear()
