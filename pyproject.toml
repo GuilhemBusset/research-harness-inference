@@ -48,6 +48,9 @@ dev = [
     # Lints every synthesized template and the templates under setup/, in
     # tests/synth/test_cfn_lint.py (system design, section 8.3).
     "cfn-lint==1.60.1",
+    # Nebius's Python SDK, the only way to its gRPC API: what the provider trials' Nebius probe
+    # reads with (tools/provider_trials/nebius.py), on the operator's host. No service imports it.
+    "nebius==0.6.54",
     # Every service group, so that the tests and ty see every library a service imports.
     { include-group = "gateway" },
     { include-group = "mock-engine" },
