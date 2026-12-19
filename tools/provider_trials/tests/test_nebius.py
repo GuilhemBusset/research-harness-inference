@@ -180,6 +180,8 @@ class FakeNebius:
             key = "compute" if "compute_instance_spec" in request["resource_spec"] else "disk"
         else:
             key = request.get("page_token", "") if operation == IMAGES else ""
+            if operation == IMAGES:  # Nebius refuses a larger page of public images with INVALID_ARGUMENT
+                assert request["page_size"] <= 100, request
             expected = {PROJECT: ("id", SCOPE), IMAGES: ("region", SITE), ADVICE: ("parent_id", TENANT)}
             field, value = expected.get(operation, ("parent_id", SCOPE) if operation != PROFILE else ("", None))
             assert not field or request[field] == value, operation
