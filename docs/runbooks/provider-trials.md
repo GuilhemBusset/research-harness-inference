@@ -421,7 +421,9 @@ released by a timeout or by an empty list alone. `reason` says why:
 - `cleanup-unresolved`: when the cleanup deadline came, a resource was still listed, the
   provider's lookup still found one or did not answer for it, the create was still pending, or
   nothing showed that the create had ended and which resource it made (a success whose record
-  names no resource, after a lost reply, is never released on listings alone);
+  names no resource, after a lost reply, is never released on listings alone, and neither is a
+  create whose record could not be read, even when its reply named the server and that server
+  is deleted);
 - `cleanup-blocked`: the scope changed, the cleanup credential no longer works, the listing for
   the attempt also showed something that is not the attempt's, or a resource identity the attempt
   knew now names something that is not the attempt's, at its lookup or at the moment of its
@@ -452,6 +454,13 @@ released by a timeout or by an empty list alone. `reason` says why:
    run `reconcile` again once the provider's operation history (step 2) shows the create ended.
    If the provider never serves that record again, the attempt stays `unresolved` and no other
    trial is admitted. That is the safe outcome, and what follows is the owner's decision.
+
+   A create whose record was never read (`observed operation unknown`, or `-`) is not released by
+   `reconcile` on its own either, whatever the create's reply named and however empty the
+   inventory: the provider may answer with a server's identity while the create is still running.
+   `reconcile` deletes what it finds, keeps the attempt outstanding and the expiry guard armed, and
+   releases it once the record says the create succeeded or was rejected. Until then, only the
+   resolution of step 3 releases it, after the provider's operation history shows the create ended.
 2. If it stays `unresolved`, check the provider's own records, in its console as the owner, for
    the plan's scope: the operation or audit history for a create carrying the attempt's identity,
    the inventory (servers, volumes, addresses, images) for anything labelled with it, and the

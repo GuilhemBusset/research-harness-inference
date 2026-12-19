@@ -144,6 +144,23 @@ def test_empty_lists_never_conclude_a_create_not_known_to_have_ended_or_never_se
         assert bench.journal.conclude(ref, bench.clock.now()).phase == Phase.SUBMITTING
 
 
+@pytest.mark.parametrize("record", [None, OperationStatus.UNKNOWN], ids=["never asked", "unreadable"])
+def test_a_resource_confirmed_gone_never_concludes_a_create_whose_record_never_said_it_ended(bench: Bench, record: Any) -> None:
+    ref = bench.approve().ref
+    now = bench.clock.now()
+    bench.journal.consume(Provider.UPCLOUD, now)
+    bench.journal.advance(ref, Phase.SUBMITTING, now)
+    bench.journal.advance(ref, Phase.CREATED, now, resource="server-1")  # the reply named it
+    bench.journal.advance(ref, Phase.CLEANUP_PENDING, now)
+    bench.journal.observe(ref, operation=record, listed=["server-1"])
+    bench.journal.observe(ref, absent=["server-1"])
+    bench.journal.observe(ref, operation=record, listed=[])
+    assert bench.journal.conclude(ref, now).phase == Phase.CLEANUP_PENDING
+    bench.journal.observe(ref, operation=OperationStatus.SUCCEEDED, listed=[])
+    bench.journal.observe(ref, absent=["server-1"])  # asked again after the record changed
+    assert bench.journal.conclude(ref, now).phase == Phase.DELETED
+
+
 def test_an_absence_recorded_while_the_create_was_pending_is_confirmed_again_once_it_ended(bench: Bench) -> None:
     ref = bench.approve().ref
     now = bench.clock.now()
@@ -226,6 +243,30 @@ def test_a_create_once_shown_pending_stays_outstanding_until_its_record_says_how
     cloud.operations[trial.attempt] = OperationStatus.SUCCEEDED
     assert bench.reconcile(trial.ref).phase == Phase.DELETED and not cloud.armed
     assert bench.creates == 1
+
+
+def test_a_returned_identity_never_releases_a_create_whose_record_was_not_read_yet(bench: Bench) -> None:
+    trial = bench.approve()
+    bench.approve(provider="nebius", attempt="attempt-0002", expires_at=bench.clock.now() + timedelta(days=10))
+    cloud = bench.cloud
+    # The reply names the server while the create is still pending, and its record cannot be read at first.
+    cloud.on["create:after"] = lambda: cloud.operations.update({trial.attempt: OperationStatus.PENDING})
+    record, unreadable = cloud.operation, [True, True]
+
+    def delayed(attempt: str) -> CreateRecord:
+        return CreateRecord(OperationStatus.UNKNOWN) if unreadable and unreadable.pop() else record(attempt)
+
+    cloud.operation = delayed
+    report = bench.run()
+    # The server was deleted and listed no more before the record was first read: not released on that.
+    after = bench.journal.get(trial.ref)
+    assert not cloud.live and after.gone == ("server-1",)
+    assert (after.phase, after.observed) == (Phase.UNRESOLVED, OperationStatus.PENDING.value) and cloud.armed
+    assert report.summary.outcome == Outcome.CLEANUP_PENDING
+    assert _codes(bench.run("nebius")) == [Code.ATTEMPT_OUTSTANDING]
+    assert bench.creates == 1
+    cloud.operations[trial.attempt] = OperationStatus.SUCCEEDED
+    assert bench.reconcile(trial.ref).phase == Phase.DELETED and not cloud.armed
 
 
 def test_a_listing_that_also_shows_a_foreign_resource_loses_nothing_it_showed_of_the_attempt(bench: Bench) -> None:

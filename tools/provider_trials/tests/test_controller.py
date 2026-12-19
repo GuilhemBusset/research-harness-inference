@@ -198,13 +198,17 @@ SUSPENSIONS = {
 }
 
 
-def _before_the_create_thread(bench: Bench, monkeypatch: pytest.MonkeyPatch, ref: str, then: Callable[[Callable[[], object], float], Any]) -> None:
-    """Hand the create's own call, and no other, to `then(call, seconds)` in place of `bounded`."""
-    bounded = controller.bounded
+def _before_the_create_thread(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch, ref: str, then: Callable[[Callable[[], object], float], Any], phase: Phase = Phase.SUBMITTING
+) -> None:
+    """Hand the create's own call, and no other, to `then(call, seconds)` in place of `bounded`.
+    With `phase` READY, the first call after readiness is recorded: the one that starts the check."""
+    bounded, handed = controller.bounded, []
 
     def intercepted(call: Callable[[], object], seconds: float) -> tuple[bool, object]:
-        if Journal(bench.state).get(ref).phase != Phase.SUBMITTING:
+        if handed or Journal(bench.state).get(ref).phase != phase:
             return bounded(call, seconds)
+        handed.append(call)
         return then(call, seconds)
 
     monkeypatch.setattr(controller, "bounded", intercepted)
@@ -238,6 +242,37 @@ def test_a_create_whose_thread_never_ran_by_its_deadline_is_never_sent_afterward
     with pytest.raises(controller.Unsent):  # the thread gets to run at last, well within the plan's time
         held[0]()
     assert "create" not in bench.cloud.calls
+
+
+@pytest.mark.parametrize("event", ["cancel", "suspend", "never runs"])
+def test_a_check_whose_thread_runs_late_is_never_sent_once_cancelled_or_out_of_time(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch, event: str
+) -> None:
+    # Every check on the controller's thread has passed; the thread that sends the check starts late.
+    ref = bench.approve(max_duration_minutes=1).ref
+    bench.cloud.ready_after = 0
+    bounded = controller.bounded
+    held: list[Callable[[], object]] = []
+
+    def then(call: Callable[[], object], limit: float) -> tuple[bool, object]:
+        if event == "never runs":  # not by the check's deadline: abandoned
+            held.append(call)
+            return False, None
+        if event == "cancel":
+            bench.journal.request_cancel(ref, bench.clock.now())
+        else:
+            bench.clock.sleep(75)
+        return bounded(call, limit)
+
+    _before_the_create_thread(bench, monkeypatch, ref, then, Phase.READY)
+    bench.run(journal=bench.journal)
+    for call in held:  # the thread gets to run at last
+        with pytest.raises(controller.Unsent):
+            call()
+    trial = bench.journal.get(ref)
+    code = Code.CANCELLED if event == "cancel" else Code.DEADLINE_REACHED
+    assert "check" not in bench.cloud.calls
+    assert (trial.phase, trial.reason) == (Phase.DELETED, code.value) and not bench.cloud.live
 
 
 @pytest.mark.parametrize("event", ["cancel", "suspend"])
@@ -367,12 +402,18 @@ def test_a_slow_cancellation_read_never_lets_a_call_go_out_past_its_deadline(
     assert bench.journal.get(ref).reason == Code.DEADLINE_REACHED.value
 
 
-def test_an_unreadable_operation_record_still_cleans_up_by_inventory(bench: Bench) -> None:
+def test_an_unreadable_operation_record_still_cleans_up_by_inventory_and_releases_nothing(bench: Bench) -> None:
     ref = bench.approve().ref
     bench.cloud.on["operation"] = lambda: (_ for _ in ()).throw(TimeoutError())
-    bench.run()
-    # The create's reply named the server: deleted, then listed no more, it is released.
-    assert bench.journal.get(ref).phase == Phase.DELETED and not bench.cloud.live
+    report = bench.run()
+    # The create's reply named the server: it is deleted. Nothing says the create ended, so the
+    # attempt stays owned and guarded.
+    trial = bench.journal.get(ref)
+    assert not bench.cloud.live and trial.gone == ("server-1",)
+    assert trial.phase == Phase.UNRESOLVED and bench.cloud.armed
+    assert report.summary is not None and report.summary.outcome == Outcome.CLEANUP_PENDING
+    del bench.cloud.on["operation"]  # the record is readable again, and says the create succeeded
+    assert bench.reconcile(ref).phase == Phase.DELETED and not bench.cloud.armed
 
 
 def test_a_reply_naming_another_scope_or_attempt_is_never_used(bench: Bench) -> None:

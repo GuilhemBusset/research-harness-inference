@@ -31,8 +31,9 @@ sections 3.1-3.3 and 5; docs/runbooks/provider-trials.md, "Run one trial").
   removes nothing and raises `NotOwned`. An earlier lookup does not establish that. A
   `ScopeChanged`, an `AccessExpired` or a `NotOwned` stops cleanup, which never goes to another
   scope and never deletes what is not the attempt's. An operation record that cannot be read is an
-  unknown outcome: the inventory is still listed and what it shows is still deleted. Each call is
-  bounded by the cleanup deadline, like the worker's.
+  unknown outcome: the inventory is still listed and what it shows is still deleted, but the
+  attempt is not released until the record says how the create ended. Each call is bounded by the
+  cleanup deadline, like the worker's.
 
 The module also declares `writes`, the write operations it performs. It must declare, and the plan
 must approve, at least `plan.REQUIRED_WRITES`, and the plan must approve each it declares.
@@ -47,7 +48,9 @@ awaited until that deadline and no longer. The thread that sends it reads the cl
 last act before the call: a host suspended before that thread ran sends nothing once the plan,
 the guard or the create's deadline is past, and a thread that had not reached the call by the
 deadline never makes it. In both cases nothing was sent and the marker is withdrawn. The request
-carries the deadline for the module to refuse a send that it would itself delay past it. Every wait and every provider call has a deadline. A
+carries the deadline for the module to refuse a send that it would itself delay past it. The
+synthetic check is sent the same way (`_dispatch`): its thread reads the cancellation and then the
+clock as its last acts, and sends nothing once cancelled, past the check's deadline or abandoned. Every wait and every provider call has a deadline. A
 stage gets at most its own bound (`READINESS_MAX`, `CHECK_MAX`, `CLEANUP_MAX`), and none before
 cleanup goes past the run's deadline: the earliest of the maximum duration, the absolute expiry
 less the cleanup window, and the moment the next billing increment would take the spend past the
@@ -81,9 +84,9 @@ recorded before it is sent, and the delete itself is bound to that ownership (`C
 lookup that does not answer leaves its resource unconfirmed and the others are still handled. The
 journal alone decides what an absence proves and when the attempt is released
 (`journal.conclude`): an absence is a deletion only for what the provider showed before, and the
-release needs the create settled (ended, and what it made named by its reply or its record and
-shown by the provider), every known resource confirmed gone, and a listing taken after all of it
-that shows nothing. Until then, and at its deadline, the attempt stays outstanding:
+release needs the create settled (ended by its own record, which a reply that names a resource
+does not replace, and what it made named by its reply or its record and shown by the provider),
+every known resource confirmed gone, and a listing taken after all of it that shows nothing. Until then, and at its deadline, the attempt stays outstanding:
 cleanup pending or unresolved, with the cleaner's last answers recorded for the operator's
 resolution, and the guard armed. Nothing in cleanup waits past its deadline: not a call of the
 cleaner, not the sleep between two passes, and not the disarming of the guard after a release.
@@ -502,25 +505,13 @@ class _Driver:
         p = self.plan
         deadline = self._create_deadline(dispatched)
         request = CreateRequest(p.attempt, GENERATION, p.scope, p.site, p.shape, p.image_digest, p.model_revision, deadline)
-        gate = threading.Lock()  # held to decide, once, whether the call goes out
-        sent = abandoned = False
-
-        def send() -> Resource:
-            nonlocal sent
-            with gate:
-                late = self._out_of_time(proof, dispatched, self.clock.now())
-                if abandoned or late:
-                    raise Unsent(late or [Diagnostic(Code.DEADLINE_REACHED, Field.PLAN)])
-                sent = True
-            return self.hooks.launcher.create(request)
-
         try:
-            replied, resource = bounded(send, (deadline - now).total_seconds())
+            replied, resource = self._dispatch(
+                lambda: self.hooks.launcher.create(request),
+                lambda: self._out_of_time(proof, dispatched, self.clock.now()),
+                (deadline - now).total_seconds(),
+            )
             if not replied:
-                with gate:
-                    abandoned = not sent
-                if abandoned:
-                    raise Unsent([Diagnostic(Code.DEADLINE_REACHED, Field.PLAN)])
                 raise TimeoutError
         except Unsent:
             raise
@@ -541,6 +532,31 @@ class _Driver:
         self._record(Stage.CREATE, Outcome.PASSED, dispatched)
         self._advance(Phase.CREATED, resource=resource.ident)
         return resource
+
+    def _dispatch(self, call: Callable[[], object], late: Callable[[], list[Diagnostic]], seconds: float) -> tuple[bool, object]:
+        """Send `call` at most once and await it for `seconds`, as `bounded` does. The thread that
+        sends it asks `late()` as its last act before the call (`late` reads the clock last): once
+        that finds a reason, nothing is sent. A thread that had not reached the call when the wait
+        ended never makes it either. In both cases `Unsent` is raised, there or here."""
+        gate = threading.Lock()  # held to decide, once, whether the call goes out
+        sent = abandoned = False
+
+        def send() -> object:
+            nonlocal sent
+            found = late()
+            with gate:
+                if abandoned or found:
+                    raise Unsent(found or [Diagnostic(Code.DEADLINE_REACHED, Field.PLAN)])
+                sent = True
+            return call()
+
+        replied, answer = bounded(send, seconds)
+        if not replied:
+            with gate:
+                abandoned = not sent
+            if abandoned:
+                raise Unsent([Diagnostic(Code.DEADLINE_REACHED, Field.PLAN)])
+        return replied, answer
 
     def _create_deadline(self, dispatched: datetime) -> datetime:
         return min(dispatched + READINESS_MAX, self._run_deadline(dispatched))
@@ -597,8 +613,19 @@ class _Driver:
         check_deadline = min(started + CHECK_MAX, run_deadline)
         if started >= check_deadline:
             return self._stop(Stage.ENGINE, started, Code.DEADLINE_REACHED, Outcome.FAILED)
+
+        def late() -> list[Diagnostic]:
+            """On the thread that sends the check, however late it runs: the cancellation, then the clock."""
+            if self._cancelled():
+                return [Diagnostic(Code.CANCELLED, Field.TRIAL)]
+            return [Diagnostic(Code.DEADLINE_REACHED, Field.PLAN)] if self.clock.now() >= check_deadline else []
+
         try:
-            began, _ = bounded(lambda: self.hooks.channel.check(resource, check_deadline), (check_deadline - started).total_seconds())
+            start = functools.partial(self.hooks.channel.check, resource, check_deadline)
+            began, _ = self._dispatch(start, late, (check_deadline - started).total_seconds())
+        except Unsent as unsent:  # nothing was sent: the workload never started
+            code = unsent.found[0].code
+            return self._stop(Stage.ENGINE, started, code, Outcome.CANCELLED if code == Code.CANCELLED else Outcome.FAILED)
         except Exception:  # noqa: BLE001 - a check that did not start did not pass
             return self._stop(Stage.ENGINE, started, Code.CHECK_FAILED, Outcome.FAILED)
         if not began:

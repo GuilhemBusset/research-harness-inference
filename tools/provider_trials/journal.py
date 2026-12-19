@@ -39,20 +39,23 @@ record alone, so a restart decides from the same facts:
   create made. A record that says something (pending, succeeded, rejected) is kept until another
   that says something replaces it: one that cannot be read or is not found (`unknown`) erases
   nothing, so a create the provider once showed pending stays pending, across failures and
-  restarts, until its record says how it ended. The create is settled when that record says it
-  was rejected, or when it is not pending and what the create made is identified, by its reply or
-  by its record, and each such identity was shown by the provider. Deleting something else of the attempt (a volume) settles
-  nothing, and neither does a success that names no resource: what it made may only be missing
-  from a late listing.
+  restarts, until its record says how it ended. The create is settled only on a record that says
+  it ended: rejected, or succeeded with what the create made identified, by its reply or by its
+  record, and each such identity shown by the provider. A reply that names a resource does not
+  say the create ended: until its record was read, the create may still be running, and may make
+  its resource again after everything looked gone. Deleting something else of the attempt (a
+  volume) settles nothing, and neither does a success that names no resource: what it made may
+  only be missing from a late listing.
 - `listed`: the last listing's count, valid only while nothing was found, deleted or learned
   about the create after it. A listing that also showed what is not the attempt's (`mixed`)
   leaves no count, and what it showed of the attempt is remembered like any other.
 
 A timeout, an empty list or a delete sent never releases an attempt, nor does anything while the
-create's last readable record shows it still pending. An attempt that stays unresolved is released
-only by the operator's resolution after checking the provider's records (`resolve`), and never
-while that record showed the create still pending, something of the attempt still listed, or a
-resource the provider showed not confirmed gone.
+create's record was never readable or last showed it still pending. An attempt that stays
+unresolved is released only by the operator's resolution after checking the provider's records
+(`resolve`), and never while that record showed the create still pending, something of the attempt
+still listed, or a resource the provider showed not confirmed gone. A create whose record this
+host could never read is released by that resolution alone.
 
 **Damage.** Once a marker exists, a missing `trials/` folder or `journal.json`, an unreadable one,
 or one whose records contradict themselves (a phase that is not where the record's history leads,
@@ -141,6 +144,7 @@ _FIELDS = frozenset({"reason", "resource", "guard", "dispatched_at", "evidence",
 _SETS = ("seen", "deleting", "gone", "absent", "made")
 # What a record says when it says something: an `unknown` that follows erases none of these.
 _AFFIRMED = frozenset({OperationStatus.PENDING, OperationStatus.SUCCEEDED, OperationStatus.REJECTED})
+_ENDED = frozenset({OperationStatus.SUCCEEDED, OperationStatus.REJECTED})  # a record that says how the create ended
 _TEXT_FIELDS = ("reason", "resource", "guard", "dispatched_at", "evidence", "summary", "observed")
 
 
@@ -193,12 +197,13 @@ class Trial:
     @property
     def settled(self) -> bool:
         """Whether the original create has ended and what it made is accounted for: its record says
-        it was rejected; or it is not pending, what it made is named, and the provider showed each
-        such identity. Another resource of the attempt proves nothing of it, and a success that
-        names nothing leaves what it made unknown."""
+        it was rejected; or its record says it succeeded, what it made is named, and the provider
+        showed each such identity. A record never read says nothing: the reply's identity alone
+        does not show that the create ended. Another resource of the attempt proves nothing of
+        it, and a success that names nothing leaves what it made unknown."""
         if self.observed == OperationStatus.REJECTED:
             return True
-        return self.observed != OperationStatus.PENDING and bool(self.primary) and self.primary <= set(self.seen)
+        return self.observed == OperationStatus.SUCCEEDED and bool(self.primary) and self.primary <= set(self.seen)
 
     @property
     def resolvable(self) -> bool:
@@ -489,16 +494,16 @@ class Journal:
     def conclude(self, ref: str, now: datetime) -> Trial:
         """Release the attempt only on conclusive evidence, all of it in the record (`observe`):
         the last listing showed nothing and nothing was found, deleted or learned about the create
-        since; the provider does not show the create pending; and then either it was rejected and
-        nothing of the attempt was ever seen, or the create is settled (`Trial.settled`) and every
-        resource known to be the attempt's is confirmed gone. A success never seen or naming nothing,
-        a delete sent but not confirmed, an absence of what was never shown, a resource whose lookup
-        did not answer, or a create not known to have ended stays outstanding: an empty list may only
-        be late, and a returned identifier may name what is still being made. Anything else leaves it
-        as it is."""
+        since; the provider's record of the create says how it ended; and then either it was
+        rejected and nothing of the attempt was ever seen, or the create is settled
+        (`Trial.settled`) and every resource known to be the attempt's is confirmed gone. A success
+        never seen or naming nothing, a delete sent but not confirmed, an absence of what was never
+        shown, a resource whose lookup did not answer, or a create not known to have ended (its
+        record pending, or never readable) stays outstanding: an empty list may only be late, and a
+        returned identifier may name what is still being made. Anything else leaves it as it is."""
 
         def change(trial: Trial) -> Trial:
-            if trial.phase not in _CONCLUDES_FROM or trial.listed != 0 or trial.observed == OperationStatus.PENDING:
+            if trial.phase not in _CONCLUDES_FROM or trial.listed != 0 or trial.observed not in _ENDED:
                 return trial
             if trial.observed == OperationStatus.REJECTED and not (trial.known or trial.absent):
                 return self._step(trial, Phase.REJECTED, now)
