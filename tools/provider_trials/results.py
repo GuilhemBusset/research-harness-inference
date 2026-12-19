@@ -139,9 +139,14 @@ class Code(StrEnum):
     API_UNAVAILABLE = "api-unavailable"
     PRIVATE_NETWORK_MISSING = "private-network-missing"
     PRICE_UNREPORTED = "price-unreported"
+    CREDENTIAL_REFUSED = "credential-refused"
+    PREEMPTIBLE_ONLY = "preemptible-only"
+    OBSERVATION_MISSING = "observation-missing"
+    BUDGET_EXCEEDED = "budget-exceeded"
+    STOPPED_INVENTORY = "stopped-inventory"
 
 
-NOTICES = frozenset({Code.PLACEHOLDER, Code.PRIVATE_NETWORK_MISSING, Code.PRICE_UNREPORTED})
+NOTICES = frozenset({Code.PLACEHOLDER, Code.PRIVATE_NETWORK_MISSING, Code.PRICE_UNREPORTED, Code.STOPPED_INVENTORY})
 
 
 class Field(StrEnum):
@@ -179,6 +184,10 @@ class Field(StrEnum):
     MEMORY = "memory"
     USAGE = "usage"
     AVAILABILITY = "availability"
+    PLATFORM = "platform"
+    TENANT = "tenant"
+    INSTANCES = "instances"
+    INVENTORY = "inventory"
 
 
 @dataclasses.dataclass(frozen=True, order=True)

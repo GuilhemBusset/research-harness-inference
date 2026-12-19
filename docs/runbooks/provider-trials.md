@@ -9,9 +9,9 @@ This guide sets that host up once, and recovers it after a terminal loss, a Wind
 `wsl --shutdown` or a reboot. Its first command is the **offline doctor**,
 `uv run --locked python -m tools.provider_trials doctor`. It checks the host and one profile, and
 it reads no secret and opens no connection. The probes, `probe upcloud` and `probe nebius`, are
-dispatched to their modules. `probe upcloud` is UpCloud's read-only preflight, set up and run
-with [its own guide](provider-trials-upcloud.md). Nebius has no module yet: its probe fails
-closed with `error probe-unavailable probe`.
+dispatched to their modules: each is its provider's read-only preflight, set up and run with
+its own guide, [UpCloud's](provider-trials-upcloud.md) and [Nebius's](provider-trials-nebius.md).
+A probe whose module is missing fails closed with `error probe-unavailable probe`.
 
 It then runs **one trial** from an owner-approved plan, under a supervisor that outlives the
 terminal (Act, "Run one trial"), and rehearses a disconnect and a restart offline first. A trial
@@ -111,8 +111,8 @@ profile, the state folder or a provider's message into an issue, a pull request,
 
    **The doctor itself needs no network.** It reads local files and local system state only. The
    doctor runs with `--offline` below, so uv stops rather than downloading anything that is
-   missing. A probe needs its provider's API: [UpCloud's guide](provider-trials-upcloud.md)
-   names it. Nothing in this guide does.
+   missing. A probe needs its provider's API: [UpCloud's guide](provider-trials-upcloud.md) and
+   [Nebius's](provider-trials-nebius.md) name it. Nothing in this guide does.
 
 ## Act
 
@@ -173,7 +173,8 @@ profile, the state folder or a provider's message into an issue, a pull request,
    makes `uv` available in this shell at once. A new login shell of the operator finds it without
    that step.
 
-   No provider's CLI is installed, globally or otherwise. A probe is Python code of the checkout.
+   No provider's CLI is installed, globally or otherwise. A probe is Python code of the checkout,
+   with the provider SDKs that `uv.lock` pins (Nebius's, for its gRPC API).
 4. **Clone the pinned checkout, in the operator's shell.** Check out the reviewed commit, detached,
    and close the checkout to everyone else:
 
@@ -488,10 +489,10 @@ record are there, and no later change can rebuild them from anywhere else. Fix t
 the doctor again (step 6).
 
 - **Terminal loss.** A closed window or a lost SSH session stops the doctor, which keeps nothing
-  and changes nothing. Open the operator's shell again and rerun it. UpCloud's probe only reads,
-  so one cut short leaves nothing behind: rerun it. A later probe that creates has its own
-  deadline and its provider-side cleanup, and both run without this host. A trial under its
-  supervisor keeps running: look at it with `status "$ref"`.
+  and changes nothing. Open the operator's shell again and rerun it. The UpCloud and Nebius
+  probes only read, so one cut short leaves nothing behind: rerun it. A later probe that creates
+  has its own deadline and its provider-side cleanup, and both run without this host. A trial
+  under its supervisor keeps running: look at it with `status "$ref"`.
 - **Windows sleep.** The WSL virtual machine is frozen with Windows and resumes with it. When it
   resumes, check the clock (below) before anything else. If no WSL terminal stays open, WSL also
   stops the virtual machine after its idle timeout, and every process of the distribution stops
@@ -545,13 +546,13 @@ the doctor again (step 6).
    sudo -u "$agent_user" test -r ~rhi-trials/.config/rhi-provider-trials/upcloud.toml || echo closed
    ```
 
-5. A probe fails closed until its module exists. In the operator's shell, this prints
-   `probe: failed`, and exits 1. With a complete profile, the line before it is
-   `error probe-unavailable probe`. With placeholders, the doctor's `placeholder-refused` lines come
-   first, and the probe is never imported:
+5. A probe never starts on an incomplete profile. While the profile still holds placeholders,
+   this prints the doctor's `placeholder-refused` lines, then `probe: failed`, and exits 1. The
+   probe's module is never imported, and nothing reaches the network:
 
    ```sh
    cd ~/research-harness-inference && uv run --locked --offline python -m tools.provider_trials probe nebius --profile ~/.config/rhi-provider-trials/nebius.toml
    ```
 
-   The UpCloud probe is verified with [its own guide](provider-trials-upcloud.md), Verify.
+   Each probe is verified with its own guide, Verify: [UpCloud's](provider-trials-upcloud.md) and
+   [Nebius's](provider-trials-nebius.md).

@@ -23,8 +23,9 @@ provider, an extra argument, a URL, or what looks like a credential (an option n
 
 **probe** runs the same checks with the profile's stricter rules (no placeholder), then hands the
 profile to its provider's module, `upcloud` (the read-only preflight of
-docs/runbooks/provider-trials-upcloud.md) or `probe_nebius`, imported only then. A module that is
-not there, or has no `run`, fails closed: Nebius has none yet.
+docs/runbooks/provider-trials-upcloud.md) or `nebius` (that of
+docs/runbooks/provider-trials-nebius.md), imported only then. A module that is not there, or has
+no `run`, fails closed.
 
 **A trial** (`controller.py`, `journal.py`) has six more commands:
 
@@ -81,7 +82,7 @@ if TYPE_CHECKING:
     from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[2]
-PROBES = {Provider.UPCLOUD: "upcloud", Provider.NEBIUS: "probe_nebius"}
+PROBES = {Provider.UPCLOUD: "upcloud", Provider.NEBIUS: "nebius"}
 PACKAGE = "tools/provider_trials"
 STATE_FOLDER = "rhi-provider-trials"
 MIN_FREE_BYTES = 512 * 2**20

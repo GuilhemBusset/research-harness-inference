@@ -1,6 +1,6 @@
 """The operator CLI on a stand-in host (`machine`, in conftest.py), offline: the doctor diagnoses
 what makes the host or a profile unsafe without reading a secret, and a probe whose module is not
-there fails closed. UpCloud's probe itself is tested in test_upcloud.py."""
+there fails closed. The probes themselves are tested in test_upcloud.py and test_nebius.py."""
 
 from __future__ import annotations
 
@@ -207,10 +207,12 @@ def test_the_doctor_and_the_probe_never_read_the_credential(machine: Any, monkey
     monkeypatch.setenv("UPCLOUD_PASSWORD", secret)
     monkeypatch.setenv("NEBIUS_IAM_TOKEN", secret)
     profile = machine.profile()
-    # The dispatcher reads no credential either: only a provider's module does (test_upcloud.py).
+    # The dispatcher reads no credential either: only a provider's module does (test_upcloud.py,
+    # test_nebius.py), so it is given one without an entry point.
     dispatched = machine.profile("nebius")
+    probe = machine.cli("probe", "nebius", "--profile", dispatched, importer=types.ModuleType)
 
-    outputs = [machine.cli("doctor", "--profile", profile)[1], machine.cli("probe", "nebius", "--profile", dispatched)[1]]
+    outputs = [machine.cli("doctor", "--profile", profile)[1], probe[1]]
 
     assert str(profile) in opened
     assert str(machine.credential) not in opened
@@ -231,8 +233,6 @@ def test_a_probe_without_its_module_fails_closed(machine: Any, provider: str) ->
         "error probe-unavailable probe\nprobe: failed\n",
     )
     assert asked == [f"provider_trials.{PROBES[Provider(provider)]}"]
-    if provider == "nebius":  # the real import finds no Nebius module either: none exists yet
-        assert machine.cli("probe", provider, "--profile", profile)[0] == 1
     # A module that is there without an entry point is refused the same way.
     empty = types.ModuleType(asked[0])
     assert machine.cli("probe", provider, "--profile", profile, importer=lambda name: empty)[1].startswith(
