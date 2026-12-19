@@ -88,12 +88,29 @@ The project keeps the trials' resources and its quota allowances apart from ever
 does **not** make anyone read-only. The tenant's default groups (`viewers`, `editors`, `admins`,
 `auditors`) hold tenant-wide roles, so their members reach this project too: `auditors` members
 can see certain resource types in every project of the tenant, this one included
-([groups](https://docs.nebius.com/iam/authorization/groups/)). Check the group catalogue first,
-because a default group may be added or retired. On **Administration → IAM → Groups**, open each
-default group and note its members privately. A member of any of them reaches the trials through
-the tenant, whatever this project's own groups say. Count that inherited access when you check
-who can see or change the project. A person who should not reach the trials is the owner's to
-remove.
+([groups](https://docs.nebius.com/iam/authorization/groups/)). Custom groups created at the
+tenant level reach it the same way: a custom tenant group with a permit on the tenant holds that
+role in every project of the tenant, this one included
+([custom groups](https://docs.nebius.com/iam/authorization/groups/manage)). Before you accept the
+project as isolated, review every group that can reach it, on **Administration → IAM → Groups**,
+with the tenant selected:
+
+1. **The default groups.** Check the group catalogue first, because a default group may be added
+   or retired. Open each default group and note its members privately.
+2. **Every custom tenant group.** Open each group that is not a default group and whose scope is
+   the tenant. On its tab **Access permits**, read each permit: its resource and its role. A
+   permit whose resource is the tenant reaches this project; so does any permit whose resource is
+   the trials project. Note privately each such group, its role, and its members (tab
+   **Members**), people and service accounts alike. A tenant-wide `editor` or `admin` permit means
+   its members can create and delete in the trials project.
+3. **The project's own groups.** With the trials project selected, the only group is the one this
+   guide adds (section 3 below).
+
+A member of any group from items 1 and 2 reaches the trials through the tenant, whatever this
+project's own groups say. Count that inherited access when you check who can see or change the
+project. A person or service account that should not reach the trials is the owner's to remove,
+from the group or by narrowing the group's permit; the probe does not read these groups, and a
+project is isolated only once this review finds no one unexpected.
 
 ### 2. Create the probe's service account
 
