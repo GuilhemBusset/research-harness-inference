@@ -542,6 +542,8 @@ group **scoped to the project**:
    site file's `protected` list as `instance:<id>`, `disk:<id>` and `allocation:<id>`. The module
    never deletes them, refuses a project that holds anything else unlabelled, and deletes nothing
    at all while it cannot read that list (no site file on WSL, no `protected` in `helper.toml`).
+   The list is required in both files, even if it is empty: a site file without it is
+   `error site-config-invalid site`, and nothing is deleted from WSL until it is restored.
    The helper's `/etc/rhi-trial-cleanup/helper.toml` gets, after its `[cleanup]` table (expiry
    guide, step 5):
 
@@ -553,8 +555,15 @@ group **scoped to the project**:
    ```
 
    With `subnet` and `security_group` the helper binds the GPU VM for the relay only once Nebius
-   shows it running on that subnet, in that group alone, with no public address and no service
-   account. Without them it binds nothing, and the run ends `readiness-timeout`.
+   shows it running on that subnet, with that group alone in effect on its interface (no group
+   shown in effect binds nothing), with no public address and no service account. All three
+   entries are required: a helper without any of them fails to start
+   (`error trial-unavailable trial`), and arms nothing. Before it answers `armed`, the helper asks
+   Nebius who its own credential is, and names that account in its `armed`; WSL sends no create
+   unless that is the `cleanup_account` of the site file, the account whose permits it read. A
+   helper holding any other credential, the launch editor included, ends the run
+   `error guard-evidence-stale guard`. The helper keeps the deletes it sent, and their operations, in
+   `nebius-cleaner/` under its channel state, so a restarted helper still waits for them.
 2. **The relay needs the worker's code.** Its unit and the guide's `helper` shell function both
    set `PYTHONPATH=src:services/common` (expiry guide, steps 3 and 6). Without it, the relay
    prints `error trial-unavailable trial`.
@@ -609,7 +618,9 @@ the fixture's stays in place after its run: the GPU attempt's gate reads it. `[n
 is the owner's current approval of this project for this one plan: rewrite it for each plan. The
 module reads it at the preflight and again at the moment it sends the create: an approval that
 has expired, or was changed, by then sends nothing (`reason create-rejected`, private record
-`outcome unsent`). Give it an end well after the run's start. A missing or malformed file is
+`outcome unsent`). It is read once more after the request is written to the private record,
+with the preflight's age and the create's deadline: a host suspended during that write sends
+nothing either. Give it an end well after the run's start. A missing or malformed file is
 `error site-config-invalid site`.
 
 ### 6. Rehearse the independent cleanup on the fixture, WSL off (owner and operator)
@@ -641,12 +652,13 @@ by itself when WSL is gone.
    unresolved attempt").
 
 The GPU attempt's gate reads this proof from the mailbox: one `arm` and no `cancel` from WSL, the
-helper's `armed`, a create it saw succeed, one VM it bound, its results starting `pending` at the
-deadline and ending `clean`, and that VM among what the helper itself deleted and then saw gone
-(`retired`), every message checked again against the cleanup key the GPU attempt's channel file
+helper's `armed` naming the site file's `cleanup_account`, a create it saw succeed, one VM it
+bound, its results starting `pending` at the deadline and ending `clean`, and that VM among what
+the helper itself deleted and then saw gone (`retired`: a delete Nebius accepted from the helper
+and finished successfully, then a get that found nothing), every message checked again against the cleanup key the GPU attempt's channel file
 names now, for this project, within 7 days. A clean result after a `cancel`, after a rejected
 create, with nothing left to delete at the deadline, or for a VM that disappeared without the
-helper's delete, is no rehearsal: `error rehearsal-unproven guard`. Rehearse again if more than 7
+helper's delete (also when Nebius refused that delete and you then removed the VM yourself), is no rehearsal: `error rehearsal-unproven guard`. Rehearse again if more than 7
 days pass, or after the helper or its key changes: messages signed by a replaced key no longer
 count.
 
@@ -680,7 +692,7 @@ missing and stop.
    | Stage | Where it shows | Words |
    | --- | --- | --- |
    | supply | the summary's `preflight` and `create` stages; `reason` | `passed`; `create-rejected` with stage `denied` for a quota, stock or access refusal |
-   | actual device | the worker's step code: `retrieve` on the attempt's channel file prints `certified check <passed\|failed> step <code> cleanup <result>`, and the private evidence's `engine` stage keeps the same words | `step passed`, or a step past the device (`image-mismatch`, `container-unavailable`, `engine-unready`, ...): the device matched. `device-mismatch`, `driver-incompatible`, `container-gpu`: it did not. A step before it (`inputs-…`, `hash-mismatch`, `revision-mismatch`, `timeout`) or no certified result: unmeasured |
+   | actual device | the worker's step code: `retrieve` on the attempt's channel file prints `certified check <passed\|failed> step <code> cleanup <result>`, and the private evidence's `engine` stage keeps the same words | matched: `step passed`, or a code only the steps after the device check end with (`container-unavailable`, `container-gpu`, `cleanup-failed`, `engine-unready`, `model-mount`, `engine-exposed`, `contract-failed`, `engine-unused`, `image-changed`, `model-changed`, `fingerprint-changed`). Not matched: `device-mismatch`. **Unmeasured**: every other code, or no certified result. That includes the codes the worker also ends with before the device check runs (`image-mismatch`, `driver-incompatible`, `fingerprint-mismatch`, `target-refused`, `timeout`, `cancelled`, `worker-error`): the code alone does not show that the device check ran, so never record a device match from them |
    | launch | the summary's `create` and `boot` stages | `passed`, `unknown` (a lost reply), `failed` (`readiness-timeout`: no worker the bootstrap key endorsed answered, or the VM was unsafe or its create failed) |
    | contract | the summary's `engine` stage, and `retrieve` | `certified check passed` or `failed` |
 

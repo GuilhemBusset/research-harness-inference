@@ -16,7 +16,8 @@ launch, and the deadline it holds never changes.
 message is kept before it is written, so nothing here waits on the mailbox, and an observation
 it did not take is delivered, in order, once it answers. It then reads the controller's messages:
 an `arm` it verifies is held for good, and answered with `armed` only after an enumeration of the
-scope succeeds and shows nothing that is not the attempt's (its health). It then reads the
+scope succeeds and shows nothing that is not the attempt's (its health), and, for a cleaner that
+answers `identity()`, naming the account its own credential authenticates as (`account`). It then reads the
 create's record and publishes the operation as it becomes known (`bind-operation`), and the VM
 (`bind-vm`, with what the cleaner's `describe(vm)` answers, such as the VM's private address and
 bootstrap key: a cleaner that has `describe` binds nothing it does not answer for) once the
@@ -41,8 +42,10 @@ longer gone, so a create that succeeds after its resource looked gone is deleted
 
 **The result** is kept in a private state folder (0700, files 0600, written whole after each
 observation and before each delete), so a restarted reconciler resumes from the same facts, and it
-is published to the mailbox as `reconciled`, with `retired`: what this reconciler itself sent a
-delete for and then found gone, the proof that it, and not another party, removed it. It is
+is published to the mailbox as `reconciled`, with `retired`: what this reconciler's own delete
+removed, a delete the provider took (and, for a cleaner that answers `retired(ident)`, saw end
+successfully) and then found gone, the proof that it, and not another party, removed it: a delete
+only intended, or refused, is none. It is
 `pending` until verified, `clean` once
 verified with no residual charge, and `attention` with fixed `Flag`s when the owner must act:
 at once for uncertain ownership (also before the deadline: an identity the create's record names
@@ -119,7 +122,7 @@ def _empty(binding: expiry.Binding) -> dict[str, Any]:
         "processed": 0,
         "due_at": None,
         "observed": None,
-        **{name: [] for name in ("seen", "deleting", "gone", "absent", "made", "sticky", "flags")},
+        **{name: [] for name in ("seen", "deleting", "deleted", "gone", "absent", "made", "sticky", "flags")},
         "last_enumeration": None,
         "result": Result.PENDING.value,
     }
@@ -153,6 +156,7 @@ class Reconciler:
         self.s = json.loads(self.file.read_text(encoding="utf-8")) if self.file.exists() else _empty(binding)
         if self.s["binding"] != _empty(binding)["binding"]:
             raise ValueError("this state is another attempt's")
+        self.s.setdefault("deleted", [])  # a state kept before deletes were recorded as answered
 
     # What is held.
 
@@ -283,6 +287,16 @@ class Reconciler:
             self.s["refusals"].append(Flag.OWNERSHIP_UNCERTAIN.value)
             self._uncertain()
             return
+        # A cleaner that answers `identity()` names the account its own credential authenticates
+        # as, read from the provider now: the controller arms only on the account it verified.
+        account: dict[str, str] = {}
+        identity = getattr(self.cleaner, "identity", None)
+        if callable(identity):
+            answered, said = self._ask_uncertain(identity)
+            if not answered or not isinstance(said, str) or not said:
+                self.s["refusals"].append(Flag.CLEANUP_UNSUPPORTED.value)
+                return
+            account = {"account": said}
         when = self.clock.now()
         self.s["last_enumeration"] = when.isoformat()
         self.channel.send(
@@ -293,6 +307,7 @@ class Reconciler:
                 "mechanism": self.path.mechanism.value,
                 "enumeration": "ok",
                 "enumerated_at": when.isoformat(),
+                **account,
             },
         )
 
@@ -403,7 +418,10 @@ class Reconciler:
         self.s["flags"] = sorted(transient)  # this pass's, until it concludes
         self._save()  # the intent, before the deletes are sent
         for resource in present.values():
-            self._ask_uncertain(functools.partial(self.cleaner.delete, resource))  # sent or not, the next lookup tells
+            answered, _ = self._ask_uncertain(functools.partial(self.cleaner.delete, resource))  # the next lookup tells
+            if answered is True:  # the provider took this reconciler's own delete
+                self._add("deleted", resource.ident)
+                self._save()
         return bool(verified)
 
     def _ask_uncertain(self, call: Callable[[], object]) -> tuple[bool | None, object]:
@@ -442,12 +460,29 @@ class Reconciler:
     def _publish(self, auth: expiry.Authorization, *, due: bool = False) -> None:
         published = self.channel.sent("reconciled")
         current: dict[str, Any] = {"nonce": auth.nonce, "result": self.s["result"], "flags": self.s["flags"]}
-        retired = sorted(set(self.s["deleting"]) & set(self.s["gone"]))  # its own deletes, confirmed
+        retired = self._retired()
         if retired:
             current["retired"] = retired
         if (due or self.s["due_at"] is not None) and (not published or published[-1].body != current):
             self._save()
             self.channel.send("reconciled", current)
+
+    def _retired(self) -> list[str]:
+        """What this reconciler's own delete removed: a delete the cleaner answered (an intent, or a
+        delete it refused, is none), then found gone; and, for a cleaner that answers
+        `retired(ident)`, one whose deletion it saw end successfully."""
+        own = set(self.s["deleted"]) & set(self.s["gone"])
+        confirm = getattr(self.cleaner, "retired", None)
+        if callable(confirm):
+            own = {ident for ident in own if self._confirmed(confirm, ident)}
+        return sorted(own)
+
+    @staticmethod
+    def _confirmed(confirm: Callable[[str], object], ident: str) -> bool:
+        try:
+            return confirm(ident) is True
+        except Exception:  # noqa: BLE001 - no answer is no proof
+            return False
 
     def status(self) -> dict[str, Any]:
         auth = self.authorization

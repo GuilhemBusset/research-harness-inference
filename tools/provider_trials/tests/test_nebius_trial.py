@@ -56,7 +56,15 @@ TOKEN, MESSAGE, BUNDLE_KEY = "token-sentinel-93af", "provider-message-sentinel-5
 HELPER = {"instance": "computeinstance-helper", "disk": "computedisk-helper", "allocation": "vpcallocation-helper"}
 
 
-def rule(direction: str, access: str, cidrs: list[str], priority: int, *, protocol: str = "ANY", ports: list[int] | None = None) -> dict[str, Any]:
+def rule(
+    direction: str,
+    access: str,
+    cidrs: list[str],
+    priority: int,
+    *,
+    protocol: str = "ANY",
+    ports: list[int] | None = None,
+) -> dict[str, Any]:
     side = "source" if direction == "INGRESS" else "destination"
     match = {f"{side}_cidrs": cidrs, **({"destination_ports": ports} if ports else {})}
     spec = {"access": access, "protocol": protocol, direction.lower(): match}
@@ -92,7 +100,9 @@ class Nebius:
     lands_at: datetime | None = None
     running_after: timedelta = timedelta(minutes=2)
     public_address: bool = False
-    at_running: dict[str, Any] = dataclasses.field(default_factory=dict)  # what the interface's status shows once the VM runs
+    at_running: dict[str, Any] = dataclasses.field(
+        default_factory=dict
+    )  # what the interface's status shows once the VM runs
     image: dict[str, Any] = dataclasses.field(default_factory=lambda: {"spec": {}, "min_gib": 50})
     failed_create: bool = False  # the create's operation ends with an error, the VM still there
     delete_polls: int = 1  # operation reads before a deletion is done
@@ -108,7 +118,10 @@ class Nebius:
         for kind, ident in HELPER.items():
             self.items[kind][ident] = {"metadata": {"id": ident, "parent_id": SCOPE, "labels": {"role": "helper"}}}
         self.permits = {LAUNCH_SA: [(SCOPE, "editor")], CLEANUP_SA: [(SCOPE, "compute.deleter")]}
-        self.rules = {"vpcsecuritygroup-trial": copy.deepcopy(SAFE_RULES), "vpcsecuritygroup-default": copy.deepcopy(ALLOW_ALL)}
+        self.rules = {
+            "vpcsecuritygroup-trial": copy.deepcopy(SAFE_RULES),
+            "vpcsecuritygroup-default": copy.deepcopy(ALLOW_ALL),
+        }
 
     def connect(self) -> Any:
         cloud, account = self, [""]
@@ -130,7 +143,12 @@ class Nebius:
         return Connection()
 
     def labelled(self, attempt: str) -> list[str]:
-        return sorted(f"{k}:{i}" for k, items in self.items.items() for i, item in items.items() if item["metadata"].get("labels", {}).get(LABEL) == attempt)
+        return sorted(
+            f"{k}:{i}"
+            for k, items in self.items.items()
+            for i, item in items.items()
+            if item["metadata"].get("labels", {}).get(LABEL) == attempt
+        )
 
     def writes(self, operation: str) -> list[str]:
         return [account for account, called in self.calls if called == operation]
@@ -146,7 +164,11 @@ class Nebius:
     def _land(self, request: dict[str, Any]) -> str:
         self.created += 1
         ident, labels = f"computeinstance-{self.created}", request["metadata"]["labels"]
-        nic: dict[str, Any] = {"name": "eth0", "ip_address": {"address": f"{WORKER_IP}/32"}, "security_groups": [{"id": "vpcsecuritygroup-trial"}]}
+        nic: dict[str, Any] = {
+            "name": "eth0",
+            "ip_address": {"address": f"{WORKER_IP}/32"},
+            "security_groups": [{"id": "vpcsecuritygroup-trial"}],
+        }
         if self.public_address:
             nic["public_ip_address"] = {"address": "203.0.113.9/32"}
         self.items["instance"][ident] = {
@@ -155,8 +177,15 @@ class Nebius:
             "status": {"network_interfaces": [nic]},
             "created_at": self.clock.now(),
         }
-        self.items["disk"][f"computedisk-boot-{self.created}"] = {"metadata": {"id": f"computedisk-boot-{self.created}", "parent_id": SCOPE, "labels": labels}, "of": ident}
-        self.operations[f"op-create-{self.created}"] = {"id": f"op-create-{self.created}", "resource_id": ident, "create": ident}
+        self.items["disk"][f"computedisk-boot-{self.created}"] = {
+            "metadata": {"id": f"computedisk-boot-{self.created}", "parent_id": SCOPE, "labels": labels},
+            "of": ident,
+        }
+        self.operations[f"op-create-{self.created}"] = {
+            "id": f"op-create-{self.created}",
+            "resource_id": ident,
+            "create": ident,
+        }
         return ident
 
     def _delete(self, kind: str, ident: str) -> None:
@@ -174,7 +203,12 @@ class Nebius:
 
     def _operation(self, ident: str) -> dict[str, Any]:
         op = self.operations[ident]
-        if "create" in op and "status" not in op and op["create"] in self.items["instance"] and self._instance(op["create"])["status"]["state"] == "RUNNING":
+        if (
+            "create" in op
+            and "status" not in op
+            and op["create"] in self.items["instance"]
+            and self._instance(op["create"])["status"]["state"] == "RUNNING"
+        ):
             op["status"] = {"code": 9 if self.failed_create else 0, "message": MESSAGE}
         if "delete" in op and "status" not in op:
             op["polls"] -= 1
@@ -198,22 +232,51 @@ class Nebius:
         if operation == "iam.v1.ProfileService.Get":
             return {"service_account_profile": {"info": {"metadata": {"id": account, "parent_id": SCOPE}}}, **extra}
         if operation == "iam.v2.ProjectService.Get":
-            return {"metadata": {"id": SCOPE, "parent_id": TENANT}, "spec": {"region": REGION}, "status": {"project_state": "ACTIVE"}}
+            return {
+                "metadata": {"id": SCOPE, "parent_id": TENANT},
+                "spec": {"region": REGION},
+                "status": {"project_state": "ACTIVE"},
+            }
         if operation == "compute.v1.PlatformService.List":
-            gpu = {"metadata": {"name": "gpu-rtx6000"}, "spec": {"gpu_memory_gigabytes": 96, "presets": [{"name": GPU_PRESET, "resources": {"gpu_count": 1}}]}}
-            cpu = {"metadata": {"name": "cpu-d3"}, "spec": {"presets": [{"name": CPU_PRESET, "resources": {"vcpu_count": 4}}]}}
+            gpu = {
+                "metadata": {"name": "gpu-rtx6000"},
+                "spec": {"gpu_memory_gigabytes": 96, "presets": [{"name": GPU_PRESET, "resources": {"gpu_count": 1}}]},
+            }
+            cpu = {
+                "metadata": {"name": "cpu-d3"},
+                "spec": {"presets": [{"name": CPU_PRESET, "resources": {"vcpu_count": 4}}]},
+            }
             return {"items": [gpu, cpu]}
         if operation == "vpc.v1.SubnetService.Get":
-            pools = {"ipv4_private_pools": [{"cidrs": ["10.20.0.0/24"]}], **({"ipv4_public_pools": [{"cidrs": ["203.0.113.0/24"]}]} if self.subnet_public else {})}
-            return {"metadata": {"id": request["id"], "parent_id": SCOPE}, "spec": {"network_id": "vpcnetwork-1"}, "status": {"state": "READY", **pools}}
+            pools = {
+                "ipv4_private_pools": [{"cidrs": ["10.20.0.0/24"]}],
+                **({"ipv4_public_pools": [{"cidrs": ["203.0.113.0/24"]}]} if self.subnet_public else {}),
+            }
+            return {
+                "metadata": {"id": request["id"], "parent_id": SCOPE},
+                "spec": {"network_id": "vpcnetwork-1"},
+                "status": {"state": "READY", **pools},
+            }
         if operation == "vpc.v1.SecurityGroupService.List":
-            named = {"metadata": {"id": "vpcsecuritygroup-trial"}, "spec": {"network_id": "vpcnetwork-1"}, "status": {"default": False}}
-            default = {"metadata": {"id": "vpcsecuritygroup-default"}, "spec": {"network_id": "vpcnetwork-1"}, "status": {"default": True}}
+            named = {
+                "metadata": {"id": "vpcsecuritygroup-trial"},
+                "spec": {"network_id": "vpcnetwork-1"},
+                "status": {"default": False},
+            }
+            default = {
+                "metadata": {"id": "vpcsecuritygroup-default"},
+                "spec": {"network_id": "vpcnetwork-1"},
+                "status": {"default": True},
+            }
             return {"items": [named, default]}
         if operation == "vpc.v1.SecurityRuleService.List":
             return {"items": self.rules[request["parent_id"]]}
         if operation == "quotas.v1.QuotaAllowanceService.List":
-            gpu = {"metadata": {"name": nebius.GPU_QUOTA}, "spec": {"region": REGION, "limit": "1"}, "status": {"usage": str(self.gpu_used), "state": "STATE_ACTIVE"}}
+            gpu = {
+                "metadata": {"name": nebius.GPU_QUOTA},
+                "spec": {"region": REGION, "limit": "1"},
+                "status": {"usage": str(self.gpu_used), "state": "STATE_ACTIVE"},
+            }
             return {"items": [gpu]}
         if operation == "iam.v1.GroupMembershipService.ListMemberOf":
             return {"items": [{"metadata": {"id": f"group-{request['subject_id']}"}}]}
@@ -224,7 +287,11 @@ class Nebius:
             return {"hourly_cost": {"general": {"total": {"cost": "0.9"}}}}
         if operation == "compute.v1.InstanceService.ListOperationsByParent":
             kind_of = "type.googleapis.com/nebius.compute.v1.CreateInstanceRequest"
-            listed = [{**self._operation(i), "request": {"@type": kind_of}} for i, op in self.operations.items() if "create" in op]
+            listed = [
+                {**self._operation(i), "request": {"@type": kind_of}}
+                for i, op in self.operations.items()
+                if "create" in op
+            ]
             return {"operations": listed}
         if operation.endswith("OperationService.Get"):
             if request["id"] not in self.operations:
@@ -249,7 +316,9 @@ class Nebius:
             return {"metadata": {"id": request["id"]}, "spec": self.image["spec"], "status": status}
         assert kind is not None, operation
         if method == "List":
-            return {"items": [self._instance(i) if kind == "instance" else item for i, item in self.items[kind].items()]}
+            return {
+                "items": [self._instance(i) if kind == "instance" else item for i, item in self.items[kind].items()]
+            }
         if request["id"] not in self.items[kind]:
             raise CallFailed("NOT_FOUND", MESSAGE)
         if method == "Get":
@@ -311,7 +380,9 @@ class Rig:
         folder = self.root / "sites" / f"{role}-{attempt}"
         key = folder / "key.pem"
         if not key.exists():
-            pem = self.keys[role].private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+            pem = self.keys[role].private_bytes(
+                serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+            )
             _private(key, pem.decode())
         peers = "\n".join(f'{r} = "{public_text(k.public_key())}"' for r, k in self.keys.items() if r != role)
         text = (
@@ -320,7 +391,11 @@ class Rig:
         )
         if table:
             plan = self.plan(attempt)
-            fields = [f"{k} = {v.isoformat() if isinstance(v, datetime) else json.dumps(v)}" for k, v in plan_table(attempt, plan.shape).items() if k != "charges"]
+            fields = [
+                f"{k} = {v.isoformat() if isinstance(v, datetime) else json.dumps(v)}"
+                for k, v in plan_table(attempt, plan.shape).items()
+                if k != "charges"
+            ]
             charges = [f"{k} = {v}" for k, v in plan.charges.items()]
             copy = _private(folder / "plan.toml", "\n".join(["[trial]", *fields, "[trial.charges]", *charges]) + "\n")
             text += f'[{table}]\nplan = "{copy}"\nplan_digest = "{plan.digest}"\n{lines}\n'
@@ -342,16 +417,33 @@ class Rig:
             "bundle_sha256": "b" * 64,
             "bundle_url": "https://objects.example.com/bundles/trial",
             "bundle_region": REGION,
-            "bundle_netrc": str(_private(self.root / "config" / "bundle.netrc", f"machine objects.example.com login id password {BUNDLE_KEY}\n")),
+            "bundle_netrc": str(
+                _private(
+                    self.root / "config" / "bundle.netrc",
+                    f"machine objects.example.com login id password {BUNDLE_KEY}\n",
+                )
+            ),
             **self.site_changes,
             **changes,
         }
-        approval = {"scope": SCOPE, "plan_digest": self.plan(attempt).digest, "expires_at": "2027-01-02T00:00:00+00:00"} | values.pop("approval", {})
+        approval = {
+            "scope": SCOPE,
+            "plan_digest": self.plan(attempt).digest,
+            "expires_at": "2027-01-02T00:00:00+00:00",
+        } | values.pop("approval", {})
         lines = ["[nebius]", *(f"{k} = {json.dumps(v)}" for k, v in values.items())]
         lines += ["[nebius.gpu]", 'platform = "gpu-rtx6000"', 'image = "computeimage-public-cuda"']
-        lines += ["[nebius.fixture]", 'platform = "cpu-d3"', 'image = "computeimage-public-plain"', f'attempt = "{FIXTURE}"']
+        lines += [
+            "[nebius.fixture]",
+            'platform = "cpu-d3"',
+            'image = "computeimage-public-plain"',
+            f'attempt = "{FIXTURE}"',
+        ]
         lines += [f'channel = "{self.config(CONTROLLER, FIXTURE)}"']
-        lines += ["[nebius.approval]", *(f"{k} = {v if k == 'expires_at' else json.dumps(v)}" for k, v in approval.items())]
+        lines += [
+            "[nebius.approval]",
+            *(f"{k} = {v if k == 'expires_at' else json.dumps(v)}" for k, v in approval.items()),
+        ]
         _private(self.root / "config" / "nebius-trial.toml", "\n".join(lines) + "\n")
 
     def approve(self, attempt: str = ATTEMPT) -> str:
@@ -399,7 +491,13 @@ class Rig:
 
     def cli(self, *argv: str, ask: Any = None) -> tuple[int, str]:
         self.capsys.readouterr()
-        code = main(list(argv), host=self.host, importer=importlib.import_module, clock=self.clock, ask=ask or (lambda question: None))
+        code = main(
+            list(argv),
+            host=self.host,
+            importer=importlib.import_module,
+            clock=self.clock,
+            ask=ask or (lambda question: None),
+        )
         captured = self.capsys.readouterr()
         return code, captured.out + captured.err
 
@@ -417,19 +515,42 @@ class Rig:
         """The fixture's rehearsal as its mailbox holds it, signed by each role: `changes` alter it."""
         deadline = changes.get("deadline", START - timedelta(hours=1))
         wsl = channel.load_config(self.config(CONTROLLER, FIXTURE)).open()
-        body = {"attempt": FIXTURE, "generation": 1, "plan_digest": self.plan(FIXTURE).digest, "scope": changes.get("scope", SCOPE)}
-        wsl.send("arm", {**body, "nonce": "n" * 32, "issued_at": (deadline - timedelta(hours=1)).isoformat(), "deadline": deadline.isoformat()})
+        body = {
+            "attempt": FIXTURE,
+            "generation": 1,
+            "plan_digest": self.plan(FIXTURE).digest,
+            "scope": changes.get("scope", SCOPE),
+        }
+        wsl.send(
+            "arm",
+            {
+                **body,
+                "nonce": "n" * 32,
+                "issued_at": (deadline - timedelta(hours=1)).isoformat(),
+                "deadline": deadline.isoformat(),
+            },
+        )
         if changes.get("cancelled"):
             wsl.send("cancel", {"nonce": "n" * 32})
         site = channel.load_config(self.config(CLEANUP, FIXTURE)).open()
         if changes.get("forged"):
             site.signer = Ed25519PrivateKey.generate()
         nonce = {"nonce": "n" * 32}
-        site.send("armed", {**nonce, "deadline": deadline.isoformat(), "mechanism": "management-host", "enumeration": "ok", "enumerated_at": deadline.isoformat()})
+        armed = {
+            "deadline": deadline.isoformat(),
+            "mechanism": "management-host",
+            "enumeration": "ok",
+            "enumerated_at": deadline.isoformat(),
+        }
+        site.send("armed", {**nonce, **armed, "account": changes.get("account", CLEANUP_SA)})
         site.send("bind-operation", {**nonce, "status": "succeeded"})
         site.send("bind-vm", {**nonce, "vm": "instance:computeinstance-fixture", "address": WORKER_IP})
         for result in changes.get("results", ("pending", "clean")):
-            retired = {"retired": ["instance:computeinstance-fixture"]} if result == "clean" and not changes.get("unretired") else {}
+            retired = (
+                {"retired": ["instance:computeinstance-fixture"]}
+                if result == "clean" and not changes.get("unretired")
+                else {}
+            )
             site.send("reconciled", {**nonce, "result": result, "flags": [], **retired})
 
 
@@ -440,8 +561,24 @@ def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureF
     clock = TickingClock(START)
     accounts = {"/srv/trials/nebius-launch.json": LAUNCH_SA, "/srv/trials/nebius-cleanup.json": CLEANUP_SA}
     cloud = Nebius(clock, accounts)
-    host = Host(os.getuid(), tmp_path / "checkout", tmp_path / "state", "", (), lambda: True, lambda argv: None, lambda path: 2**40)  # ty: ignore[invalid-argument-type] - `run` and the doctor are not used
-    made = Rig(tmp_path, clock, cloud, host, {role: Ed25519PrivateKey.generate() for role in (CONTROLLER, CLEANUP, RELAY)}, capsys)
+    host = Host(
+        os.getuid(),
+        tmp_path / "checkout",
+        tmp_path / "state",
+        "",
+        (),
+        lambda: True,
+        lambda argv: None,  # ty: ignore[invalid-argument-type] - `run` and the doctor are not used
+        lambda path: 2**40,
+    )
+    made = Rig(
+        tmp_path,
+        clock,
+        cloud,
+        host,
+        {role: Ed25519PrivateKey.generate() for role in (CONTROLLER, CLEANUP, RELAY)},
+        capsys,
+    )
     monkeypatch.setattr(nebius_trial, "connect", cloud.connect)
     monkeypatch.setattr(nebius_trial, "clock", clock)
     monkeypatch.setattr(nebius_trial, "pause", lambda seconds: None)
@@ -452,8 +589,16 @@ def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureF
 
 def private(rig: Rig, out: str) -> None:
     """No secret and nothing Nebius said is on the terminal, in the evidence or in the record."""
-    texts = [out, *(p.read_text() for p in (rig.host.state / "runs").glob("*.json"))] if (rig.host.state / "runs").exists() else [out]
-    texts += [p.read_text() for p in (rig.root / "nebius-state").glob("*.json")] if (rig.root / "nebius-state").exists() else []
+    texts = (
+        [out, *(p.read_text() for p in (rig.host.state / "runs").glob("*.json"))]
+        if (rig.host.state / "runs").exists()
+        else [out]
+    )
+    texts += (
+        [p.read_text() for p in (rig.root / "nebius-state").glob("*.json")]
+        if (rig.root / "nebius-state").exists()
+        else []
+    )
     for text in texts:
         assert TOKEN not in text and MESSAGE not in text and BUNDLE_KEY not in text and "srv/trials" not in text
 
@@ -473,7 +618,9 @@ def test_a_rehearsed_gpu_trial_runs_from_the_cli_and_leaves_nothing_but_the_help
     deletes = {account for account, called in rig.cloud.calls if called.endswith(".Delete")}
     assert deletes == {CLEANUP_SA}  # cleanup needs no launch authority
     record = rig.record()
-    assert record["outcome"] == "replied" and record["operation"] == "op-create-1" and record["vm"] == "computeinstance-1"
+    assert (
+        record["outcome"] == "replied" and record["operation"] == "op-create-1" and record["vm"] == "computeinstance-1"
+    )
     assert len(record["request_sha256"]) == 64 and all(HELPER[k] not in json.dumps(record) for k in HELPER)
     rig.advance(rig.clock.now() + timedelta(minutes=2))  # the cancellation reaches the helper
     assert reconciler.result == cleanup.Result.CLEAN and all(i in rig.cloud.items[k] for k, i in HELPER.items())
@@ -493,10 +640,14 @@ def test_the_create_request_is_a_regular_private_vm_without_management_credentia
     assert "public_ip_address" not in nic and nic["security_groups"] == [{"id": "vpcsecuritygroup-trial"}]
     assert request["metadata"]["labels"][LABEL] == ATTEMPT == spec["boot_disk"]["managed_disk"]["labels"][LABEL]
     keys = [p.read_text() for p in (rig.root / "sites").glob("*/key.pem")]
-    assert keys and not any(key in data for key in keys) and "nebius-launch" not in data and "nebius-cleanup" not in data
+    assert (
+        keys and not any(key in data for key in keys) and "nebius-launch" not in data and "nebius-cleanup" not in data
+    )
     assert '"users": []' in data and "ssh.service" in data
     config = _private(rig.root / "worker.toml", nebius_trial.worker_config(plan, "b" * 64, bootstrap=True))
-    assert worker.load_config(config) == dataclasses.replace(worker.config_from_plan(plan, "b" * 64), bootstrap=Path(nebius_trial.BOOTSTRAP_FILE))
+    assert worker.load_config(config) == dataclasses.replace(
+        worker.config_from_plan(plan, "b" * 64), bootstrap=Path(nebius_trial.BOOTSTRAP_FILE)
+    )
     # The real SDK builds the request, and its adapter refuses what the module does not list.
     transport = nebius_trial.SdkTransport()
     assert transport.build("compute.v1.InstanceService.Create", request).spec.resources.preset == GPU_PRESET
@@ -545,6 +696,7 @@ def test_the_fixture_is_removed_while_wsl_is_off_and_its_mailbox_then_admits_the
         ({"rehearse": {"deadline": START - timedelta(days=8)}}, "rehearsal-unproven guard"),
         ({"rehearse": {"forged": True}}, "rehearsal-unproven guard"),
         ({"rehearse": {"unretired": True}}, "rehearsal-unproven guard"),  # gone at expiry, not by the helper's delete
+        ({"rehearse": {"account": LAUNCH_SA}}, "rehearsal-unproven guard"),  # armed under another identity
         ({"rehearse": {}, "approval": {"expires_at": "2026-12-31T00:00:00+00:00"}}, "scope-unapproved scope"),
         ({"rehearse": {}, "approval": {"plan_digest": "sha256:" + "1" * 64}}, "scope-unapproved scope"),
     ],
@@ -556,7 +708,10 @@ def test_without_live_gate_evidence_nothing_is_created(rig: Rig, change: dict[st
     ref = rig.approve()
     status, out = rig.cli("run", "nebius")
     assert status == 1 and f"error {code}" in out and rig.cloud.created == 0
-    assert rig.cloud.writes("compute.v1.InstanceService.Create") == [] and rig.trial(ref).phase == Phase.CANCELLED_BEFORE_DISPATCH
+    assert (
+        rig.cloud.writes("compute.v1.InstanceService.Create") == []
+        and rig.trial(ref).phase == Phase.CANCELLED_BEFORE_DISPATCH
+    )
     private(rig, out)
 
 
@@ -569,7 +724,46 @@ def test_a_cleanup_editor_is_refused_whatever_the_site_file_claims(rig: Rig) -> 
     rig.site_changes["constrained_interface"] = True  # the cleaner calls Nebius itself: no claim narrows it
     rig.approve()
     status, out = rig.cli("run", "nebius")
-    assert status == 1 and "error cleanup-identity-broad account" in out and rig.cloud.writes("compute.v1.InstanceService.Create") == []
+    assert (
+        status == 1
+        and "error cleanup-identity-broad account" in out
+        and rig.cloud.writes("compute.v1.InstanceService.Create") == []
+    )
+
+
+def test_a_helper_whose_own_credential_is_not_the_verified_cleanup_account_arms_nothing(rig: Rig) -> None:
+    rig.rehearse()
+    ref = rig.approve()
+    reconciler, relay = rig.helper()
+    path = rig.plan().cleanup_credential_file
+
+    def helper_tick() -> None:  # on the helper, the same file authenticates as the launch editor
+        verified, rig.cloud.accounts[path] = rig.cloud.accounts[path], LAUNCH_SA
+        try:
+            reconciler.tick()
+        finally:
+            rig.cloud.accounts[path] = verified
+
+    rig.clock.others[:] = [helper_tick, relay.tick]
+    status, out = rig.cli("run", "nebius")
+    assert (
+        status == 1
+        and "error guard-evidence-stale guard" in out
+        and rig.cloud.writes("compute.v1.InstanceService.Create") == []
+    )
+    assert rig.trial(ref).phase == Phase.CANCELLED_BEFORE_DISPATCH
+
+
+@pytest.mark.parametrize("missing", ["protected", "subnet", "security_group"])
+def test_a_helper_without_its_protected_resources_or_network_is_never_built(rig: Rig, missing: str) -> None:
+    rig.rehearse()
+    rig.approve()
+    protected = json.dumps([f"{k}:{i}" for k, i in HELPER.items()])
+    entries = {"protected": protected, "subnet": '"vpcsubnet-trial"', "security_group": '"vpcsecuritygroup-trial"'}
+    lines = 'mechanism = "management-host"\nidentity = "owned-only"\n[nebius]\n'
+    lines += "\n".join(f"{k} = {v}" for k, v in entries.items() if k != missing)
+    with pytest.raises(controller.Refused):
+        cleanup.build(rig.config(CLEANUP, ATTEMPT, "cleanup", lines), rig.clock, importlib.import_module)
 
 
 def test_a_rehearsal_signed_by_a_replaced_cleanup_key_proves_nothing(rig: Rig) -> None:
@@ -581,7 +775,8 @@ def test_a_rehearsal_signed_by_a_replaced_cleanup_key_proves_nothing(rig: Rig) -
     assert status == 1 and "error rehearsal-unproven guard" in out and rig.cloud.created == 0
 
 
-def test_a_fixture_gone_at_expiry_without_the_helpers_delete_proves_no_rehearsal(rig: Rig) -> None:
+@pytest.mark.parametrize("how", ["listing-failed", "delete-refused"])
+def test_a_fixture_gone_at_expiry_without_the_helpers_delete_proves_no_rehearsal(rig: Rig, how: str) -> None:
     ref = rig.approve(FIXTURE)
     reconciler, relay = rig.helper(FIXTURE)
 
@@ -594,13 +789,19 @@ def test_a_fixture_gone_at_expiry_without_the_helpers_delete_proves_no_rehearsal
         rig.cli("run", "nebius")
     rig.clock.others[:] = [reconciler.tick, relay.tick]
     rig.advance(START + timedelta(minutes=5))
-    rig.cloud._delete("instance", "computeinstance-1")  # removed by someone else, before the deadline
-    rig.cloud.fail["compute.v1.InstanceService.List"] = "UNAVAILABLE"  # and the listing fails at expiry
     assert reconciler.authorization is not None
-    rig.advance(reconciler.authorization.deadline + timedelta(seconds=1))
+    if how == "listing-failed":
+        rig.cloud._delete("instance", "computeinstance-1")  # removed by someone else, before the deadline
+        rig.cloud.fail["compute.v1.InstanceService.List"] = "UNAVAILABLE"  # and the listing fails at expiry
+        rig.advance(reconciler.authorization.deadline + timedelta(seconds=1))
+    else:
+        rig.cloud.fail["compute.v1.InstanceService.Delete"] = "PERMISSION_DENIED"  # the helper's delete is refused
+        rig.advance(reconciler.authorization.deadline + timedelta(seconds=1))
+        assert rig.cloud.writes("compute.v1.InstanceService.Delete")  # it asked, and was refused
+        rig.cloud._delete("instance", "computeinstance-1")  # then the owner removed it
     rig.cloud.fail.clear()
     rig.clock.sleep(15)
-    assert reconciler.result == cleanup.Result.CLEAN and rig.cloud.writes("compute.v1.InstanceService.Delete") == []
+    assert reconciler.result == cleanup.Result.CLEAN and rig.cloud.labelled(FIXTURE) == []
     rig.cli("reconcile", ref, ask=lambda question: ref)
     rig.approve()
     rig.helper()
@@ -614,7 +815,29 @@ def test_an_approval_that_expires_while_the_guard_arms_sends_no_create(rig: Rig)
     ref = rig.approve()
     rig.helper()  # arming takes a few seconds of the clock: the approval lapses meanwhile
     status, out = rig.cli("run", "nebius")
-    assert status == 1 and "reason create-rejected" in out and rig.cloud.writes("compute.v1.InstanceService.Create") == []
+    assert (
+        status == 1 and "reason create-rejected" in out and rig.cloud.writes("compute.v1.InstanceService.Create") == []
+    )
+    assert rig.record()["outcome"] == "unsent" and not rig.trial(ref).outstanding
+
+
+def test_a_create_suspended_while_its_request_is_written_sends_nothing_once_its_approval_lapsed(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig.rehearse()
+    rig.site_changes = {"approval": {"expires_at": (START + timedelta(minutes=10)).isoformat()}}
+    ref = rig.approve()
+    rig.helper()
+    write = nebius_trial.Records.update
+
+    def suspended(self: nebius_trial.Records, attempt: str, **fields: object) -> None:
+        write(self, attempt, **fields)
+        if "request_sha256" in fields:  # the host sleeps right after the request is kept
+            FakeClock.sleep(rig.clock, 25 * 60)
+
+    monkeypatch.setattr(nebius_trial.Records, "update", suspended)
+    status, out = rig.cli("run", "nebius")
+    assert status == 1 and rig.cloud.writes("compute.v1.InstanceService.Create") == [], out
     assert rig.record()["outcome"] == "unsent" and not rig.trial(ref).outstanding
 
 
@@ -628,38 +851,73 @@ def deny_all_missing(cloud: Nebius) -> None:
         (lambda c: c.permits.update({CLEANUP_SA: [(SCOPE, "editor")]}), "cleanup-identity-broad account"),
         (lambda c: c.permits.update({CLEANUP_SA: [(TENANT, "compute.deleter")]}), "cleanup-identity-broad account"),
         (lambda c: c.permits.update({CLEANUP_SA: []}), "cleanup-identity-broad account"),  # no authority shown at all
-        (lambda c: c.accounts.update({"/srv/trials/nebius-cleanup.json": "serviceaccount-other"}), "wrong-scope account"),
+        (
+            lambda c: c.accounts.update({"/srv/trials/nebius-cleanup.json": "serviceaccount-other"}),
+            "wrong-scope account",
+        ),
         (lambda c: c.permits.update({LAUNCH_SA: [(TENANT, "editor")]}), "scope-unsafe account"),
         (lambda c: setattr(c, "subnet_public", True), "network-unsafe network"),
         (deny_all_missing, "network-unsafe network"),
-        (lambda c: [r["status"].update(state="DELETING") for r in c.rules["vpcsecuritygroup-trial"] if r["spec"]["access"] == "DENY"], "network-unsafe network"),
+        (
+            lambda c: [
+                r["status"].update(state="DELETING")
+                for r in c.rules["vpcsecuritygroup-trial"]
+                if r["spec"]["access"] == "DENY"
+            ],
+            "network-unsafe network",
+        ),
         (lambda c: c.image.update(min_gib=500), "option-unsupported storage"),
-        (lambda c: c.image.update(spec={"unsupported_presets": [{"platform": "gpu-rtx6000", "preset": GPU_PRESET}]}), "option-unsupported image"),
+        (
+            lambda c: c.image.update(spec={"unsupported_presets": [{"platform": "gpu-rtx6000", "preset": GPU_PRESET}]}),
+            "option-unsupported image",
+        ),
         (lambda c: c.image.update(spec={"recommended_platforms": ["gpu-h100-sxm"]}), "option-unsupported image"),
-        (lambda c: c.rules["vpcsecuritygroup-trial"].insert(0, rule("INGRESS", "ALLOW", ["0.0.0.0/0"], 50, protocol="TCP", ports=[22])), "network-unsafe network"),
-        (lambda c: c.rules["vpcsecuritygroup-trial"].insert(0, rule("EGRESS", "ALLOW", ["10.0.0.0/8"], 50)), "network-unsafe network"),
-        (lambda c: c.items["disk"].update({"computedisk-x": {"metadata": {"id": "computedisk-x", "parent_id": SCOPE}}}), "scope-unsafe scope"),
+        (
+            lambda c: c.rules["vpcsecuritygroup-trial"].insert(
+                0, rule("INGRESS", "ALLOW", ["0.0.0.0/0"], 50, protocol="TCP", ports=[22])
+            ),
+            "network-unsafe network",
+        ),
+        (
+            lambda c: c.rules["vpcsecuritygroup-trial"].insert(0, rule("EGRESS", "ALLOW", ["10.0.0.0/8"], 50)),
+            "network-unsafe network",
+        ),
+        (
+            lambda c: c.items["disk"].update(
+                {"computedisk-x": {"metadata": {"id": "computedisk-x", "parent_id": SCOPE}}}
+            ),
+            "scope-unsafe scope",
+        ),
         (lambda c: c.items["disk"][HELPER["disk"]]["metadata"].update(labels={LABEL: ATTEMPT}), "scope-unsafe scope"),
         (lambda c: setattr(c, "gpu_used", 1), "quota-exhausted quota"),
         (lambda c: c.fail.update({"compute.v1.PlatformService.List": "PERMISSION_DENIED"}), "access-denied platform"),
         (lambda c: c.fail.update({"vpc.v1.SubnetService.Get": "DEADLINE_EXCEEDED"}), "api-unavailable network"),
     ],
 )
-def test_an_unproven_identity_a_public_network_or_no_supply_refuses_before_any_create(rig: Rig, script: Any, code: str) -> None:
+def test_an_unproven_identity_a_public_network_or_no_supply_refuses_before_any_create(
+    rig: Rig, script: Any, code: str
+) -> None:
     rig.rehearse()
     ref = rig.approve()
     script(rig.cloud)
     status, out = rig.cli("run", "nebius")
     assert status == 1 and f"error {code}" in out, out
-    assert rig.cloud.writes("compute.v1.InstanceService.Create") == [] and rig.trial(ref).phase == Phase.CANCELLED_BEFORE_DISPATCH
+    assert (
+        rig.cloud.writes("compute.v1.InstanceService.Create") == []
+        and rig.trial(ref).phase == Phase.CANCELLED_BEFORE_DISPATCH
+    )
     private(rig, out)
 
 
 # The create: refused, lost, late, unsafe.
 
 
-@pytest.mark.parametrize(("status", "refusal"), [("RESOURCE_EXHAUSTED", "quota-or-stock"), ("PERMISSION_DENIED", "denied")])
-def test_a_create_refused_for_stock_quota_or_access_is_rejected_and_the_attempt_released(rig: Rig, status: str, refusal: str) -> None:
+@pytest.mark.parametrize(
+    ("status", "refusal"), [("RESOURCE_EXHAUSTED", "quota-or-stock"), ("PERMISSION_DENIED", "denied")]
+)
+def test_a_create_refused_for_stock_quota_or_access_is_rejected_and_the_attempt_released(
+    rig: Rig, status: str, refusal: str
+) -> None:
     rig.rehearse()
     ref = rig.approve()
     rig.helper()
@@ -701,7 +959,11 @@ def test_a_vm_read_back_with_a_public_address_stops_the_run_and_is_cleaned_up(ri
     rig.cloud.public_address = True
     code, out = rig.cli("run", "nebius")
     assert code == 1 and "reason create-uncertain" in out and rig.starts == []
-    assert rig.trial(ref).phase == Phase.DELETED and rig.cloud.labelled(ATTEMPT) == [] and rig.record()["outcome"] == "unsafe"
+    assert (
+        rig.trial(ref).phase == Phase.DELETED
+        and rig.cloud.labelled(ATTEMPT) == []
+        and rig.record()["outcome"] == "unsafe"
+    )
 
 
 def stranger(rig: Rig) -> Any:
@@ -715,8 +977,14 @@ def stranger(rig: Rig) -> Any:
             rig.starts.append(json.loads(body or b"{}"))
             return 202, b""
         start = rig.starts[-1]
-        report = {**{k: start[k] for k in ("attempt", "generation", "vm", "challenge")}, "passed": True, "step": "passed"}
-        return 200, worker.sign_report({**report, "tests": dict.fromkeys(worker.TESTS, "passed"), "timings": {"end": 1}}, key)
+        report = {
+            **{k: start[k] for k in ("attempt", "generation", "vm", "challenge")},
+            "passed": True,
+            "step": "passed",
+        }
+        return 200, worker.sign_report(
+            {**report, "tests": dict.fromkeys(worker.TESTS, "passed"), "timings": {"end": 1}}, key
+        )
 
     return respond
 
@@ -744,7 +1012,11 @@ def test_without_a_worker_the_bootstrap_key_endorsed_boot_fails_nothing_starts_a
 
 @pytest.mark.parametrize(
     "shown",
-    [{"public_ip_address": {"address": "203.0.113.9/32"}}, {"security_groups": [{"id": "vpcsecuritygroup-default"}]}],
+    [
+        {"public_ip_address": {"address": "203.0.113.9/32"}},
+        {"security_groups": [{"id": "vpcsecuritygroup-default"}]},
+        {"security_groups": []},  # no group shown in effect: its protection is unproven
+    ],
 )
 def test_a_public_address_or_another_group_in_effect_once_the_vm_runs_binds_nothing_and_the_vm_is_deleted(
     rig: Rig, shown: dict[str, Any]
@@ -803,7 +1075,40 @@ def test_deletes_nebius_has_not_finished_keep_the_attempt_outstanding_across_rec
     assert code == 0 and rig.trial(ref).phase == Phase.DELETED and not rig.record()["pending_deletes"]
 
 
-def test_without_the_site_file_nothing_is_deleted_not_even_a_labelled_helper_disk(rig: Rig) -> None:
+def test_a_restarted_helper_still_waits_for_the_deletes_it_sent(rig: Rig) -> None:
+    rig.approve(FIXTURE)
+    reconciler, relay = rig.helper(FIXTURE)
+
+    def wsl_off() -> None:
+        if rig.cloud.created:
+            raise Crash
+
+    rig.clock.others.insert(0, wsl_off)
+    with pytest.raises(Crash):
+        rig.cli("run", "nebius")
+    rig.clock.others[:] = [reconciler.tick, relay.tick]
+    answer = rig.cloud._operation
+
+    def unfinished(ident: str) -> dict[str, Any]:
+        op = answer(ident)
+        if "delete" in rig.cloud.operations[ident]:
+            op.pop("status", None)  # the resources disappear, their operations never end
+        return op
+
+    rig.cloud._operation = unfinished
+    assert reconciler.authorization is not None
+    rig.advance(reconciler.authorization.deadline + timedelta(seconds=1))
+    assert rig.cloud.labelled(FIXTURE) == [] and reconciler.result != cleanup.Result.CLEAN
+    restarted, _ = rig.helper(FIXTURE)  # the same configuration and state
+    rig.clock.sleep(15)
+    assert restarted.result != cleanup.Result.CLEAN
+    rig.cloud._operation = answer
+    rig.clock.sleep(15)
+    assert restarted.result == cleanup.Result.CLEAN
+
+
+@pytest.mark.parametrize("unreadable", ["no site file", "no protected list"])
+def test_without_the_helpers_list_nothing_is_deleted_not_even_a_labelled_helper_disk(rig: Rig, unreadable: str) -> None:
     rig.rehearse()
     ref = rig.approve()
     rig.helper()
@@ -811,7 +1116,13 @@ def test_without_the_site_file_nothing_is_deleted_not_even_a_labelled_helper_dis
     rig.cli("run", "nebius")
     rig.cloud.fail.clear()
     rig.cloud.items["disk"][HELPER["disk"]]["metadata"]["labels"] = {LABEL: ATTEMPT}
-    nebius_trial.site_path().unlink()  # the helper's list is no longer readable
+    path = nebius_trial.site_path()
+    if unreadable == "no site file":
+        path.unlink()
+    else:  # the rest of the file is valid: a missing list is no empty one
+        path.write_text(
+            "".join(line for line in path.read_text().splitlines(True) if not line.startswith("protected ="))
+        )
     rig.cloud.calls.clear()
     _, out = rig.cli("reconcile", ref)
     assert HELPER["disk"] in rig.cloud.items["disk"] and rig.trial(ref).phase == Phase.UNRESOLVED, out
@@ -822,7 +1133,11 @@ def test_residual_disks_snapshots_and_addresses_keep_the_attempt_outstanding_unt
     rig.rehearse()
     ref = rig.approve()
     reconciler, _ = rig.helper()
-    rig.cloud.left_behind = [("disk", "computedisk-volume"), ("snapshot", "computesnapshot-1"), ("allocation", "vpcallocation-1")]
+    rig.cloud.left_behind = [
+        ("disk", "computedisk-volume"),
+        ("snapshot", "computesnapshot-1"),
+        ("allocation", "vpcallocation-1"),
+    ]
     rig.cloud.delete_polls, rig.cloud.failing_deletes = 3, {"computesnapshot-1"}
     code, out = rig.cli("run", "nebius")
     assert code == 1 and rig.trial(ref).phase == Phase.UNRESOLVED, out
