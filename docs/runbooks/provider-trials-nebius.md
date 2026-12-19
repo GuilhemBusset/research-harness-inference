@@ -9,9 +9,9 @@ The probe is `uv run --locked python -m tools.provider_trials probe nebius`
 (`tools/provider_trials/nebius.py`). It talks to Nebius's API through the pinned Python SDK
 (`nebius==0.6.54`, in `uv.lock`). It makes one token exchange, then at most sixteen reads, each a
 `get`, `list` or `estimate` call that the SDK adapter allows. Each question is asked once, except the
-region's public images, which Nebius answers a page at a time: the probe reads up to five pages. Any other method is refused before it
-is sent. Each call is cut off after 10 seconds, and the whole run after one minute. The SDK's
-retries are off, so nothing is retried. The probe creates nothing, so a pass proves **no**
+region's public images, which Nebius answers at most 100 at a time: the probe reads up to five
+pages. Any other method is refused before it is sent. Each call is cut off after 10 seconds, and
+the whole run after one minute. The SDK's retries are off, so nothing is retried. The probe creates nothing, so a pass proves **no**
 allocation: the project may still fail to get a GPU when a later change asks for one. The Capacity
 Advisor is a hint as of its own timestamp, never a promise.
 
