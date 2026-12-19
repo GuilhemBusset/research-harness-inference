@@ -41,6 +41,8 @@ GPU: each trial's deadline and the provider-side cleanup do that (design, sectio
 or a site"). Stopping this host leaves cleanup to run, and removing state here never replaces it.
 [The expiry guide](provider-trials-expiry.md) sets up that cleanup, its private mailbox and its
 site-local helper, and retrieves a trial's result after this host restarts.
+[The worker guide](provider-trials-worker.md) prepares, stages and verifies the bundle the GPU VM
+runs its one engine check from, and removes it after the trial.
 
 **How the steps are written.** The block before each command says which account runs it: the
 owner's own Linux account, which has `sudo`, or the operator's shell, which you open from it with
