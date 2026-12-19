@@ -130,7 +130,12 @@ def _responses() -> dict[tuple[str, str], Any]:
                 {
                     "metadata": {"id": SUBNET},
                     "spec": {"network_id": "vpcnetwork-sentinel"},
-                    "status": {"state": "READY", "ipv4_private_cidrs": ["10.0.0.0/16"]},
+                    # The current form, the deprecated flat `ipv4_private_cidrs` left empty.
+                    "status": {
+                        "state": "READY",
+                        "ipv4_private_cidrs": [],
+                        "ipv4_private_pools": [{"pool_id": "vpcpool-sentinel", "cidrs": ["10.0.0.0/16"]}],
+                    },
                 }
             ]
         },
@@ -251,6 +256,25 @@ def test_the_documented_command_only_reads_and_keeps_every_value_private(machine
     assert settings["allocation"].startswith("not attempted")
 
 
+def test_a_subnet_with_only_the_deprecated_private_cidrs_is_private(machine: Any, fake: FakeNebius) -> None:
+    fake.responses[SUBNETS, ""]["items"][0]["status"] = {"state": "READY", "ipv4_private_cidrs": ["10.0.0.0/16"]}
+    code, lines, *_ = _probe(machine)
+    assert (code, lines[-2]) == (0, "decision proceed"), lines
+
+
+def test_a_removed_credential_file_stops_the_probe_before_any_exchange(machine: Any, fake: FakeNebius) -> None:
+    profile = machine.profile("nebius", scope=SCOPE, site=SITE, shape=SHAPE)
+    machine.credential.unlink()  # local cleanup after a revocation
+    code, out = machine.cli(*_documented_command()[:3], profile)
+    assert code != 0 and "error missing-path credential_file" in out.splitlines(), out
+    assert fake.calls == []
+    # What the runbook says the probe prints once the file is gone is what it prints.
+    guide = (ROOT / "docs" / "runbooks" / "provider-trials-nebius.md").read_text(encoding="utf-8")
+    removal = "`rm ~/.config/rhi-provider-trials/nebius-credentials.json`"
+    after_removal = guide.split(removal, 1)[1].split("**Emergency", 1)[0]
+    assert set(re.findall(r"`(error [a-z-]+ [a-z_]+)`", after_removal)) == {"error missing-path credential_file"}
+
+
 def test_the_sdk_adapter_sends_reads_only(monkeypatch: pytest.MonkeyPatch) -> None:
     sent: list[tuple[str, dict[str, Any]]] = []
 
@@ -319,6 +343,40 @@ def _refused(kind: Kind) -> Failure:
     return Failure(kind, MESSAGE)
 
 
+def _as_the_sdk_writes(fake: FakeNebius, key: tuple[str, str], message: Any) -> None:
+    """The answer passed through the pinned SDK's ProtoJSON, as the real adapter returns it: a field
+    left out comes back as its zero value."""
+    from nebius.base.protos.json_format import message_to_dict, parse_dict
+
+    parsed = parse_dict(fake.responses[key], message())
+    fake.responses[key] = message_to_dict(parsed, preserving_proto_field_name=True, always_print_fields_with_no_presence=True)
+
+
+def _gpu_usage_unknown(fake: FakeNebius) -> None:
+    from nebius.api.nebius.quotas.v1 import ListQuotaAllowancesResponse
+
+    status = fake.responses[QUOTAS, "project"]["items"][0]["status"]
+    del status["usage"]
+    status["usage_state"] = "USAGE_STATE_UNKNOWN"
+    _as_the_sdk_writes(fake, (QUOTAS, "project"), ListQuotaAllowancesResponse)
+
+
+def _advice_unknown(fake: FakeNebius) -> None:
+    from nebius.api.nebius.capacity.v1 import ListResourceAdviceResponse
+
+    regular = _availability(0, "AVAILABILITY_LEVEL_UNKNOWN")
+    del regular["available"]
+    fake.responses[ADVICE, ""] = _advice(regular)
+    _as_the_sdk_writes(fake, (ADVICE, ""), ListResourceAdviceResponse)
+
+
+def _image_without_minimum(fake: FakeNebius) -> None:
+    from nebius.api.nebius.compute.v1 import ListImagesResponse
+
+    del fake.responses[IMAGES, ""]["items"][0]["status"]["min_disk_size_bytes"]  # its storage size stays
+    _as_the_sdk_writes(fake, (IMAGES, ""), ListImagesResponse)
+
+
 HIGH = _availability(0, "AVAILABILITY_LEVEL_LIMIT_REACHED")
 # Each case: a change to the fake, profile changes, the lines printed, the decision and the outcome.
 CASES: dict[str, tuple[Any, dict[str, Any], set[str], str, str]] = {
@@ -361,6 +419,7 @@ CASES: dict[str, tuple[Any, dict[str, Any], set[str], str, str]] = {
         "blocked",
         "unsupported",
     ),
+    "image without a minimum disk size": (_image_without_minimum, {}, {"error response-unusable image"}, "inconclusive", "unknown"),
     "no private subnet": (_set((SUBNETS, ""), {"items": []}), {}, {"error option-unsupported network"}, "blocked", "unsupported"),
     "zero quota": (
         _change((QUOTAS, "project"), "items", 0, "spec", "limit", value="0"),
@@ -396,6 +455,21 @@ CASES: dict[str, tuple[Any, dict[str, Any], set[str], str, str]] = {
         {"error preemptible-only availability"},
         "blocked",
         "no_capacity",
+    ),
+    "preemptible offer seen too long ago": (
+        _set((ADVICE, ""), _advice(HIGH, _availability(5, "AVAILABILITY_LEVEL_HIGH", age=timedelta(hours=2)))),
+        {},
+        {"error no-stock availability"},
+        "blocked",
+        "no_capacity",
+    ),
+    "advisor cannot tell": (_advice_unknown, {}, {"error observation-missing availability"}, "inconclusive", "unknown"),
+    "GPU usage not counted": (
+        _gpu_usage_unknown,
+        {},
+        {"error quota-unreported quota", "headroom gpu project unavailable"},
+        "inconclusive",
+        "unknown",
     ),
     "stale advice": (
         _set((ADVICE, ""), _advice(_availability(3, "AVAILABILITY_LEVEL_HIGH", age=timedelta(hours=2)))),

@@ -17,14 +17,17 @@ Two stages, in order:
   itself; the project is the profile's, active, and in the profile's region; the project lists an
   RTX PRO 6000 platform (`PLATFORMS`) with 96 GB, and `shape` is one of its presets, with one GPU;
   the region's public images hold a ready image of the CUDA family `IMAGE_FAMILY` recommended for
-  that platform and preset, whose minimum disk fits the boot disk (`BOOT_DISK_GIB` of
-  `BOOT_DISK_TYPE`); the project has a ready private subnet, so the VM needs no public address.
+  that platform and preset, whose reported minimum disk size fits the boot disk (`BOOT_DISK_GIB` of
+  `BOOT_DISK_TYPE`); the project has a ready private subnet (private CIDRs in its pools, or in
+  the deprecated flat list), so the VM needs no public address.
 - **quota**: kept apart. The headroom of the regular GPU, the VM count and the disks (count and
   size), each at both levels that limit it, the project's allowance and the tenant's, in the
-  region: sufficient, insufficient or unavailable, never a guess. The project's VMs, stopped ones
-  included, which hold quota until they are deleted. The Capacity Advisor's timestamped advice for
-  a regular VM of the preset, shown as its age: available, no stock, preemptible only, stale or
-  missing. The calculator's estimated compute and disk charges, apart, against the profile's
+  region: sufficient, insufficient or unavailable, never a guess (a usage Nebius says it could not
+  count is unavailable, never zero). The project's VMs, stopped ones included, which hold quota
+  until they are deleted. The Capacity Advisor's timestamped advice for a regular VM of the
+  preset, shown as its age: available, no stock, preemptible only (a preemptible offer judged by
+  its own timestamp), stale or missing (an availability the advisor says it cannot tell is
+  missing, never no stock). The calculator's estimated compute and disk charges, apart, against the profile's
   `max_hourly_usd` and, over `deadline_minutes`, `max_total_usd`.
 
 The terminal gets fixed vocabulary only: the diagnostics (`results.Code`, `results.Field`), the
@@ -102,6 +105,8 @@ NEEDS: dict[Resource, tuple[tuple[str, int, str], ...]] = {
     Resource.DISK: (("compute.disk.count", 1, "count"), ("compute.disk.size.network-ssd", BOOT_DISK_GIB, "size")),
 }
 RESOURCE_FIELDS = {Resource.GPU: Field.QUOTA, Resource.VM: Field.INSTANCES, Resource.DISK: Field.STORAGE}
+# A usage Nebius could not count (its quota region unreachable) or that does not apply: unavailable.
+UNCOUNTED_USAGE = frozenset({"USAGE_STATE_UNKNOWN", "USAGE_STATE_NOT_APPLICABLE"})
 SIZE_UNITS = {"b": 1, "byte": 1, "bytes": 1, "gib": GIB, "gibibyte": GIB, "gibibytes": GIB}
 
 # The only calls the probe makes: the token exchange, then these reads. Each maps to the SDK's
@@ -407,6 +412,15 @@ def _count(value: object) -> int | None:
     return int(value) if isinstance(value, str) and value.isdigit() else None
 
 
+def _cidrs(subnet: object, kind: str) -> list[str]:
+    """A subnet's IPv4 CIDRs of a kind (private, public): from its pools (`ipv4_<kind>_pools[].cidrs`),
+    and from the deprecated flat list (`ipv4_<kind>_cidrs`) while Nebius still fills it."""
+    pools = _get(subnet, "status", f"ipv4_{kind}_pools")
+    found = [c for pool in (pools if isinstance(pools, list) else []) for c in (_get(pool, "cidrs") or []) if isinstance(c, str)]
+    flat = _get(subnet, "status", f"ipv4_{kind}_cidrs")
+    return [c for c in [*found, *(flat if isinstance(flat, list) else [])] if isinstance(c, str) and c]
+
+
 def _moment(value: object) -> datetime | None:
     if not isinstance(value, str):
         return None
@@ -423,6 +437,33 @@ def _usd(value: object) -> float | None:
     except InvalidOperation:
         return None
     return float(amount) if amount is not None and amount.is_finite() and amount >= 0 else None
+
+
+# The advisor's availability levels that state an answer; UNSPECIFIED and UNKNOWN mean it has none.
+ADVICE_LEVELS = frozenset(
+    {"AVAILABILITY_LEVEL_HIGH", "AVAILABILITY_LEVEL_MEDIUM", "AVAILABILITY_LEVEL_LOW", "AVAILABILITY_LEVEL_LIMIT_REACHED"}
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class Observation:
+    """One of the advisor's availabilities (on demand, preemptible), judged by its own timestamp."""
+
+    moment: datetime | None
+    age: float | None
+    available: int | None
+    level: object
+    counted: bool  # the advisor has data, and an availability level that says something
+    fresh: bool  # not marked stale, and its own timestamp within the bound
+
+
+def _observation(data: object, now: datetime) -> Observation:
+    moment = _moment(_get(data, "effective_at"))
+    age = None if moment is None else (now - moment).total_seconds()
+    state, level = _get(data, "data_state"), _get(data, "availability_level")
+    counted = isinstance(data, dict) and state in ("DATA_STATE_FRESH", "DATA_STATE_STALE") and level in ADVICE_LEVELS
+    fresh = state == "DATA_STATE_FRESH" and age is not None and -CLOCK_SKEW_S <= age <= ADVICE_FRESH_S
+    return Observation(moment, age, _count(_get(data, "available")), level, counted, fresh)
 
 
 @dataclasses.dataclass
@@ -611,17 +652,20 @@ class Probe:
             code = Code.OPTION_UNSUPPORTED if complete else Code.RESPONSE_UNUSABLE
             raise Stop(Outcome.UNSUPPORTED if complete else Outcome.UNKNOWN, Diagnostic(code, Field.IMAGE))
         image = images[-1]  # the newest of the family
-        sizes = [_count(_get(image, "status", key)) or 0 for key in ("min_disk_size_bytes", "storage_size_bytes")]
+        # Only the image's own minimum disk size tells whether the boot disk fits; its storage size is
+        # another field. The SDK writes a missing minimum as 0, which is no answer either.
+        minimum = _count(_get(image, "status", "min_disk_size_bytes")) or None
         self.hardware.update(
             image_id=_get(image, "metadata", "id"),
             image_family=IMAGE_FAMILY,
             image_version=_get(image, "spec", "version"),
-            image_min_disk_bytes=max(sizes) or UNKNOWN,
+            image_min_disk_bytes=minimum or UNKNOWN,
+            image_storage_bytes=_count(_get(image, "status", "storage_size_bytes")) or UNKNOWN,
         )
         self.settings["boot_disk"] = {"size_gib": BOOT_DISK_GIB, "type": BOOT_DISK_TYPE}
-        if not max(sizes):  # the boot disk must hold the image: without its size, whether it fits is unknown
+        if minimum is None:
             raise Stop(Outcome.UNKNOWN, Diagnostic(Code.RESPONSE_UNUSABLE, Field.IMAGE))
-        if max(sizes) > BOOT_DISK_GIB * GIB:
+        if minimum > BOOT_DISK_GIB * GIB:
             raise Stop(Outcome.UNSUPPORTED, Diagnostic(Code.OPTION_UNSUPPORTED, Field.STORAGE))
 
     def _network(self, networks: dict[str, Any], subnets: dict[str, Any]) -> None:
@@ -629,14 +673,12 @@ class Probe:
         private = [
             s
             for s in _items(subnets)
-            if _get(s, "status", "state") == "READY"
-            and _get(s, "spec", "network_id") in ready
-            and _get(s, "status", "ipv4_private_cidrs")
+            if _get(s, "status", "state") == "READY" and _get(s, "spec", "network_id") in ready and _cidrs(s, "private")
         ]
         self.settings["network"] = {
             "ready_networks": len(ready),
             "private_subnets": [_get(s, "metadata", "id") for s in private],
-            "subnets_with_public_pools": sum(bool(_get(s, "status", "ipv4_public_cidrs")) for s in private),
+            "subnets_with_public_pools": sum(bool(_cidrs(s, "public")) for s in private),
             "public_address": "not needed: the VM's interface takes a private address only",
             "security_groups": "not read: verify the effective rules by hand (runbook, Before any write)",
         }
@@ -683,7 +725,20 @@ class Probe:
             scale = 1 if kind == "count" else SIZE_UNITS.get(unit.strip().lower())
             need = None if scale is None else amount * (GIB if kind == "size" else 1) // scale
             active = _get(allowance, "status", "state") == "STATE_ACTIVE"
-            seen.append({"quota": name, "limit": limit, "usage": used, "unit": unit or UNKNOWN, "needed": need, "active": active})
+            usage_state = _get(allowance, "status", "usage_state")
+            if usage_state in UNCOUNTED_USAGE:  # the SDK writes such a usage as 0: it is not counted, never zero
+                used = None
+            seen.append(
+                {
+                    "quota": name,
+                    "limit": limit,
+                    "usage": used,
+                    "usage_state": usage_state or UNKNOWN,
+                    "unit": unit or UNKNOWN,
+                    "needed": need,
+                    "active": active,
+                }
+            )
             if allowance is None or not active or limit is None or used is None or need is None:
                 states.append(State.UNAVAILABLE)
             else:
@@ -751,28 +806,27 @@ class Probe:
             and _get(item, "spec", "compute_instance", "preset", "name") == self.profile.shape
         ]
         best = max(matches, key=lambda item: _count(_get(item, "status", "on_demand", "available")) or 0, default=None)
-        regular = _get(best, "status", "on_demand")
-        moment = _moment(_get(regular, "effective_at"))
         now = datetime.now(UTC)
-        age = None if moment is None else (now - moment).total_seconds()
-        state = _get(regular, "data_state")
-        available = _count(_get(regular, "available"))
-        usable = isinstance(regular, dict) and state in ("DATA_STATE_FRESH", "DATA_STATE_STALE")
-        if not usable or age is None or available is None:  # no advice, no timestamp, or none counted
+        regular, spot = (_observation(_get(best, "status", kind), now) for kind in ("on_demand", "preemptible"))
+        moment, age, available = regular.moment, regular.age, regular.available
+        if not regular.counted or age is None or available is None:  # no advice, no timestamp, or none it could tell
             advice = Advice.MISSING
-        elif state == "DATA_STATE_STALE" or not -CLOCK_SKEW_S <= age <= ADVICE_FRESH_S:
+        elif not regular.fresh:
             advice = Advice.STALE
-        elif available >= 1 and _get(regular, "availability_level") != "AVAILABILITY_LEVEL_LIMIT_REACHED":
+        elif regular.level != "AVAILABILITY_LEVEL_LIMIT_REACHED" and available >= 1:
             advice = Advice.AVAILABLE
+        elif spot.counted and spot.fresh and spot.level != "AVAILABILITY_LEVEL_LIMIT_REACHED" and (spot.available or 0) >= 1:
+            # A preemptible offer counts only as of its own fresh timestamp; the age shown stays the regular one's.
+            advice = Advice.PREEMPTIBLE_ONLY
         else:
-            spot = _get(best, "status", "preemptible")
-            spot_fresh = _get(spot, "data_state") == "DATA_STATE_FRESH"
-            advice = Advice.PREEMPTIBLE_ONLY if spot_fresh and (_count(_get(spot, "available")) or 0) >= 1 else Advice.NO_STOCK
+            advice = Advice.NO_STOCK
         self.settings["advice"] = {
             "matches": len(matches),
             "observed_at": UNKNOWN if moment is None else moment.isoformat(),
+            "preemptible_observed_at": UNKNOWN if spot.moment is None else spot.moment.isoformat(),
             "read_at": now.isoformat(),
             "age_s": UNKNOWN if age is None else round(age),
+            "preemptible_age_s": UNKNOWN if spot.age is None else round(spot.age),
             "fresh_bound_s": ADVICE_FRESH_S,
             "category": advice.value,
             "status": _get(best, "status") or UNKNOWN,

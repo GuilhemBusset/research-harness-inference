@@ -85,10 +85,15 @@ Every step here is in the owner's web console session.
    but the ones this guide adds. Keep it so: nothing but the trials goes in this project.
 
 The project keeps the trials' resources and its quota allowances apart from everything else. It
-does **not** make anyone read-only. The tenant's default groups (`viewers`, `editors`, `admins`)
-hold tenant-wide roles, so their members reach this project too. On **Administration → IAM →
-Groups**, open each default group and note its members privately. A person who should not reach
-the trials is the owner's to remove.
+does **not** make anyone read-only. The tenant's default groups (`viewers`, `editors`, `admins`,
+`auditors`) hold tenant-wide roles, so their members reach this project too: `auditors` members
+can see certain resource types in every project of the tenant, this one included
+([groups](https://docs.nebius.com/iam/authorization/groups/)). Check the group catalogue first,
+because a default group may be added or retired. On **Administration → IAM → Groups**, open each
+default group and note its members privately. A member of any of them reaches the trials through
+the tenant, whatever this project's own groups say. Count that inherited access when you check
+who can see or change the project. A person who should not reach the trials is the owner's to
+remove.
 
 ### 2. Create the probe's service account
 
@@ -225,9 +230,18 @@ operator's account leaves, and before each trial window.
 
 ### 7. Revoke
 
-- **Routine:** delete the key on the account's **Authorized keys** tab, then the credential file:
-  `rm ~/.config/rhi-provider-trials/nebius-credentials.json`. Within a minute, the probe prints
-  `error credential-refused credential_file`.
+- **Routine:** first revoke the key at Nebius, and check that revocation while the credential
+  file is still on the host. Then clean up locally:
+  1. Delete the key on the account's **Authorized keys** tab.
+  2. Run the probe (Verify, step 1) with the credential file still in place. Nebius now refuses
+     the exchange, and the probe prints `error credential-refused credential_file` and
+     `decision blocked`. If it still passes its preflight, the key is not deleted: check the tab
+     again. How long Nebius takes to stop honouring a deleted key is **unknown**, so run it again
+     after a few minutes before you conclude.
+  3. Delete the credential file: `rm ~/.config/rhi-provider-trials/nebius-credentials.json`. This
+     is local cleanup and proves nothing at Nebius. The probe now stops at the doctor's checks,
+     before any exchange, with `error missing-path credential_file`, until a new key is written
+     (Act, step 4).
 - **Emergency, from the owner's session:** remove `rhi-trials-probe` from every group (group,
   **Members** tab), or delete the service account. Deleting a key stops new exchanges, but does
   not end a token already issued. How long such a token keeps working is **unknown**. Removing
@@ -241,6 +255,7 @@ the summary. No line carries a value.
 
 | Line | Meaning | Fix |
 | --- | --- | --- |
+| `missing-path credential_file` | No file at the profile's `credential_file`: never written, or removed after revocation (Act, step 7). Checked on the host, before any call | Write it (Act, step 4) |
 | `credential-unreadable credential_file` | The file is not the credential file of step 4.5 | Write it again (Act, step 4.5) |
 | `credential-refused credential_file` | Nebius refused the key: expired, deleted, or of an unknown account | Rotate (Act, step 6) |
 | `wrong-scope account` | The key is not of a service account of the profile's project | Use `rhi-trials-probe`'s key. Never a person's |
@@ -254,14 +269,14 @@ the summary. No line carries a value.
 | `shape-unsupported <shape, platform>` | The preset is not the RTX PRO 6000's, has more than one GPU, or the platform does not report 96 GB | Set `shape` to `1gpu-24vcpu-218gb` |
 | `option-unsupported <image, storage, network>` | No ready `ubuntu24.04-cuda13.0` image recommended for the platform and preset; its minimum disk exceeds the 150 GiB boot disk; or no ready private subnet in the project | Blocked. For the network, a subnet is a write outside this guide |
 | `quota-exhausted <quota, instances, storage>` | The GPU, VM or disk headroom (a `headroom … insufficient` line names the level) is below one VM's need | Blocked. Look for stopped VMs and residual disks ("Before any write", steps 4 and 5). A quota increase is the owner's application |
-| `quota-unreported <quota, instances, storage, tenant>` | An allowance is not listed in the region, not active, or of an unknown unit | Inconclusive. Read **Administration → Limits** in the owner's session |
+| `quota-unreported <quota, instances, storage, tenant>` | An allowance is not listed in the region, not active, of an unknown unit, or its usage is not counted (Nebius reports its usage state unknown or not applicable, and the SDK then shows 0) | Inconclusive. Read **Administration → Limits** in the owner's session |
 | `notice stopped-inventory inventory` | Stopped VMs are in the project. They still hold quota | Delete what is not a live trial, after "Before any write", step 4 |
-| `no-stock availability` | Fresh advice gives no regular VM of the preset, and none preemptible | Blocked for now. Try later, or another region |
-| `preemptible-only availability` | Only preemptible VMs could launch | Blocked: the trial needs a regular VM |
+| `no-stock availability` | Fresh advice gives no regular VM of the preset, and no fresh preemptible offer | Blocked for now. Try later, or another region |
+| `preemptible-only availability` | Fresh advice, each by its own timestamp: no regular VM, but preemptible ones could launch | Blocked: the trial needs a regular VM |
 | `observation-stale availability` | The advice is older than 30 minutes, or Nebius marks it stale | Run again later |
-| `observation-missing availability` | No advice for the region, platform and preset, or no timestamp | Inconclusive. Read the Capacity dashboard by hand |
+| `observation-missing availability` | No advice for the region, platform and preset, no timestamp, or the advisor says it cannot tell (availability level unknown) | Inconclusive. Read the Capacity dashboard by hand |
 | `budget-exceeded <max_hourly_usd, max_total_usd>` | The estimated compute and disk charge exceeds a profile bound | Blocked, unless the owner raises the bound |
-| `response-unusable <field>` | The answer is not the documented shape, or lacks what a need is computed from | Inconclusive. Compare with the API reference |
+| `response-unusable <field>` | The answer is not the documented shape, or lacks what a need is computed from (for `image`: the image reports no minimum disk size) | Inconclusive. Compare with the API reference |
 | `rate-limited <field>` | Nebius throttled the call | Wait a few minutes. The probe never retries |
 | `api-unavailable <field>` | A timeout, an unreachable host, or the probe's own deadline | Check, step 3, then Nebius's status page |
 
