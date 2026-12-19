@@ -179,7 +179,7 @@ class FakeNebius:
         elif operation == ESTIMATE:
             key = "compute" if "compute_instance_spec" in request["resource_spec"] else "disk"
         else:
-            key = ""
+            key = request.get("page_token", "") if operation == IMAGES else ""
             expected = {PROJECT: ("id", SCOPE), IMAGES: ("region", SITE), ADVICE: ("parent_id", TENANT)}
             field, value = expected.get(operation, ("parent_id", SCOPE) if operation != PROFILE else ("", None))
             assert not field or request[field] == value, operation
@@ -537,3 +537,25 @@ def test_each_reason_not_to_proceed_is_told_apart(machine: Any, fake: FakeNebius
     assert TOKEN not in text
     assert len(fake.calls) == len(set(fake.calls))  # nothing is retried
     assert fake.closed
+
+
+def test_the_cuda_image_is_found_on_a_later_page(machine: Any, fake: FakeNebius) -> None:
+    """Nebius answers the public images a page at a time: the probe reads on until the family appears."""
+    first = fake.responses[IMAGES, ""]
+    fake.responses[IMAGES, ""] = {"items": [first["items"][1]], "next_page_token": "page-2"}
+    fake.responses[IMAGES, "page-2"] = {"items": [first["items"][0]], "next_page_token": ""}
+    code, lines, summary, _ = _probe(machine)
+    assert (code, lines[-2], summary["outcome"]) == (0, "decision proceed", "passed"), lines
+    assert [key for operation, key in fake.calls if operation == IMAGES] == ["", "page-2"]
+
+
+def test_an_image_list_longer_than_the_page_bound_stays_incomplete(machine: Any, fake: FakeNebius) -> None:
+    """Past `IMAGE_PAGES` pages without the family, the answer is unusable, never "unsupported"."""
+    other = fake.responses[IMAGES, ""]["items"][1]
+    for page in range(nebius.IMAGE_PAGES):
+        key = f"page-{page}" if page else ""
+        fake.responses[IMAGES, key] = {"items": [other], "next_page_token": f"page-{page + 1}"}
+    code, lines, summary, _ = _probe(machine)
+    assert (code, lines[-2], summary["outcome"]) == (1, "decision inconclusive", "unknown"), lines
+    assert "error response-unusable image" in lines
+    assert len([1 for operation, _ in fake.calls if operation == IMAGES]) == nebius.IMAGE_PAGES
