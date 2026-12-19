@@ -12,11 +12,17 @@ to the isolated scope and used with the cleanup credential alone. It holds no cr
 signs no authorization: no result of it, `attention` included, grants or extends permission to
 launch, and the deadline it holds never changes.
 
-**When.** Each `tick` first reads the controller's messages: an `arm` it verifies is held for
-good, and answered with `armed` only after an enumeration of the scope succeeds (its health). It
-then reads the create's record and publishes the operation and the VM (`bind-operation`,
-`bind-vm`) as they become known. From the deadline, or from an authenticated cancellation, each
-tick is a reconciliation pass.
+**When.** Each `tick` first writes what the mailbox did not take before (`Channel.flush`): a
+message is kept before it is written, so nothing here waits on the mailbox, and an observation
+it did not take is delivered, in order, once it answers. It then reads the controller's messages:
+an `arm` it verifies is held for good, and answered with `armed` only after an enumeration of the
+scope succeeds and shows nothing that is not the attempt's (its health). It then reads the
+create's record and publishes the operation and the VM (`bind-operation`, `bind-vm`) as they
+become known. From the deadline, or from an authenticated cancellation, each tick is a
+reconciliation pass. A cleanup path that is not supported (`expiry.CleanupPath.supported`: a
+local one, or a broad identity without a demonstrated constrained interface) makes no provider
+call at all, on any tick, whatever it held before a restart: the attempt is `attention` with
+`cleanup-unsupported` until the helper runs again with a supported path.
 
 **A pass** lists the attempt's inventory, looks up by identity every resource ever known of the
 attempt and not confirmed gone, records the deletes before sending them, and sends each one. Only
@@ -31,10 +37,12 @@ gone, and a listing taken after the deletes shows nothing.
 observation and before each delete), so a restarted reconciler resumes from the same facts, and it
 is published to the mailbox as `reconciled`. It is `pending` until verified, `clean` once
 verified with no residual charge, and `attention` with fixed `Flag`s when the owner must act:
-at once for uncertain ownership or residual charges, and, past `ATTENTION_AFTER` from the time it
-fell due, for a failed enumeration, an unapplied deletion or an operation not yet settled. A
-charge reader that does not answer is no proof of none. `attention` is not final: passes go on,
-and only a verified clean result stops them.
+at once for uncertain ownership, residual charges or an unsupported path, and, past
+`ATTENTION_AFTER` from the time it fell due, for a failed enumeration, an unapplied deletion or an
+operation not yet settled. Residual charges are read from the provider's cleaner when it answers
+`residual(attempt)` (the trial module's, with the cleanup credential); a cleaner without it, or a
+reader that does not answer, is no proof of none. `attention` is not final: passes go on, and only
+a verified clean result stops them.
 """
 
 from __future__ import annotations
@@ -83,6 +91,7 @@ class Flag(StrEnum):
     DELETION_UNAPPLIED = "deletion-unapplied"
     RESIDUAL_CHARGES = "residual-charges"
     OPERATION_UNSETTLED = "operation-unsettled"
+    CLEANUP_UNSUPPORTED = "cleanup-unsupported"
 
 
 STICKY = frozenset({Flag.OWNERSHIP_UNCERTAIN, Flag.RESIDUAL_CHARGES})  # only the owner clears these
@@ -100,11 +109,9 @@ def _empty(binding: expiry.Binding) -> dict[str, Any]:
         "processed": 0,
         "due_at": None,
         "observed": None,
-        **{name: [] for name in ("seen", "deleting", "gone", "absent", "made", "sticky", "flags", "bound_vms")},
-        "bound_operation": None,
+        **{name: [] for name in ("seen", "deleting", "gone", "absent", "made", "sticky", "flags")},
         "last_enumeration": None,
         "result": Result.PENDING.value,
-        "published": None,
     }
 
 
@@ -183,12 +190,22 @@ class Reconciler:
     # One tick.
 
     def tick(self) -> Result:
+        self.channel.flush()
         now = self.clock.now()
         self._read_controller(now)
         auth = self.authorization
         if auth is None or self.result == Result.CLEAN:
             self._save()
             return self.result
+        if not self.path.supported:  # no provider call through it, before or after a restart
+            self.s["flags"] = sorted({*self.s["sticky"], Flag.CLEANUP_UNSUPPORTED.value})
+            self.s["result"] = Result.ATTENTION.value
+            self._publish(auth, due=True)
+            self._save()
+            return self.result
+        if Flag.CLEANUP_UNSUPPORTED in self.s["flags"]:  # a supported path again: the passes resume
+            self.s["flags"] = sorted(self.s["sticky"])
+            self.s["result"] = (Result.ATTENTION if self.s["sticky"] else Result.PENDING).value
         self._observe_operation(auth)
         if self.s["due_at"] is None and now >= auth.deadline:
             self.s["due_at"] = auth.deadline.isoformat()
@@ -240,6 +257,9 @@ class Reconciler:
         if not answered or not isinstance(listing, tuple):
             self.s["refusals"].append(Flag.ENUMERATION_FAILED.value)
             return
+        if not all(self._owned(r) for r in listing):  # the isolation boundary does not hold: no launch
+            self.s["refusals"].append(Flag.OWNERSHIP_UNCERTAIN.value)
+            return
         when = self.clock.now()
         self.s["last_enumeration"] = when.isoformat()
         self.channel.send(
@@ -271,11 +291,11 @@ class Reconciler:
         if isinstance(record.resource, str):
             self._add("made", record.resource)
         self._save()
-        if self.s["observed"] and self.s["observed"] != self.s["bound_operation"]:
-            self.s["bound_operation"] = self.s["observed"]
+        bound = self.channel.sent("bind-operation")  # what was sent is the channel's to keep and deliver
+        if self.s["observed"] and (not bound or bound[-1].body.get("status") != self.s["observed"]):
             self.channel.send("bind-operation", {"nonce": auth.nonce, "status": self.s["observed"]})
-        for vm in sorted(set(self.s["made"]) - set(self.s["bound_vms"])):
-            self._add("bound_vms", vm)
+        vms = {e.body.get("vm") for e in self.channel.sent("bind-vm")}
+        for vm in sorted(set(self.s["made"]) - vms):
             self.channel.send("bind-vm", {"nonce": auth.nonce, "vm": vm})
 
     @property
@@ -364,12 +384,12 @@ class Reconciler:
         self.s["flags"] = sorted(sticky | transient)
         self.s["result"] = result.value
 
-    def _publish(self, auth: expiry.Authorization) -> None:
-        current = [self.s["result"], self.s["flags"]]
-        if current != self.s["published"] and self.s["due_at"] is not None:
-            self.s["published"] = current
+    def _publish(self, auth: expiry.Authorization, *, due: bool = False) -> None:
+        published = self.channel.sent("reconciled")
+        current = {"nonce": auth.nonce, "result": self.s["result"], "flags": self.s["flags"]}
+        if (due or self.s["due_at"] is not None) and (not published or published[-1].body != current):
             self._save()
-            self.channel.send("reconciled", {"nonce": auth.nonce, "result": self.s["result"], "flags": self.s["flags"]})
+            self.channel.send("reconciled", current)
 
     def status(self) -> dict[str, Any]:
         auth = self.authorization
@@ -396,13 +416,15 @@ def build(config_file: Path, clock: Clock, importer: Callable[[str], Any] = impo
     if plan is None or plan.attempt != config.attempt or plan.digest != section["plan_digest"]:
         raise ValueError("plan-changed")
     binding = expiry.Binding.from_plan(plan, config.generation)
+    constrained = section.get("constrained_interface", False)
+    if type(constrained) is not bool:
+        raise TypeError("constrained_interface is true or false")  # never a text that reads as true
     path = expiry.CleanupPath(
-        expiry.Mechanism(section["mechanism"]),
-        expiry.IdentityScope(section["identity"]),
-        bool(section.get("constrained_interface", False)),
+        expiry.Mechanism(section["mechanism"]), expiry.IdentityScope(section["identity"]), constrained
     )
     module = controller.load_module(plan.provider, importer)
     cleaner = controller.make_hooks(module, plan).cleaner
+    residual = getattr(cleaner, "residual", None)
     return Reconciler(
         config.state,
         binding=binding,
@@ -411,7 +433,18 @@ def build(config_file: Path, clock: Clock, importer: Callable[[str], Any] = impo
         controller_key=channels.load_public(config.peers[channels.CONTROLLER]),
         cleaner=cleaner,
         clock=clock,
+        charges=_Charges(residual) if callable(residual) else None,
     )
+
+
+@dataclasses.dataclass(frozen=True)
+class _Charges:
+    """The provider cleaner's own `residual(attempt)`, as the charge reader."""
+
+    read: Callable[[str], bool]
+
+    def residual(self, attempt: str) -> bool:
+        return self.read(attempt)
 
 
 USAGE = "usage: python -m tools.provider_trials.cleanup {watch | once | status} --config FILE"
@@ -432,7 +465,10 @@ def main(
     except controller.Refused as refusal:
         print(f"error {refusal.diagnostic.code.value} trial", file=sys.stderr)
         return 2
-    except (OSError, KeyError, ValueError) as error:
+    except channels.MailboxError:  # a lost state is rebuilt from the mailbox, which did not answer
+        print("error mailbox-unavailable channel", file=sys.stderr)
+        return 2
+    except (OSError, KeyError, ValueError, TypeError) as error:
         print(f"error helper-config-invalid {type(error).__name__}", file=sys.stderr)
         return 2
     if command == "status":

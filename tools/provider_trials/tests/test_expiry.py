@@ -155,3 +155,26 @@ def test_an_armed_remote_guard_gives_the_controller_proof_it_admits_once(sites: 
         guard.arm(ATTEMPT, controller.GENERATION, DEADLINE + timedelta(minutes=5))
     guard.disarm(ATTEMPT)
     assert [e.kind for e in sites.channel(CONTROLLER).sent("cancel")] == ["cancel"]
+
+
+def test_a_health_check_that_shows_another_attempts_resource_arms_nothing(sites: Sites) -> None:
+    sites.scope.leaky = True  # the scope's isolation boundary does not hold
+    sites.start_helper()
+    with pytest.raises(Refusal, match=Code.NOT_ARMED.value):
+        sites.arm()
+
+
+def test_a_cleanup_key_that_is_the_controllers_own_is_refused(sites: Sites) -> None:
+    sites.keys[CLEANUP] = sites.keys[CONTROLLER]
+    with pytest.raises(ValueError, match="own key"):
+        sites.channel(CONTROLLER)
+    with pytest.raises(ValueError, match="own key"):
+        sites.start_helper()
+
+
+def test_an_acknowledgement_read_after_the_deadline_arms_nothing(sites: Sites) -> None:
+    sites.start_helper()
+    deadline = START + timedelta(seconds=8)
+    sites.clock.others.append(lambda: setattr(sites.clock, "moment", sites.clock.now() + timedelta(seconds=5)))
+    with pytest.raises(Refusal, match=Code.EXPIRED.value):
+        sites.arm(deadline)  # acknowledged at 5 seconds, read at 10

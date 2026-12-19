@@ -4,21 +4,16 @@ controller, survives its own restart, and calls a result clean only once the pro
 from __future__ import annotations
 
 import dataclasses
-import json
 import stat
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import pytest
-from cryptography.hazmat.primitives import serialization
 
-from provider_trials import channel, cleanup, expiry
-from provider_trials.channel import CLEANUP, CONTROLLER
+from provider_trials import cleanup, expiry
+from provider_trials.channel import CLEANUP, CONTROLLER, MailboxError
 from provider_trials.cleanup import ATTENTION_AFTER, Flag, Result
 from provider_trials.journal import OperationStatus
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 Sites = Any  # conftest.Sites: a fixture, not importable by name
 START = datetime(2027, 1, 1, tzinfo=UTC)
@@ -184,48 +179,82 @@ def test_only_a_cancellation_of_this_authorization_reconciles_before_the_deadlin
     assert sites.helper.status()["deadline"] == DEADLINE.isoformat() and set(sites.scope.live) == {"other-1"}
 
 
-def test_the_helper_command_runs_from_its_configuration_and_fails_closed_without_a_cleaner(
-    sites: Sites, bench: Any, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+def test_an_armed_helper_deletes_at_the_deadline_while_the_mailbox_is_down_and_delivers_later(
+    sites: Sites, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    lines = ["[trial]"] + [
-        f"{k} = {v.isoformat() if isinstance(v, datetime) else json.dumps(v)}"
-        for k, v in bench.plan.items()
-        if k != "charges"
-    ]
-    plan = tmp_path / "plan.toml"
-    plan.write_text(
-        "\n".join([*lines, "[trial.charges]", *(f"{k} = {v}" for k, v in bench.plan["charges"].items())]) + "\n"
-    )
-    key = tmp_path / "cleanup.pem"
-    key.write_bytes(
-        sites.keys[CLEANUP].private_bytes(
-            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
-        )
-    )
-    key.chmod(0o600)
+    armed(sites)
+    sites.scope.create("server-1")
+    sites.clock.others[:] = []  # the helper is down when the create's record appears
+    sites.clock.sleep((DEADLINE - sites.clock.now()).total_seconds())
 
-    def configure(digest: str) -> Path:
-        config = tmp_path / "helper.toml"
-        config.write_text(
-            f'[channel]\nrole = "cleanup"\nattempt = "attempt-0001"\ngeneration = 1\nstate = "{sites.root / "helper"}"\n'
-            f'signing_key = "{key}"\n[channel.peers]\ncontroller = "{channel.public_text(sites.keys[CONTROLLER].public_key())}"\n'
-            f'[mailbox]\ndirectory = "{sites.mailbox.root}"\n[cleanup]\nplan = "{plan}"\nplan_digest = "{digest}"\n'
-            'mechanism = "management-host"\nidentity = "owned-only"\n'
-        )
-        config.chmod(0o600)
-        return config
+    def offline(name: str, data: bytes) -> None:
+        raise MailboxError("offline")
 
-    config = configure(sites.binding.plan_digest)
-    assert cleanup.main(["once", "--config", str(config)], sites.clock, importer=bench.importer) == 0
+    with monkeypatch.context() as patch:
+        patch.setattr(sites.mailbox, "put", offline)
+        for _ in range(3):  # restarted each time, and each time nothing it sends is taken
+            sites.start_helper().tick()
+            sites.clock.others[:] = []
+            sites.clock.sleep(15)
+        assert sites.scope.deletes == ["server-1"] and sites.helper.result == Result.CLEAN
+    sites.start_helper()
+    sites.clock.sleep(15)
+    reports = sites.channel(CONTROLLER).receive(CLEANUP)
+    assert [e.kind for e in reports] == ["armed", "bind-operation", "bind-vm", "reconciled", "reconciled"]
+    assert [e.body["result"] for e in reports if e.kind == "reconciled"] == ["pending", "clean"]
+    assert set(sites.scope.live) == {"other-1"}
+
+
+def test_a_helper_restarted_with_an_unsupported_path_deletes_nothing_until_a_supported_one_runs(sites: Sites) -> None:
+    armed(sites)
+    sites.scope.create("server-1")
+    broad = expiry.CleanupPath(expiry.Mechanism.MANAGEMENT_HOST, expiry.IdentityScope.BROAD)
+    sites.start_helper(broad)
+    advance(sites, DEADLINE + timedelta(minutes=1))
+    assert sites.scope.deletes == [] and sites.helper.result == Result.ATTENTION
+    assert Flag.CLEANUP_UNSUPPORTED in sites.helper.flags
+    sites.start_helper()  # the owner restores the owned-only cleanup path
+    assert advance(sites, DEADLINE + timedelta(minutes=2))[-1] == Result.CLEAN
+    assert set(sites.scope.live) == {"other-1"}
+
+
+@pytest.mark.parametrize("residual", ["answered", "missing"])
+def test_a_configured_helper_is_clean_only_once_the_providers_cleaner_shows_no_residual_charge(
+    sites: Sites, bench: Any, residual: str
+) -> None:
+    bench.cloud.clock = sites.clock
+    if residual == "answered":
+        bench.cloud.residual = lambda attempt: False  # the trial module's cleaner reads the bill
+    config = sites.configure(CLEANUP, "cleanup", 'mechanism = "management-host"\nidentity = "owned-only"')
+    helper = cleanup.build(config, sites.clock, bench.importer)
+    sites.clock.others[:] = [helper.tick]
+    sites.arm()
+    bench.cloud._make(sites.binding.attempt)
+    sites.clock.sleep((DEADLINE - sites.clock.now()).total_seconds())
+    sites.clock.sleep(15)
+    assert "server-1" not in bench.cloud.live
+    assert helper.result == (Result.CLEAN if residual == "answered" else Result.PENDING)
+    assert (Flag.RESIDUAL_CHARGES in helper.flags) == (residual == "missing")
+
+
+def test_the_helper_command_runs_from_its_configuration_and_fails_closed(
+    sites: Sites, bench: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def run(lines: str = 'identity = "owned-only"', importer: Any = bench.importer, **digest: str) -> int:
+        config = sites.configure(CLEANUP, "cleanup", f'mechanism = "management-host"\n{lines}', **digest)
+        return cleanup.main(["once", "--config", str(config)], sites.clock, importer=importer)
+
+    assert run() == 0
+    config = sites.root / "site-cleanup" / "site.toml"
     assert cleanup.main(["status", "--config", str(config)], sites.clock, importer=bench.importer) == 0
     assert capsys.readouterr().out == "reconciled pending -\nresult pending flags - deadline - last-enumeration -\n"
 
     def missing(name: str) -> Any:
         raise ImportError(name)
 
-    assert cleanup.main(["once", "--config", str(config)], sites.clock, importer=missing) == 2
-    assert (
-        cleanup.main(["once", "--config", str(configure("sha256:" + "f" * 64))], sites.clock, importer=bench.importer)
-        == 2
+    assert run(importer=missing) == 2
+    assert run(digest="sha256:" + "f" * 64) == 2
+    assert run('identity = "broad"\nconstrained_interface = "false"') == 2  # a text is never a demonstration
+    assert capsys.readouterr().err == (
+        "error trial-unavailable trial\nerror helper-config-invalid ValueError\nerror helper-config-invalid TypeError\n"
     )
-    assert capsys.readouterr().err == "error trial-unavailable trial\nerror helper-config-invalid ValueError\n"

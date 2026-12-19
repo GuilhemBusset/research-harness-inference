@@ -135,6 +135,25 @@ def test_a_lost_message_certifies_nothing_until_it_arrives(sites: Sites) -> None
     assert certify(run[CONTROLLER]) == Certificate(VM, True, "clean")
 
 
+def test_a_listed_message_that_cannot_be_read_certifies_nothing_even_after_a_restart(
+    sites: Sites, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = ends(sites)
+    exchange(run)
+    prefix = run[RELAY].prefix(RELAY)
+    sites.mailbox.put(prefix + "00000002.json", sites.mailbox.get(prefix + "00000001.json"))  # a replay
+    get = sites.mailbox.get
+
+    def unavailable(name: str) -> bytes | None:
+        if name == prefix + "00000002.json":
+            raise MailboxError("unavailable")
+        return get(name)
+
+    monkeypatch.setattr(sites.mailbox, "get", unavailable)
+    assert certify(run[CONTROLLER]) is None
+    assert certify(sites.channel(CONTROLLER)) is None  # a restarted reader is no less uncertain
+
+
 def test_without_the_relays_result_nothing_is_certified(sites: Sites) -> None:
     run = ends(sites)
     exchange(run, result=False)
@@ -151,6 +170,27 @@ def test_the_worker_holds_no_key_and_each_role_writes_only_its_own_kinds(sites: 
     for role, kind in ((RELAY, "bind-vm"), (CLEANUP, "result"), (CONTROLLER, "armed"), (CLEANUP, "arm")):
         with pytest.raises(PermissionError):
             run[role].send(kind, body)
+
+
+def test_the_relay_signs_the_bound_workers_check_once_and_the_run_is_certified(
+    sites: Sites, bench: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bench.cloud.clock = sites.clock
+    config = sites.configure(RELAY, "relay", "")
+    assert channel.main(["relay", "once", "--config", str(config)], sites.clock, bench.importer) == 1  # nothing armed yet
+    sites.start_helper()
+    sites.arm()
+    sites.scope.create(VM)
+    bench.cloud._make(ATTEMPT)  # the same server, as the worker channel reaches it
+    relay = channel.build_relay(config, sites.clock, bench.importer)
+    sites.clock.others.append(relay.tick)
+    while not relay.channel.sent("result"):
+        sites.clock.sleep(15)
+    assert certify(sites.channel(CONTROLLER)) == Certificate(VM, True, "pending")
+    assert bench.cloud.calls.count("check") == 1
+    capsys.readouterr()
+    assert channel.main(["relay", "watch", "--config", str(config)], sites.clock, bench.importer) == 0
+    assert capsys.readouterr().out == "relayed result\n" and bench.cloud.calls.count("check") == 1
 
 
 # The real transport: an S3-compatible bucket, here in memory, that checks each request's

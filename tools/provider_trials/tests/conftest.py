@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -28,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from provider_trials import cleanup, controller, expiry
 from provider_trials import plan as plans
 from provider_trials.__main__ import Host, main
-from provider_trials.channel import CLEANUP, CONTROLLER, RELAY, Channel, DirectoryMailbox
+from provider_trials.channel import CLEANUP, CONTROLLER, RELAY, Channel, DirectoryMailbox, public_text
 from provider_trials.controller import CreateRecord, FakeClock, FakeCloud, NotOwned, Resource
 from provider_trials.journal import Journal, OperationStatus, Trial
 from provider_trials.results import Provider
@@ -132,6 +133,7 @@ def machine(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Machine:
 # fixed table of trial modules answered by those fakes.
 
 START = datetime(2027, 1, 1, tzinfo=UTC)
+CHARGES = {"storage": 0.5, "network": 0.5, "helper": 0.0, "other": 0.0}
 PLAN = {
     "attempt": "attempt-0001",
     "provider": "upcloud",
@@ -149,7 +151,7 @@ PLAN = {
     "spend_ceiling_usd": 10.0,
     "cleanup_allowance_usd": 1.0,
     "approved_writes": ["arm-expiry", "create-server", "delete-server"],
-    "charges": {"storage": 0.5, "network": 0.5, "helper": 0.0, "other": 0.0},
+    "charges": CHARGES,
 }
 
 
@@ -311,6 +313,30 @@ class Sites:
 
     def arm(self, deadline: datetime = DEADLINE) -> expiry.Authorization:
         return expiry.arm(self.channel(CONTROLLER), self.binding, REMOTE_PATH, deadline, self.clock)
+
+    def configure(self, role: str, table: str, lines: str, *, digest: str | None = None) -> Path:
+        """A site's 0600 configuration for `role`, with its own key file, the approved plan's copy
+        (with the approved `digest` unless another is given) and `lines` in its `[table]`."""
+        folder = self.root / f"site-{role}"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        key = folder / "key.pem"
+        if not key.exists():
+            pem = self.keys[role].private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+            key.write_bytes(pem)
+            key.chmod(0o600)
+        plan = folder / "plan.toml"
+        fields = [f"{k} = {v.isoformat() if isinstance(v, datetime) else json.dumps(v)}" for k, v in PLAN.items() if k != "charges"]
+        charges = [f"{k} = {v}" for k, v in CHARGES.items()]
+        plan.write_text("\n".join(["[trial]", *fields, "[trial.charges]", *charges]) + "\n")
+        peers = "\n".join(f'{r} = "{public_text(k.public_key())}"' for r, k in self.keys.items() if r != role)
+        config = folder / "site.toml"
+        config.write_text(
+            f'[channel]\nrole = "{role}"\nattempt = "{PLAN["attempt"]}"\ngeneration = 1\nstate = "{self.root / role}"\n'
+            f'signing_key = "{key}"\n[channel.peers]\n{peers}\n[mailbox]\ndirectory = "{self.mailbox.root}"\n'
+            f'[{table}]\nplan = "{plan}"\nplan_digest = "{digest or self.binding.plan_digest}"\n{lines}\n'
+        )
+        config.chmod(0o600)
+        return config
 
 
 class NoCharges:

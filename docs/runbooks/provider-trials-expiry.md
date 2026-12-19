@@ -15,7 +15,7 @@ rehearsal, and manual recovery when the provider's API fails. It complements
 | --- | --- | --- | --- |
 | controller | the operator's WSL host | the `controller` signing key, a mailbox key that writes `controller/` | sign the one authorization (`arm`) and a `cancel` |
 | reconciler | the *helper*: an isolated CPU management VM in the trial's project, or a provider-native scheduled job | the `cleanup` signing key, a mailbox key that writes `cleanup/`, the plan's cleanup credential | list, look up and delete the attempt's own resources; sign `armed`, `bind-operation`, `bind-vm`, `reconciled` |
-| relay | the helper, as a separate Linux user | the `relay` signing key, a mailbox key that writes `relay/`, a route to the worker on the test network | sign the worker's `result` |
+| relay | the helper, as a separate Linux user | the `relay` signing key, a mailbox key that writes `relay/`, a route to the worker on the test network, no provider credential | run the bound worker's one synthetic check and sign its `result` |
 | worker | the trial's GPU VM | nothing of the above | nothing that counts |
 | mailbox | a private bucket of the provider's S3-compatible object storage, in the trial's project | the messages | be read and written only through outbound authenticated requests |
 
@@ -52,10 +52,10 @@ message into an issue, a pull request, a chat or CI.
 
 - **Before the first trial at a provider:** set up the mailbox and the helper, then run the
   non-GPU rehearsal (Act, steps 1 to 7).
-- **Before each trial:** configure the helper for the new attempt and check its health (steps 4
-  to 6).
-- **After each trial:** retrieve the result, even after a WSL restart (step 8). Remove the helper
-  only once the result is `clean` (step 9).
+- **Before each trial:** configure the three sites for the new attempt, restart the helper's
+  units and check their health (steps 5 and 6).
+- **After each trial:** retrieve the result, even after a WSL restart (step 8), and settle the
+  attempt in the controller's journal. Remove the helper only once the result is `clean` (step 9).
 - **When the reconciler reports `attention`, or the provider's API fails:** Recover.
 
 ## Check
@@ -70,8 +70,14 @@ message into an issue, a pull request, a chat or CI.
    ```
 
 2. **The provider's trial module exists.** The reconciler gets the provider's cleanup hooks
-   from it, as the controller does. Until it exists, the helper's command fails closed with
-   `error trial-unavailable trial` and nothing in this guide can run against a provider.
+   from it, as the controller does, and the relay its worker channel. Until it exists, both
+   helper commands fail closed with `error trial-unavailable trial` and nothing in this guide can
+   run against a provider. The module's guard on WSL arms through this guide's channel
+   (`expiry.RemoteGuard` over `channel.toml`), its worker channel must work on the relay's host
+   without any provider credential, and its cleaner should answer `residual(attempt)` from the
+   provider's billing. Without that answer the reconciler can never show `clean`: it stays
+   `pending`, then `attention`, with `residual-charges`, and the owner checks the bill by hand
+   (Recover).
 3. **The helper reconciled the last attempt.** Its `status` shows `result clean` (step 6). An
    attempt that is still `pending` or `attention` holds the site, as an outstanding attempt holds
    the controller.
@@ -115,18 +121,83 @@ the other two in the helper's configuration folder (step 3).
 
 ### 3. Prepare the helper
 
-On the management host, as root: create two system users, `rhi-trial-cleanup` and
-`rhi-trial-relay`, with no login shell and no `sudo`. Install `uv` for each, and a clean checkout
-of the same reviewed commit as the operator host, at `/opt/rhi-trial-helper/research-harness-inference`,
-owned by root and readable by both users. Give each user a private configuration folder
-(`/etc/rhi-trial-cleanup`, `/etc/rhi-trial-relay`, mode 0700, owned by that user). Only
-`rhi-trial-cleanup`'s folder holds the plan's cleanup credential file. Neither folder holds the
-launch credential. Only the relay user may reach the worker's test network: a host firewall rule
-by owner (`nftables` `meta skuid`) keeps the cleanup user to the provider's API and the object
-storage.
+On the management host, as root. `$repository` and `$commit` are the same as in the trials
+guide's Act, step 4: the reviewed commit the operator host runs.
 
-For a provider-native job, store the same files in the provider's secret store, readable by that
-job's identity alone.
+1. **Two service users, each with a private home.** Neither has a login shell or `sudo`. Each
+   user's home holds its uv cache, its Python and its locked environment, outside the checkout:
+
+   ```sh
+   useradd --system --create-home --home-dir /var/lib/rhi-trial-cleanup --shell /usr/sbin/nologin rhi-trial-cleanup
+   useradd --system --create-home --home-dir /var/lib/rhi-trial-relay --shell /usr/sbin/nologin rhi-trial-relay
+   chmod 0700 /var/lib/rhi-trial-cleanup /var/lib/rhi-trial-relay
+   install -d -m 0700 -o rhi-trial-cleanup -g rhi-trial-cleanup /etc/rhi-trial-cleanup
+   install -d -m 0700 -o rhi-trial-relay -g rhi-trial-relay /etc/rhi-trial-relay
+   ```
+
+2. **uv and a read-only checkout.** Install uv at the version CI pins, for everyone and writable
+   by root alone, then clone the reviewed commit, detached, readable by both users and writable by
+   neither:
+
+   ```sh
+   install -d -m 0755 /opt/rhi-trial-helper
+   curl -LsSf https://astral.sh/uv/0.11.28/install.sh | env UV_INSTALL_DIR=/opt/rhi-trial-helper/bin UV_NO_MODIFY_PATH=1 sh
+   git clone "https://github.com/$repository.git" /opt/rhi-trial-helper/research-harness-inference
+   cd /opt/rhi-trial-helper/research-harness-inference && git checkout --detach "$commit" && chmod -R go-w,a+rX .
+   ```
+
+3. **Each user's locked environment, while the host can still reach the package index.**
+   `UV_PROJECT_ENVIRONMENT` puts the environment in the user's home, since the checkout is not
+   theirs to write. `uv sync --locked` fetches the Python of `.python-version` and every locked
+   package, by hash, as on the operator host. Then the same command, offline, must print the
+   reconciler's usage line and exit 2: the environment is complete and needs no network:
+
+   ```sh
+   cd /opt/rhi-trial-helper/research-harness-inference
+   for user in rhi-trial-cleanup rhi-trial-relay; do sudo -u "$user" -H env UV_PROJECT_ENVIRONMENT="/var/lib/$user/venv" /opt/rhi-trial-helper/bin/uv sync --locked; done
+   sudo -u rhi-trial-cleanup -H env UV_PROJECT_ENVIRONMENT=/var/lib/rhi-trial-cleanup/venv /opt/rhi-trial-helper/bin/uv run --locked --offline python -m tools.provider_trials.cleanup
+   ```
+
+   Every helper command below runs this way, as one of the two users, from the checkout. In this
+   guide, `helper <user> <module> <arguments>` stands for that, so define it once in root's
+   bash shell:
+
+   ```sh
+   function helper { user=$1; shift; sudo -u "$user" -H env UV_PROJECT_ENVIRONMENT="/var/lib/$user/venv" /opt/rhi-trial-helper/bin/uv --directory /opt/rhi-trial-helper/research-harness-inference run --locked --offline python -m "$@"; }
+   ```
+
+   To move to another reviewed commit, `git fetch` and `git checkout --detach` the new hash as
+   root, then repeat the `uv sync --locked` loop.
+
+4. **Close the network to what each user needs.** Only `rhi-trial-cleanup` reaches the
+   provider's API, and only `rhi-trial-relay` reaches the worker's test network. Both reach the
+   object storage. Write `/etc/nftables.d/rhi-trial.nft` with the addresses the provider
+   documents for its API and its object storage, and the test network's prefix:
+
+   ```text
+   table inet rhi_trial {
+     set cleanup_to { type ipv4_addr; flags interval; elements = { <API addresses>, <object storage addresses> } }
+     set relay_to { type ipv4_addr; flags interval; elements = { <object storage addresses>, <test network prefix> } }
+     chain out {
+       type filter hook output priority 0; policy accept;
+       meta skuid { "rhi-trial-cleanup", "rhi-trial-relay" } udp dport 53 accept
+       meta skuid "rhi-trial-cleanup" ip daddr @cleanup_to tcp dport 443 accept
+       meta skuid "rhi-trial-relay" ip daddr @relay_to accept
+       meta skuid { "rhi-trial-cleanup", "rhi-trial-relay" } drop
+     }
+   }
+   ```
+
+   Load it with `nft -f /etc/nftables.d/rhi-trial.nft`, and include it from
+   `/etc/nftables.conf` so that it survives a reboot. The provider's own firewall for the
+   management VM allows no inbound connection at all.
+
+5. **Credentials.** Only `/etc/rhi-trial-cleanup` holds the plan's cleanup credential file, at
+   the path the plan names for it. Neither folder holds the launch credential.
+
+For a provider-native job, build the same environment into the job's image from the same commit
+with `uv sync --locked`, and store the files of steps 4 and 5 in the provider's secret store,
+readable by that job's identity alone.
 
 ### 4. Create the signing keys
 
@@ -137,20 +208,22 @@ shell:
 uv run --locked --offline python -m tools.provider_trials.channel keygen ~/.config/rhi-provider-trials/controller.pem
 ```
 
-On the helper, as each user, in the checkout:
+On the helper, as root, with `helper` from step 3:
 
 ```sh
-uv run --locked --offline python -m tools.provider_trials.channel keygen /etc/rhi-trial-cleanup/cleanup.pem
-uv run --locked --offline python -m tools.provider_trials.channel keygen /etc/rhi-trial-relay/relay.pem
+helper rhi-trial-cleanup tools.provider_trials.channel keygen /etc/rhi-trial-cleanup/cleanup.pem
+helper rhi-trial-relay tools.provider_trials.channel keygen /etc/rhi-trial-relay/relay.pem
 ```
 
 Each prints `public <base64>`. Copy the public keys by hand into the other sites' configuration
-files. They are not secret, but they belong in private files all the same. A new attempt may keep
-the keys. Replace them whenever a host is rebuilt.
+files. They are not secret, but they belong in private files all the same. Three distinct keys
+are required: a channel whose own key is also one of its peers' refuses to open (`ValueError`),
+so a key held on WSL can never sign the cleanup path's proof. A new attempt may keep the keys.
+Replace them whenever a host is rebuilt.
 
-### 5. Configure both sites for the attempt
+### 5. Configure the three sites for the attempt
 
-Both sites use the same configuration format. On WSL, in the operator's private folder
+All three use the same configuration format. On WSL, in the operator's private folder
 (`~/.config/rhi-provider-trials/channel.toml`, 0600):
 
 ```toml
@@ -182,17 +255,31 @@ controller's and relay's public keys as peers, a state folder of its own
 plan = "/etc/rhi-trial-cleanup/plan.toml"  # a copy of the approved plan file
 plan_digest = "sha256:<the digest that plan printed>"
 mechanism = "management-host"              # or provider-native
-identity = "owned-only"                    # or broad, with constrained_interface = true
-constrained_interface = false
+identity = "owned-only"                    # or "broad", with constrained_interface = true
+constrained_interface = false              # a TOML boolean: a text such as "true" is refused
 ```
 
-The plan's copy must have the approved digest: the helper refuses another one
-(`error helper-config-invalid ValueError`). The relay's file has `role = "relay"` and the
-controller's and cleanup's public keys.
+`/etc/rhi-trial-relay/relay.toml` (0600, owned by `rhi-trial-relay`) has `role = "relay"`, the
+relay's key files, the controller's and cleanup's public keys as peers, the state folder
+`/var/lib/rhi-trial-relay/<attempt>`, and:
 
-### 6. Supervise the reconciler and check its health
+```toml
+[relay]
+plan = "/etc/rhi-trial-relay/plan.toml"    # the same approved plan file
+plan_digest = "sha256:<the digest that plan printed>"
+```
 
-On the management host, as root, install a unit that restarts the reconciler whenever it stops:
+Each plan copy must have the approved digest: the helper refuses another one
+(`error helper-config-invalid ValueError`). Check both files before you start the units:
+`helper rhi-trial-cleanup tools.provider_trials.cleanup status --config /etc/rhi-trial-cleanup/helper.toml`
+prints `result pending flags - deadline - last-enumeration -`, and
+`helper rhi-trial-relay tools.provider_trials.channel relay once --config /etc/rhi-trial-relay/relay.toml`
+prints `relayed nothing`. `error trial-unavailable trial` means the provider's trial module is
+missing (Check, step 2).
+
+### 6. Supervise the reconciler and the relay, and check their health
+
+On the management host, as root, install one unit per user:
 
 ```ini
 # /etc/systemd/system/rhi-trial-cleanup.service
@@ -206,8 +293,9 @@ User = rhi-trial-cleanup
 UMask = 0077
 StateDirectory = rhi-trial-cleanup
 StateDirectoryMode = 0700
+Environment = UV_PROJECT_ENVIRONMENT=/var/lib/rhi-trial-cleanup/venv
 WorkingDirectory = /opt/rhi-trial-helper/research-harness-inference
-ExecStart = /opt/rhi-trial-helper/uv run --locked --offline python -m tools.provider_trials.cleanup watch --config /etc/rhi-trial-cleanup/helper.toml
+ExecStart = /opt/rhi-trial-helper/bin/uv run --locked --offline python -m tools.provider_trials.cleanup watch --config /etc/rhi-trial-cleanup/helper.toml
 Restart = always
 RestartSec = 10
 NoNewPrivileges = yes
@@ -218,46 +306,102 @@ ProtectHome = yes
 WantedBy = multi-user.target
 ```
 
-Run `systemctl daemon-reload` and `systemctl enable --now rhi-trial-cleanup`. The reconciler
-ticks every 15 seconds and logs only `reconciled <result> <flags>` lines.
+```ini
+# /etc/systemd/system/rhi-trial-relay.service
+[Unit]
+Description = Disposable trial relay
+Wants = network-online.target
+After = network-online.target
 
-**Health**, on the helper as `rhi-trial-cleanup`:
+[Service]
+User = rhi-trial-relay
+UMask = 0077
+StateDirectory = rhi-trial-relay
+StateDirectoryMode = 0700
+Environment = UV_PROJECT_ENVIRONMENT=/var/lib/rhi-trial-relay/venv
+WorkingDirectory = /opt/rhi-trial-helper/research-harness-inference
+ExecStart = /opt/rhi-trial-helper/bin/uv run --locked --offline python -m tools.provider_trials.channel relay watch --config /etc/rhi-trial-relay/relay.toml
+Restart = on-failure
+RestartSec = 10
+NoNewPrivileges = yes
+ProtectSystem = strict
+ProtectHome = yes
+
+[Install]
+WantedBy = multi-user.target
+```
+
+Run `systemctl daemon-reload` and `systemctl enable --now rhi-trial-cleanup rhi-trial-relay`.
+For each new attempt, after step 5, run `systemctl restart rhi-trial-cleanup rhi-trial-relay`.
+
+- The reconciler ticks every 15 seconds and logs only `reconciled <result> <flags>` lines. It
+  never stops by itself.
+- The relay waits until the reconciler has said `armed` and bound exactly one VM for the
+  authorization. It then waits for that worker to be ready on the test network, starts the one
+  synthetic check through the provider's worker channel, and signs the outcome, passed or failed.
+  It logs `relayed result` and exits 0 once the mailbox has taken it, and it never starts a second
+  check, even after a restart. It starts nothing past the deadline.
+
+**Health**, on the helper as root:
 
 ```sh
-uv run --locked --offline python -m tools.provider_trials.cleanup status --config /etc/rhi-trial-cleanup/helper.toml
+helper rhi-trial-cleanup tools.provider_trials.cleanup status --config /etc/rhi-trial-cleanup/helper.toml
 ```
 
 It prints `result <pending|clean|attention> flags <flags or -> deadline <time or -> last-enumeration <time or ->`.
 Before the controller arms, `deadline -` is expected. Once armed, `deadline` is the fixed absolute
 deadline, and `last-enumeration` is no older than a minute or so.
 
-The only proof of health that counts for a trial is the `armed` message: the reconciler sends it
-after a successful enumeration of the scope, signed with its own key, echoing the authorization's
-nonce and deadline. The controller's `arm` waits for it, and creates nothing without it. A
+The only proof of health that counts for a trial is the `armed` message. The reconciler sends it
+after an enumeration of the scope that succeeded and showed nothing that is not the attempt's,
+signed with its own key, echoing the authorization's nonce and deadline. The controller's `arm`
+waits for it and creates nothing without it, nor when it is read only after the deadline. A
 `systemctl status rhi-trial-cleanup` that is not `active (running)`, or a `last-enumeration` that
-stops moving after the deadline, is a missing cleanup run. Go to Recover.
+stops moving after the deadline, is a missing cleanup run. Go to Recover. If the mailbox does not
+answer, the reconciler goes on deleting at the deadline all the same: what it sends is kept in its
+state folder and delivered, in order, once the mailbox answers.
 
 ### 7. Rehearse without a GPU (separately authorized)
 
-Before the first GPU trial at a provider, rehearse the whole mechanism on a CPU-only shape. The
+Before the first GPU trial at a provider, rehearse the whole mechanism on a CPU-only shape. Each
 rehearsal is its own plan, with its own attempt identity, a CPU shape, a short deadline (30
-minutes) and its own spend ceiling. The owner approves it on its own (`plan`, then `approve`, in
-[the trials guide](provider-trials.md)). An approval of a GPU plan never covers it.
+minutes) and its own spend ceiling. The owner approves each on its own (`plan`, then `approve`, in
+[the trials guide](provider-trials.md)). An approval of a GPU plan never covers it. Run them one
+after the other: the controller refuses a new `run` while an earlier attempt is outstanding in its
+journal, so each rehearsal ends with that attempt settled on WSL.
 
-1. Configure both sites for the rehearsal's attempt (step 5), and check the helper's health
-   (step 6).
+**The first rehearsal: WSL off at the deadline.**
+
+1. Configure the three sites for the rehearsal's attempt (step 5), restart the units, and check
+   the helper's health (step 6).
 2. Run the rehearsal plan as a trial ([Run one trial](provider-trials.md)). Once the controller
    shows the attempt `created`, stop WSL from PowerShell with `wsl --shutdown`, before the deadline.
 3. Wait for the deadline to pass, plus five minutes, with WSL off. On the helper, `status` shows
-   `result clean`, and the provider's own listing shows nothing labelled with the attempt.
-   The unrelated resources in the project, such as the helper itself and the bucket, are still
-   there.
-4. Rehearse an API failure. Run a second rehearsal attempt, approved the same way. Before its
-   deadline, block the reconciler's route to the provider's API on the helper (an `nftables` drop
-   rule for `rhi-trial-cleanup`'s traffic to the API). `status` shows `result pending` with
-   `enumeration-failed`, then `result attention` with `enumeration-failed` from 15 minutes after
-   the deadline. Remove the rule: the next passes delete the VM and `status` shows `result clean`.
-5. Start WSL and retrieve both results (step 8).
+   `result clean`, the relay's unit has logged `relayed result`, and the provider's own listing
+   shows nothing labelled with the attempt. The unrelated resources in the project, such as the
+   helper itself and the bucket, are still there.
+4. Start WSL and retrieve the result (step 8). A CPU worker may fail the synthetic check:
+   `certified check failed cleanup clean` is a successful rehearsal, `uncertified` is not.
+5. Settle the attempt on WSL. The controller's journal still holds it, as `created`, since the
+   controller stopped with WSL. In the operator's shell, run `status "$ref"`, then
+   `reconcile "$ref"`, as the trials guide describes ("Rehearse a disconnect and a restart"). It
+   finds nothing of the attempt, and the phase becomes `deleted`. If it shows `unresolved`, follow
+   "Resolve an unresolved attempt" there before going on.
+
+**The second rehearsal: the provider's API fails at the deadline.**
+
+6. Write and approve a second rehearsal plan, with a new attempt identity. Configure the three
+   sites for it (step 5): new state folders, so the first attempt's state is kept as it is.
+   Restart the units and check the helper's health.
+7. Run it as in step 2, and stop WSL once it is `created`.
+8. Before its deadline, block the reconciler's route to the provider's API on the helper: remove
+   the API's addresses from the `cleanup_to` set (`nft delete element inet rhi_trial cleanup_to { <API addresses> }`).
+   From the deadline, `status` shows `result pending` with `enumeration-failed`, then
+   `result attention` with `enumeration-failed` from 15 minutes after the deadline. Nothing was
+   deleted.
+9. Add the addresses back (`nft add element`, the same set). The next passes delete the VM, and
+   `status` shows `result clean`.
+10. Start WSL, retrieve the result (step 8), and settle the attempt as in step 5.
 
 ### 8. Exchange messages and retrieve the result
 
@@ -266,12 +410,13 @@ During a trial, the messages go one way at a time and stay in the mailbox:
 1. The controller writes `arm`. The reconciler verifies it, enumerates the scope and writes
    `armed`.
 2. The reconciler writes `bind-operation` and `bind-vm` as the create's record names them.
-3. The relay reaches the worker on the test network and writes the worker's `result`, signed with
-   its own key, for the bound VM and the authorization's nonce.
+3. The relay reaches the bound worker on the test network and writes the worker's `result`,
+   signed with its own key, for the bound VM and the authorization's nonce.
 4. From the deadline or a `cancel`, the reconciler writes `reconciled` each time its result
    changes.
 
-After the worker is deleted, and after any WSL restart, retrieve in the operator's shell:
+A message the mailbox does not take is kept by its sender and written later, in order. After the
+worker is deleted, and after any WSL restart, retrieve in the operator's shell:
 
 ```sh
 uv run --locked --offline python -m tools.provider_trials.channel retrieve --config ~/.config/rhi-provider-trials/channel.toml
@@ -279,17 +424,20 @@ uv run --locked --offline python -m tools.provider_trials.channel retrieve --con
 
 It prints `certified check <passed|failed> cleanup <pending|clean|attention>`, or `uncertified`
 and exits 1. `uncertified` means the run proves nothing. It covers: a missing or lost message (a
-gap in a sender's sequence), a result for another VM than the one bound, a replayed message from
-another attempt or generation, a signature that is not the sender's, and no result at all. A lost
-message that arrives later is read on the next `retrieve`.
+gap in a sender's sequence), a message listed in the mailbox that could not be read, a result for
+another VM than the one bound, a replayed message from another attempt or generation, a signature
+that is not the sender's, and no result at all. A lost message that arrives later is read on the
+next `retrieve`. `cleanup pending` means the reconciler has not verified the inventory yet:
+`retrieve` again later.
 
 ### 9. Shut down and remove the helper
 
-Only after `retrieve` shows `cleanup clean`, and `status` on the helper agrees:
+Only after `retrieve` shows `cleanup clean`, `status` on the helper agrees, and the controller's
+attempt is settled on WSL (step 7, step 5):
 
-1. Stop the reconciler: `systemctl disable --now rhi-trial-cleanup`.
+1. Stop both units: `systemctl disable --now rhi-trial-cleanup rhi-trial-relay`.
 2. Revoke the three mailbox keys and the cleanup credential at the provider.
-3. Copy what you keep of the helper's state folder and the bucket's objects into the operator's
+3. Copy what you keep of the helper's state folders and the bucket's objects into the operator's
    private state on WSL. Then delete the objects and the bucket.
 4. Delete the management VM and its disks, and check the provider's listing: nothing of the
    helper remains, and nothing is still billed for it.
@@ -317,6 +465,12 @@ end.
 - `deletion-unapplied`: a delete was sent, and the provider still shows the resource.
 - `operation-unsettled`: the create's record never said how it ended.
 - `residual-charges`: the attempt still accrues charges, or nothing could show that it does not.
+  With no charge reader in the trial module, check the provider's bill for the attempt by hand
+  after the inventory is empty, then resolve as below.
+- `cleanup-unsupported`: the helper was started with a cleanup path that is not supported (a
+  broad identity without `constrained_interface = true`, or a local mechanism). It makes no
+  provider call through it. Restore the supported configuration and restart the unit: the passes
+  resume.
 
 **When the provider's API fails** (no timer proves a deletion then):
 
@@ -338,7 +492,7 @@ end.
 
 **The helper was lost or rebuilt.** Its state folder holds what it saw. Restore the folder if you
 can, then start the unit again: it resumes from the same facts. Without the folder, rebuild the
-helper (Act, steps 3 to 6) with the same keys if they survived, and a new reconciler on the same
+helper (Act, steps 3, 5 and 6) with the same keys if they survived, and a new reconciler on the same
 configuration reads the same authorization from the mailbox. An authorization that is already
 expired is held for reconciliation only: the reconciler deletes what is the attempt's, never
 answers `armed` again, and keeps the original deadline. With the cleanup key lost too, the

@@ -27,19 +27,26 @@ prefix only (the runbook sets this up). `DirectoryMailbox` is a private folder s
 in tests and offline rehearsals.
 
 **What counts.** A `Channel` signs each message over the attempt, generation, sender, sequence,
-kind and body, and numbers each sender's messages from 1. On receipt a message counts only if its
-signature is the sender's, it is bound to this attempt and generation, its kind is the sender's
-and its sequence is the next one expected. Accepted messages and the last sequence sent are kept
-in the receiver's private state folder (0700, files 0600, written whole), so a restarted reader
-never accepts a sequence twice and still has what it accepted. A party whose state is lost takes
-back from the mailbox what it sent itself, under its own signature, and goes on from there. A missing sequence before a later
-one is a gap: nothing after it counts until it arrives. The mailbox keeps every message, outside
-the worker, until the owner removes it (the runbook), so a result is still there after the
-worker is deleted and WSL restarted.
+kind and body, and numbers each sender's messages from 1. A channel whose own key is also a peer's,
+or two of whose peers share a key, is refused: each role's proof is its own. On receipt a message
+counts only if its signature is the sender's, it is bound to this attempt and generation, its kind
+is the sender's and its sequence is the next one expected. Accepted messages, the messages sent
+and how many of them the mailbox took are kept in the party's private state folder (0700, files
+0600, written whole), so a restarted reader never accepts a sequence twice and still has what it
+accepted. A message is kept before it is written: one the mailbox did not take is written by the
+next `flush`, in order, and nothing a sender does waits on the mailbox. A party whose state is
+lost takes back from the mailbox what it sent itself, under its own signature, and goes on from
+there. A missing sequence before a later one is a gap, and so is a sender's mailbox that could not
+be read: nothing after it counts until it is read. The mailbox keeps every message, outside the
+worker, until the owner removes it (the runbook), so a result is still there after the worker is
+deleted and WSL restarted.
 
 `certify` accepts a run only with, on both helper roles, no gap; the cleanup path's `armed` for
 this authorization's nonce; exactly one VM bound by it; and the relay's `result` for the same
 nonce naming that VM. Anything else certifies nothing.
+
+`Relay` is the relay role's loop: it reaches the bound worker through the provider's worker
+channel (`controller.WorkerChannel`), starts its one synthetic check and signs its outcome.
 """
 
 from __future__ import annotations
@@ -48,6 +55,7 @@ import base64
 import contextlib
 import dataclasses
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -57,6 +65,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -64,11 +73,15 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
+from . import plan as plans
+from .controller import CheckResult, Refused, Resource, SystemClock, bounded, load_module, make_hooks
 from .journal import _write_whole
 from .results import private_folder
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
+
+    from .controller import Clock, WorkerChannel
 
 CONTROLLER, CLEANUP, RELAY = "controller", "cleanup", "relay"
 KINDS: dict[str, frozenset[str]] = {
@@ -78,7 +91,10 @@ KINDS: dict[str, frozenset[str]] = {
 }
 _NAME = re.compile(r"(\d{8})\.json")
 STATE_FILE = "channel-{role}.json"
+RELAY_FILE = "relay.json"
 REQUEST_SECONDS = 10
+WORKER_SECONDS = 60
+TICK_SECONDS = 15
 
 
 class MailboxError(Exception):
@@ -284,7 +300,11 @@ def authentic(envelope: Envelope, key: Ed25519PublicKey) -> bool:
 
 
 def public_text(key: Ed25519PublicKey) -> str:
-    return base64.b64encode(key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)).decode()
+    return base64.b64encode(_raw(key)).decode()
+
+
+def _raw(key: Ed25519PublicKey) -> bytes:
+    return key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
 
 
 def load_public(text: str) -> Ed25519PublicKey:
@@ -339,8 +359,12 @@ class Channel:
             signer,
             dict(peers),
         )
+        own = _raw(signer.public_key())
+        held = [_raw(key) for key in self.peers.values()]
+        if own in held or len(set(held)) != len(held):
+            raise ValueError("each role signs with its own key")  # a key on WSL never signs for the site
         self.path = ensure_private(state) / STATE_FILE.format(role=role)
-        self.state: dict[str, Any] = {"sent": [], "accepted": {}, "gap": {}}
+        self.state: dict[str, Any] = {"sent": [], "delivered": 0, "accepted": {}, "gap": {}}
         if self.path.exists():
             self.state = json.loads(self.path.read_text(encoding="utf-8"))
             if self.state.get("attempt") != [attempt, generation]:
@@ -348,10 +372,15 @@ class Channel:
         self.state["attempt"] = [attempt, generation]
         if not self.path.exists():  # a lost state: what this role sent is in the mailbox, under its own signature
             self.peers[role] = signer.public_key()
-            self.state["sent"] = [json.loads(e.to_bytes()) for e in self.receive(role)]
+            mine = self.receive(role)
+            unread = self.gap(role)
+            del self.peers[role]
+            if unread:
+                raise MailboxError("what this role sent cannot be read back yet")
+            self.state["sent"] = [json.loads(e.to_bytes()) for e in mine]
+            self.state["delivered"] = len(mine)
             self.state["accepted"].pop(role, None)
             self.state["gap"].pop(role, None)
-            del self.peers[role]
             self._save()
 
     def prefix(self, sender: str) -> str:
@@ -361,16 +390,39 @@ class Channel:
         _write_whole(self.path, json.dumps(self.state, sort_keys=True))
 
     def send(self, kind: str, body: dict[str, Any]) -> Envelope:
-        """Sign and write the next message. The sequence is saved before the write, so a crash
-        between them leaves a gap, never two messages under one sequence."""
+        """Sign the next message, keep it, then write what is not written yet (`flush`). It is kept
+        before any write, so a mailbox that does not answer, or a crash, delays it and never loses
+        it nor puts two messages under one sequence: the next `flush` writes it."""
         if kind not in KINDS[self.role]:
             raise PermissionError(f"{self.role} may not send {kind}")
         sequence = len(self.state["sent"]) + 1
         envelope = seal(Envelope(self.attempt, self.generation, self.role, sequence, kind, body), self.signer)
         self.state["sent"].append(json.loads(envelope.to_bytes()))
         self._save()
-        self.mailbox.put(f"{self.prefix(self.role)}{sequence:08d}.json", envelope.to_bytes())
+        self.flush()
         return envelope
+
+    def flush(self) -> bool:
+        """Write, in sequence order, every message sent and not yet written; whether all are now.
+        It stops at the first the mailbox does not take, so none is written after a missing one."""
+        sent = self.state["sent"]
+        while (done := self.state["delivered"]) < len(sent):
+            data = Envelope(**sent[done]).to_bytes()
+            name = f"{self.prefix(self.role)}{done + 1:08d}.json"
+            try:
+                try:
+                    self.mailbox.put(name, data)
+                except Exists:  # written before a crash, or not ours: only the first counts as delivered
+                    if self.mailbox.get(name) != data:
+                        return False
+            except MailboxError:
+                return False
+            self.state["delivered"] = done + 1
+            self._save()
+        return True
+
+    def undelivered(self) -> int:
+        return len(self.state["sent"]) - self.state["delivered"]
 
     def sent(self, kind: str) -> tuple[Envelope, ...]:
         return tuple(e for e in (Envelope(**raw) for raw in self.state["sent"]) if e.kind == kind)
@@ -387,8 +439,11 @@ class Channel:
 
     def receive(self, sender: str) -> tuple[Envelope, ...]:
         """Every message of `sender` accepted so far, after reading what the mailbox holds beyond
-        them. A mailbox that does not answer leaves what was accepted before."""
+        them. A mailbox that does not answer leaves what was accepted before, and a gap: what it
+        holds beyond them is unknown, so nothing is complete until it answers again."""
         accepted: list[dict[str, Any]] = self.state["accepted"].setdefault(sender, [])
+        listed: set[int] = set()
+        unread = False
         try:
             listed = {
                 int(m.group(1))
@@ -404,14 +459,15 @@ class Channel:
                 if not self._accept(envelope, sender, expected):
                     break  # neither this nor anything after it counts
                 accepted.append(json.loads(envelope.to_bytes()))
-            self.state["gap"][sender] = any(s > len(accepted) for s in listed)
         except MailboxError:
-            pass
+            unread = True
+        self.state["gap"][sender] = unread or any(s > len(accepted) for s in listed)
         self._save()
         return tuple(Envelope(**raw) for raw in accepted)
 
     def gap(self, sender: str) -> bool:
-        """Whether something of `sender` beyond what was accepted is there but cannot count yet."""
+        """Whether something of `sender` beyond what was accepted may be there and cannot count
+        yet: listed and not accepted, or not readable at the last `receive`."""
         return bool(self.state["gap"].get(sender, False))
 
 
@@ -494,12 +550,90 @@ def load_config(path: Path) -> SiteConfig:
     )
 
 
-USAGE = "usage: python -m tools.provider_trials.channel {keygen KEYFILE | retrieve --config FILE}"
+# The relay.
 
 
-def main(argv: Sequence[str]) -> int:
+class Relay:
+    """The relay role, at the site. Once the cleanup path said `armed` and bound exactly one VM for
+    the controller's one authorization, it waits for that worker to be ready on the test network,
+    starts its synthetic check once (kept in its state folder, so a restart never starts another),
+    and signs the outcome as `result`, for that VM and the authorization's nonce. Past the
+    authorization's deadline it starts nothing. It holds no provider credential: the worker is
+    reached through the provider's worker channel alone, and what the worker said beyond passed or
+    failed is never sent."""
+
+    def __init__(self, channel: Channel, worker: WorkerChannel, *, scope: str, clock: Clock) -> None:
+        if channel.role != RELAY:
+            raise ValueError("the relay signs as the relay")
+        self.channel, self.worker, self.scope, self.clock = channel, worker, scope, clock
+        self.file = channel.path.parent / RELAY_FILE
+        self.started: str | None = json.loads(self.file.read_text(encoding="utf-8")) if self.file.exists() else None
+
+    def _ask(self, call: Callable[[], object]) -> tuple[bool, object]:
+        try:
+            return bounded(call, WORKER_SECONDS)
+        except Exception:  # noqa: BLE001 - a worker that does not answer said nothing
+            return False, None
+
+    def tick(self) -> bool:
+        """One look; whether the result is sent (written or still queued)."""
+        self.channel.flush()
+        if self.channel.sent("result"):
+            return True
+        arms = [e for e in self.channel.receive(CONTROLLER) if e.kind == "arm"]
+        if not arms:
+            return False
+        nonce = arms[0].body.get("nonce")
+        try:
+            deadline = datetime.fromisoformat(str(arms[0].body.get("deadline")))
+        except ValueError:
+            return False
+        site = self.channel.receive(CLEANUP)
+        vms = {e.body.get("vm") for e in site if e.kind == "bind-vm" and e.body.get("nonce") == nonce}
+        armed = any(e.kind == "armed" and e.body.get("nonce") == nonce for e in site)
+        if not armed or len(vms) != 1 or not isinstance(vm := next(iter(vms)), str):
+            return False
+        resource = Resource(vm, self.scope, self.channel.attempt)
+        if self.started != vm:
+            if deadline.tzinfo is None or self.clock.now() >= deadline:
+                return False
+            answered, ready = self._ask(lambda: self.worker.ready(resource))
+            if not answered or ready is not True:
+                return False
+            if not self._ask(lambda: self.worker.check(resource, deadline))[0]:
+                return False
+            self.started = vm
+            _write_whole(self.file, json.dumps(vm))
+        answered, outcome = self._ask(lambda: self.worker.result(resource))
+        if not answered or not isinstance(outcome, CheckResult) or type(outcome.passed) is not bool:
+            return False
+        self.channel.send("result", {"nonce": nonce, "vm": vm, "passed": outcome.passed})
+        return True
+
+
+def build_relay(config_file: Path, clock: Clock, importer: Callable[[str], Any]) -> Relay:
+    """The relay a relay configuration describes: the approved plan (refused unless it has the
+    approved digest), the channel as the relay role, and the provider's worker channel."""
+    config = load_config(config_file)
+    if config.role != RELAY:
+        raise ValueError("wrong-role")
+    section = config.section["relay"]
+    plan, _ = plans.load(Path(section["plan"]))
+    if plan is None or plan.attempt != config.attempt or plan.digest != section["plan_digest"]:
+        raise ValueError("plan-changed")
+    worker = make_hooks(load_module(plan.provider, importer), plan).channel
+    return Relay(config.open(), worker, scope=plan.scope, clock=clock)
+
+
+USAGE = "usage: python -m tools.provider_trials.channel {keygen KEYFILE | retrieve --config FILE | relay {watch | once} --config FILE}"
+
+
+def main(
+    argv: Sequence[str], clock: Clock | None = None, importer: Callable[[str], Any] = importlib.import_module
+) -> int:
     """`keygen KEYFILE` prints the new key's public half; `retrieve` prints the run's certified
-    outcome in a fixed vocabulary, or `uncertified`."""
+    outcome in a fixed vocabulary, or `uncertified`; `relay` runs the relay until its result is
+    in the mailbox (`watch`), or looks once."""
     match list(argv):
         case ["keygen", keyfile]:
             print(f"public {keygen(Path(keyfile))}")
@@ -509,12 +643,36 @@ def main(argv: Sequence[str]) -> int:
             if config.role != CONTROLLER:
                 print("error wrong-role config", file=sys.stderr)
                 return 2
-            certificate = certify(config.open())
+            try:
+                certificate = certify(config.open())
+            except MailboxError:
+                certificate = None
             if certificate is None:
                 print("uncertified")
                 return 1
             print(f"certified check {'passed' if certificate.passed else 'failed'} cleanup {certificate.reconciled}")
             return 0
+        case ["relay", ("watch" | "once") as command, "--config", file]:
+            clock = clock or SystemClock()
+            try:
+                relay = build_relay(Path(file), clock, importer)
+            except Refused as refusal:
+                print(f"error {refusal.diagnostic.code.value} trial", file=sys.stderr)
+                return 2
+            except MailboxError:
+                print("error mailbox-unavailable channel", file=sys.stderr)
+                return 2
+            except (OSError, KeyError, ValueError, TypeError) as error:
+                print(f"error helper-config-invalid {type(error).__name__}", file=sys.stderr)
+                return 2
+            while True:
+                if relay.tick() and relay.channel.undelivered() == 0:
+                    print("relayed result", flush=True)
+                    return 0
+                if command == "once":
+                    print("relayed nothing", flush=True)
+                    return 1
+                clock.sleep(TICK_SECONDS)
     print(USAGE, file=sys.stderr)
     return 2
 

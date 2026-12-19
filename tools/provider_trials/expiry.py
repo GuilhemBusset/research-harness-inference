@@ -16,9 +16,10 @@ absolute deadline. There is one per attempt: no renewal, no extension.
 cleanup identity is broader than the attempt's owned resources without a constrained interface
 whose scope was demonstrated: that site stays unsupported. It then sends the authorization and
 waits, for `ARM_WAIT` at most, for the cleanup path's `armed`, signed with that path's own key
-(which WSL does not hold), echoing the nonce and the deadline, naming a remote mechanism and
-reporting an enumeration of the scope that succeeded after the authorization was issued. Without
-it, nothing is armed and the create must not be sent.
+(which WSL does not hold: the channel refuses a peer key that is its own), echoing the nonce and
+the deadline, naming a remote mechanism and reporting an enumeration of the scope, showing only
+the attempt's, that succeeded after the authorization was issued. Without it, or when it is read
+only once the deadline has passed, nothing is armed and the create must not be sent.
 
 **`verify`** (at the cleanup path) accepts an `arm` message only when it is signed by the
 controller's key, bound to the binding (attempt, generation, plan, scope), issued within
@@ -93,7 +94,8 @@ class CleanupPath:
 
     @property
     def supported(self) -> bool:
-        return self.mechanism in REMOTE and (self.identity == IdentityScope.OWNED_ONLY or self.constrained_interface)
+        demonstrated = self.constrained_interface is True  # never a value that merely reads as true
+        return self.mechanism in REMOTE and (self.identity == IdentityScope.OWNED_ONLY or demonstrated)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -223,8 +225,11 @@ def arm(
     sent = channel.send("arm", auth.body())
     auth = dataclasses.replace(auth, sequence=sent.sequence)
     while True:
+        channel.flush()  # an arm the mailbox did not take yet
         now = clock.now()
         if any(acknowledges(e, auth, now) for e in channel.receive(channels.CLEANUP)):
+            if clock.now() >= auth.deadline:
+                raise Refusal(Code.EXPIRED)  # proven armed too late: nothing may be created on it
             return auth
         if now >= issued + wait:
             raise Refusal(Code.NOT_ARMED)
