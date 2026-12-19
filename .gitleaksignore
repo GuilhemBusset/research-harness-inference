@@ -22,3 +22,10 @@
 # beside that field's name, which the generic-api-key rule reads as a credential. Later commits
 # name it PLANTED.
 e34a4479cdcb221f592dfb00cd885197cba992ea:tools/provider_trials/tests/test_config.py:generic-api-key:49
+#
+# A type annotation in the signature of a helper of the provider trials expiry tests: its
+# parameter for the signing key of a test's envelope was named after what it holds, and the
+# generic-api-key rule reads the name of the type beside it, "Ed25519Priv…", as a credential.
+# The tests generate their keys in memory at each run and no key is written anywhere. Later
+# commits name the parameter signer.
+6a27ad4ac04a90408018bccd91b99e74d3f1a252:tools/provider_trials/tests/test_expiry.py:generic-api-key:26

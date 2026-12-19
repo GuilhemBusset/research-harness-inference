@@ -45,6 +45,7 @@ RUNBOOKS = [
     "provider-trials.md",
     "provider-trials-upcloud.md",
     "provider-trials-nebius.md",
+    "provider-trials-expiry.md",
 ]
 SECTIONS = ["when", "check", "act", "verify"]
 SHELLS = {"sh", "bash", "shell", "console"}  # a fence's info string, or none, that marks commands
