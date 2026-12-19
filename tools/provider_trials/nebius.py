@@ -149,7 +149,8 @@ USER_AGENT = "rhi-provider-trials"
 
 REQUEST_TIMEOUT_S = 10.0
 DEADLINE_S = 60.0
-IMAGE_PAGES = 5  # the region's public images: Nebius may answer fewer than PAGE at a time
+IMAGE_PAGES = 5  # the region's public images, a page at a time
+IMAGE_PAGE = 100  # the image service refuses a larger page_size (INVALID_ARGUMENT) where other lists take PAGE
 MAX_CALLS = 12 + IMAGE_PAGES  # the exchange, eleven reads asked once, and the image list's pages
 PAGE = 1000
 ADVICE_FRESH_S = 1800  # advice older than this, by its own timestamp, is stale
@@ -651,7 +652,7 @@ class Probe:
         items: list[dict[str, Any]] = []
         token = ""
         for _ in range(IMAGE_PAGES):
-            request: dict[str, Any] = {"region": self.profile.site, "page_size": PAGE}
+            request: dict[str, Any] = {"region": self.profile.site, "page_size": IMAGE_PAGE}
             if token:
                 request["page_token"] = token
             page = self.session.read("compute.v1.ImageService.ListPublic", request, Field.IMAGE, in_project=False)
