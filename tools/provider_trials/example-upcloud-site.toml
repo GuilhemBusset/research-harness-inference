@@ -22,7 +22,8 @@ protected = ["<protected-server-uuid>"]                # servers outside the tri
 helpers = ["<helper-server-uuid>"]                     # what the trial scope holds that is not a trial's
 mechanism = "management-host"
 identity = "broad"                                     # UpCloud's members reach every server of the workspace
-constrained_interface = false                          # true only once the rehearsal demonstrated the cleaner's scope
+constrained_interface = true                           # the module's cleaner, demonstrated live: `upcloud_trial cleaner --plan`
+                                                       # before the rehearsal, and in every preflight; false keeps the site unsupported
 rehearsal_attempt = "rehearsal-0001"                   # the attempt of the non-GPU fixture rehearsal
 fixture_template = "<cpu-template-uuid>"               # the fixture's public template
 

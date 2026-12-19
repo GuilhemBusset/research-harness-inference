@@ -91,11 +91,12 @@ CONTROLLER, CLEANUP, RELAY = "controller", "cleanup", "relay"
 KINDS: dict[str, frozenset[str]] = {
     CONTROLLER: frozenset({"arm", "cancel"}),
     CLEANUP: frozenset({"armed", "bind-operation", "bind-vm", "reconciled"}),
-    RELAY: frozenset({"result"}),
+    RELAY: frozenset({"ready", "result"}),
 }
 _NAME = re.compile(r"(\d{8})\.json")
 STATE_FILE = "channel-{role}.json"
 RELAY_FILE = "relay.json"
+DETAIL_FILE = "relay-detail.txt"  # what the worker said, in its own fixed words: the relay's private record
 REQUEST_SECONDS = 10
 WORKER_SECONDS = 60
 TICK_SECONDS = 15
@@ -572,9 +573,11 @@ class Relay:
     not read (a gap), nor at or past its deadline: all three are looked at again once the start
     is kept, however long keeping it took, and the clock once more on the thread that asks, as
     its last act before asking, however late that thread runs. A start kept and not asked for is
-    withdrawn. It holds no provider credential: the worker is reached
-    through the provider's worker channel alone, and what the worker said beyond passed or failed
-    is never sent."""
+    withdrawn. Once the worker answered ready and the start was asked, it says so (`ready`, for
+    that VM and nonce): the controller's evidence that the bound worker, not only its VM, is
+    there. It holds no provider credential: the worker is reached through the provider's worker
+    channel alone, and what the worker said beyond passed or failed is never sent: it is kept in
+    the relay's state folder (`DETAIL_FILE`, 0600), for the owner's record."""
 
     def __init__(
         self, channel: Channel, worker: WorkerChannel, *, scope: str, plan_digest: str, latest: datetime, clock: Clock
@@ -680,9 +683,12 @@ class Relay:
                 self.file.unlink()  # nothing was asked
                 self.started = None
                 return False
+        if not self.channel.sent("ready"):
+            self.channel.send("ready", {"nonce": nonce, "vm": vm})
         answered, outcome = self._ask(lambda: self.worker.result(resource))
         if not answered or not isinstance(outcome, CheckResult) or type(outcome.passed) is not bool:
             return False
+        _write_whole(self.file.with_name(DETAIL_FILE), outcome.detail + "\n")
         self.channel.send("result", {"nonce": nonce, "vm": vm, "passed": outcome.passed})
         return True
 

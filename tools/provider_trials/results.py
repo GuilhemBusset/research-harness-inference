@@ -151,6 +151,7 @@ class Code(StrEnum):
     REHEARSAL_UNPROVEN = "rehearsal-unproven"
     ATTEMPT_REUSED = "attempt-reused"
     PUBLIC_EXPOSURE = "public-exposure-refused"
+    CLEANER_UNPROVEN = "cleaner-unproven"
 
 
 NOTICES = frozenset({Code.PLACEHOLDER, Code.PRIVATE_NETWORK_MISSING, Code.PRICE_UNREPORTED, Code.STOPPED_INVENTORY})

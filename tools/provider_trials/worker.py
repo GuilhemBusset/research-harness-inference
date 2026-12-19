@@ -96,11 +96,6 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
-from rhi.pools import vllm_command
-from rhi_common.engine_metrics import ENGINES, MOCK, VLLM, Quantity, metric_names
-from rhi_common.launch_settings import UNAVAILABLE, fingerprint
-from rhi_common.pool_config import parse_pools
-
 from . import plan as plans
 from .channel import ensure_private, public_text
 from .controller import GENERATION, CheckResult, Resource
@@ -152,8 +147,23 @@ PROBE = "rhi-trial-probe"
 CONTAINERS = (CONTAINER, PROBE)  # every container a check starts, each by its name
 CONTAINER_FILTER = "name=^rhi-trial-"
 LOOPBACK = "127.0.0.1"
-PORT = vllm_command.PORT
-ENGINE_URL = f"http://{LOOPBACK}:{PORT}"
+# The engine's and the pools' code (`rhi`, `rhi_common`) is imported only where the check on the VM
+# uses it: the relay's half of this module (`RemoteWorker`, `attestation`) loads on WSL and the
+# helper from a plain `uv run --locked python -m tools.provider_trials`, which does not put the
+# repository's source roots on the path (the VM's bootstrap does, `upcloud_trial.startup_script`).
+# `runtime_files` still finds these imports: it reads every depth of the code.
+
+
+def engine_port() -> int:
+    from rhi.pools import vllm_command
+
+    return vllm_command.PORT
+
+
+def engine_url() -> str:
+    return f"http://{LOOPBACK}:{engine_port()}"
+
+
 # The image's environment (services/engine/vllm/Dockerfile), and the bearer under both names.
 ENGINE_ENV = ("VLLM_NO_USAGE_STATS=1", "DO_NOT_TRACK=1", "HF_HUB_OFFLINE=1", "VLLM_HTTP_TIMEOUT_KEEP_ALIVE=1260")
 BEARER_NAMES = ("VLLM_API_KEY", "RHI_POOL_SECRET")
@@ -702,6 +712,10 @@ def check_image_archive(path: Path, digest: str, budget: Budget) -> Image:
 def expected_arguments(repo: Path, manifest: Manifest) -> tuple[str, ...]:
     """The coursework pool's vLLM arguments on the download loader, without the AWS-only fetch:
     the model folder by position, then the arguments every such pool has (design, section 5)."""
+    from rhi.pools import vllm_command
+    from rhi_common.engine_metrics import VLLM
+    from rhi_common.pool_config import parse_pools
+
     table = tomllib.loads((repo / POOL_CONFIG).read_text(encoding="utf-8"))
     pools = {pool.name: pool for pool in parse_pools(table["pools"])}
     pool = pools.get(POOL)
@@ -875,6 +889,8 @@ def verify_bundle(config: WorkerConfig, budget: Budget, repo: Path = REPO) -> In
     check_model(root / MODEL, manifest, budget)
     check_runtime(root / RUNTIME_ARCHIVE, repo, manifest, budget)
     image = check_image_archive(root / IMAGE_ARCHIVE, config.image_digest, budget)
+    from rhi_common.launch_settings import UNAVAILABLE, fingerprint
+
     arguments = expected_arguments(repo, manifest)
     expected = fingerprint(arguments)
     if expected == UNAVAILABLE:
@@ -944,10 +960,12 @@ def _json(text: str) -> Any:
 
 
 def engine_command(inputs: Inputs, gpu: Gpu) -> list[str]:
+    from rhi.pools import vllm_command
+
     mount = f"type=bind,source={inputs.model},target={vllm_command.MODEL_FOLDER},readonly"
     return [
         *("docker", "run", "--detach", "--name", CONTAINER, "--gpus", f"device={gpu.uuid}"),
-        *("--publish", f"{LOOPBACK}:{PORT}:{PORT}", "--mount", mount, "--shm-size", "16g", "--log-driver", "none"),
+        *("--publish", f"{LOOPBACK}:{engine_port()}:{engine_port()}", "--mount", mount, "--shm-size", "16g", "--log-driver", "none"),
         *(part for name in BEARER_NAMES for part in ("--env", name)),  # the value from the environment only
         *(part for value in ENGINE_ENV for part in ("--env", value)),
         *("--entrypoint", "vllm", inputs.image.config_digest, "serve", *inputs.arguments),
@@ -978,6 +996,9 @@ def remove_containers(host: Host, seconds: float) -> bool:
 def check_running(host: Host, budget: Budget, inputs: Inputs, *, after_warm_up: bool) -> None:
     """The running container is the verified image, with the expected launch fingerprint, the
     model mounted read-only and its port published on loopback only; nothing else listens on it."""
+    from rhi.pools import vllm_command
+    from rhi_common.launch_settings import UNAVAILABLE, fingerprint
+
     code, out = host.run(["docker", "inspect", "--format", INSPECT, CONTAINER], budget.left(COMMAND_SECONDS))
     state = _json(out) if code == 0 else None
     if not isinstance(state, dict) or state.get("running") is not True:
@@ -1001,16 +1022,16 @@ def check_running(host: Host, budget: Budget, inputs: Inputs, *, after_warm_up: 
         wanted
     ]:
         raise Failed(Step.MODEL_MOUNT)
-    published = {f"{PORT}/tcp": [{"HostIp": LOOPBACK, "HostPort": str(PORT)}]}
+    published = {f"{engine_port()}/tcp": [{"HostIp": LOOPBACK, "HostPort": str(engine_port())}]}
     if state.get("ports") != published or state.get("network") == "host":
         raise Failed(Step.ENGINE_EXPOSED)
-    if not all(is_loopback(address) for address in host.listeners(PORT)):
+    if not all(is_loopback(address) for address in host.listeners(engine_port())):
         raise Failed(Step.ENGINE_EXPOSED)
 
 
 def wait_healthy(host: Host, budget: Budget) -> None:
     while True:
-        status, _ = host.get(f"{ENGINE_URL}/health", budget.left(REQUEST_SECONDS))
+        status, _ = host.get(f"{engine_url()}/health", budget.left(REQUEST_SECONDS))
         if status == 200:
             return
         code, out = host.run(
@@ -1025,7 +1046,9 @@ def generated_tokens(host: Host, budget: Budget) -> float | None:
     """The engine's generated-token counter, read on loopback, or None."""
     from prometheus_client.parser import text_string_to_metric_families
 
-    status, body = host.get(f"{ENGINE_URL}/metrics", budget.left(REQUEST_SECONDS))
+    from rhi_common.engine_metrics import VLLM, Quantity, metric_names
+
+    status, body = host.get(f"{engine_url()}/metrics", budget.left(REQUEST_SECONDS))
     budget.left()  # a request cut off at the deadline is the check's timeout
     if status != 200:
         return None
@@ -1046,6 +1069,8 @@ def generated_tokens(host: Host, budget: Budget) -> float | None:
 
 def contract_target(url: str | None, name: str | None) -> tuple[str, str]:
     """The engine the contract runs against: a URL on loopback and a real engine's row, never the mock."""
+    from rhi_common.engine_metrics import ENGINES, MOCK
+
     parts = urllib.parse.urlsplit(url or "")
     try:
         port = parts.port
@@ -1135,6 +1160,8 @@ def run_check(
 ) -> dict[str, Any]:
     """One check, to its report (unsigned). Its children are stopped whatever happens, and it passes
     only if their containers are confirmed gone before the deadline."""
+    from rhi_common.engine_metrics import VLLM
+
     seconds = (min(start.deadline, config.expires_at) - host.now()).total_seconds()
     budget = Budget(host, seconds, cancel)
     timings: dict[str, int] = {}
@@ -1161,7 +1188,7 @@ def run_check(
         check_running(host, budget, inputs, after_warm_up=False)
         timings["engine"] = budget.elapsed()
         before = generated_tokens(host, budget)
-        tests = run_contract(host, budget, ENGINE_URL, VLLM, bearer, repo)
+        tests = run_contract(host, budget, engine_url(), VLLM, bearer, repo)
         timings["contract"] = budget.elapsed()
         if any(outcome != "passed" for outcome in tests.values()):
             raise Failed(Step.CONTRACT_FAILED)

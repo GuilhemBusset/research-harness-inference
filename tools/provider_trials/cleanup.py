@@ -39,9 +39,11 @@ before is dropped and each known resource is looked up again, and a resource sho
 longer gone, so a create that succeeds after its resource looked gone is deleted, not certified.
 
 **The result** is published with why the passes began (`cause`: the deadline, or a cancellation)
-and the resources this reconciler itself sent a delete for and then confirmed gone (`deleted`):
-an independent expiry is shown by a `clean` result whose cause is the deadline and that names
-what it deleted, never by an absence alone. It is kept in a private state folder (0700, files 0600, written whole after each
+and the resources whose delete the provider accepted from this reconciler and that it then
+confirmed gone (`deleted`): a delete the cleaner did not answer, or refused, is an intent, not a
+deletion, whatever later removes the resource. A cleaner's `delete` returns only once the
+provider accepted the delete it sent. An independent expiry is shown by a `clean` result whose
+cause is the deadline and that names what it deleted, never by an absence alone. It is kept in a private state folder (0700, files 0600, written whole after each
 observation and before each delete), so a restarted reconciler resumes from the same facts, and it
 is published to the mailbox as `reconciled`. It is `pending` until verified, `clean` once
 verified with no residual charge, and `attention` with fixed `Flag`s when the owner must act:
@@ -127,7 +129,7 @@ def _empty(binding: expiry.Binding) -> dict[str, Any]:
         "due_at": None,
         "cause": None,
         "observed": None,
-        **{name: [] for name in ("seen", "deleting", "gone", "absent", "made", "sticky", "flags")},
+        **{name: [] for name in ("seen", "deleting", "accepted", "gone", "absent", "made", "sticky", "flags")},
         "last_enumeration": None,
         "result": Result.PENDING.value,
     }
@@ -161,6 +163,7 @@ class Reconciler:
         self.s = json.loads(self.file.read_text(encoding="utf-8")) if self.file.exists() else _empty(binding)
         if self.s["binding"] != _empty(binding)["binding"]:
             raise ValueError("this state is another attempt's")
+        self.s.setdefault("accepted", [])  # a state kept before deletes were told apart from intents
         if self.authorization is not None:
             self._anchor(self.authorization)
 
@@ -414,7 +417,10 @@ class Reconciler:
         self.s["flags"] = sorted(transient)  # this pass's, until it concludes
         self._save()  # the intent, before the deletes are sent
         for resource in present.values():
-            self._ask_uncertain(functools.partial(self.cleaner.delete, resource))  # sent or not, the next lookup tells
+            answered, _ = self._ask_uncertain(functools.partial(self.cleaner.delete, resource))
+            if answered:  # the provider accepted it; sent or not, the next lookup tells whether it is gone
+                self._add("accepted", resource.ident)
+                self._save()
         return bool(verified)
 
     def _ask_uncertain(self, call: Callable[[], object]) -> tuple[bool | None, object]:
@@ -457,7 +463,7 @@ class Reconciler:
             "result": self.s["result"],
             "flags": self.s["flags"],
             "cause": self.s.get("cause"),
-            "deleted": sorted(set(self.s["deleting"]) & set(self.s["gone"])),
+            "deleted": sorted(set(self.s["accepted"]) & set(self.s["gone"])),
         }
         if (due or self.s["due_at"] is not None) and (not published or published[-1].body != current):
             self._save()

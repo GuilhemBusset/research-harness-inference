@@ -3,7 +3,7 @@
 (docs/design/external-coursework-gpus.md, sections 3.3, 5 and 7; docs/runbooks/provider-trials-upcloud.md).
 
     uv run --locked python -m tools.provider_trials run upcloud
-    uv run --locked python -m tools.provider_trials.upcloud_trial {digest | rehearsal --plan PLAN | inventory --plan PLAN}
+    uv run --locked python -m tools.provider_trials.upcloud_trial {digest | cleaner --plan PLAN | rehearsal --plan PLAN | inventory --plan PLAN}
 
 **Where its configuration comes from.** `hooks(plan)` builds nothing yet: every hook reads, on
 first use, the host's private site file, `upcloud-site.toml` in the operator's state folder
@@ -13,9 +13,22 @@ first use, the host's private site file, `upcloud-site.toml` in the operator's s
 role is `helper`: the reconciler (`cleanup.py`) and the relay (`channel.py`) load this module
 through the same fixed table and use its cleaner and its worker channel alone. The plan supplies
 the attempt, the scope, the zone, the plan name and the two credential files: the launch token
-for the probe and the create, the cleanup token for everything else.
+for the probe and the create, the cleanup token for everything else. Nothing here needs the
+repository's other source roots: `worker.py` imports the engine's code only where the VM's check
+runs.
 
-**Before the one create** (`SiteProbe.probe`, a read; any failure is a `Refused` with a fixed
+**The cleanup path.** UpCloud's members reach every server of the workspace, so the cleanup token
+is a broad identity (`identity = "broad"`), and the constrained interface in front of it is this
+module's `Cleaner`: it deletes only a server it proved the attempt's, by its immutable identifier,
+and nothing that cascades unless every attached storage, backup and address is shown to be that
+server's alone. `constrained_interface = true` says the site relies on it, and it is demonstrated
+live, never taken on trust: `cleaner --plan` on each host before the rehearsal, and again in every
+preflight (`demonstrate`). With the cleanup token, the cleaner must see each helper server (the
+identity is the workspace's) and refuse it, at the point of deletion, with nothing written; must
+not see any protected server; and must find nothing under the attempt's label. A site file with a
+broad identity and `constrained_interface = false` stays unsupported (`cleaner-unproven guard`).
+
+**Before the one create** (`SiteCheck.probe`, a read; any failure is a `Refused` with a fixed
 code, and nothing is armed):
 
 - the owner's setup authorization is current and covers the plan (the helper, storage, network,
@@ -24,59 +37,79 @@ code, and nothing is armed):
   and to the helper's two public keys (`scope-approval-missing`);
 - the attempt is single-use: this module has no record of it, and UpCloud holds nothing labelled
   with it or named after it (`attempt-reused`);
-- a fresh read-only preflight and quota (`upcloud.Probe`, the probe's own checks): the launch
-  token's account is the plan's scope, the plan is the full, non-Spot plan with one RTX PRO 6000,
-  the template is online, the allowance and the zone's stock admit one VM now (`no-stock`,
-  `quota-exhausted`, ...). The plan's price is the plan's only while the price list still
-  reports the rate the owner recorded;
+- a fresh read-only preflight and quota (`upcloud.Probe`, the probe's own checks), with the launch
+  token this module then sends the create with, read once: the token's account is the plan's
+  scope, the plan is the full, non-Spot plan with one RTX PRO 6000, the template is online, and
+  the allowance and the zone's stock admit one VM with the boot disk actually requested
+  (`boot_disk_gib`, both storage allowances) now (`no-stock`, `quota-exhausted`, ...). The price
+  list must still report the very rate the owner recorded in the site file (`plan-changed
+  price`), whatever the plan's conversion to dollars says;
 - the configured scope: the private network exists in the zone, the cleanup token is a separate
   member, neither token can see a protected resource (a read that must answer 403 or 404, never a
-  write to it), and everything the scope holds besides the helper counts as foreign;
-- for a GPU attempt, the independent expiry rehearsal is proven from the mailbox, signed by the
-  cleanup role (`rehearsal`): one authorization of the rehearsal attempt in this scope, issued
-  within `REHEARSAL_MAX_AGE` and past its deadline; the cleanup path's `armed`, a create it saw
-  succeed, exactly one fixture it bound, and its `clean` result due by the deadline (not by a
-  cancellation) that names the fixture among what it deleted itself; and UpCloud answers 404 for
-  that fixture now. A fixture that vanished some other way, or a create that never made one,
-  proves nothing.
+  write to it), and everything the scope holds besides the helper counts as foreign. The cleanup
+  token's inventory of servers and storages, as it stands now, before anything is created, is the
+  attempt's baseline (below);
+- the cleanup path is supported, and the constrained cleaner demonstrated (above);
+- for a GPU attempt, the independent expiry rehearsal is proven from the mailbox (`rehearsal`),
+  signed by the very cleanup key the owner approved for this attempt: one authorization of the
+  rehearsal attempt in this scope, issued within `REHEARSAL_MAX_AGE` and past its deadline; the
+  cleanup path's `armed`, a create it saw succeed, exactly one fixture it bound, and its `clean`
+  result due by the deadline (not by a cancellation) that names the fixture among the deletes
+  UpCloud accepted from it; and UpCloud answers 404 for that fixture now. A fixture that vanished
+  some other way, or whose delete UpCloud refused, proves nothing.
 
 The rehearsal itself is a plan whose attempt is the site file's `rehearsal_attempt`: the same
 sequence on a CPU plan (the fixture), with no GPU checks, no worker and no rehearsal proof.
 
-**The create** (`Launcher.create`) re-reads the approval as the last act before sending: one
-that lapsed while the guard was armed, or lapses before the create's deadline, sends nothing
-(`Unsent`: the marker is withdrawn). It then writes this module's private operation record of
-the attempt, exclusively, before sending: a second create of the attempt is refused whatever
-process asks. It sends exactly one `POST /server` (no retry, no redirect, bounded by the
-create's deadline): a private server on the selected plan, titled and named after the attempt,
-labelled `rhi-trial-attempt=<attempt>`, with a boot disk cloned from the template and titled
-after the attempt, only the utility network and the site's private network with its static
-address, no SSH key, no password, metadata on, no backup rule, and a startup script that holds
-no credential (`startup_script`): it reads the VM's identity from the metadata service, fetches
-the bundle from the helper over the private network, checks the index's digest, and runs
-`worker serve` on the private address with the attempt's bootstrap secret, which binds the
-worker's key to that VM (`worker.attestation`). A 4xx is UpCloud's refusal (`Rejected`).
-Anything else, a timeout included, is a lost reply, never repeated.
+**The create** (`Launcher.create`) writes this module's private operation record of the attempt
+(with its baseline), exclusively and durably, before sending: a second create of the attempt is
+refused whatever process asks. Only then, as the last acts before the send, it reads the clock
+and the owner's approval again: an approval that lapsed, or a create's deadline reached, while
+the record was written sends nothing (`Unsent`: the marker is withdrawn, and the record says
+`unsent`). It sends exactly one `POST /server` (no retry, no redirect, bounded by the create's
+deadline), with the launch token the preflight checked: a private server on the selected plan,
+titled and named after the attempt, labelled `rhi-trial-attempt=<attempt>`, with a boot disk
+cloned from the template and titled after the attempt, only the utility network and the site's
+private network with its static address, no password, metadata on, no backup rule, and a startup
+script that holds no credential (`startup_script`): it masks SSH, reads the VM's identity from the
+metadata service, fetches the bundle from the helper over the private network, checks the
+index's digest, and runs `worker serve` on the private address with the attempt's bootstrap
+secret, which binds the worker's key to that VM (`worker.attestation`). A cloud-init template
+(`template_type`) requires an SSH key: the module gives it the public half of a key generated for
+this create and discarded at once, so the key opens nothing, and there is no public interface to
+reach it on anyway. A 4xx is UpCloud's refusal (`Rejected`). Anything else, a timeout included,
+is a lost reply, never repeated.
 
 **The worker channel.** On WSL the mailbox is the channel: `ready` is the cleanup role's binding
-of exactly this VM, `check` starts nothing (the relay does), and `result` is the run's
-certificate (`channel.certify`), which stays in the mailbox after WSL disconnects. On the helper
-it is `worker.RemoteWorker` at the static private address, which trusts a worker's key only with
-the VM's identity and that key's attestation under the bootstrap secret.
+of exactly this VM and the relay's word that the bound worker answered with its attested key and
+took the check, `check` starts nothing (the relay does), and `result` is the run's certificate
+(`channel.certify`), which stays in the mailbox after WSL disconnects. On the helper it is
+`worker.RemoteWorker` at the static private address, which trusts a worker's key only with the
+VM's identity and that key's attestation under the bootstrap secret.
 
-**Ownership** never rests on the mutable label, which only selects candidates. A server is the
-attempt's when its identifier is the one the create's reply returned (this module's record), or,
-when the reply was lost or on the helper (which never reads WSL's files), when it is the only
-labelled server in the plan's zone and plan, titled and named after the attempt, not a protected
-or helper resource, with exactly one disk, titled after the attempt, attached to it alone and
-created after the authorization (the record's send time on WSL; the held authorization's issue
-time on the helper, `authorize`). Two such servers block cleanup. `delete` re-reads the server
-at the point of deletion, stops it hard and waits for `stopped`, re-reads it, then checks that
-every attached storage is the attempt's disk attached to it alone, that every backup of it has
-that disk as its origin, and that no public or floating address or foreign interface is
-attached. Only then does it send `DELETE /server/<uuid>?storages=1&backups=delete`; otherwise
-it raises `NotOwned` and sends nothing that cascades. `residual` reports a disk or backup of the
-attempt still present, and raises when it cannot tell.
+**Ownership** never rests on the mutable label, which only selects candidates, nor on a title, nor
+on a timestamp that UpCloud reports for backups alone. Each host keeps, in this module's private
+record of the attempt, the baseline: the identifiers of every server and storage the cleanup
+token saw before the create could be sent (on WSL, in the preflight; on the helper, when it first
+enumerates for the authorization it holds, before it says `armed`). UpCloud never gives an
+identifier again, so what is not in the baseline was made after it. A server is the attempt's
+under the identifier the create's reply returned, or, when the reply was lost or on the helper
+(which never reads WSL's files), as the only labelled server in the plan's zone and plan, titled
+and named after the attempt, not in the baseline, not a protected or helper resource, with
+exactly one disk, not in the baseline either, titled after the attempt and attached to it alone.
+The first identity established (server and disk) is kept in the record, and never replaced: a
+later look-alike is not the attempt's, and blocks cleanup as an incident. `delete` re-reads the
+server at the point of deletion, stops it hard and waits for `stopped`, re-reads it, then checks,
+on evidence each reply must actually carry (a missing block is an unknown inventory, never an
+empty one), that its one storage is the attempt's established disk attached to it alone, that
+every backup of it has that disk as its origin, and that no public or floating address or foreign
+interface is attached. Only then does it send `DELETE /server/<uuid>?storages=1&backups=delete`,
+and it returns only once UpCloud accepted that delete. Otherwise it raises `NotOwned` (or no
+answer) and sends nothing that cascades. The attempt's disk, once detached, and every backup
+whose origin it is are the attempt's resources too: `list_owned` names them while they exist, so
+neither the controller nor the reconciler concludes while one is billed, and this module never
+deletes them on its own (the runbook's removal does). `residual` reports one still present, and
+raises when it cannot tell.
 
 Nothing here prints or keeps a provider's message or a token: replies are parsed, never stored.
 """
@@ -101,13 +134,15 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
 from . import channel as channels
 from . import config as profiles
 from . import controller, expiry, upcloud
 from . import plan as plans
 from . import worker as workers
 from .controller import (
-    CLOCK_SKEW,
     GENERATION,
     INSTANCE_CHARGE,
     AccessExpired,
@@ -126,7 +161,7 @@ from .journal import OperationStatus, _write_whole
 from .results import Code, Diagnostic, Field, Outcome, Provider, Severity
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
 
     from .controller import Clock, CreateRequest
 
@@ -143,6 +178,8 @@ REHEARSAL_MAX_AGE = timedelta(days=7)
 BILLING_INCREMENT_S = 3600  # every started hour is billed in full
 UNVERIFIED = "unverified"  # the scope of a labelled resource whose ownership is not proven
 SERVER_PAGE = 100
+ACCEPTED = frozenset({200, 202, 204})  # UpCloud took the delete
+TEMPLATE_TYPES = frozenset({"native", "cloud-init"})
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 TEXT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
 METADATA = "http://169.254.169.254/metadata/v1/instance_id"
@@ -240,7 +277,11 @@ def load_site(path: Path) -> Site:
         document = tomllib.loads(data.decode())
         table = document["site"]
         role = table["role"]
-        if set(table) != SITE_KEYS or set(document) - {"site", "controller", "helper"} or role not in ("controller", "helper"):
+        if (
+            set(table) != SITE_KEYS
+            or set(document) - {"site", "controller", "helper"}
+            or role not in ("controller", "helper")
+        ):
             raise ValueError("unknown keys")
         constrained = table["constrained_interface"]
         if type(constrained) is not bool:
@@ -271,7 +312,9 @@ def load_site(path: Path) -> Site:
             cleanup_account=table["cleanup_account"],
             protected=frozenset(_uuid(u) for u in protected),
             helpers=frozenset(_uuid(u) for u in helpers),
-            path=expiry.CleanupPath(expiry.Mechanism(table["mechanism"]), expiry.IdentityScope(table["identity"]), constrained),
+            path=expiry.CleanupPath(
+                expiry.Mechanism(table["mechanism"]), expiry.IdentityScope(table["identity"]), constrained
+            ),
             rehearsal_attempt=table["rehearsal_attempt"],
             fixture_template=_uuid(table["fixture_template"]),
             state=path.parent,
@@ -321,7 +364,9 @@ class Approval:
                 raise ValueError("a ceiling")
             scope = document.get("scope")
             keys = {"scope", "site", "site_digest", "cleanup_key", "relay_key", "approved_at", "expires_at"}
-            if scope is not None and (set(scope) != keys or not all(isinstance(scope[k], str) for k in keys - {"approved_at", "expires_at"})):
+            if scope is not None and (
+                set(scope) != keys or not all(isinstance(scope[k], str) for k in keys - {"approved_at", "expires_at"})
+            ):
                 raise ValueError("unknown keys")
             if scope is not None:
                 _moment(scope["approved_at"]), _moment(scope["expires_at"])
@@ -344,7 +389,7 @@ class Approval:
         return bound and keys and s["approved_at"] <= now and until < s["expires_at"]
 
 
-# This module's private record of each attempt's create, written before it is sent.
+# This module's private record of each attempt: the baseline, the create, the identity it proved.
 
 
 class Records:
@@ -360,10 +405,9 @@ class Records:
         path = self._file(attempt)
         return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
 
-    def begin(self, attempt: str, now: datetime) -> bool:
-        """Record that the create is about to be sent, exclusively: False if any record exists."""
+    def _exclusive(self, attempt: str, record: dict[str, Any]) -> bool:
+        """Write `record` only if the attempt has none, durably: False if it has one."""
         channels.ensure_private(self.folder)
-        record = {"attempt": attempt, "label": f"{LABEL_KEY}={attempt}", "sent_at": now.isoformat(), "status": "sent", "uuid": None}
         try:
             fd = os.open(self._file(attempt), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         except FileExistsError:
@@ -373,6 +417,33 @@ class Records:
             file.flush()
             os.fsync(file.fileno())
         return True
+
+    def begin(self, attempt: str, now: datetime, baseline: dict[str, list[str]]) -> bool:
+        """On WSL: record that the create is about to be sent, exclusively: False if any record exists."""
+        label = f"{LABEL_KEY}={attempt}"
+        record = {
+            "attempt": attempt,
+            "label": label,
+            "sent_at": now.isoformat(),
+            "status": "sent",
+            "uuid": None,
+            "disk": None,
+            "baseline": baseline,
+        }
+        return self._exclusive(attempt, record)
+
+    def establish(self, attempt: str, issued_at: datetime, baseline: dict[str, list[str]]) -> dict[str, Any] | None:
+        """On the helper: the attempt's record, written with `baseline` if it had none."""
+        record = {
+            "attempt": attempt,
+            "issued_at": issued_at.isoformat(),
+            "status": None,
+            "uuid": None,
+            "disk": None,
+            "baseline": baseline,
+        }
+        self._exclusive(attempt, record)
+        return self.read(attempt)
 
     def update(self, attempt: str, **fields: Any) -> None:
         record = self.read(attempt)
@@ -387,6 +458,11 @@ class Unanswered(Exception):
     """No usable answer: proves nothing."""
 
 
+class NotDeleted(Exception):
+    """UpCloud did not accept a delete from this call: not yet stopped, already gone, refused, or
+    a storage, which this module never deletes on its own. The next lookup tells."""
+
+
 _PATHS = {
     "GET": re.compile(
         r"/account|/plan|/server|/server/(?P<s>[0-9a-f-]{36})|/storage/(?:private|backup|(?P<t>[0-9a-f-]{36}))|/network/(?P<n>[0-9a-f-]{36})"
@@ -397,11 +473,15 @@ _PATHS = {
 
 
 class Api:
-    """One member's token, read from its file when first needed, sent to UpCloud's API only."""
+    """One member's token, read from its file once, when first needed, sent to UpCloud's API only.
+    The same object, and so the same token, serves every later call: a file replaced afterwards
+    changes nothing."""
 
-    def __init__(self, credential_file: str) -> None:
+    def __init__(self, credential_file: str, *, dry: bool = False) -> None:
         self.credential_file = credential_file
+        self.dry = dry  # a demonstration: any write is refused here, before it is sent
         self._token: str | None = None
+        self.writes = 0  # writes asked for while dry
 
     def token(self) -> str:
         if self._token is None:
@@ -415,13 +495,26 @@ class Api:
         return self._token
 
     def call(
-        self, method: str, path: str, *, query: dict[str, str | int] | None = None, body: object = None, timeout: float = REQUEST_TIMEOUT_S
+        self,
+        method: str,
+        path: str,
+        *,
+        query: dict[str, str | int] | None = None,
+        body: object = None,
+        timeout: float = REQUEST_TIMEOUT_S,
     ) -> tuple[int, Any]:
         """The status and the parsed JSON (None when there is none or it is not JSON)."""
         if not _PATHS[method].fullmatch(path):
             raise ValueError("not a path this module uses")  # a programming error
+        if self.dry and method != "GET":
+            self.writes += 1
+            raise Unanswered
         url = upcloud.API + urllib.parse.quote(path) + (f"?{urllib.parse.urlencode(query)}" if query else "")
-        headers = {"Authorization": f"Bearer {self.token()}", "Accept": "application/json", "User-Agent": "rhi-provider-trials"}
+        headers = {
+            "Authorization": f"Bearer {self.token()}",
+            "Accept": "application/json",
+            "User-Agent": "rhi-provider-trials",
+        }
         data = None
         if body is not None:
             data, headers["Content-Type"] = json.dumps(body).encode(), "application/json"
@@ -451,9 +544,27 @@ def _labels(server: dict[str, Any]) -> set[tuple[str, str]]:
 
 
 def _nested(data: dict[str, Any], outer: str, inner: str) -> list[Any]:
+    """For a request this module builds itself: `data[outer][inner]`, or nothing."""
     value = data.get(outer)
     items = value.get(inner, []) if isinstance(value, dict) else []
     return items if isinstance(items, list) else []
+
+
+def _strict(data: object, outer: str, inner: str) -> list[Any]:
+    """For what UpCloud says: `data[outer][inner]`, a list, or `Unanswered`. A block that is
+    missing or null is an unknown inventory, never an empty one."""
+    value = data.get(outer) if isinstance(data, dict) else None
+    items = value.get(inner) if isinstance(value, dict) else None
+    if not isinstance(items, list):
+        raise Unanswered
+    return items
+
+
+def _interfaces(server: dict[str, Any]) -> list[dict[str, Any]]:
+    interfaces = _strict(server.get("networking"), "interfaces", "interface")
+    if not all(isinstance(i, dict) for i in interfaces):
+        raise Unanswered
+    return interfaces
 
 
 # The create's body: private, credential-free.
@@ -493,9 +604,31 @@ systemd-run --unit=rhi-trial-worker --property=RuntimeMaxSec={seconds} --propert
 """
 
 
-def create_body(plan: plans.Plan, site: Site, *, fixture: bool) -> dict[str, Any]:
+def discarded_login_key() -> str:
+    """The public half of a key made for one create and never kept: what a cloud-init template
+    requires (`ssh_keys`), opening nothing, since the private half is gone when this returns."""
+    public = Ed25519PrivateKey.generate().public_key()
+    return (
+        public.public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode()
+        + " rhi-trial-discarded"
+    )
+
+
+def _login(cloud_init: bool, login_key: str | None) -> dict[str, Any]:
+    if cloud_init:
+        if not login_key:
+            raise ValueError("a cloud-init template needs the discarded key")
+        return {"ssh_keys": {"ssh_key": [login_key]}}
+    return {"create_password": "no"}
+
+
+def create_body(
+    plan: plans.Plan, site: Site, *, fixture: bool, cloud_init: bool = False, login_key: str | None = None
+) -> dict[str, Any]:
     title, disk = names(plan.attempt)
-    template, size = (site.fixture_template, upcloud.BOOT_MIN_GIB) if fixture else (upcloud.GPU_TEMPLATE, site.boot_disk_gib)
+    template, size = (
+        (site.fixture_template, upcloud.BOOT_MIN_GIB) if fixture else (upcloud.GPU_TEMPLATE, site.boot_disk_gib)
+    )
     server: dict[str, Any] = {
         "zone": plan.site,
         "title": title,
@@ -504,7 +637,9 @@ def create_body(plan: plans.Plan, site: Site, *, fixture: bool) -> dict[str, Any
         "metadata": "yes",
         "labels": {"label": [{"key": LABEL_KEY, "value": plan.attempt}]},
         "storage_devices": {
-            "storage_device": [{"action": "clone", "storage": template, "title": disk, "size": size, "tier": upcloud.BOOT_TIER}]
+            "storage_device": [
+                {"action": "clone", "storage": template, "title": disk, "size": size, "tier": upcloud.BOOT_TIER}
+            ]
         },
         "networking": {
             "interfaces": {
@@ -520,7 +655,7 @@ def create_body(plan: plans.Plan, site: Site, *, fixture: bool) -> dict[str, Any
                 ]
             }
         },
-        "login_user": {"create_password": "no"},
+        "login_user": _login(cloud_init, login_key),
         "password_delivery": "none",
     }
     if not fixture:
@@ -528,10 +663,11 @@ def create_body(plan: plans.Plan, site: Site, *, fixture: bool) -> dict[str, Any
     return {"server": server}
 
 
-def private_body(body: dict[str, Any], site: Site, secrets: Sequence[str] = ()) -> bool:
+def private_body(body: dict[str, Any], site: Site, secrets: Sequence[str] = (), login_key: str | None = None) -> bool:
     """Whether a create's body is private and credential-free: only the utility network and the
     site's private network at its static, private address; no public or floating address, no
-    SSH key, no password, no backup rule, metadata on, and none of `secrets` anywhere in it."""
+    password, no SSH key but `login_key` (the discarded one, for a cloud-init template), no backup
+    rule, metadata on, and none of `secrets` anywhere in it."""
     server = body.get("server") if set(body) == {"server"} else None
     if not isinstance(server, dict):
         return False
@@ -540,9 +676,24 @@ def private_body(body: dict[str, Any], site: Site, secrets: Sequence[str] = ()) 
     types = sorted(str(i.get("type")) for i in interfaces if isinstance(i, dict))
     private = [i for i in interfaces if isinstance(i, dict) and i.get("type") == "private"]
     addresses = [a for i in interfaces if isinstance(i, dict) for a in _nested(i, "ip_addresses", "ip_address")]
-    statics = [a.get("address") for i in private for a in _nested(i, "ip_addresses", "ip_address") if isinstance(a, dict)]
+    statics = [
+        a.get("address") for i in private for a in _nested(i, "ip_addresses", "ip_address") if isinstance(a, dict)
+    ]
     login = server.get("login_user")
-    allowed = {"zone", "title", "hostname", "plan", "metadata", "labels", "storage_devices", "networking", "login_user", "password_delivery", "user_data"}
+    logins = [{"create_password": "no"}] + ([{"ssh_keys": {"ssh_key": [login_key]}}] if login_key else [])
+    allowed = {
+        "zone",
+        "title",
+        "hostname",
+        "plan",
+        "metadata",
+        "labels",
+        "storage_devices",
+        "networking",
+        "login_user",
+        "password_delivery",
+        "user_data",
+    }
     text = json.dumps(body)
     return (
         set(server) <= allowed
@@ -550,29 +701,38 @@ def private_body(body: dict[str, Any], site: Site, secrets: Sequence[str] = ()) 
         and all(i.get("network") == site.network for i in private)
         and statics == [site.worker_address]
         and not any(isinstance(a, dict) and (a.get("floating") not in (None, "no")) for a in addresses)
-        and login == {"create_password": "no"}
+        and login in logins
         and server.get("password_delivery") == "none"
         and server.get("metadata") == "yes"
         and not any(s and s in text for s in secrets)
     )
 
 
-# The rehearsal: proven from the mailbox, signed by the cleanup role.
+# The rehearsal: proven from the mailbox, signed by the approved cleanup key.
 
 
 def _fail() -> Refused:
     return _refuse(Code.REHEARSAL_UNPROVEN, Field.REHEARSAL)
 
 
-def prove_rehearsal(plan: plans.Plan, site: Site, now: datetime, api: Api) -> None:
+def prove_rehearsal(plan: plans.Plan, site: Site, now: datetime, api: Api, cleanup_key: str | None) -> str:
     """Refuse (`rehearsal-unproven`) unless the cleanup role's signed messages show the
     rehearsal's fixture existed and its independent expiry deleted it, recently and in this
-    scope, and UpCloud no longer has it."""
+    scope, and UpCloud no longer has it. The cleanup role is the rehearsal channel's, which must
+    be `cleanup_key` when one is given: the cleanup authority approved for the attempt that relies
+    on it. The rehearsal's cleanup key, once proven."""
     try:
         assert site.channels is not None
         config = channels.load_config(site.channels / f"{site.rehearsal_attempt}.toml")
-        if (config.role, config.attempt, config.generation) != (channels.CONTROLLER, site.rehearsal_attempt, GENERATION):
+        if (config.role, config.attempt, config.generation) != (
+            channels.CONTROLLER,
+            site.rehearsal_attempt,
+            GENERATION,
+        ):
             raise _fail()
+        signer = config.peers.get(channels.CLEANUP)
+        if not isinstance(signer, str) or (cleanup_key is not None and signer != cleanup_key):
+            raise _fail()  # another cleanup authority: its own rehearsal, or none
         wsl = config.open()
         arms = wsl.sent("arm")
         if len(arms) != 1:
@@ -595,7 +755,17 @@ def prove_rehearsal(plan: plans.Plan, site: Site, now: datetime, api: Api) -> No
         status, _ = api.call("GET", f"/server/{vm}")
         if status != 404:
             raise _fail()
-    except (OSError, KeyError, ValueError, TypeError, AssertionError, expiry.Refusal, channels.MailboxError, Unanswered):
+        return signer
+    except (
+        OSError,
+        KeyError,
+        ValueError,
+        TypeError,
+        AssertionError,
+        expiry.Refusal,
+        channels.MailboxError,
+        Unanswered,
+    ):
         raise _fail() from None
 
 
@@ -603,13 +773,18 @@ def prove_rehearsal(plan: plans.Plan, site: Site, now: datetime, api: Api) -> No
 
 
 class Trial:
-    """What every hook shares: the plan, the site file once read, and the attempt's channel."""
+    """What every hook shares: the plan, the site file once read, the attempt's channel, and what
+    the preflight established for the create: the launch token it checked, the baseline, the
+    selected plan and the template's type."""
 
     def __init__(self, plan: plans.Plan, site: Site | None = None) -> None:
         self.plan = plan
         self._site = site  # read from `site_path()` when first needed, unless given
         self._channel: channels.Channel | None = None
         self.plan_details: dict[str, Any] | None = None  # the selected plan, as the probe read it
+        self.launch: Api | None = None  # the launch token the preflight verified
+        self.baseline: dict[str, list[str]] | None = None
+        self.cloud_init: bool | None = None
 
     @property
     def site(self) -> Site:
@@ -646,11 +821,67 @@ class Trial:
     def approved(self, now: datetime, until: datetime) -> Diagnostic | None:
         """Why the owner's authorization does not cover the attempt from `now` to `until`, if it does not."""
         approval = self.approval()
-        if not approval.setup_covers(self.plan, now, until) or (self.fixture and plans.exceeds(self.plan, approval.setup_ceiling_usd)):
+        if not approval.setup_covers(self.plan, now, until) or (
+            self.fixture and plans.exceeds(self.plan, approval.setup_ceiling_usd)
+        ):
             return Diagnostic(Code.SETUP_UNAUTHORIZED, Field.APPROVAL)
-        if not self.fixture and not approval.scope_covers(self.plan, self.site, self.channel_config().peers, now, until):
+        if not self.fixture and not approval.scope_covers(
+            self.plan, self.site, self.channel_config().peers, now, until
+        ):
             return Diagnostic(Code.SCOPE_APPROVAL_MISSING, Field.APPROVAL)
         return None
+
+
+def baseline(api: Api) -> dict[str, list[str]]:
+    """Every server and storage `api`'s member sees now, by identifier: the whole of it, or `Unanswered`."""
+    status, data = api.call("GET", "/server", query={"limit": SERVER_PAGE, "offset": 0})
+    if status != 200:
+        raise Unanswered
+    servers = _list(data, "servers", "server")
+    status, data = api.call("GET", "/storage/private")
+    if status != 200:
+        raise Unanswered
+    storages = _list(data, "storages", "storage")
+    if len(servers) >= SERVER_PAGE:
+        raise Unanswered  # more than one page: not a whole inventory
+    found = [s.get("uuid") for s in (*servers, *storages)]
+    if not all(isinstance(u, str) and UUID.fullmatch(u) for u in found):
+        raise Unanswered
+    return {"servers": sorted(str(s["uuid"]) for s in servers), "storages": sorted(str(s["uuid"]) for s in storages)}
+
+
+def demonstrate(trial: Trial, api: Api) -> tuple[int, int]:
+    """The constrained cleaner's scope, shown live and without a write (`api` is made dry): it
+    sees each helper server and refuses it at the point of deletion, it cannot see any protected
+    server, and it finds nothing under the attempt's label. The helpers and protected servers it
+    refused; `cleaner-unproven guard` otherwise."""
+    plan, site = trial.plan, trial.site
+    dry = Api(api.credential_file, dry=True)
+    dry._token = api._token
+    cleaner = Cleaner(trial, api=dry, record={"baseline": None, "uuid": None, "disk": None})
+    try:
+        if cleaner.list_owned(plan.attempt) != () or not site.helpers:
+            raise NotOwned
+        for uuid in sorted(site.helpers):
+            found = cleaner.lookup(uuid)
+            if found is None or found.scope != UNVERIFIED:
+                raise NotOwned  # a helper it cannot see shows nothing of the identity's reach
+            try:
+                cleaner.delete(Resource(uuid, plan.scope, plan.attempt))
+            except NotOwned:
+                continue
+            raise NotOwned  # it did not refuse
+        for uuid in sorted(site.protected):
+            try:
+                if cleaner.lookup(uuid) is not None:
+                    raise NotOwned
+            except AccessExpired:
+                continue
+    except (NotOwned, NotDeleted, ScopeChanged, AccessExpired, Unanswered):
+        raise _refuse(Code.CLEANER_UNPROVEN, Field.GUARD) from None
+    if dry.writes:
+        raise _refuse(Code.CLEANER_UNPROVEN, Field.GUARD)
+    return len(site.helpers), len(site.protected)
 
 
 class SiteCheck:
@@ -662,6 +893,8 @@ class SiteCheck:
         site = t.site
         if site.role != "controller" or plan.launch_credential_file == plan.cleanup_credential_file:
             raise _refuse(Code.TRIAL_UNAVAILABLE, Field.SITE)
+        if not site.path.supported:
+            raise _refuse(Code.CLEANER_UNPROVEN, Field.GUARD)
         now = CLOCK.now()
         refused = t.approved(now, now)
         if refused is not None:
@@ -669,19 +902,38 @@ class SiteCheck:
         if t.records.read(plan.attempt) is not None:
             raise _refuse(Code.ATTEMPT_REUSED, Field.TRIAL)
         launch, cleanup = Api(plan.launch_credential_file), Api(plan.cleanup_credential_file)
-        rate = self._fixture_preflight(launch) if t.fixture else self._preflight()
+        launch.token()  # read once: the create goes out with this one
+        if t.fixture:
+            self._fixture_preflight(launch)
+        else:
+            self._preflight(launch)
         try:
+            t.cloud_init = self._template(launch, site.fixture_template if t.fixture else upcloud.GPU_TEMPLATE)
             foreign = self._scope(launch, cleanup)
+            t.baseline = baseline(cleanup)
         except Unanswered:
             raise _refuse(Code.API_UNAVAILABLE, Field.SCOPE) from None
+        if site.path.identity == expiry.IdentityScope.BROAD:
+            demonstrate(t, cleanup)
         if not t.fixture:
-            prove_rehearsal(plan, site, now, cleanup)
-        price = plan.unit_price_usd_per_hour if t.fixture or rate == site.price_list_rate else (rate if rate is not None else -1.0)
-        return SiteReport(plan.scope, plan.site, plan.shape, price, BILLING_INCREMENT_S, True, foreign, frozenset({INSTANCE_CHARGE, "storage", "network"}))
+            prove_rehearsal(plan, site, now, cleanup, t.channel_config().peers.get(channels.CLEANUP))
+        t.launch = launch
+        price = plan.unit_price_usd_per_hour
+        return SiteReport(
+            plan.scope,
+            plan.site,
+            plan.shape,
+            price,
+            BILLING_INCREMENT_S,
+            True,
+            foreign,
+            frozenset({INSTANCE_CHARGE, "storage", "network"}),
+        )
 
-    def _preflight(self) -> float | None:
-        """The read-only probe's preflight and quota, fresh, with the launch token."""
-        plan = self.t.plan
+    def _preflight(self, launch: Api) -> None:
+        """The read-only probe's preflight and quota, fresh, with the launch token, for the boot
+        disk actually requested; and the price the owner recorded, unchanged."""
+        plan, site = self.t.plan, self.t.site
         profile = profiles.Profile(
             Provider.UPCLOUD,
             plan.scope,
@@ -694,11 +946,16 @@ class SiteCheck:
             plan.unit_price_usd_per_hour,
             plan.spend_ceiling_usd,
         )
-        session = upcloud.Session("", time.monotonic() + upcloud.DEADLINE_S)
+        session = upcloud.Session(launch.token(), time.monotonic() + upcloud.DEADLINE_S)
         probe = upcloud.Probe(profile, session)
         try:
-            session.token = upcloud._token(profile)
-            outcomes = (probe.preflight(), probe.quota())
+            outcomes = [probe.preflight()]
+            minimum = probe.needs.get(f"storage_{upcloud.BOOT_TIER}", (None, Field.STORAGE, Field.IMAGE))[0]
+            if minimum is None or site.boot_disk_gib < minimum:
+                raise _refuse(Code.OPTION_UNSUPPORTED, Field.STORAGE)  # smaller than the template
+            for key in (f"storage_{upcloud.BOOT_TIER}", "storage_total"):
+                probe.needs[key] = (site.boot_disk_gib, *probe.needs[key][1:])
+            outcomes.append(probe.quota())
         except upcloud.Stop as stop:
             raise Refused(stop.diagnostic.code, stop.diagnostic.field) from None
         except (KeyError, TypeError, AttributeError):
@@ -707,8 +964,12 @@ class SiteCheck:
         if any(o != Outcome.PASSED for o in outcomes) or errors:
             first = errors[0] if errors else Diagnostic(Code.SITE_UNVERIFIED, Field.SITE)
             raise Refused(first.code, first.field)
+        rate = probe.costs.get("plan_hourly_rate")
+        if rate is None:
+            raise _refuse(Code.PRICE_UNREPORTED, Field.PRICE)
+        if rate != site.price_list_rate:
+            raise _refuse(Code.PLAN_CHANGED, Field.PRICE)  # not the rate the owner approved
         self.t.plan_details = probe.plans.get(plan.shape)
-        return probe.costs.get("plan_hourly_rate")
 
     def _fixture_preflight(self, launch: Api) -> None:
         """The rehearsal's: the launch token's account is the scope and the plan is a CPU plan."""
@@ -724,9 +985,28 @@ class SiteCheck:
         except Unanswered:
             raise _refuse(Code.API_UNAVAILABLE, Field.PLAN) from None
         details = offered.get(plan.shape)
-        if details is None or upcloud._count(details.get("gpu_amount", 0)) not in (0, None) or details.get("family") == "gpu":
+        if (
+            details is None
+            or upcloud._count(details.get("gpu_amount", 0)) not in (0, None)
+            or details.get("family") == "gpu"
+        ):
             raise _refuse(Code.SHAPE_UNSUPPORTED, Field.SHAPE)
         self.t.plan_details = details
+
+    def _template(self, launch: Api, uuid: str) -> bool:
+        """Whether the template is a cloud-init one: an online template of a type this module
+        knows how to start without a login, or `option-unsupported image`."""
+        status, data = launch.call("GET", f"/storage/{uuid}")
+        storage = data.get("storage") if status == 200 and isinstance(data, dict) else None
+        if not isinstance(storage, dict) or (storage.get("uuid"), storage.get("type"), storage.get("state")) != (
+            uuid,
+            "template",
+            "online",
+        ):
+            raise _refuse(Code.OPTION_UNSUPPORTED, Field.IMAGE)
+        if storage.get("template_type") not in TEMPLATE_TYPES:
+            raise _refuse(Code.OPTION_UNSUPPORTED, Field.IMAGE)
+        return storage["template_type"] == "cloud-init"
 
     def _scope(self, launch: Api, cleanup: Api) -> int:
         """The configured scope, read only: the private network, a separate cleanup member, no
@@ -755,7 +1035,9 @@ class SiteCheck:
         servers = _list(data, "servers", "server")
         if len(servers) >= SERVER_PAGE:
             raise _refuse(Code.SCOPE_UNSAFE, Field.INVENTORY)  # more than one page: the scope is no isolated one
-        if any((LABEL_KEY, plan.attempt) in _labels(s) or title in (s.get("hostname"), s.get("title")) for s in servers):
+        if any(
+            (LABEL_KEY, plan.attempt) in _labels(s) or title in (s.get("hostname"), s.get("title")) for s in servers
+        ):
             raise _refuse(Code.ATTEMPT_REUSED, Field.TRIAL)
         return sum(s.get("uuid") not in site.helpers for s in servers)
 
@@ -767,32 +1049,54 @@ class Launcher:
     def create(self, request: CreateRequest) -> Resource:
         t, plan = self.t, self.t.plan
         site = t.site
-        if (request.attempt, request.scope, request.site, request.shape) != (plan.attempt, plan.scope, plan.site, plan.shape):
+        if (request.attempt, request.scope, request.site, request.shape) != (
+            plan.attempt,
+            plan.scope,
+            plan.site,
+            plan.shape,
+        ):
             raise Unsent([Diagnostic(Code.PLAN_CHANGED, Field.PLAN)])
         details = t.plan_details
         selected = details is not None and (
-            details.get("family") != "gpu" and not details.get("gpu_amount") if t.fixture else upcloud._full_single_card(details)
+            details.get("family") != "gpu" and not details.get("gpu_amount")
+            if t.fixture
+            else upcloud._full_single_card(details)
         )
-        if not selected:
-            raise Unsent([Diagnostic(Code.SHAPE_UNSUPPORTED, Field.SHAPE)])
-        launch = Api(plan.launch_credential_file)
-        body = create_body(plan, site, fixture=t.fixture)
-        # The last acts before the send: the body checked, the owner's authorization as it stands
-        # now, the clock, and the record, exclusively, so that no process ever sends a second
-        # create of the attempt. Whatever fails here sent nothing.
+        launch, base = t.launch, t.baseline
+        if not selected or launch is None or base is None or t.cloud_init is None:
+            raise Unsent(
+                [
+                    Diagnostic(
+                        Code.SHAPE_UNSUPPORTED if not selected else Code.SITE_UNVERIFIED,
+                        Field.SHAPE if not selected else Field.SITE,
+                    )
+                ]
+            )
+        login_key = discarded_login_key() if t.cloud_init else None
+        body = create_body(plan, site, fixture=t.fixture, cloud_init=t.cloud_init, login_key=login_key)
         try:
-            if not private_body(body, site, (launch.token(), Api(plan.cleanup_credential_file).token())):
+            if not private_body(body, site, (launch.token(), Api(plan.cleanup_credential_file).token()), login_key):
                 raise _refuse(Code.PUBLIC_EXPOSURE, Field.WORKER)
-            now = CLOCK.now()
-            refused = t.approved(now, request.deadline)
+            refused = t.approved(CLOCK.now(), request.deadline)
         except Refused as refusal:
             raise Unsent([refusal.diagnostic]) from None
         if refused is not None:
             raise Unsent([refused])
-        if now >= request.deadline:
-            raise Unsent([Diagnostic(Code.DEADLINE_REACHED, Field.PLAN)])
-        if not t.records.begin(plan.attempt, now):
+        if not t.records.begin(plan.attempt, CLOCK.now(), base):
             raise Unsent([Diagnostic(Code.ATTEMPT_REUSED, Field.TRIAL)])
+        # The record is durable, exclusively: no process ever sends a second create of the attempt.
+        # Writing it may have been suspended, so the last acts before the send are the clock and
+        # the owner's authorization as they stand now. Whatever fails here sent nothing.
+        now = CLOCK.now()
+        try:
+            refused = t.approved(now, request.deadline)
+        except Refused as refusal:
+            refused = refusal.diagnostic
+        if refused is None and now >= request.deadline:
+            refused = Diagnostic(Code.DEADLINE_REACHED, Field.PLAN)
+        if refused is not None:
+            t.records.update(plan.attempt, status="unsent")
+            raise Unsent([refused])
         timeout = min(CREATE_TIMEOUT_S, (request.deadline - now).total_seconds())
         try:
             status, data = launch.call("POST", "/server", body=body, timeout=timeout)
@@ -801,7 +1105,18 @@ class Launcher:
         server = data.get("server") if isinstance(data, dict) else None
         uuid = server.get("uuid") if isinstance(server, dict) else None
         if status in (200, 201, 202) and isinstance(uuid, str) and UUID.fullmatch(uuid):
-            t.records.update(plan.attempt, uuid=uuid, status="succeeded")
+            assert isinstance(server, dict)
+            devices = _nested(server, "storage_devices", "storage_device")
+            disks = [d.get("storage") for d in devices if isinstance(d, dict)]
+            disk = (
+                disks[0]
+                if len(devices) == len(disks) == 1
+                and isinstance(disks[0], str)
+                and UUID.fullmatch(disks[0])
+                and disks[0] not in base["storages"]
+                else None
+            )
+            t.records.update(plan.attempt, uuid=uuid, disk=disk, status="succeeded")
             return Resource(uuid, plan.scope, plan.attempt)
         if 400 <= status < 500 and status != 408:  # UpCloud refused it: nothing was made
             t.records.update(plan.attempt, status="rejected")
@@ -810,14 +1125,14 @@ class Launcher:
 
 
 class Cleaner:
-    """The provider-side list, lookup and conditional delete, with the cleanup token alone."""
+    """The provider-side list, lookup and conditional delete, with the cleanup token alone: the
+    constrained interface in front of that broad identity."""
 
-    def __init__(self, trial: Trial) -> None:
+    def __init__(self, trial: Trial, *, api: Api | None = None, record: dict[str, Any] | None = None) -> None:
         self.t = trial
         self.anchor: datetime | None = None  # the held authorization's issue time, on the helper
-        self.derived: str | None = None  # the server proven the attempt's after a lost reply
-        self.disks: set[str] = set()  # the attempt's disks seen, for the residual check
-        self._api: Api | None = None
+        self._api = api
+        self._fixed = record  # a demonstration's record, never written
 
     @property
     def api(self) -> Api:
@@ -827,6 +1142,22 @@ class Cleaner:
 
     def authorize(self, issued_at: datetime) -> None:
         self.anchor = issued_at
+
+    # The attempt's record: the baseline and the identity established, on this host.
+
+    def _record(self) -> dict[str, Any] | None:
+        if self._fixed is not None:
+            return self._fixed
+        site, attempt = self.t.site, self.t.plan.attempt
+        record = self.t.records.read(attempt)
+        if record is None and site.role == "helper" and self.anchor is not None:
+            # The first enumeration for the authorization held, before `armed`: the baseline.
+            record = self.t.records.establish(attempt, self.anchor, baseline(self.api))
+        return record
+
+    def _keep(self, **fields: Any) -> None:
+        if self._fixed is None:
+            self.t.records.update(self.t.plan.attempt, **fields)
 
     def _get(self, path: str, query: dict[str, str | int] | None = None) -> tuple[int, Any]:
         try:
@@ -848,10 +1179,6 @@ class Cleaner:
             raise AccessExpired
         return status
 
-    def _record(self) -> dict[str, Any] | None:
-        site = self.t.site
-        return self.t.records.read(self.t.plan.attempt) if site.role == "controller" else None
-
     def _details(self, uuid: str) -> dict[str, Any] | None:
         status, data = self._get(f"/server/{uuid}")
         if status == 404:
@@ -862,52 +1189,73 @@ class Cleaner:
         return server
 
     def _storage(self, uuid: str) -> dict[str, Any] | None:
+        """A storage as UpCloud describes it now; None when it has none of that identifier."""
         status, data = self._get(f"/storage/{uuid}")
-        storage = data.get("storage") if status == 200 and isinstance(data, dict) else None
-        return storage if isinstance(storage, dict) else None
+        if status == 404:
+            return None
+        storage = data.get("storage") if isinstance(data, dict) else None
+        if not isinstance(storage, dict) or storage.get("uuid") != uuid:
+            raise Unanswered
+        return storage
 
-    def _proven(self, server: dict[str, Any], anchor: datetime) -> bool:
-        """The independent proof for a server no reply named: the attempt's zone, plan and names,
-        not a protected or helper resource, no public interface, and one disk, the attempt's,
-        attached to it alone and created after `anchor`."""
+    def _proof(self, server: dict[str, Any], record: dict[str, Any]) -> str | None:
+        """The independent proof for a server no reply named, or of the disk of one a reply
+        named: the attempt's zone, plan and names; made after the baseline; not a protected or
+        helper resource; private interfaces only; and one disk, made after the baseline too,
+        titled after the attempt and attached to it alone. That disk's identifier, or None."""
         plan, site = self.t.plan, self.t.site
-        title, disk = names(plan.attempt)
+        title, disk_title = names(plan.attempt)
+        base = record.get("baseline")
         uuid = server.get("uuid")
+        if not isinstance(base, dict) or not isinstance(uuid, str):
+            return None
         fields = (server.get("zone"), server.get("plan"), server.get("hostname"), server.get("title"))
-        if fields != (plan.site, plan.shape, title, title) or uuid in site.protected | site.helpers:
-            return False
-        interfaces = _nested(server.get("networking", {}) if isinstance(server.get("networking"), dict) else {}, "interfaces", "interface")
-        if any(isinstance(i, dict) and i.get("type") not in ("utility", "private") for i in interfaces):
-            return False
-        devices = _nested(server, "storage_devices", "storage_device")
-        if len(devices) != 1 or not isinstance(devices[0], dict):
-            return False
-        storage = self._storage(str(devices[0].get("storage")))
-        if storage is None:
-            return False
+        if fields != (plan.site, plan.shape, title, title) or uuid in {
+            *site.protected,
+            *site.helpers,
+            *base["servers"],
+        }:
+            return None
         try:
-            created = datetime.fromisoformat(str(storage.get("created")))
-        except ValueError:
-            return False
-        attached = _nested(storage, "servers", "server")
-        mine = storage.get("title") == disk and attached == [uuid] and created.tzinfo is not None and created >= anchor - CLOCK_SKEW
-        if mine:
-            self.disks.add(str(storage.get("uuid")))
-        return mine
+            if any(i.get("type") not in ("utility", "private") for i in _interfaces(server)):
+                return None
+            devices = _strict(server, "storage_devices", "storage_device")
+            if len(devices) != 1 or not isinstance(devices[0], dict) or not isinstance(devices[0].get("storage"), str):
+                return None
+            disk = devices[0]["storage"]
+            if not UUID.fullmatch(disk) or disk in base["storages"]:
+                return None
+            storage = self._storage(disk)
+            if storage is None or storage.get("title") != disk_title or _strict(storage, "servers", "server") != [uuid]:
+                return None
+        except Unanswered:
+            return None
+        return disk
 
-    def _anchor(self) -> datetime | None:
+    def _identity(self, candidates: Iterable[dict[str, Any]] | None = None) -> tuple[str | None, str | None]:
+        """The attempt's server and disk: as established before, kept for good, or proven now
+        from `candidates` (the labelled servers, read when not given) and kept. Two servers that
+        each pass the proof are an incident (`ScopeChanged`)."""
         record = self._record()
-        if record is not None:
-            return datetime.fromisoformat(record["sent_at"])
-        return self.anchor
-
-    def _owned(self, uuid: str, server: dict[str, Any]) -> bool:
-        record = self._record()
-        named = record.get("uuid") if record else None
-        if named is not None or self.derived is not None:
-            return uuid in (named, self.derived)  # the immutable identity, from the reply or the proof
-        anchor = self._anchor()
-        return anchor is not None and self._proven(server, anchor)
+        if record is None:
+            return None, None
+        named, disk = record.get("uuid"), record.get("disk")
+        if named is not None and disk is not None:
+            return named, disk
+        if record.get("baseline") is None:
+            return named, disk
+        listed = list(self._candidates() if candidates is None else candidates)
+        proven = [
+            (s["uuid"], d)
+            for s in listed
+            if (named is None or s.get("uuid") == named) and (d := self._proof(s, record))
+        ]
+        if len(proven) > 1:
+            raise ScopeChanged
+        if proven:
+            named, disk = proven[0]
+            self._keep(uuid=named, disk=disk, **({"status": "succeeded"} if record.get("status") == "sent" else {}))
+        return named, disk
 
     def _candidates(self) -> list[dict[str, Any]]:
         plan, site = self.t.plan, self.t.site
@@ -926,50 +1274,65 @@ class Cleaner:
                 found.append(details)
         return found
 
-    def _derive(self) -> str | None:
-        """After a lost reply, or on the helper: the one labelled server the independent proof
-        names; None if none; `ScopeChanged` if more than one (an incident)."""
-        anchor = self._anchor()
-        if anchor is None:
-            return None
-        proven = [s["uuid"] for s in self._candidates() if self._proven(s, anchor)]
-        if len(proven) > 1:
-            raise ScopeChanged
-        if proven:
-            self.derived = proven[0]
-            if self._record() is not None:
-                self.t.records.update(self.t.plan.attempt, uuid=proven[0], status="succeeded")
-        return self.derived
-
     def operation(self, attempt: str) -> CreateRecord:
         record = self._record()
         if record is not None and record.get("status") == "rejected":
             return CreateRecord(OperationStatus.REJECTED)
-        named = (record or {}).get("uuid") or self.derived or self._derive()
+        named, _ = self._identity()
         return CreateRecord(OperationStatus.SUCCEEDED, named) if named else CreateRecord(OperationStatus.UNKNOWN)
 
-    def _resource(self, uuid: str, server: dict[str, Any]) -> Resource:
-        plan = self.t.plan
-        return Resource(uuid, plan.scope if self._owned(uuid, server) else UNVERIFIED, plan.attempt)
+    def _storages(self, server: str | None, disk: str | None) -> list[str]:
+        """What of the attempt's storage is billed on its own: its disk, once detached from its
+        server, and every backup whose origin is that disk."""
+        if disk is None:
+            return []
+        found = []
+        storage = self._storage(disk)
+        if storage is not None and _strict(storage, "servers", "server") != [server]:
+            found.append(disk)
+        status, data = self._get("/storage/backup")
+        if status != 200:
+            raise Unanswered
+        found += [
+            str(b["uuid"])
+            for b in _list(data, "storages", "storage")
+            if b.get("origin") == disk and isinstance(b.get("uuid"), str)
+        ]
+        return found
 
     def list_owned(self, attempt: str) -> tuple[Resource, ...]:
+        plan = self.t.plan
         candidates = self._candidates()
-        if not (self._record() or {}).get("uuid"):
-            self._derive()
-        return tuple(self._resource(s["uuid"], s) for s in candidates)
+        named, disk = self._identity(candidates)
+        servers = [
+            Resource(s["uuid"], plan.scope if s["uuid"] == named else UNVERIFIED, plan.attempt) for s in candidates
+        ]
+        return (*servers, *(Resource(u, plan.scope, plan.attempt) for u in self._storages(named, disk)))
+
+    def _storage_resource(self, ident: str, disk: str | None) -> Resource | None:
+        storage = self._storage(ident)
+        if storage is None:
+            return None
+        mine = ident == disk or (storage.get("type"), storage.get("origin")) == ("backup", disk)
+        return Resource(ident, self.t.plan.scope if mine and disk else UNVERIFIED, self.t.plan.attempt)
 
     def lookup(self, ident: str) -> Resource | None:
         if not UUID.fullmatch(ident):
             return None
+        named, disk = self._identity()
         server = self._details(ident)
-        return None if server is None else self._resource(ident, server)
+        if server is not None:
+            return Resource(ident, self.t.plan.scope if ident == named else UNVERIFIED, self.t.plan.attempt)
+        return self._storage_resource(ident, disk) if disk is not None else None
 
     def delete(self, resource: Resource) -> None:
+        """Returns only once UpCloud accepted the cascading delete of the attempt's server."""
         ident = resource.ident
+        named, disk = self._identity()
         server = self._details(ident)
         if server is None:
-            return
-        if resource.scope != self.t.plan.scope or not self._owned(ident, server):
+            raise NotDeleted  # not there: nothing for this call to delete
+        if resource.scope != self.t.plan.scope or ident != named:
             raise NotOwned
         if server.get("state") != "stopped":
             if server.get("state") == "started":
@@ -981,54 +1344,59 @@ class Cleaner:
                 waited += STOP_POLL_S
                 server = self._details(ident)
             if server is None or server.get("state") != "stopped":
-                return  # not stopped yet: the next pass asks again, and nothing is deleted
-        if not self._owned(ident, server) or not self._exclusive(ident, server):
+                raise NotDeleted  # not stopped yet: the next pass asks again, and nothing is deleted
+        if disk is None or self._identity()[0] != ident or not self._exclusive(ident, server, disk):
             raise NotOwned
-        self._send("DELETE", f"/server/{ident}", query={"storages": 1, "backups": "delete"})  # the next lookup tells
+        status = self._send("DELETE", f"/server/{ident}", query={"storages": 1, "backups": "delete"})
+        if status not in ACCEPTED:
+            raise NotDeleted
 
-    def _exclusive(self, ident: str, server: dict[str, Any]) -> bool:
-        """Every attached storage is the attempt's disk, attached to this server alone; every
-        backup of it has it as its origin; no public or floating address or foreign interface."""
-        _, disk = names(self.t.plan.attempt)
-        networking = server.get("networking") if isinstance(server.get("networking"), dict) else {}
-        interfaces = _nested(networking or {}, "interfaces", "interface")
+    def _exclusive(self, ident: str, server: dict[str, Any], disk: str) -> bool:
+        """On what the reply actually carries: its one storage is the attempt's disk, attached to
+        this server alone; every backup of it has it as its origin; no public or floating address
+        or foreign interface. A block the reply lacks raises `Unanswered`."""
+        interfaces = _interfaces(server)
         for interface in interfaces:
-            if not isinstance(interface, dict) or interface.get("type") not in ("utility", "private"):
+            if interface.get("type") not in ("utility", "private"):
                 return False
             if interface.get("type") == "private" and interface.get("network") != self.t.site.network:
                 return False
-        addresses = [*_nested(server, "ip_addresses", "ip_address"), *(a for i in interfaces for a in _nested(i, "ip_addresses", "ip_address"))]
-        if any(not isinstance(a, dict) or a.get("access") == "public" or a.get("floating") not in (None, "no") for a in addresses):
+        addresses = [
+            *_strict(server, "ip_addresses", "ip_address"),
+            *(a for i in interfaces for a in _strict(i, "ip_addresses", "ip_address")),
+        ]
+        if any(
+            not isinstance(a, dict) or a.get("access") == "public" or a.get("floating") not in (None, "no")
+            for a in addresses
+        ):
             return False
-        devices = _nested(server, "storage_devices", "storage_device")
-        if not devices:
+        devices = _strict(server, "storage_devices", "storage_device")
+        if len(devices) != 1 or not isinstance(devices[0], dict) or devices[0].get("storage") != disk:
+            return False  # one disk, the attempt's: anything else attached is unexplained
+        storage = self._storage(disk)
+        if storage is None or _strict(storage, "servers", "server") != [ident]:
             return False
-        for device in devices:
-            uuid = device.get("storage") if isinstance(device, dict) else None
-            if not isinstance(uuid, str) or not UUID.fullmatch(uuid):
+        for backup in _strict(storage, "backups", "backup"):
+            copy = self._storage(backup) if isinstance(backup, str) and UUID.fullmatch(backup) else None
+            if copy is None or (copy.get("type"), copy.get("origin")) != ("backup", disk):
                 return False
-            storage = self._storage(uuid)
-            if storage is None or storage.get("title") != disk or _nested(storage, "servers", "server") != [ident]:
-                return False
-            self.disks.add(uuid)
-            for backup in _nested(storage, "backups", "backup"):
-                copy = self._storage(str(backup)) if isinstance(backup, str) and UUID.fullmatch(backup) else None
-                if copy is None or (copy.get("type"), copy.get("origin")) != ("backup", uuid):
-                    return False
         return True
 
     def residual(self, attempt: str) -> bool:
         """Whether a disk of the attempt, or a backup of one, is still there; raises if unknown."""
-        _, disk = names(self.t.plan.attempt)
+        record = self._record()
+        if record is not None and record.get("status") == "rejected":
+            return False
+        named, disk = self._identity()
+        if disk is None:
+            raise Unanswered  # the attempt's disk is not known: neither are its backups
+        if self._storages(named, disk):
+            return True
+        _, title = names(self.t.plan.attempt)
         status, data = self._get("/storage/private")
         if status != 200:
             raise Unanswered
-        disks = {s.get("uuid") for s in _list(data, "storages", "storage") if s.get("title") == disk}
-        status, data = self._get("/storage/backup")
-        if status != 200:
-            raise Unanswered
-        backups = [s for s in _list(data, "storages", "storage") if s.get("origin") in disks | self.disks]
-        return bool(disks or backups)
+        return any(s.get("uuid") == disk or s.get("title") == title for s in _list(data, "storages", "storage"))
 
 
 class Guard:
@@ -1064,7 +1432,9 @@ class Worker:
             raise _refuse(Code.SITE_INVALID, Field.SITE)
         if self._remote is None:
             state = site.relay_state / self.t.plan.attempt
-            self._remote = workers.RemoteWorker(self._locate, generation=GENERATION, state=state, request=lambda *a: worker_request(*a))
+            self._remote = workers.RemoteWorker(
+                self._locate, generation=GENERATION, state=state, request=lambda *a: worker_request(*a)
+            )
         return self._remote
 
     def _locate(self, resource: Resource) -> workers.Binding | None:
@@ -1078,7 +1448,9 @@ class Worker:
             if not isinstance(said, dict) or said.get("vm") != resource.ident or not isinstance(said.get("key"), str):
                 return None
             secret = workers.read_secret(site.bootstrap_key)
-            expected = workers.attestation(secret, attempt=self.t.plan.attempt, generation=GENERATION, vm=resource.ident, key=said["key"])
+            expected = workers.attestation(
+                secret, attempt=self.t.plan.attempt, generation=GENERATION, vm=resource.ident, key=said["key"]
+            )
             if not hmac.compare_digest(str(said.get("attestation")), expected):
                 return None
             return workers.Binding(url, channels.load_public(said["key"]))
@@ -1086,14 +1458,17 @@ class Worker:
             return None
 
     def _bound(self, resource: Resource) -> bool:
+        """The cleanup role bound exactly this VM, and the relay says its attested worker answered
+        ready and took the check: the VM's inventory alone proves an allocation, not a worker."""
         wsl = self.t.channel()
         arms = wsl.sent("arm")
         if len(arms) != 1:
             return False
         nonce = arms[0].body.get("nonce")
-        found = wsl.receive(channels.CLEANUP)
-        vms = {e.body.get("vm") for e in found if e.kind == "bind-vm" and e.body.get("nonce") == nonce}
-        return not wsl.gap(channels.CLEANUP) and vms == {resource.ident}
+        site, relay = wsl.receive(channels.CLEANUP), wsl.receive(channels.RELAY)
+        vms = {e.body.get("vm") for e in site if e.kind == "bind-vm" and e.body.get("nonce") == nonce}
+        ready = {e.body.get("vm") for e in relay if e.kind == "ready" and e.body.get("nonce") == nonce}
+        return not wsl.gap(channels.CLEANUP) and not wsl.gap(channels.RELAY) and vms == {resource.ident} == ready
 
     def ready(self, resource: Resource) -> bool:
         if self.t.site.role == "helper":
@@ -1123,25 +1498,41 @@ def hooks(plan: plans.Plan) -> Hooks:
 
 # The owner's commands.
 
-USAGE = "usage: python -m tools.provider_trials.upcloud_trial {digest | rehearsal --plan PLAN | inventory --plan PLAN}"
+USAGE = "usage: python -m tools.provider_trials.upcloud_trial {digest | cleaner --plan PLAN | rehearsal --plan PLAN | inventory --plan PLAN}"
 
 
-def inventory(api: Api) -> tuple[int, int, int]:
-    """What the cleanup token sees of every trial: servers labelled as a trial's, disks titled as
-    a trial's, and backups of those disks or of disks that no longer exist. Counts only."""
+def inventory(api: Api, site: Site) -> tuple[int, int, int]:
+    """What the cleanup member sees of every trial: servers labelled as a trial's, disks titled as
+    a trial's, and backups of those disks or of disks that no longer exist. Counts only, and only
+    once the token is shown to be the configured cleanup member, in the trial workspace (it sees
+    each helper server); `scope-unsafe` otherwise."""
+    status, data = api.call("GET", "/account")
+    account = data.get("account", {}).get("username") if status == 200 and isinstance(data, dict) else None
+    if status != 200 or account != site.cleanup_account:
+        raise _refuse(Code.SCOPE_UNSAFE, Field.ACCOUNT)
     status, data = api.call("GET", "/server", query={"limit": SERVER_PAGE, "offset": 0})
     servers = _list(data, "servers", "server") if status == 200 else None
     status, data = api.call("GET", "/storage/private")
     storages = _list(data, "storages", "storage") if status == 200 else None
     status, data = api.call("GET", "/storage/backup")
     backups = _list(data, "storages", "storage") if status == 200 else None
-    if servers is None or storages is None or backups is None:
+    if servers is None or storages is None or backups is None or len(servers) >= SERVER_PAGE:
         raise Unanswered
+    if not site.helpers <= {s.get("uuid") for s in servers}:
+        raise _refuse(Code.SCOPE_UNSAFE, Field.INVENTORY)  # not the workspace the site file names
     disks = {s.get("uuid") for s in storages if str(s.get("title", "")).startswith("rhi-trial-")}
     present = {s.get("uuid") for s in storages}
     labelled = sum(any(k == LABEL_KEY for k, _ in _labels(s)) for s in servers)
     # A backup of a trial's disk, or of a disk that is gone: in the isolated scope, either is left over.
     return labelled, len(disks), sum(b.get("origin") in disks or b.get("origin") not in present for b in backups)
+
+
+def _approved_key(site: Site) -> str | None:
+    """The cleanup key the owner approved for the GPU attempt, if the approval has a scope yet."""
+    if site.approval is None:
+        return None
+    scope = Approval.load(site.approval).scope
+    return None if scope is None else scope["cleanup_key"]
 
 
 def main(argv: Sequence[str], path: Callable[[], Path] | None = None) -> int:
@@ -1154,18 +1545,24 @@ def main(argv: Sequence[str], path: Callable[[], Path] | None = None) -> int:
                 print(refusal.diagnostic.render())
                 return 1
             return 0
-        case [("rehearsal" | "inventory") as command, "--plan", file]:
+        case [("cleaner" | "rehearsal" | "inventory") as command, "--plan", file]:
             plan, _ = plans.load(Path(file))
             if plan is None:
                 print(Diagnostic(Code.PLAN_INVALID, Field.PLAN).render())
                 return 2
             api = Api(plan.cleanup_credential_file)
             try:
-                if command == "rehearsal":
-                    prove_rehearsal(plan, load_site(where), CLOCK.now(), api)
-                    print("rehearsal proven")
+                site = load_site(where)
+                if command == "cleaner":
+                    helpers, protected = demonstrate(Trial(plan, site), api)
+                    print(f"cleaner refused helpers {helpers} protected {protected} writes 0")
                     return 0
-                servers, disks, backups = inventory(api)
+                if command == "rehearsal":
+                    approved = _approved_key(site)
+                    signer = prove_rehearsal(plan, site, CLOCK.now(), api, approved)
+                    print("rehearsal proven" if approved else f"rehearsal proven cleanup_key {signer}")
+                    return 0
+                servers, disks, backups = inventory(api, site)
             except Refused as refusal:
                 print(refusal.diagnostic.render())
                 print(f"{command}: failed")

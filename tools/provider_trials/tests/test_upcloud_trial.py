@@ -14,6 +14,8 @@ import itertools
 import json
 import os
 import subprocess
+import sys
+import tomllib
 import urllib.parse
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -79,6 +81,7 @@ class FakeUpCloud:
         self.disguise: str | None = None  # the name a lost create's late server lands under, if not its own
         self.after_create: Any = None
         self.protected_visible = False  # a protected server the trial's tokens can read: the scope is not isolated
+        self.maxiops_used = 50  # GiB of the MaxIOPS allowance (10240) in use
 
     @staticmethod
     def _summary(uuid: str, name: str, plan: str, labels: list[dict[str, str]]) -> dict[str, Any]:
@@ -171,14 +174,18 @@ class FakeUpCloud:
             limits = {"gpus": self.gpu_limit, "cores": 200, "memory": 524288, "storage_maxiops": 10240, "storage_total": 40960}
             return self._answer(200, {"account": {"username": user, "resource_limits": limits}})
         if path == "/account/resource-usage":
-            return self._answer(200, {"gpus": 0, "cores": 8, "memory": 8192, "storage_maxiops": 50, "storage_total": 50})
+            return self._answer(200, {"gpus": 0, "cores": 8, "memory": 8192, "storage_maxiops": self.maxiops_used, "storage_total": 50})
         if path == "/plan":
             gpu = {"name": SHAPE, "family": "gpu", "gpu_model": "NVIDIA RTX PRO 6000", "gpu_amount": 1, "core_number": 16, "memory_amount": 81920, "storage_size": 0, "current_offering": "yes"}
             cpu = {"name": FIXTURE_SHAPE, "core_number": 1, "memory_amount": 2048, "storage_size": 50}
             return self._answer(200, {"plans": {"plan": [gpu, cpu]}})
         if path == f"/storage/{upcloud.GPU_TEMPLATE}":
             title = "Ubuntu Server 24.04 LTS (with NVIDIA drivers & CUDA)"
-            return self._answer(200, {"storage": {"uuid": upcloud.GPU_TEMPLATE, "type": "template", "state": "online", "size": 20, "title": title}})
+            gpu = {"uuid": upcloud.GPU_TEMPLATE, "type": "template", "state": "online", "size": 20, "title": title, "template_type": "native"}
+            return self._answer(200, {"storage": gpu})
+        if path == f"/storage/{FIXTURE_TEMPLATE}":
+            cpu = {"uuid": FIXTURE_TEMPLATE, "type": "template", "state": "online", "size": 10, "template_type": "cloud-init"}
+            return self._answer(200, {"storage": cpu})
         if path == "/network/":
             return self._answer(200, {"networks": {"network": [{"type": "utility", "zone": ZONE}, {"type": "private", "zone": ZONE, "uuid": NETWORK}]}})
         if path == f"/network/{NETWORK}":
@@ -213,6 +220,7 @@ class FakeWorker:
 
     def __init__(self, cloud: FakeUpCloud) -> None:
         self.cloud, self.key, self.answers, self.challenge = cloud, Ed25519PrivateKey.generate(), True, None
+        self.reports = True  # whether the check it took ever reports
         self.secret = BOOTSTRAP  # the bootstrap secret it was given
 
     def request(self, method: str, url: str, body: bytes | None, timeout: float) -> tuple[int, bytes]:
@@ -227,7 +235,7 @@ class FakeWorker:
         if parts.path == "/check" and body is not None:
             self.challenge = json.loads(body)["challenge"]
             return 202, b""
-        if parts.path == "/result" and self.challenge:
+        if parts.path == "/result" and self.challenge and self.reports:
             tests = dict.fromkeys(workers.TESTS, "passed")
             report = {"attempt": GPU, "generation": 1, "vm": vm, "challenge": self.challenge, "passed": True, "step": "passed", "tests": tests, "timings": {"end": 60}}
             return 200, workers.sign_report(report, self.key)
@@ -313,8 +321,8 @@ class Env:
             "protected": [PROTECTED],
             "helpers": [HELPER],
             "mechanism": "management-host",
-            "identity": "owned-only",
-            "constrained_interface": False,
+            "identity": "broad",  # as UpCloud's members are, behind the module's constrained cleaner
+            "constrained_interface": True,
             "rehearsal_attempt": FIXTURE,
             "fixture_template": FIXTURE_TEMPLATE,
             **changes,
@@ -542,6 +550,11 @@ def test_no_stock_no_quota_or_denied_access_refuses_before_the_guard_or_the_crea
         ("cancelled", lambda env: None, "error rehearsal-unproven rehearsal"),
         ("offline", lambda env: env.cloud.servers.update({env.fixture_vm: {**env.cloud.servers[HELPER], "uuid": env.fixture_vm}}), "error rehearsal-unproven rehearsal"),
         ("vanished", lambda env: None, "error rehearsal-unproven rehearsal"),
+        ("offline", lambda env: (env.keys.update({CLEANUP: Ed25519PrivateKey.generate()}), env.approve_scope()), "error rehearsal-unproven rehearsal"),
+        ("offline", lambda env: (env.write_site(price_list_rate=RATE - 1), env.approve_scope()), "error plan-changed price"),
+        ("offline", lambda env: setattr(env.cloud, "maxiops_used", 10200), "error quota-exhausted storage"),
+        (None, lambda env: env.write_site(constrained_interface=False), "error cleaner-unproven guard"),
+        ("offline", lambda env: env.cloud.servers.pop(HELPER), "error cleaner-unproven guard"),
     ],
     ids=[
         "no-approval",
@@ -557,6 +570,11 @@ def test_no_stock_no_quota_or_denied_access_refuses_before_the_guard_or_the_crea
         "rehearsal-cancelled",
         "fixture-still-there",
         "fixture-vanished",
+        "other-cleanup-signer",
+        "price-changed",
+        "no-room-for-the-disk",
+        "broad-cleaner-undemonstrated",
+        "helper-invisible-to-cleaner",
     ],
 )
 def test_a_gate_that_does_not_hold_creates_no_gpu(env: Env, rehearsal: str | None, gate: Any, line: str) -> None:
@@ -612,12 +630,24 @@ def test_a_lost_reply_is_never_repeated_and_a_late_server_is_proven_and_deleted(
     env.secrets_kept()
 
 
-def test_a_result_that_never_comes_ends_at_its_deadline_and_the_vm_is_still_deleted(env: Env) -> None:
+def _stages(out: str) -> dict[str, str]:
+    return {s["stage"]: s["outcome"] for s in json.loads(out.split("summary ", 1)[1])["stages"]}
+
+
+def test_a_worker_that_never_answers_fails_boot_though_its_vm_was_bound(env: Env) -> None:
     env.rehearse()
     env.worker.answers = False
     ref, code, out = _gpu_run(env)
+    assert code == 1 and f"trial {ref} upcloud deleted" in out and "reason readiness-timeout" in out
+    assert _stages(out)["boot"] == "failed" and env.cloud.attempt_server(GPU) is None
+
+
+def test_a_result_that_never_comes_ends_at_its_deadline_and_the_vm_is_still_deleted(env: Env) -> None:
+    env.rehearse()
+    env.worker.reports = False
+    ref, code, out = _gpu_run(env)
     assert code == 1 and f"trial {ref} upcloud deleted" in out and "reason deadline-reached" in out
-    assert env.cloud.attempt_server(GPU) is None
+    assert _stages(out)["boot"] == "passed" and env.cloud.attempt_server(GPU) is None
 
 
 def test_after_wsl_is_lost_the_helper_keeps_the_result_and_deletes_the_vm_at_its_deadline(env: Env) -> None:
@@ -638,15 +668,21 @@ def test_after_wsl_is_lost_the_helper_keeps_the_result_and_deletes_the_vm_at_its
 
 
 @pytest.mark.parametrize("leaves", ["storage", "backup"])
-def test_a_storage_or_backup_left_behind_keeps_the_site_from_reporting_clean(env: Env, leaves: str) -> None:
+def test_a_storage_or_backup_left_behind_keeps_the_attempt_outstanding_until_it_is_removed(env: Env, leaves: str) -> None:
     env.rehearse()
     env.cloud.leaves = leaves
-    _, code, out = _gpu_run(env)
-    env.wait(2)
+    ref, code, out = _gpu_run(env)
+    assert code == 1 and f"trial {ref} upcloud unresolved" in out and "reason cleanup-unresolved" in out
+    assert _stages(out)["cleanup"] != "passed" and env.cloud.attempt_server(GPU) is None
+    env.wait(100)  # the helper, past its deadline and attention window: it never deletes a storage on its own
     reconciler = env.parties[0]
-    assert reconciler.result == cleanup.Result.ATTENTION and cleanup.Flag.RESIDUAL_CHARGES in reconciler.flags
+    assert reconciler.result == cleanup.Result.ATTENTION and cleanup.Flag.DELETION_UNAPPLIED in reconciler.flags
     code, out = env.module("inventory", "--plan", env.plan_file(GPU))
     assert code == 1 and out == ("inventory servers 0 disks 1 backups 0\n" if leaves == "storage" else "inventory servers 0 disks 0 backups 1\n")
+    env.cloud.storages.clear()  # the owner removes it (the runbook's removal)
+    assert env.cli("reconcile", ref)[1].startswith(f"trial {ref} upcloud deleted")
+    env.wait(1)
+    assert reconciler.result == cleanup.Result.CLEAN
 
 
 # Ownership: proven independently of the label, and exclusive before any cascading delete.
@@ -669,12 +705,49 @@ def _foreign_backup(env: Env) -> None:
     env.cloud.after_create = add
 
 
-@pytest.mark.parametrize("change", [_impostor, _shared, _foreign_backup], ids=["unproven-label", "shared-disk", "foreign-backup"])
-def test_what_is_not_proven_the_attempts_alone_is_never_deleted(env: Env, change: Any) -> None:
+def _old_disk(env: Env) -> None:
+    """A disk made before the attempt, retitled after its boot disk and attached to its VM alone."""
+
+    def attach(uuid: str, boot: str) -> None:
+        disk = next(env.cloud.ids)
+        env.cloud.storages[disk] = {**env.cloud.storages[boot], "uuid": disk, "servers": {"server": [uuid]}}
+        env.cloud.servers[uuid]["storage_devices"]["storage_device"].append({"storage": disk, "type": "disk"})
+
+    env.cloud.after_create = attach
+
+
+def _unknown(block: str) -> Any:
+    """UpCloud's reply without the backups of the disk, or without the server's addresses."""
+
+    def omit(env: Env) -> None:
+        def change(uuid: str, disk: str) -> None:
+            if block == "backups":
+                env.cloud.storages[disk]["backups"] = None
+            else:
+                env.cloud.servers[uuid].update(networking=None, ip_addresses=None)
+
+        env.cloud.after_create = change
+
+    return omit
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        (_impostor, "cleanup-blocked"),
+        (_shared, "cleanup-blocked"),
+        (_foreign_backup, "cleanup-blocked"),
+        (_old_disk, "cleanup-blocked"),
+        (_unknown("backups"), "cleanup-unresolved"),
+        (_unknown("addresses"), "cleanup-unresolved"),
+    ],
+    ids=["unproven-label", "shared-disk", "foreign-backup", "unexplained-disk", "backups-unknown", "addresses-unknown"],
+)
+def test_what_is_not_proven_the_attempts_alone_is_never_deleted(env: Env, change: Any, reason: str) -> None:
     env.rehearse()
     change(env)
     ref, code, out = _gpu_run(env)
-    assert code == 1 and f"trial {ref} upcloud unresolved" in out and "reason cleanup-blocked" in out
+    assert code == 1 and f"trial {ref} upcloud unresolved" in out and f"reason {reason}" in out
     assert [r for r in env.cloud.requests if r[0] == "DELETE"][1:] == []  # only the fixture's, in the rehearsal
 
 
@@ -708,3 +781,167 @@ def test_the_relay_trusts_a_worker_key_only_with_its_vms_attestation(env: Env) -
     assert not relay_end.ready(Resource(HELPER, SCOPE, GPU))  # it attests another VM than this one
     env.worker.secret = "cd" * 32  # whoever answers at the address without the attempt's secret
     assert not relay_end.ready(Resource(vm, SCOPE, GPU))
+
+
+# The commands as the runbook gives them, and the configuration it ships.
+
+
+def test_the_documented_commands_load_the_module_without_the_test_path() -> None:
+    repo = Path(__file__).resolve().parents[3]
+    load = "import importlib; from tools.provider_trials import controller as c; c.load_module(c.Provider.UPCLOUD, importlib.import_module)"
+    done = subprocess.run(
+        [sys.executable, "-E", "-c", load],
+        cwd=repo,
+        capture_output=True,
+        check=False,
+        env={"PATH": os.environ.get("PATH", "")},
+    )
+    assert done.returncode == 0, done.stderr[-400:]
+
+
+def test_the_examples_cleanup_path_rehearses_once_its_cleaner_is_demonstrated(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    example = tomllib.loads(Path(upcloud_trial.__file__).with_name("example-upcloud-site.toml").read_text())["site"]
+    path = {k: example[k] for k in ("mechanism", "identity", "constrained_interface")}
+    write = env.write_site
+    monkeypatch.setattr(env, "write_site", lambda role="controller", **changes: write(role, **path, **changes))
+    env.write_site()  # on both hosts, the helper's when it starts
+    assert env.module("cleaner", "--plan", env.plan_file(FIXTURE)) == (
+        0,
+        "cleaner refused helpers 1 protected 1 writes 0\n",
+    )
+    env.rehearse()
+    assert env.cloud.posts() == 1 and env.module("rehearsal", "--plan", env.plan_file(GPU))[0] == 0
+    assert not [r for r in env.cloud.requests if HELPER in r[1] and r[0] != "GET"]
+
+
+def test_the_inventory_is_certified_only_for_the_configured_cleanup_member(env: Env) -> None:
+    env.rehearse()
+    assert env.module("inventory", "--plan", env.plan_file(GPU)) == (0, "inventory servers 0 disks 0 backups 0\n")
+    _private(env.root / "config" / "cleanup", LAUNCH_TOKEN)
+    assert env.module("inventory", "--plan", env.plan_file(GPU)) == (
+        1,
+        "error scope-unsafe account\ninventory: failed\n",
+    )
+
+
+# The create: the checked authority, after its record, in the template's own login.
+
+
+def test_a_cloud_init_template_gets_a_discarded_key_and_nothing_else_to_log_in_with(env: Env) -> None:
+    env.rehearse()
+    fixture = env.cloud.bodies[0]["server"]["login_user"]  # the fixture's template is a cloud-init one
+    assert set(fixture) == {"ssh_keys"} and fixture["ssh_keys"]["ssh_key"][0].startswith("ssh-ed25519 ")
+    site = upcloud_trial.load_site(env.site)
+    key = upcloud_trial.discarded_login_key()
+    body = upcloud_trial.create_body(env.plan(GPU), site, fixture=False, cloud_init=True, login_key=key)
+    assert upcloud_trial.private_body(body, site, (LAUNCH_TOKEN,), key)
+    assert not upcloud_trial.private_body(
+        body, site, (LAUNCH_TOKEN,), upcloud_trial.discarded_login_key()
+    )  # another key
+    assert not list(env.root.rglob("*.pem"))[1:]  # only the controller's channel key: no login key kept
+
+
+def test_a_create_whose_record_write_outlived_its_authorization_sends_nothing(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env.rehearse()
+    begin = upcloud_trial.Records.begin
+
+    def suspended(records: upcloud_trial.Records, *args: Any) -> bool:
+        written = begin(records, *args)
+        env.clock.moment += timedelta(days=4)  # the host slept while the record was written
+        return written
+
+    monkeypatch.setattr(upcloud_trial.Records, "begin", suspended)
+    ref, code, out = _gpu_run(env)
+    assert code == 1 and f"trial {ref} upcloud cancelled-before-dispatch" in out and env.cloud.posts() == 1
+    assert json.loads((env.state / upcloud_trial.RECORDS / f"{GPU}.json").read_text())["status"] == "unsent"
+
+
+def test_the_create_goes_out_with_the_launch_token_the_preflight_checked(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env.rehearse()
+    arm = expiry.RemoteGuard.arm
+
+    def rotated(guard: expiry.RemoteGuard, *args: Any) -> controller.ExpiryProof:
+        proof = arm(guard, *args)
+        _private(env.root / "config" / "launch", CLEANUP_TOKEN)  # the file now holds another member's token
+        return proof
+
+    monkeypatch.setattr(expiry.RemoteGuard, "arm", rotated)
+    sent: list[str | None] = []
+    send = env.cloud.send
+
+    def record(request: Any, timeout: float) -> upcloud.Reply:
+        if (request.get_method(), urllib.parse.urlsplit(request.full_url).path) == ("POST", "/1.3/server"):
+            sent.append(request.get_header("Authorization"))
+        return send(request, timeout)
+
+    monkeypatch.setattr(upcloud, "_send", record)
+    _, code, _ = _gpu_run(env)
+    assert code == 0 and sent == [f"Bearer {LAUNCH_TOKEN}"]
+
+
+# The helper alone, with WSL gone: what it proves, keeps and certifies.
+
+
+def _offline_fixture(env: Env) -> cleanup.Reconciler:
+    env.approve(FIXTURE)
+    helper = env.start_helper(FIXTURE)
+    lose_wsl(env)
+    env.wait(2)  # the helper binds the fixture
+    return helper
+
+
+def test_the_helper_deletes_a_fixture_whose_disk_reports_no_creation_time(env: Env) -> None:
+    env.cloud.after_create = lambda uuid, disk: env.cloud.storages[disk].pop("created")  # as UpCloud's normal disks
+    helper = _offline_fixture(env)
+    env.wait(35)
+    assert env.cloud.attempt_server(FIXTURE) is None and helper.result == cleanup.Result.CLEAN
+
+
+def test_a_delete_upcloud_refused_is_no_expiry_proof_whatever_removes_the_fixture(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    helper = _offline_fixture(env)
+    vm = env.cloud.attempt_server(FIXTURE)
+    with monkeypatch.context() as refused:
+        refused.setattr(env.cloud, "_delete", lambda *a: env.cloud._answer(403))
+        env.wait(35)
+    assert vm in env.cloud.servers
+    env.cloud.servers.pop(vm)  # removed some other way
+    env.cloud.storages.clear()
+    env.wait(1)
+    assert helper.result == cleanup.Result.CLEAN
+    assert env.module("rehearsal", "--plan", env.plan_file(GPU)) == (
+        1,
+        "error rehearsal-unproven rehearsal\nrehearsal: failed\n",
+    )
+
+
+def test_a_look_alike_of_the_bound_fixture_is_an_incident_and_is_never_deleted(env: Env) -> None:
+    helper = _offline_fixture(env)
+    first = env.cloud.attempt_server(FIXTURE) or ""
+    server = env.cloud.servers.pop(first)
+    for device in server["storage_devices"]["storage_device"]:
+        del env.cloud.storages[device["storage"]]
+    second = env.cloud.make(env.cloud.bodies[-1])["uuid"]  # the same label, names and plan, made later
+    env.wait(35)
+    assert second in env.cloud.servers and cleanup.Flag.OWNERSHIP_UNCERTAIN in helper.flags
+    assert not [r for r in env.cloud.requests if second in r[1] and r[0] != "GET"]
+
+
+def test_a_restarted_helper_still_finds_the_backup_of_the_disk_it_deleted(env: Env) -> None:
+    env.cloud.leaves = "backup"
+    helper = _offline_fixture(env)
+    authorization = helper.authorization
+    assert authorization is not None
+    env.clock.moment = authorization.deadline
+    helper.tick()  # the server and its disk deleted; a backup of the disk left
+    assert env.cloud.attempt_server(FIXTURE) is None and env.cloud.storages
+    restarted = env.start_helper(FIXTURE)
+    env.wait(20)
+    assert restarted.result == cleanup.Result.ATTENTION and cleanup.Flag.DELETION_UNAPPLIED in restarted.flags
